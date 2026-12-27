@@ -12,11 +12,11 @@ const drawPaths={
  camera:'<rect x="2" y="6.5" width="20" height="14" rx="2.5"/><path d="m7 6 2-3h6l2 3"/><circle cx="12" cy="13.5" r="4"/>',
  expand:'<path d="M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5"/>',contract:'<path d="M3 8h5V3m13 5h-5V3M8 21v-5H3m13 5v-5h5"/>',
  mouse:'<rect x="5.5" y="2" width="13" height="20" rx="6.5"/><path d="M12 6v4"/>',
- last:'<path d="m6 5 7 7-7 7m12-14v14"/>',left:'<path d="m15 5-7 7 7 7"/>',
+ last:'<path d="m6 5 7 7-7 7m12-14v14"/>',
+ left:'<path d="m15 5-7 7 7 7"/>',right:'<path d="m9 5 7 7-7 7"/>',
  list:'<path d="M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5"/>',
  calendar:'<rect x="3" y="5" width="18" height="16" rx="2.5"/><path d="M7 3v4m10-4v4M3 10h18"/>',
  trend:'<path d="m3 17 6-6 4 3 8-9m-7 0h7v7"/>',edit:'<path d="M3 6h13m4 0h1M3 12h3m4 0h11M3 18h11m4 0h3"/><circle cx="18" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="16" cy="18" r="2"/>',
- alert:'<circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3v.4"/>', info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v.1"/>'
 };
 function icon(name,size=18){return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+drawPaths[name]+'</svg>'}
 document.querySelectorAll('[data-icon]').forEach(el=>el.innerHTML=icon(el.dataset.icon));

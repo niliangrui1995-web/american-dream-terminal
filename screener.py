@@ -5,7 +5,6 @@ import csv
 from datetime import datetime
 import hashlib
 import io
-import json
 import logging
 from pathlib import Path
 import threading

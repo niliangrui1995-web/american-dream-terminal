@@ -52,7 +52,8 @@ class TerminalTests(unittest.TestCase):
         self.assertIn("text/html", headers["Content-Type"])
         self.assertEqual(page, (terminal.WEB / "index.html").read_bytes())
         self.assertFalse(self.request("/", method="HEAD")[0])
-        self.assertEqual(self.request("/mark.svg")[1]["Content-Type"], "image/svg+xml")
+        self.assertIn(b'src="dream.svg"', page)
+        self.assertEqual(self.request("/dream.svg")[1]["Content-Type"], "image/svg+xml")
 
     def test_market_cap_api_is_local_and_rejects_query_strings(self):
         sample = dict(day="2025-01-02", version=12, identityRevision="issue", source="Nasdaq",
