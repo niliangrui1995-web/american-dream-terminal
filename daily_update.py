@@ -484,6 +484,32 @@ class DailyUpdater:
             self.wake.wait(timeout=max(0.1, min(30, self.next_tick - time.time())))
             self.wake.clear()
 
+    def finish_previous(self, day, now):
+        """Before advancing the directory, use only dated evidence for a missed final."""
+        schedule, latest, _ = calendar(min(self.baseline.values()), now)
+        if day not in schedule or day >= latest or self.identity_day != day:
+            raise ValueError("补核需要原交易日的证券目录")
+        with store.writer_lock(self.path) as locked:
+            if not locked:
+                raise RuntimeError("另一进程正在更新行情")
+            if identities.directory(self.path)[0] != day:
+                raise ValueError("补核前证券目录已切换")
+            with store.connect(self.path, write=True) as db:
+                review = close_review.read(db, day)
+                if not review:
+                    raise ValueError("缺少原交易日的收盘检查记录")
+                # Don't query the current directory or today's closing feed
+                # under yesterday's date. The file is keyed by trading day.
+                client = self.feeds(self.stop, self.path.parent / "incoming")
+                try:
+                    plan = SessionPlan(self, db, day, schedule[day], now, None, finalizing=True)
+                    audit = review.get("market") not in ("ready", "installed")
+                    if audit:
+                        plan.stocks(client, latest, audit=True)
+                    self.review_day(db, day, 4, review, int(now.timestamp()), audit, plan, client)
+                finally:
+                    client.close()
+
     def run(self, now, force=False):
         if not self.running.acquire(blocking=False):
             return False
@@ -517,6 +543,16 @@ class DailyUpdater:
                     client = self.feeds(self.stop, self.path.parent / "incoming")
                     self._load_symbols()
                     review = close_review.read(db, latest) if times else {}
+                    if times and not review:
+                        # Historical gaps can be filled, but today's directory and caps
+                        # cannot certify a previous session's point-in-time screen.
+                        prior = db.execute("""SELECT name FROM metadata WHERE name LIKE 'close:%'
+                                              AND name < ? ORDER BY name DESC LIMIT 1""",
+                                           ("close:" + latest,)).fetchone()
+                        if prior:
+                            day = prior[0].removeprefix("close:")
+                            if close_review.read(db, day).get("step", 0) < 4:
+                                LOG.warning("%s 未完成开盘前终核，保留原核验状态，继续处理 %s", day, latest)
                     self.show(step=review.get("step", 0))
                     advance = step > review.get("step", 0)
                     audit = step >= 3 and (

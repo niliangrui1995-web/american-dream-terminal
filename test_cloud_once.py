@@ -1,0 +1,321 @@
+"""Offline checks for the daily publisher. All quotes and responses are synthetic."""
+
+import gzip
+import hashlib
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+import struct
+from tempfile import TemporaryDirectory
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import cloud_blocks as blocks
+import cloud_once as once
+
+
+class BlockTests(unittest.TestCase):
+    def test_private_labels_are_optional_but_other_assets_are_required(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            labels = "company-names.local.json"
+            with self.assertRaises(FileNotFoundError):
+                blocks.site_block(folder)
+            for name in blocks.SITE:
+                if name != labels:
+                    (folder / name).write_bytes(b"test")
+            blob = blocks.site_block(folder)
+            self.assertEqual(json.loads(gzip.decompress(blocks.extract(blob, labels))),
+                             dict(format=1, entries={}))
+            (folder / labels).write_bytes(b"custom")
+            self.assertEqual(gzip.decompress(blocks.extract(blocks.site_block(folder), labels)), b"custom")
+
+    def test_corrupt_index_cannot_read_bytes_before_the_payload(self):
+        for fields in ({"k": [-1, 1]}, {"k": [0, 0]}, {"k": [True, 1]}):
+            header = json.dumps(fields).encode()
+            with self.assertRaises(ValueError):
+                blocks.extract(struct.pack(">I", len(header)) + header + b"test", "k")
+
+    def test_frame_is_order_independent_and_lengths_count_bytes(self):
+        data = {"名称": "美股".encode(), "a": b"\x00\xff", "b": b"abc"}
+        blob = blocks.frame(data)
+        self.assertEqual(blob, blocks.frame(dict(reversed(list(data.items())))))
+        size, = struct.unpack(">I", blob[:4])
+        self.assertEqual(json.loads(blob[4:4 + size]), {"a": [0, 2], "b": [2, 3], "名称": [5, 6]})
+        for name, value in data.items():
+            self.assertEqual(blocks.extract(blob, name), value)
+        with self.assertRaises(ValueError):
+            blocks.extract(blob[:-1], "名称")
+
+    def test_frame_limits_include_the_index_and_size_prefix(self):
+        data = {"api": b"x" * 32}
+        size = len(blocks.frame(data))
+        with patch.object(blocks, "BLOCK_LIMIT", size):
+            self.assertEqual(len(blocks.frame(data)), size)
+            with self.assertRaises(ValueError):
+                blocks.frame({"api": b"x" * 33})
+        with self.assertRaises(ValueError):
+            blocks.frame({"api": b""})
+        with self.assertRaises(ValueError):
+            blocks.frame({"h" * (128 * 1024): b"x"})
+
+    def test_edge_partitions_and_symbol_boundaries(self):
+        # Independent reference values from the JavaScript routing algorithm.
+        for key, group in [("s:A", 250), ("s:SPCX", 57), ("s:BRK.B", 72),
+                           ("i:SPX", 10), ("i:^GSPC", 236), ("s:" + "A" * 25, 122)]:
+            with self.subTest(key=key):
+                self.assertEqual(blocks.bucket(key, 256), group)
+                self.assertEqual(blocks.bucket(key, 16), group % 16)
+        for key in ("s:", "s:" + "A" * 26, "s:a", "x:A", "i:A\n", "s:A/B", "AAPL", "i: A"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                blocks.bucket(key, 256)
+
+    def test_daily_append_keeps_history_and_one_corrected_boundary_rebuilds_one_slot(self):
+        # One index in each recent partition. No price files or action ledger needed.
+        names = ["i:" + chr(ord("A") + n) for n in range(blocks.RECENT_PARTS)]
+        first, latest = "2026-01-05", "2026-01-06"
+        rows = {key: [(first, 10, 11, 9, 10.125, 100)] for key in names}
+        original = {key: dict(first=first, last=first, count=1) for key in names}
+        snapshot = SimpleNamespace(original=original, items=original.copy(), files={}, version=1)
+        marks = blocks.history_keys(snapshot)
+        key = names[0]
+        snapshot.items[key] = dict(first=first, last=latest, count=2)
+        extra = (latest, 11, 13, 10, 12.375, 120)
+
+        def base(_snapshot, kind):
+            return sorted(rows.items()) if kind == "i" else []
+
+        def build():
+            with patch.object(blocks, "_base_rows", side_effect=base), \
+                    patch.object(blocks, "_recent_rows", return_value=[(key, [extra])]):
+                return {slot: blob for slot, blob, _ in blocks.market_blocks(snapshot, None, marks)}
+
+        self.assertEqual(blocks.history_keys(snapshot), marks)
+        after_append = build()
+        self.assertFalse(any(slot.startswith("h") for slot in after_append))
+        recent = "d" + str(blocks.bucket(key, blocks.RECENT_PARTS))
+        tail = json.loads(blocks.extract(after_append[recent], "r:" + key))
+        self.assertEqual((tail["base"], tail["rows"]), (1, [list(extra)]))
+
+        old = ("2026-01-02", 8, 10, 7, 9.25, 75)
+        rows[key].insert(0, old)
+        original[key] = dict(first=old[0], last=first, count=2)
+        snapshot.items[key] = dict(first=old[0], last=latest, count=3)
+        corrected = build()
+        slot = "h" + str(blocks.bucket(key, blocks.HISTORY_PARTS))
+        self.assertEqual([s for s in corrected if s.startswith("h")], [slot])
+        encoded = gzip.decompress(blocks.extract(corrected[slot], key))
+        self.assertEqual(json.loads(b"[" + encoded + b"]"), [list(row) for row in rows[key]])
+
+    def test_duplicate_day_or_incomplete_directory_stops_export(self):
+        key, day = "s:SYN", "2026-01-02"
+        item = dict(first=day, last=day, count=2)
+        snap = SimpleNamespace(items={key: item})
+        with patch.object(blocks, "_base_rows", return_value=[]), \
+                patch.object(blocks, "_recent_rows", return_value=[(key, [(day,), (day,)])]):
+            with self.assertRaises(ValueError):
+                list(blocks.histories(snap))
+        with patch.object(blocks, "_base_rows", return_value=[]), \
+                patch.object(blocks, "_recent_rows", return_value=[]):
+            with self.assertRaises(ValueError):
+                list(blocks.histories(snap))
+
+
+class PublisherTests(unittest.TestCase):
+    def setUp(self):
+        self.info = dict(asof="2026-01-06", count=2)
+        self.content = b"known snapshot"
+        self.sha = hashlib.sha256(self.content).hexdigest()
+        self.state = dict(revision="old", active={"h0": self.sha}, info=self.info.copy(),
+                          inventory=[dict(slot="h0", digest=self.sha, stamp="first")])
+        self.sender = Mock()
+        self.sender.publish.return_value = "updated"
+
+    def test_only_a_plain_https_origin_is_accepted(self):
+        self.assertEqual(once.endpoint("https://unit.invalid/"), "https://unit.invalid")
+        for url in ("", "http://unit.invalid", "//unit.invalid", "https://", "https://user@unit.invalid",
+                    "https://unit.invalid:443", "https://unit.invalid/path", "https://unit.invalid?q=1",
+                    "https://unit.invalid#fragment", "https://unit.invalid\\path"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                once.endpoint(url)
+
+    def test_unchanged_content_does_not_upload_or_publish(self):
+        result = once.upload(self.sender, self.state, self.info, [("h0", self.content, "first")])
+        self.sender.block.assert_not_called()
+        self.sender.publish.assert_not_called()
+        self.assertEqual((result["revision"], result["bytes"], result["blocks"]), ("old", 0, 0))
+
+    def test_volatile_timestamps_do_not_republish_but_new_verdict_does(self):
+        self.state["info"].update(update=dict(checked=1, added=10, requests=3,
+                                  review=dict(checked=1, market="waiting")), screen=dict(retryIn=45))
+        self.info.update(update=dict(checked=2, added=0, requests=0,
+                         review=dict(checked=2, market="waiting")), screen=dict(retryIn=15))
+        self.assertEqual(once.upload(self.sender, self.state, self.info, [])["revision"], "old")
+        self.sender.publish.assert_not_called()
+        self.info["update"]["review"]["market"] = "ready"
+        self.assertEqual(once.upload(self.sender, self.state, self.info, [])["revision"], "updated")
+        self.assertEqual(self.state["info"]["update"]["review"]["checked"], 1)
+
+    def test_repacked_identical_history_records_new_stamp_only_once(self):
+        jobs = [("h0", self.content, "new")]
+        once.upload(self.sender, self.state, self.info, jobs)
+        self.sender.block.assert_not_called()
+        self.state["info"] = self.sender.publish.call_args.args[1]
+        self.assertEqual(once.prior_keys(self.state)[0], "new")
+        once.upload(self.sender, self.state, self.info, [])
+        self.sender.publish.assert_called_once()
+
+    def test_resume_staged_block_but_never_reuse_it_for_a_different_slot(self):
+        data = b"pending payload"
+        digest = hashlib.sha256(data).hexdigest()
+        self.state["inventory"].append(dict(slot="h0", digest=digest, stamp="second"))
+        self.assertEqual(once.prior_keys(self.state)[0], "first")
+        self.sender.block.return_value = digest
+        jobs = [("h0", data, "second"), ("h1", data, "third")]
+        result = once.upload(self.sender, self.state, self.info, jobs)
+        self.sender.block.assert_called_once_with("h1", data, "third")
+        self.sender.publish.assert_called_once()
+        self.assertEqual(self.sender.publish.call_args.args[2], {"h0": digest, "h1": digest})
+        self.assertEqual(self.state["active"], {"h0": self.sha})
+        self.assertEqual((result["blocks"], result["bytes"]), (1, len(data)))
+
+    def test_failed_batch_never_changes_the_active_revision(self):
+        self.sender.block.side_effect = ["ok", RuntimeError("failed second block")]
+        with self.assertRaises(RuntimeError):
+            once.upload(self.sender, self.state, self.info,
+                        [("h0", b"one", ""), ("h1", b"two", "")], parallel=1)
+        self.sender.publish.assert_not_called()
+        self.assertEqual(self.state["active"], {"h0": self.sha})
+
+    def test_changes_during_last_upload_cancel_the_commit(self):
+        def validate():
+            self.sender.block.assert_called_once()
+            raise ValueError("changed")
+
+        with self.assertRaisesRegex(ValueError, "changed"):
+            once.upload(self.sender, self.state, self.info, [("api", b"new", "")], validate=validate)
+        self.sender.publish.assert_not_called()
+
+    def test_invalid_digest_receipt_aborts_publication(self):
+        sender = once.Sender("https://unit.invalid", "unused")
+        with patch.object(sender, "send", return_value={"digest": "0" * 64}) as send, \
+                patch.object(sender, "publish") as publish:
+            with self.assertRaises(ValueError):
+                once.upload(sender, self.state, self.info, [("h1", self.content, "marker")])
+            self.assertEqual(send.call_args.args[2]["X-Digest"], self.sha)
+            publish.assert_not_called()
+
+    def test_http_redirect_is_not_followed_or_retried(self):
+        sender = once.Sender("https://unit.invalid", "unused")
+        with patch.object(once.requests, "post") as post:
+            post.return_value.__enter__.return_value.status_code = 307
+            with self.assertRaises(RuntimeError):
+                sender.state()
+            post.assert_called_once()
+            self.assertIs(post.call_args.kwargs["allow_redirects"], False)
+
+
+class OneShotTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(once.terminal, "DATA", self.folder))
+        self.day = "2026-12-24"
+        now = datetime.fromisoformat(self.day + "T13:30:00-05:00")
+        self.now = now
+        self.snap = SimpleNamespace(
+            version=10, issue_stamp=123, asof=self.day, files={}, original={}, sparks={},
+            health=b"ok", catalog=(b"catalog",), baseline={"s": self.day},
+            items={"s:A": dict(id="s:A", last=self.day, securityId="abc")})
+        self.snap.refreshed = lambda: self.snap
+        self.status = dict(ready=True, running=False, error="", stale=False, day=self.day,
+                           signature="good", generated=int(now.timestamp()), step=1,
+                           preliminary=True, waitingFor=["等待开盘前终核"], retryIn=None)
+        self.report = dict(self.status, version=10, total=1, eventsThrough=self.day,
+                           rows=[dict(symbol="A", securityId="abc", last=self.day,
+                                      volume=10, issues=[])])
+        self.screen = SimpleNamespace(root=self.folder / "screening", result=self.report,
+                                      state=lambda *_: dict(self.status))
+        self.pricing = Mock(error="")
+        self.pricing.quotes.return_value = dict(version=10, identityRevision="123",
+                                                 through=self.day, revision="basis")
+        self.caps = dict(version=10, identityRevision="123", day=self.day, caps={"s:A": 5})
+        self.enterContext(patch.object(once.market_cap, "catalog", side_effect=lambda _: dict(self.caps)))
+
+    def display(self):
+        return once.display(self.snap, self.pricing, dict(day=self.day), self.screen)
+
+    def test_missing_or_conflicting_identity_cannot_publish(self):
+        self.display()
+        for sid in ("", None, "retired"):
+            self.report["rows"][0]["securityId"] = sid
+            with self.assertRaisesRegex(ValueError, "身份"):
+                self.display()
+        self.report["rows"][0].pop("securityId")
+        with self.assertRaisesRegex(ValueError, "身份"):
+            self.display()
+
+    def test_missing_caps_may_only_publish_preview_for_same_day(self):
+        self.caps["caps"] = {}
+        self.display()
+        self.report["preliminary"] = False
+        with self.assertRaisesRegex(ValueError, "市值"):
+            self.display()
+        self.report["preliminary"] = True
+        self.caps["day"] = "2026-12-23"
+        with self.assertRaisesRegex(ValueError, "市值"):
+            self.display()
+
+    def test_retry_clock_survives_restarts_and_obeys_early_close(self):
+        self.report["rows"][0]["issues"] = ["两源收盘价不符"]
+        for minutes, attempt, expected in ((29, 0, False), (30, 0, True), (89, 1, False),
+                                            (90, 1, True), (150, 2, False), (331, 0, False)):
+            self.assertEqual(once.retry_due(self.report, self.status,
+                                            self.now + timedelta(minutes=minutes), attempt), expected)
+        self.assertFalse(once.retry_due(self.report, dict(day="2026-12-28"), self.now + timedelta(hours=1)))
+
+    def test_unavailable_edge_keeps_checkpoint_and_restart_reuses_confirmed_blocks(self):
+        self.enterContext(patch.object(once.terminal, "Snapshot", return_value=self.snap))
+        self.enterContext(patch.object(once.terminal, "basis_version", return_value="basis"))
+        self.enterContext(patch.object(once, "QuoteBasis", return_value=self.pricing))
+        self.enterContext(patch.object(once, "ScreenService", return_value=self.screen))
+        self.enterContext(patch.object(once.market_cap, "refresh"))
+        updater = self.enterContext(patch.object(once, "DailyUpdater")).return_value
+        updater.status.side_effect = lambda: dict(day=self.day, checked=1)
+        env = self.enterContext(patch.dict(once.os.environ, DREAM_SOURCE_SHA="a"*40))
+        sender = Mock()
+        sender.state.side_effect = RuntimeError("edge down")
+        with self.assertRaisesRegex(RuntimeError, "edge down"):
+            once.publish_once(sender, now=self.now)
+        self.assertEqual(updater.run.call_count, 1)
+        path = self.folder / "updates/cloud-progress.json"
+        self.assertEqual(once.read_json(path)["pendingPublish"], dict(day=self.day, signature="good"))
+        sender.state.side_effect = None
+        sender.state.return_value = dict(revision="old", active={"site": "site"}, info=None, inventory=[])
+        sender.publish.return_value = "new"
+        sender.block.side_effect = lambda slot, payload, stamp: blocks.digest(payload)
+        market = self.enterContext(patch.object(blocks, "market_blocks", return_value=[]))
+        once.publish_once(sender, now=self.now)
+        saved = once.read_json(path)
+        self.assertNotIn("pendingPublish", saved)
+        self.assertEqual(saved["published"], dict(day=self.day, revision="new"))
+        _, info, active = sender.publish.call_args.args
+        self.assertEqual(info["source"], "a"*40)
+        history = [dict(slot="h"+str(i), digest="digest", stamp=mark)
+                   for i, mark in enumerate(blocks.history_keys(self.snap))]
+        active = dict(active, **{r["slot"]: r["digest"] for r in history})
+        sender.state.return_value = dict(revision="new", info=info, active=active,
+            inventory=history + [dict(slot="api", digest=active["api"], stamp="")])
+        self.assertEqual(once.publish_once(sender, now=self.now)["revision"], "new")
+        sender.publish.assert_called_once()
+        market.assert_called_once()
+        env["DREAM_SOURCE_SHA"] = "b"*40
+        once.publish_once(sender, now=self.now)
+        self.assertEqual(market.call_count, 2)
+        self.assertEqual(market.call_args.args[2], blocks.history_keys(self.snap))
+        self.assertEqual(sender.publish.call_args.args[1]["source"], "b"*40)
+        sender.block.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

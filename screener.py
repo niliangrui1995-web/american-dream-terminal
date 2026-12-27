@@ -387,7 +387,6 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
             waiting.append("等待开盘前终核")
         elif pending_actions:
             waiting.append("等待复权清单终核")
-    preview = bool(waiting)
     rules, meta = strategy(root)
     x, t, cuts, dates, prices, gaps, rows, ledger = prepare(
         snapshot, pool, quotes, actions, meta, source, progress, review.get("conflicts"))
@@ -421,7 +420,11 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
                 row["issues"].append("规则中存在缺失指标")
                 row["status"] = "review"
     meta["minMarketCap"] = MIN_MARKET_CAP_USD
-    apply_market_cap(rows, market_cap.screen_caps(snapshot, day))
+    caps = market_cap.screen_caps(snapshot, day)
+    if not caps:
+        waiting.append("等待当日市值核验")
+    preview = bool(waiting)
+    apply_market_cap(rows, caps)
     progress("核对结果并写入本地")
     check_cutoff(snapshot)
     if signature != fingerprint(snapshot, root, source):

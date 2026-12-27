@@ -1,0 +1,212 @@
+"""Build display snapshots without exporting the underlying price database."""
+from __future__ import annotations
+
+import collections
+import copy
+import functools
+import gzip
+import hashlib
+import heapq
+import itertools
+import json
+import re
+import struct
+from pathlib import Path
+
+import duckdb
+
+import daily_store as store
+import terminal
+
+HISTORY_PARTS = 256
+RECENT_PARTS = 16
+BLOCK_LIMIT = 4 * 1024 * 1024
+TAPE = ("i:SPX", "i:IXIC", "i:DJI", "i:NDX", "i:VIX")
+SITE = (
+    "app.css", "app.js", "chart.js", "company-names.local.json", "dream.ico",
+    "dream.svg", "icons.js", "index.html", "names.js", "quotes.js",
+    "screen.css", "screen.js", "watchlist.js",
+)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def builder_revision():
+    """Also cover direct runs outside the Git launcher and same-second commits."""
+    root = Path(__file__).resolve().parent
+    return digest(terminal.encode([
+        (name, digest((root / (name + ".py")).read_bytes()))
+        for name in ("cloud_blocks", "terminal", "daily_store", "listing_history",
+                     "security_master", "price_basis", "corporate_actions", "universe")
+    ]))
+
+
+def pack(data):
+    return gzip.compress(data, compresslevel=5, mtime=0)
+
+
+def bucket(key, count):
+    """Same stable partition as the edge. It is never used as a security check."""
+    if not re.fullmatch(r"[si]:[A-Z0-9.$_^-]{1,25}", key):
+        raise ValueError("不支持的证券代码")
+    n = 0
+    for c in key:
+        n = (n * 31 + ord(c)) % count
+    return n
+
+
+def frame(items):
+    """A block contains independently addressable, length-delimited resources."""
+    offsets, body = {}, bytearray()
+    for name, payload in sorted(items.items()):
+        if not payload:
+            raise ValueError("空的显示数据")
+        offsets[name] = [len(body), len(payload)]
+        body.extend(payload)
+    head = terminal.encode(offsets)
+    blob = struct.pack(">I", len(head)) + head + body
+    if len(blob) > BLOCK_LIMIT or len(head) > 128 * 1024:
+        raise ValueError("数据分块超出上限")
+    return bytes(blob)
+
+
+def extract(blob, name):
+    if not 4 <= len(blob) <= BLOCK_LIMIT:
+        raise ValueError("显示数据长度无效")
+    size, = struct.unpack(">I", blob[:4])
+    if size > 128 * 1024 or 4 + size > len(blob):
+        raise ValueError("显示数据索引无效")
+    start, length = json.loads(blob[4:4 + size])[name]
+    if type(start) is not int or type(length) is not int or start < 0 or length <= 0:
+        raise ValueError("显示数据位置无效")
+    start += 4 + size
+    if start + length > len(blob):
+        raise ValueError("显示数据不完整")
+    return blob[start:start + length]
+
+
+@functools.lru_cache(maxsize=8)
+def _fingerprint(path, size, mtime):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def history_keys(snapshot):
+    # New listings without a Parquet history don't invalidate old history blocks.
+    stamps = {}
+    for prefix, (path, _) in snapshot.files.items():
+        st = path.stat()
+        stamps[prefix] = _fingerprint(path, st.st_size, st.st_mtime_ns)
+    spans = [[] for _ in range(HISTORY_PARTS)]
+    for key, item in sorted(snapshot.original.items()):
+        spans[bucket(key, HISTORY_PARTS)].append([key, item["first"], item["last"], item["count"]])
+    return [digest(terminal.encode(["us-day-1", stamps, part])) for part in spans]
+
+
+def _base_rows(snapshot, kind):
+    path, flag = snapshot.files[kind]
+    with duckdb.connect(config={"threads": 2, "memory_limit": "640MB"}) as db:
+        query = db.execute(
+            f"""SELECT symbol, date_et::VARCHAR, open, high, low, close, volume, source, {flag}
+                FROM read_parquet(?) ORDER BY symbol, date_et""", [str(path)])
+        records = itertools.chain.from_iterable(iter(lambda: query.fetchmany(15000), []))
+        for symbol, group in itertools.groupby(records, key=lambda row: row[0]):
+            key = kind + ":" + symbol
+            if key in snapshot.original:
+                floor = snapshot.items[key]["first"]
+                yield key, [row[1:] for row in group if row[1] >= floor]
+
+
+def _recent_rows(snapshot):
+    if snapshot.version and snapshot.dbfile.is_file():
+        with store.connect(snapshot.dbfile) as db:
+            query = db.execute("""SELECT ticker, day, open, high, low, close, volume, source
+                                  FROM bars WHERE seq<=? ORDER BY ticker, day""", (snapshot.version,))
+            for key, group in itertools.groupby(query, key=lambda row: row[0]):
+                if key not in snapshot.items:
+                    continue
+                floor = snapshot.items[key]["first"]
+                if key.startswith("s:"):
+                    floor = max(floor, terminal.identities.effective_start(key, snapshot.issues))
+                yield key, [(*r[1:], key.startswith("s:") and r[6] == 0) for r in group if r[1] >= floor]
+
+
+def histories(snapshot):
+    """Merge the two ordered cursors with the terminal's existing identity filters."""
+    seen = set()
+    base = itertools.chain(_base_rows(snapshot, "i"), _base_rows(snapshot, "s"))
+    ordered = heapq.merge(((k, 0, v) for k, v in base),
+                          ((k, 1, v) for k, v in _recent_rows(snapshot)))
+    for key, group in itertools.groupby(ordered, key=lambda row: row[0]):
+        if key in seen:
+            raise ValueError("证券代码排序异常")
+        seen.add(key)
+        portions = {ind: rows for _, ind, rows in group}
+        old, new = portions.get(0, []), portions.get(1, [])
+        meta = snapshot.items[key]
+        rows = old + new
+        if (not rows or len(rows) != meta["count"] or rows[0][0] != meta["first"]
+                or rows[-1][0] != meta["last"] or any(a[0] >= b[0] for a, b in zip(rows, rows[1:]))):
+            raise ValueError(f"{key} 的日线与证券目录不一致")
+        yield key, old, new
+    if seen != snapshot.items.keys():
+        raise ValueError("缺少证券或指数的日线")
+
+
+def action_ledger(snapshot, pricing, key, rows):
+    # The regular ledger expects Snapshot.bars(). Supply the same JSON contract
+    # from this scan so it cannot reopen the full Parquet file per ticker.
+    view = copy.copy(snapshot)
+
+    def lookup(ticker):
+        if ticker != key:
+            raise ValueError("公司行动与当前证券不匹配")
+        return terminal.encode({"rows": rows}), None
+
+    view.bars = lookup
+    return pricing.ledger(view, key)
+
+
+def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None):
+    """Only rebuild history buckets whose sources or identity boundaries changed."""
+    if marks is None:
+        marks = history_keys(snapshot)
+    baseline = {i: {} for i, mark in enumerate(marks) if i >= len(old_keys) or old_keys[i] != mark}
+    recent = collections.defaultdict(dict)
+    for key, old, extra in histories(snapshot):
+        index = bucket(key, HISTORY_PARTS)
+        if old and index in baseline:
+            # The edge prepends these unrounded JSON rows when serving /api/bars.
+            baseline[index][key] = pack(terminal.encode(old)[1:-1])
+        dest = recent[bucket(key, RECENT_PARTS)]
+        header = dict(id=key, version=snapshot.version, securityId=snapshot.items[key].get("securityId"))
+        dest["r:" + key] = terminal.encode(dict(header, base=len(old), rows=extra))
+        ledger = None
+        if key.startswith("s:"):
+            ledger = action_ledger(snapshot, pricing, key, old + extra)
+            dest["a:" + key] = pack(terminal.encode(ledger))
+        if check:
+            check(key, old, extra, ledger)
+    if len(recent) != RECENT_PARTS:
+        raise ValueError("缺少必要的行情分块")
+    for index, values in baseline.items():
+        yield f"h{index}", frame(values), marks[index]
+    for index, values in recent.items():
+        yield f"d{index}", frame(values), ""
+
+
+def site_block(directory=terminal.WEB):
+    result = {}
+    for name in SITE:
+        path = Path(directory) / name
+        if name == "company-names.local.json" and not path.exists():
+            # Keep the same site manifest when the optional translation file is missing.
+            content = b'{"format":1,"entries":{}}'
+        else:
+            content = path.read_bytes()
+        if name == "index.html":
+            content = content.replace(b"<html ", b"<html data-published ", 1)
+        result[name] = pack(content)
+    return frame(result)

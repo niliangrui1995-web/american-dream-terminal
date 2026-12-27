@@ -18,6 +18,7 @@ import unicodedata
 import duckdb
 import requests
 
+import close_review
 import daily_store as store
 from daily_sources import ET
 from daily_update import calendar
@@ -29,7 +30,7 @@ URL = "https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=25&offset
 LOG = logging.getLogger("market_cap")
 _LOCK = threading.Lock()
 MIN_UNDATED_MATCHES = 1000
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 3  # Ordinary attempts. Reserve one more for the pre-open check.
 RETRY_SECONDS = 30 * 60
 MAX_USD = 2**53 - 1
 NON_STOCK = re.compile(
@@ -236,7 +237,7 @@ def _cache_read(snapshot, day):
         data = screen_data.read_json(cache_path(snapshot, day))
     except (ValueError, OSError):
         return None
-    if (isinstance(data, dict) and isinstance(data.get("entries"), dict)
+    if (isinstance(data, dict) and isinstance(data.get("entries"), dict) and data["entries"]
             and data.get("day") == day and data.get("source") == "Nasdaq"
             and data.get("version") == snapshot.version and data.get("files") == _stamp(snapshot)
             and data.get("identityRevision") == str(snapshot.issue_stamp)):
@@ -294,13 +295,16 @@ def _fetch_validated(snapshot, day, folder):
         return None
     attempt = folder / "attempt.json"
     previous = screen_data.read_json(attempt, {})
+    final = close_review.current(snapshot, day).get("step") == 4
     count = 0
     if previous.get("day") == day:
         count = previous.get("count", 1)
         retry_at = previous.get("retryAfter", attempt.stat().st_mtime + RETRY_SECONDS)
-        if count >= MAX_ATTEMPTS or now.timestamp() < retry_at:
+        # A late third pass must not consume the only pre-open opportunity.
+        first_final = final and not previous.get("final")
+        if count >= MAX_ATTEMPTS + int(final) or (not first_final and now.timestamp() < retry_at):
             return None
-    record = dict(day=day, count=count + 1, retryAfter=now.timestamp() + RETRY_SECONDS)
+    record = dict(day=day, count=count + 1, final=final, retryAfter=now.timestamp() + RETRY_SECONDS)
     screen_data.save_json(attempt, record)
     try:
         payload = _download()
@@ -318,6 +322,21 @@ def _fetch_validated(snapshot, day, folder):
         record["retryAfter"] = _now().timestamp() + RETRY_SECONDS
         screen_data.save_json(attempt, record)
         raise
+
+
+def revalidate_stored(snapshot, day):
+    """After a late bar, rebind only the already verified batch for that session."""
+    if day != _day(snapshot) or snapshot.directory_day != day:
+        raise ValueError("缺少补核交易日的证券目录")
+    folder = _folder(snapshot)
+    with _LOCK, store.writer_lock(folder / "refresh") as locked:
+        if not locked:
+            raise RuntimeError("市值数据正在更新")
+        if _cache_read(snapshot, day):
+            return
+        payload = _stored_batch(folder, day)
+        if payload is not None:
+            screen_data.save_json(cache_path(snapshot, day), _validate(snapshot, day, payload))
 
 
 def _refresh(snapshot, day):

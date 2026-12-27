@@ -23,6 +23,15 @@ def quote_delay(result, attempts, now):
     return delay if close <= now and now + delay <= close + 6 * 3600 else 0
 
 
+def quote_retry_due(result, attempts, now):
+    """The one-shot job has no monotonic timer between invocations."""
+    delay = quote_delay(result, attempts, result["generated"])
+    if not delay or now < result["generated"] + delay:
+        return False
+    close = datetime.fromisoformat(market_close(result["day"])).replace(tzinfo=ET).timestamp()
+    return now <= close + 6 * 3600
+
+
 class ScreenService:
     def __init__(self, root=HOME):
         self.root = root

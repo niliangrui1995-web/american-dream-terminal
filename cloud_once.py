@@ -1,0 +1,446 @@
+"""Run one market update, publish a complete display snapshot, then exit."""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import secrets
+import sys
+import time
+from urllib.parse import urlsplit
+import uuid
+
+import requests
+
+import cloud_blocks as blocks
+import close_review
+import daily_store as store
+from daily_update import DailyUpdater, calendar, checkpoints
+import market_cap
+import point_in_time as history
+from price_basis import QuoteBasis
+import screener
+from screen_data import read_json, save_json
+from screen_service import ScreenService, quote_retry_due
+import terminal
+
+USER_AGENT = "AmericanDreamTerminal/1.0 (daily sync; +https://github.com/niliangrui1995-web/american-dream-terminal)"
+ROOT = terminal.ROOT
+LOG = logging.getLogger("once")
+
+
+def endpoint(value):
+    url = urlsplit(value)
+    if (url.scheme != "https" or url.username or url.password or url.netloc != url.hostname
+            or url.path not in ("", "/") or url.query or url.fragment or not url.hostname
+            or not re.fullmatch(r"[A-Za-z0-9.-]+", url.hostname)):
+        raise ValueError("同步地址应为不带端口、路径和凭据的 HTTPS 域名")
+    return "https://" + url.hostname
+
+
+def init_key(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
+            f.write(secrets.token_urlsafe(32))
+    return blocks.digest(read_key(path).encode())
+
+
+def read_key(path):
+    key = path.read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{43}", key):
+        raise ValueError("同步密钥格式错误")
+    return key
+
+
+class Sender:
+    def __init__(self, url, key):
+        self.host, self.key = endpoint(url), key
+
+    def send(self, path, body, headers=None):
+        auth = {"Authorization": "Bearer " + self.key, "User-Agent": USER_AGENT,
+                "Content-Type": "application/octet-stream", **(headers or {})}
+        for attempt in range(4):
+            try:
+                with requests.post(self.host + "/bridge/" + path, data=body, headers=auth,
+                                   timeout=(12, 65), allow_redirects=False) as r:
+                    if r.status_code == 200:
+                        return r.json()
+                    if r.status_code not in (408, 429, 500, 502, 503, 504) or attempt == 3:
+                        raise RuntimeError(f"同步请求失败 HTTP {r.status_code}")
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt == 3:
+                    raise
+            time.sleep(2 ** (attempt + 1))
+        raise RuntimeError("同步未完成")
+
+    def state(self):
+        return self.send("state", b"{}")
+
+    def block(self, slot, data, mark):
+        checksum = blocks.digest(data)
+        reply = self.send("block", data, {"X-Block": slot, "X-Digest": checksum, "X-History": mark})
+        if reply.get("digest") != checksum:
+            raise ValueError("存储回执不一致，停止发布")
+        return checksum
+
+    def publish(self, state, info, active):
+        rev = str(uuid.uuid4())
+        data = dict(previous=state["revision"], revision=rev, active=active, info=info)
+        if self.send("publish", terminal.encode(data)).get("revision") != rev:
+            raise ValueError("没有收到版本回执")
+        if self.state()["revision"] != rev:
+            raise ValueError("发布后读回的版本不符")
+        return rev
+
+
+def display(snapshot, pricing, update, screen):
+    status = screen.state(snapshot, update["day"])
+    report = screen.result
+    if (not status["ready"] or status["running"] or status["stale"] or status["error"]
+            or not report or status["day"] != update["day"] or report["day"] != update["day"]
+            or report["version"] != snapshot.version
+            or report["total"] != len(report["rows"])
+            or report["eventsThrough"] < report["day"]):
+        raise ValueError("选股结果、行情或公司行动未同步，继续保留上一版")
+    for row in report["rows"]:
+        item = snapshot.items.get("s:" + row["symbol"])
+        if not item or not row.get("securityId") or item.get("securityId") != row["securityId"]:
+            raise ValueError("选股样本与当前证券身份不一致")
+    quotes = pricing.quotes(snapshot)
+    caps = market_cap.catalog(snapshot)
+    if not report.get("preliminary") and not caps.get("caps"):
+        raise ValueError("没有已核实的当日市值，保留上一版正式选股结果")
+    caps["revision"] = blocks.digest(terminal.encode(caps))[:16]
+    identity = str(snapshot.issue_stamp)
+    if (quotes["through"] < report["day"] or caps["day"] != report["day"]
+            or caps["identityRevision"] != identity
+            or quotes["identityRevision"] != identity or quotes["version"] != snapshot.version
+            or caps["version"] != snapshot.version or pricing.error):
+        raise ValueError("复权或市值数据版本不一致")
+    api = {
+        "health": snapshot.health,
+        "instruments": snapshot.catalog[0],
+        "quotes": terminal.encode(quotes),
+        "market-caps": terminal.encode(caps),
+        "screen": terminal.encode(report),
+        "sparks": terminal.encode({key: snapshot.sparks[key] for key in blocks.TAPE if key in snapshot.sparks}),
+    }
+    block = blocks.frame({name: blocks.pack(data) for name, data in api.items()})
+    details = dict(update, version=snapshot.version, identityRevision=identity,
+                   capRevision=caps["revision"], basisRevision=quotes["revision"])
+    info = dict(asof=snapshot.asof, version=snapshot.version, count=len(snapshot.items),
+                basis=quotes["revision"], identity=identity, update=details, screen=status)
+    return info, block
+
+
+def closed_status(snapshot, now):
+    """Inspect stored checkpoints without starting an update or writing to the database."""
+    updater = DailyUpdater(snapshot, lambda: None)
+    first = min(snapshot.baseline.values())
+    schedule, day, next_due = calendar(first, now)
+    times = checkpoints(first, now, schedule[day], next_due) if day in schedule else ()
+    with store.connect(snapshot.dbfile) as db:
+        review = close_review.read(db, day) if times else {}
+        updater.show(day=day, stages=[dict(name=n, at=t) for n, t in zip(close_review.STEPS, times)])
+        updater.report(db, day, next_due, now, 0, times, review)
+        row = db.execute("SELECT checked FROM runs WHERE day=?", (day,)).fetchone()
+        updater.show(checked=row[0] if row else review.get("checked"))
+    return updater.status()
+
+
+def retry_due(report, status, now, attempts=0):
+    """A one-shot process has no in-memory retry timer from the previous run."""
+    if not report or report.get("day") != status["day"]:
+        return False
+    elapsed = now.timestamp() - report["generated"]
+    if report.get("pendingActions"):
+        return elapsed >= 1800 or status.get("retryIn") == 0
+    return quote_retry_due(report, attempts, now.timestamp())
+
+
+def archived(root, report):
+    """Check the committed edition independently of the latest.json pointer."""
+    meta = report.get("history") or {}
+    if not meta.get("edition") or not history.path(root).is_file():
+        return False
+    with closing(history.read(root)) as db:
+        row = db.execute("""SELECT day,signature,digest,size,
+                            (SELECT count(*) FROM members WHERE edition=e.id)
+                            FROM editions e WHERE id=?""", (meta["edition"],)).fetchone()
+    return row == (report["day"], report["signature"], meta.get("digest"), report["total"], report["total"])
+
+
+def screen_once(snapshot, day, now, progress, *, batches=(), force=False, offline=False):
+    screen = ScreenService(terminal.DATA / "screening")
+    current = screen.state(snapshot, day)
+    previous = screen.result if current["day"] == day else None
+    attempts = progress.get("quoteAttempts", 0) if progress.get("day") == day else 0
+    retry = not offline and not force and retry_due(previous, current, now, attempts)
+    retry_quotes = retry and not previous.get("pendingActions")
+    missing = previous and not current["preliminary"] and not archived(screen.root, previous)
+    if current["stale"] or not current["ready"] or force or retry or missing:
+        with store.writer_lock(screen.root / "screen.sqlite3") as acquired:
+            if not acquired:
+                raise RuntimeError("另一进程正在选股")
+            screener.execute(snapshot, root=screen.root, source=snapshot.files["s"][0],
+                             online=not offline, batches=tuple(batches),
+                             retry=retry_quotes, progress=LOG.info)
+            screen = ScreenService(screen.root)
+            current = screen.state(snapshot, day)
+    if (not current["ready"] or current["day"] != day or current["stale"]
+            or current["running"] or current["error"]):
+        raise ValueError("未读回本轮有效的选股快照")
+    if not current["preliminary"] and not archived(screen.root, screen.result):
+        raise ValueError("正式选股历史记录未通过读回核验")
+    progress.update(day=day, quoteAttempts=attempts + int(retry_quotes))
+    pending = progress.setdefault("pendingReviews", {})
+    if current["preliminary"] or current["step"] != 4:
+        pending[day] = current["waitingFor"] or ["等待开盘前终核"]
+    else:
+        pending.pop(day, None)
+    return screen
+
+
+def recover_previous(snapshot, now, progress):
+    """Finish the last available session before its dated inputs are superseded."""
+    day = screener.stock_day(snapshot)
+    schedule, latest, _ = calendar(min(snapshot.baseline.values()), now)
+    if not latest or day >= latest:
+        return snapshot
+    pending = progress.setdefault("pendingReviews", {})
+    for missed in schedule:
+        if day < missed < latest:
+            pending.setdefault(missed, ["缺少当日收盘快照"])
+    review = close_review.current(snapshot, day)
+    if not review:
+        return snapshot
+    screen = ScreenService(terminal.DATA / "screening")
+    result = screen.result or {}
+    if (review.get("step") == 4 and result.get("day") == day and result.get("step") == 4
+            and not result.get("preliminary") and archived(screen.root, result)):
+        pending.pop(day, None)
+        return snapshot
+    if snapshot.directory_day != day:
+        pending[day] = ["缺少当日证券目录"]
+        return snapshot
+    updater = DailyUpdater(snapshot, lambda: None)
+    try:
+        updater.finish_previous(day, now)
+        snapshot = snapshot.refreshed()
+        if screener.stock_day(snapshot) != day or snapshot.directory_day != day:
+            raise ValueError("补核期间交易日发生变化")
+        market_cap.revalidate_stored(snapshot, day)
+        screen_once(snapshot, day, now, progress, force=True)
+    except Exception as exc:
+        # Keep the gap visible. Never invent an earlier directory from a live feed.
+        pending[day] = ["前一交易日终核未完成"]
+        LOG.warning("%s 补核未完成 (%s)，继续当日更新", day, type(exc).__name__)
+    finally:
+        updater.close()
+    return snapshot.refreshed()
+
+
+def update_once(snapshot, now, *, offline=False):
+    """Use exactly the desktop updater and rule engine, without a server or a scheduling loop."""
+    if now.utcoffset() is None:
+        raise ValueError("更新时刻缺少时区")
+    path = terminal.DATA / "updates" / "cloud-progress.json"
+    progress = read_json(path, {})
+    batches = []
+    if offline:
+        status = closed_status(snapshot, now)
+    else:
+        snapshot = recover_previous(snapshot, now, progress)
+        save_json(path, progress)
+
+        def reload_catalog():
+            nonlocal snapshot
+            snapshot = snapshot.refreshed()
+
+        updater = DailyUpdater(snapshot, reload_catalog, after_close=batches.extend)
+        try:
+            if not updater.run(now):
+                raise RuntimeError("行情库正在使用，未替换网页结果")
+            status = updater.status()
+        finally:
+            updater.close()
+        snapshot = snapshot.refreshed()
+        progress.setdefault("pendingReviews", {})[status["day"]] = ["等待当日选股核验"]
+        save_json(path, progress)
+    if status["day"] != screener.stock_day(snapshot):
+        raise ValueError("当日日线未就绪，保留先前已发布的行情")
+    if not offline:
+        market_cap.refresh(snapshot)
+    screen = screen_once(snapshot, status["day"], now, progress, batches=batches, offline=offline)
+    status["pendingReviews"] = progress["pendingReviews"]
+    progress["pendingPublish"] = dict(day=status["day"], signature=screen.result["signature"])
+    save_json(path, progress)
+    return snapshot, status, screen
+
+
+def comparable(info):
+    """Ignore transient progress fields, but retain changed verdicts and schedules."""
+    if not info:
+        return info
+    value = info.copy()
+    for field, ignored in (("update", ("checked", "requests", "added")), ("screen", ("retryIn",))):
+        section = value.get(field)
+        if section:
+            value[field] = {k: v for k, v in section.items() if k not in ignored}
+    review = value.get("update", {}).get("review")
+    if review:
+        value["update"]["review"] = {k: v for k, v in review.items() if k != "checked"}
+    return value
+
+
+def upload(sender, state, info, jobs, *, parallel=3, validate=None):
+    """Content-identical blocks already staged on the edge need no second upload."""
+    inventory = {(v["slot"], v["digest"]): v.get("stamp") for v in state["inventory"]}
+    active = state["active"].copy()
+    # A repacked Parquet source changes its fingerprints even for unchanged
+    # output bytes. Remember those new marks in the atomically committed metadata.
+    marks = dict((state.get("info") or {}).get("historyStamps", {}))
+    count, size = 0, 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
+        pending = {}
+
+        def collect():
+            nonlocal count, size
+            finished, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in finished:
+                slot, n = pending.pop(future)
+                active[slot] = future.result()
+                count += 1
+                size += n
+                if count % 25 == 0:
+                    LOG.info("已验证 %d 个分块，%.1f MiB", count, size / 1048576)
+
+        try:
+            for slot, payload, stamp in jobs:
+                checksum = blocks.digest(payload)
+                marks.pop(slot, None)
+                if (slot, checksum) in inventory:
+                    active[slot] = checksum
+                    if stamp and stamp != inventory[slot, checksum]:
+                        marks[slot] = stamp
+                    continue
+                future = pool.submit(sender.block, slot, payload, stamp)
+                pending[future] = (slot, len(payload))
+                if len(pending) >= parallel * 2:
+                    collect()
+            while pending:
+                collect()
+        except BaseException:
+            for future in pending:
+                future.cancel()
+            raise
+
+    if validate:
+        validate()
+    info = info.copy()
+    if marks:
+        info["historyStamps"] = marks
+    else:
+        info.pop("historyStamps", None)
+    if active == state["active"] and comparable(info) == comparable(state["info"]):
+        revision = state["revision"]
+    else:
+        revision = sender.publish(state, info, active)
+    return dict(revision=revision, blocks=count, bytes=size, day=info["asof"], count=info["count"])
+
+
+def prior_keys(state):
+    overrides = (state.get("info") or {}).get("historyStamps", {})
+    history = {v["slot"]: overrides.get(v["slot"], v["stamp"]) for v in state["inventory"]
+               if state["active"].get(v["slot"]) == v["digest"]}
+    return [history.get(f"h{i}", "") for i in range(blocks.HISTORY_PARTS)]
+
+
+def publish_once(sender, *, offline=False, deploy_site=False, now=None):
+    source = os.environ.get("DREAM_SOURCE_SHA")
+    if source and not re.fullmatch("[0-9a-f]{40}", source):
+        raise ValueError("DREAM_SOURCE_SHA 应为 40 位小写十六进制 Git 提交号")
+    now = now or datetime.now(timezone.utc)
+    # Download, validate and screen even if the edge is temporarily unreachable.
+    snapshot, status, screen = update_once(terminal.Snapshot(), now, offline=offline)
+    pricing = QuoteBasis(screen.root)
+    info, api = display(snapshot, pricing, status, screen)
+    state = sender.state()
+    if not deploy_site and "site" not in state["active"]:
+        raise ValueError("首次发布请使用 --deploy-site 同步网页")
+    marks = blocks.history_keys(snapshot)
+    old = prior_keys(state)
+    before = state["info"] or {}
+    if source:
+        info["source"] = source
+    info["builder"] = blocks.builder_revision()
+    same = (all(info[field] == before.get(field) for field in
+                ("asof", "version", "count", "identity", "basis"))
+            and info.get("source") == before.get("source")
+            and info["builder"] == before.get("builder") and marks == old)
+
+    def resources():
+        if deploy_site:
+            yield "site", blocks.site_block(), ""
+        if not same:
+            yield from blocks.market_blocks(snapshot, pricing, old, marks=marks)
+        yield "api", api, ""
+
+    def validate():
+        # Wait for every upload before the final read, including the API block.
+        current = screen.state(snapshot, status["day"])
+        if (snapshot.refreshed() is not snapshot or
+                terminal.basis_version(screen.root) != info["basis"] or
+                current["signature"] != info["screen"]["signature"] or current["stale"] or
+                current["generated"] != info["screen"]["generated"] or
+                (not current["preliminary"] and not archived(screen.root, screen.result)) or
+                marks != blocks.history_keys(snapshot)):
+            raise ValueError("发布时行情或复权版本发生变化，保留上一版")
+
+    result = upload(sender, state, info, resources(), validate=validate)
+    path = terminal.DATA / "updates" / "cloud-progress.json"
+    progress = read_json(path, {})
+    if progress.get("pendingPublish") == dict(day=status["day"], signature=info["screen"]["signature"]):
+        progress.pop("pendingPublish")
+        progress["published"] = dict(day=result["day"], revision=result["revision"])
+        save_json(path, progress)
+    result["pendingReviews"] = status.get("pendingReviews", {})
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", help="私人终端的 HTTPS 地址")
+    parser.add_argument("--key", type=Path, default=ROOT / "publish.key")
+    parser.add_argument("--init-key", action="store_true", help="在当前工作区创建发布密钥，只输出摘要")
+    parser.add_argument("--offline", action="store_true", help="只发布现有快照，不拉取外部行情")
+    parser.add_argument("--deploy-site", action="store_true", help="同时同步终端网页资源，首次发布时必选")
+    args = parser.parse_args()
+    if args.init_key:
+        print(init_key(args.key))
+        return 0
+    if not args.url:
+        parser.error("请指定 --url")
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    try:
+        sender = Sender(args.url, read_key(args.key))
+        with store.writer_lock(terminal.DATA / "updates" / "cloud.sqlite3") as locked:
+            if not locked:
+                raise RuntimeError("另一个云端同步进程正在工作")
+            result = publish_once(sender, offline=args.offline, deploy_site=args.deploy_site)
+            print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except (ValueError, RuntimeError, OSError, requests.RequestException) as exc:
+        LOG.error("发布未确认，请检查最近发布版本。%s", str(exc)[:180])
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
