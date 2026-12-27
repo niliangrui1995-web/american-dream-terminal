@@ -7,7 +7,7 @@ import sys
 import csv
 import duckdb
 import daily_store as store
-from listing_history import first_trade
+import security_master as identities
 
 
 def bars(
@@ -16,7 +16,7 @@ def bars(
     end = end or date.max
     symbol = symbol.strip().upper()
     if not index:
-        start = max(str(start), first_trade(symbol))
+        start = max(str(start), identities.effective_start("s:" + symbol, identities.directory(dbfile)[1]))
     if index:
         symbol = {"GSPC": "SPX", "COMP": "IXIC", "DJIA": "DJI"}.get(
             symbol.lstrip("^"), symbol.lstrip("^")

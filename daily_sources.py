@@ -62,6 +62,8 @@ def make_bar(key, day, o, h, l, c, v, source):
 
 def market_file(path, day, keys):
     mapping = {key[2:].replace("$", "."): key for key in keys if key.startswith("s:")}
+    if len(mapping) != sum(key.startswith("s:") for key in keys):
+        raise ValueError("不同证券映射到相同报价代码")
     with duckdb.connect(config={"threads": 2, "memory_limit": "256MB"}) as con:
         rows = con.execute(
             """
@@ -213,6 +215,8 @@ def parse_listings(data):
             continue
         if not name or not re.fullmatch(r"[A-Z0-9][A-Z0-9.$-]{0,19}", symbol):
             continue
+        if "s:" + symbol in result:
+            raise ValueError("交易所目录存在重复证券代码")
         result["s:" + symbol] = dict(
             symbol=symbol,
             name=name,
@@ -337,6 +341,8 @@ class Feeds:
 
     def quotes(self, keys, close):
         mapping = {code: key for key in keys if (code := qq_code(key))}
+        if len(mapping) != sum(bool(qq_code(key)) for key in keys):
+            raise ValueError("不同证券映射到相同腾讯代码")
         if not mapping:
             return [], set()
         query = ",".join("us" + code for code in mapping)

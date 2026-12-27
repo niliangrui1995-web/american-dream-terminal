@@ -11,6 +11,23 @@ const prefs={...initialPrefs,...get('prefs',{})},chart=new DailyChart(prefs,get(
 // Migrate only the legacy palette. Watchlists and indicator choices are preserved.
 delete prefs.red;
 const byId=new Map(),cache=new Map();
+const view=window.quoteView;
+let basisRevision='',identityRevision='';
+function quoteMode(){return typeof priceMode==='undefined'?'source':priceMode}
+function saveIssues(){
+  const pinned=get('savedIssues',{});
+  for(const id of Object.keys(pinned))if(byId.has(id)&&!watch.includes(id)&&!recent.includes(id))delete pinned[id];
+  for(const id of [...watch,...recent]){
+    const issue=byId.get(id)?.securityId;
+    if(issue)pinned[id]=issue;
+  }
+  if(identityRevision)put('savedIssues',pinned);
+}
+function updateReturns(){
+  for(const t of byId.values())if(t.pair)view.apply(t,t.pair,quoteMode());
+  document.querySelector('.listHead [data-key="pct"]').title=quoteMode()==='source'?
+    '源行情日涨跌 · 仅比较实际成交日':'复权日涨跌 · 现金分红和拆股按主图口径处理';
+}
 let tab='watch',watch=get('watch',DEFAULTS.slice()),recent=get('recent',[]),sortBy='',direction=1,editing=false;
 let selected='',requestNo=0,filter='all',found=[],focusRow=0,toastTimer;
 const query=$('query');
@@ -37,6 +54,7 @@ function addOrRemove(id){
   const t=byId.get(id),remove=watch.includes(id);
   if(remove)watch=watch.filter(k=>k!==id);else watch.unshift(id);
   put('watch',watch);
+  saveIssues();
   notify(t.symbol+(remove?' 已移出自选':' 已加入自选'));
   drawList();if(chart.item?.id===id)drawQuote(t);
   if($('searchWrap').classList.contains('open'))renderResults(false);
@@ -79,9 +97,9 @@ function drawList(){
     b.dataset.order=b.dataset.key===sortBy?(direction===1?'↑':'↓'):'';
   });
   $('instruments').innerHTML=ids.map(id=>{
-    const t=byId.get(id),name=escapeHTML(t.short);
+    const t=byId.get(id),name=escapeHTML(view.subtitle(t,window.asof));
     const last=editing?'<span class="remove" data-pin="'+id+'" title="移出自选">'+icon('minus',16)+'</span>':'<span class="pill '+trend(t.pct)+'">'+percent(t.pct)+'</span>';
-    return '<button class="listRow '+(id===selected?'selected':'')+'" data-id="'+id+'" title="'+escapeHTML(t.name)+' · '+t.last+'"><div class="name">'+logo(t)+'<div class="labels"><strong class="ellipsis">'+t.symbol+'</strong><small class="ellipsis">'+name+'</small></div></div><span class="price">'+price(t.close)+'</span>'+last+'</button>';
+    return '<button class="listRow '+(id===selected?'selected':'')+'" data-id="'+id+'" title="'+escapeHTML(t.name+' · '+view.title(t,quoteMode()))+'"><div class="name">'+logo(t)+'<div class="labels"><strong class="ellipsis">'+t.symbol+'</strong><small class="ellipsis">'+name+'</small></div></div><span class="price">'+price(t.close)+'</span>'+last+'</button>';
   }).join('')||'<div class="blank">'+(tab==='watch'?'还没有自选标的':'暂无浏览记录')+'<br><button data-search>搜索股票或指数</button></div>';
   refreshWatchOrder(tab==='watch',editing,!!sortBy);
   $('listCount').textContent=ids.length+(tab==='index'?' 个指数':' 个标的');
@@ -90,7 +108,8 @@ function drawList(){
 }
 function drawQuote(t){
   const cycle=CYCLES[chart.cycle],r=chart.rows.at(-1);
-  const [,o,h,l,c,v]=r,pc=chart.rows.at(-2)?.[4],diff=change(c,pc),cl=trend(diff);
+  const [,o,h,l,c,v]=r,unverified=chart.cycle==='day'&&t.pair&&t.pct==null;
+  const pc=unverified?null:chart.rows.at(-2)?.[4],diff=change(c,pc),cl=trend(diff);
   const prefix=chart.cycle==='day'?'':cycle.unit;
   const metric=(label,value,color='',tip='')=>'<div class="metric" title="'+tip+'"><small>'+label+'</small><b class="'+color+'">'+value+'</b></div>';
   const cmp=n=>pc==null?'':trend(n-pc);
@@ -119,7 +138,7 @@ async function select(id,remember=true,refresh=false){
       const reply=await load('/api/bars?id='+encodeURIComponent(id));
       if(req!==requestNo)return;
       if(reply.version!==catalogVersion){await refreshCatalog();return}
-      if(reply.id!==id||reply.rows.length!==t.count)throw Error('日线数量不一致');
+      if(!view.verify(t,reply,null,basisRevision,identityRevision))throw Error('日线与证券或公司行动版本不一致');
       rows=reply.rows;
       if(cache.size>=48)cache.delete(cache.keys().next().value);
       cache.set(id,rows);
@@ -127,6 +146,7 @@ async function select(id,remember=true,refresh=false){
     if(req!==requestNo)return;
     if(remember){
       recent=[id,...recent.filter(x=>x!==id)].slice(0,30);put('recent',recent);
+      saveIssues();
       if(location.hash.slice(1)!==encodeURIComponent(id))history.replaceState(null,'','#'+encodeURIComponent(id));
     }
     const old=refresh&&chart.item?.id===id?{n:chart.n,first:chart.rows[chart.start][0],
@@ -344,8 +364,15 @@ $('defaults').onclick=()=>{Object.assign(prefs,initialPrefs);updatePrefs();close
 let catalogVersion=-1,loadNumber=0,syncTimer=0,syncRequest=0,userChecking=false;
 async function refreshCatalog(initial=false){
     const sequence=++loadNumber;
-    const [payload,directory]=await Promise.all([load('/api/instruments'),window.companySearch.load()]);
+    const [payload,directory,basis]=await Promise.all([load('/api/instruments'),window.companySearch.load(),
+      load('/api/quotes').catch(()=>null)]);
     if(sequence!==loadNumber)return;
+    if(payload.identityRevision&&(!basis||basis.version!==payload.version||basis.identityRevision!==payload.identityRevision)){
+      if(!initial) return;
+      throw Error('行情目录和复权基准正在更新');
+    }
+    const changed=basisRevision!==basis?.revision||identityRevision!==payload.identityRevision;
+    basisRevision=basis?.revision||'';identityRevision=payload.identityRevision||'';
     const old=byId.get(selected);
     catalogVersion=payload.version;
     byId.clear();cache.clear();
@@ -354,20 +381,31 @@ async function refreshCatalog(initial=false){
       const names=window.companySearch.labels(t,directory);
       t.short=names[0]||t.name.replace(/\s+(-\s+)?(Common Stock|Ordinary Shares|Class [A-Z] Common Stock|American Depositary Shares).*$/i,'');
       t.pct=change(t.close,t.prev);t.en=normal(t.name);t.code=normal(t.symbol);t.labels=names.map(normal);
+      view.apply(t,basis?.quotes[t.id],quoteMode());
       t.rank=PRIORITY.includes(t.id)?PRIORITY.indexOf(t.id):names.length?100:500;
       byId.set(t.id,t);
     }
-    watch=watch.filter(k=>byId.has(k));recent=recent.filter(k=>byId.has(k));
+    const previous=get('savedIssues',{}), oldWatch=watch, oldRecent=recent;
+    watch=view.sameIssue(watch,previous,byId);recent=view.sameIssue(recent,previous,byId);
+    const changedIds=[...new Set([...oldWatch,...oldRecent].filter(k=>
+      previous[k]&&byId.get(k)?.securityId&&previous[k]!==byId.get(k).securityId))];
+    if(changedIds.length){
+      put('previousIssues',[...get('previousIssues',[]),...changedIds.map(k=>[k,previous[k]])]);
+      put('watch',watch);put('recent',recent);
+      notify('证券身份已变更，原自选或记录已隔离 · '+changedIds.map(k=>k.slice(2)).join(' '));
+    }
+    saveIssues();updateReturns();
     $('updated').textContent='数据截至 '+payload.asof;
+    if(!payload.identityRevision)$('updated').textContent+=' · 请退出托盘后重新启动以启用证券核验';
     query.disabled=false;
     let id=selected;if(!id)try{id=decodeURIComponent(location.hash.slice(1))}catch{}
-    const chosen=byId.has(id)?id:byId.has('s:AAPL')?'s:AAPL':byId.keys().next().value;
+    const chosen=byId.has(id)&&!changedIds.includes(id)?id:byId.has('s:AAPL')?'s:AAPL':byId.keys().next().value;
     drawList();if(initial)tape({});
     load('/api/sparks?ids='+encodeURIComponent(TICKERS.filter(k=>byId.has(k)).join(','))).then(values=>{
       if(sequence===loadNumber)tape(values)
     }).catch(()=>{});
     if(!$('dropdown').hidden)renderResults(false);
-    if(initial||old?.count!==byId.get(chosen).count||chart.item?.id!==chosen||!$('notice').hidden){
+    if(initial||changed||old?.count!==byId.get(chosen).count||chart.item?.id!==chosen||!$('notice').hidden){
       await select(chosen,false,!initial);
     }else chart.paintSoon();
 }
@@ -419,7 +457,8 @@ async function pollUpdates(){
     renderUpdate(u);
     if(u.running||u.queued)delay=1800;
     else if(!$('updateMenu').hidden)delay=8000;
-    if(catalogVersion>=0&&u.version!==catalogVersion)await refreshCatalog();
+    if(catalogVersion>=0&&(u.version!==catalogVersion||(u.basisRevision&&u.basisRevision!==basisRevision)||
+        (u.identityRevision&&u.identityRevision!==identityRevision)))await refreshCatalog();
   }catch{
     if(token!==syncRequest)return;
     $('updates').dataset.phase='error';$('updateState').textContent='服务离线';

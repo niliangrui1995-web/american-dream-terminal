@@ -19,7 +19,9 @@ import webbrowser
 
 import duckdb
 import daily_store as store
-from listing_history import first_trade, install_boundaries
+from listing_history import install_boundaries
+from price_basis import QuoteBasis, version as basis_version
+import security_master as identities
 
 
 ROOT = Path(__file__).resolve().parent
@@ -79,15 +81,22 @@ class Snapshot:
         with (DATA / "代码覆盖表.csv").open(encoding="utf-8-sig", newline="") as f:
             indices = {r["代码"]: r["证券名称"] for r in csv.DictReader(f) if r["类型"] == "指数"}
         self.items = {}
+        self.issue_stamp = identities.stamp(dbfile)
+        self.directory_day, self.issues = identities.directory(dbfile)
+        self.base_trades = {}
         self.sparks = {}
         self.tails = {}
         self.baseline = {}
         with duckdb.connect(config={"threads": 4}) as db:
             install_boundaries(db)
+            identities.install_windows(db, self.issues)
             for prefix, (file, _) in FILES.items():
                 records = db.execute(
                     """
-                    SELECT symbol, min(date_et), max(date_et), count(*), arg_max(close, date_et, 21)
+                    SELECT symbol, min(date_et), max(date_et), count(*), arg_max(close, date_et, 21),
+                           arg_max(date_et, date_et, 2) FILTER (WHERE volume > 0),
+                           arg_max(close, date_et, 2) FILTER (WHERE volume > 0),
+                           arg_max(open, date_et, 2) FILTER (WHERE volume > 0)
                     FROM read_parquet(?) LEFT JOIN listing_dates USING (symbol)
                     WHERE ? = 'i' OR start_et IS NULL OR date_et>=start_et
                     GROUP BY symbol ORDER BY symbol
@@ -97,9 +106,11 @@ class Snapshot:
                 if not records:
                     raise ValueError(f"缺少日线数据 {file.name}")
                 self.baseline[prefix] = max(r[2] for r in records).isoformat()
-                for symbol, first, last, count, closes in records:
+                for symbol, first, last, count, closes, dates, traded, opened in records:
                     key = f"{prefix}:{symbol}"
                     if prefix == "s":
+                        self.base_trades[key] = [(d.isoformat(), c, o) for d, c, o in
+                                                 zip(dates or (), traded or (), opened or (), strict=True)][::-1]
                         row = stocks[symbol]
                         name, category = row["name"], row["category"]
                         exchange = EXCHANGES.get(row["exchange_code"], "")
@@ -120,11 +131,13 @@ class Snapshot:
                     )
         self.original = self.items.copy()
         self.base_closes = self.sparks.copy()
-        self.version, updates = store.new_closes(self.dbfile)
+        self.version, updates = store.new_closes(self.dbfile, book=self.issues)
         self._build(updates)
 
     def refreshed(self):
-        seq, updates = store.new_closes(self.dbfile, self.version)
+        if self.issue_stamp != identities.stamp(self.dbfile):
+            return Snapshot(self.dbfile, **({"data_dir": self.data_dir} if getattr(self, "data_dir", None) else {}))
+        seq, updates = store.new_closes(self.dbfile, self.version, book=self.issues)
         if seq == self.version:
             return self
         if seq < self.version:
@@ -132,6 +145,8 @@ class Snapshot:
         other = object.__new__(Snapshot)
         other.dbfile, other.version = self.dbfile, seq
         other.original, other.base_closes = self.original, self.base_closes
+        other.base_trades = self.base_trades
+        other.issue_stamp, other.directory_day, other.issues = self.issue_stamp, self.directory_day, self.issues
         other.baseline = self.baseline
         other.items, other.sparks = self.items.copy(), self.sparks.copy()
         other.tails = self.tails.copy()
@@ -142,9 +157,13 @@ class Snapshot:
         additions = store.listings(self.dbfile) if updates.keys() - self.items.keys() else {}
         for key, (added, rows, first) in updates.items():
             if key not in self.items:
-                if key not in additions:
+                if key in self.issues:
+                    issue = self.issues[key]
+                    meta = dict(name=issue.name, category=issue.category, exchange_code=issue.exchange_code)
+                elif key in additions:
+                    meta = additions[key]
+                else:
                     continue
-                meta = additions[key]
                 self.items[key] = dict(
                     id=key,
                     symbol=key[2:],
@@ -167,8 +186,13 @@ class Snapshot:
                 close=closes[-1],
                 prev=closes[-2] if len(closes) > 1 else None,
             )
+        identities.identify(self.items, self.issues)
+        self.trades = self.base_trades.copy()
+        for key, latest in store.traded_closes(self.dbfile, self.version, self.issues).items():
+            self.trades[key] = sorted(self.trades.get(key, []) + latest)[-2:]
         self.asof = max(item["last"] for item in self.items.values())
-        payload = encode(dict(asof=self.asof, items=list(self.items.values()), version=self.version))
+        payload = encode(dict(asof=self.asof, items=list(self.items.values()), version=self.version,
+                              directoryDay=self.directory_day, identityRevision=str(self.issue_stamp)))
         self.catalog = payload, compressed(payload)
         self.health = encode(
             dict(service=SERVICE, asof=self.asof, count=len(self.items), version=self.version)
@@ -185,11 +209,16 @@ class Snapshot:
                 SELECT date_et::VARCHAR, open, high, low, close, volume, source, {flag}
                 FROM read_parquet(?) WHERE symbol = ? AND date_et>=?::date ORDER BY date_et
             """,
-                [str(file), symbol, first_trade(symbol) if prefix == "s" else "0001-01-01"],
+                [str(file), symbol, self.items[key]["first"]],
             ).fetchall()
-        for row in store.read_rows(key, path=self.dbfile, version=self.version):
+        for row in store.read_rows(key, path=self.dbfile, version=self.version, book=self.issues):
             rows.append((*row, prefix == "s" and row[5] == 0))
-        payload = encode(dict(id=key, rows=rows, version=self.version))
+        if (len(rows) != self.items[key]["count"] or not rows or
+                rows[0][0] != self.items[key]["first"] or rows[-1][0] != self.items[key]["last"]
+                or any(a[0] >= b[0] for a, b in zip(rows, rows[1:]))):
+            raise ValueError("日线与当前证券档案不一致")
+        payload = encode(dict(id=key, rows=rows, version=self.version,
+                              securityId=self.items[key].get("securityId")))
         return payload, compressed(payload)
 
 
@@ -199,6 +228,7 @@ class LocalServer(ThreadingHTTPServer):
 
     def __init__(self, port, snapshot, web=WEB):
         self.snapshot = snapshot
+        self.pricing = QuoteBasis((getattr(snapshot, "data_dir", None) or DATA) / "screening")
         self.updater = None
         self.web = web.resolve()
         super().__init__((HOST, port), Handler)
@@ -240,10 +270,24 @@ class Handler(BaseHTTPRequestHandler):
         data = self.server.snapshot
         if route == "/api/health":
             return self.respond(data.health)
+        if route == "/api/quotes":
+            if query:
+                return self.problem(400, "报价不接受查询参数")
+            payload = encode(self.server.pricing.quotes(data))
+            return self.respond(payload, compressed(payload))
+        if route == "/api/actions":
+            if set(query) != {"id"} or len(query["id"]) != 1:
+                return self.problem(400, "请选择一个股票代码")
+            key = query["id"][0]
+            if not key.startswith("s:") or key not in data.items:
+                return self.problem(404, "该标的不提供股票复权")
+            return self.respond(encode(self.server.pricing.ledger(data, key)))
         if route == "/api/update/status":
             if self.server.updater is None:
                 return self.problem(503, "自动更新未启用")
-            return self.respond(encode(dict(self.server.updater.status(), version=data.version)))
+            return self.respond(encode(dict(self.server.updater.status(), version=data.version,
+                                    identityRevision=str(data.issue_stamp),
+                                    basisRevision=basis_version(self.server.pricing.root))))
         if route == "/api/instruments":
             return self.respond(*data.catalog)
         if route not in ("/api/bars", "/api/sparks"):

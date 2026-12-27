@@ -1,0 +1,88 @@
+'use strict';
+// A quote always refers to the latest traded session. The price in a list is
+// in today's dollars. Forward/backward share the same percentage return.
+window.quoteView = (() => {
+  function apply(t, pair, mode) {
+    if (!t.id.startsWith('s:') || !pair) return;
+    const [day, close, previous, adjusted, warning] = pair;
+    if ((day && (day > t.last || day < t.first)) ||
+        [close, previous, adjusted].some(x => x != null && (!Number.isFinite(x) || x <= 0))) {
+      throw Error('报价基准与目录不符');
+    }
+    t.pair = pair;
+    t.quoteDay = day;
+    t.close = close;
+    t.quoteNote = t.identityIssue || warning;
+    const prev = mode === 'source' ? previous : adjusted;
+    t.pct = !t.identityIssue && close && prev ? (close-prev)/prev*100 : null;
+  }
+  function title(t, mode) {
+    if (!t.pair) return t.last;
+    return [t.quoteDay || '无成交', mode === 'source' ? '源行情日涨跌' : '复权日涨跌',
+      t.quoteNote, t.quoteDay && t.quoteDay !== t.last ? '已跳过零成交记录' : '',
+      t.securityId ? '证券 ID ' + t.securityId : ''].filter(Boolean).join(' · ');
+  }
+  function subtitle(t, asof) {
+    if (!t.pair) return t.short;
+    if (t.identityIssue) return '身份待核 · ' + t.short;
+    if (!t.quoteDay) return '无成交 · ' + t.short;
+    return t.quoteDay < asof ? t.quoteDay + ' 末次成交 · ' + t.short : t.short;
+  }
+  function verify(t, response, ledger, revision, identityRevision) {
+    if (response.id !== t.id || response.rows.length !== t.count ||
+        response.rows[0]?.[0] !== t.first || response.rows.at(-1)?.[0] !== t.last ||
+        (t.securityId && response.securityId !== t.securityId)) return false;
+    if (!ledger) return true;
+    return ledger.id === t.id && (!t.securityId || ledger.securityId === t.securityId) &&
+      (!identityRevision || ledger.identityRevision === identityRevision) &&
+      (!ledger.first || ledger.first === t.first) && (ledger.count == null || ledger.count === t.count) &&
+      (!revision || ledger.revision === revision);
+  }
+  function series(original, ledger, mode, adjust) {
+    let first = ledger?.usableFrom || '';
+    if (mode !== 'source') {
+      for (const [day] of ledger?.blocked || []) if (day > first) first = day;
+    }
+    // Event indices refer to the original array. Filter only after applying
+    // events, then anchor backward prices to the first visible traded bar.
+    const full = adjust(original, ledger, mode === 'backward' ? 'forward' : mode);
+    let pos = full.findIndex(r => r[0] >= first && (r[5] == null || r[5] > 0));
+    if (pos < 0) return [];
+    const start = first ? pos : 0;
+    const rows = full.slice(start);
+    if (mode !== 'backward') return rows;
+    const factor = original[pos][4] / full[pos][4];
+    if (!Number.isFinite(factor) || factor <= 0) throw Error('后复权基准无效');
+    return rows.map(bar => {
+      const row = bar.slice();
+      for (let i=1; i<=4; i++) {
+        row[i] *= factor;
+        if (!Number.isFinite(row[i]) || row[i] <= 0) throw Error('后复权数值异常');
+      }
+      return row;
+    });
+  }
+  function compare(t, rows, mode) {
+    if (!t.id.startsWith('s:')) return;
+    const traded = rows.filter(r => r[5] > 0);
+    const last = traded.at(-1), prev = traded.at(-2);
+    if (!last) return;
+    if (t.pair) {
+      if (t.quoteDay !== last[0]) throw Error('实际成交日期不一致');
+      if (t.pct != null && (!prev || Math.abs((last[4]-prev[4])/prev[4]*100 - t.pct) > 1e-7))
+        throw Error('复权基准不一致');
+    } else {
+      // Older local servers may still be running while the files are updated.
+      t.quoteDay = last[0];
+      if (mode !== 'backward') t.close = last[4];
+      t.pct = prev ? (last[4]-prev[4])/prev[4]*100 : null;
+    }
+  }
+  function sameIssue(ids, identities, lookup) {
+    return ids.filter(id => {
+      const item = lookup.get(id);
+      return item && (!identities[id] || !item.securityId || identities[id] === item.securityId);
+    });
+  }
+  return {apply, title, subtitle, verify, series, compare, sameIssue};
+})();

@@ -7,7 +7,8 @@ from math import isfinite
 from pathlib import Path
 import os
 import sqlite3
-from listing_history import first_trade, valid_identity
+from listing_history import valid_identity
+import security_master as identities
 
 ROOT = Path(__file__).resolve().parent
 UPDATES = ROOT / "data" / "updates"
@@ -106,10 +107,13 @@ def connect(path=DB, *, write=False):
         yield db
 
 
-def append(db, target, candidates, missing):
+def append(db, target, candidates, missing, *, book=None):
     """Accept only planned keys, for exactly this session. Commit before marking success."""
     if target != date.fromisoformat(target).isoformat():
         raise ValueError("交易日格式错误")
+    if book is None:
+        location = db.execute("PRAGMA database_list").fetchone()[2]
+        book = identities.directory(Path(location))[1] if location else {}
     clean = {}
     duplicates = set()
     for bar in candidates:
@@ -117,6 +121,7 @@ def append(db, target, candidates, missing):
             bar.ticker not in missing
             or bar.day != target
             or not valid_identity(bar.ticker, target)
+            or identities.blocked(book, bar.ticker, target)
             or not bar.valid()
         ):
             continue
@@ -142,12 +147,14 @@ def append(db, target, candidates, missing):
     return count
 
 
-def read_rows(key, *, path=DB, version=None, start="0001-01-01", end="9999-12-31"):
+def read_rows(key, *, path=DB, version=None, start="0001-01-01", end="9999-12-31", book=None):
     """Version bounds make the catalog, sparks and chart one consistent snapshot."""
     if version == 0 or not path.is_file():
         return []
     if key.startswith("s:"):
-        start = max(str(start), first_trade(key[2:]))
+        if book is None:
+            book = identities.directory(path)[1]
+        start = max(str(start), identities.effective_start(key, book))
     with connect(path) as db:
         return [
             tuple(r)
@@ -161,7 +168,7 @@ def read_rows(key, *, path=DB, version=None, start="0001-01-01", end="9999-12-31
         ]
 
 
-def new_closes(path, version=0):
+def new_closes(path, version=0, *, book=None):
     """Only load changed closes and the 21 newest values per instrument on initial load."""
     if not path.is_file():
         return 0, {}
@@ -169,7 +176,10 @@ def new_closes(path, version=0):
         seq = db.execute("SELECT coalesce(max(seq),0) FROM bars").fetchone()[0]
         values = {}
         if seq > version:
-            db.create_function("valid_listing", 2, valid_identity, deterministic=True)
+            if book is None:
+                book = identities.directory(path)[1]
+            db.create_function("valid_listing", 2, lambda key, day: key.startswith("i:") or
+                               day >= identities.effective_start(key, book), deterministic=True)
             for key, day, price, total, first in db.execute(
                 """
                 SELECT ticker,day,close,n,first_day FROM (
@@ -183,6 +193,22 @@ def new_closes(path, version=0):
             ):
                 values.setdefault(key, (total, [], first))[1].append((day, price))
         return seq, values
+
+
+def traded_closes(path, version, book):
+    """Latest two actual transactions per issue, including late gap fills."""
+    result = {}
+    if not version or not path.is_file():
+        return result
+    with connect(path) as db:
+        for key, day, price, opening in db.execute("""
+            SELECT ticker,day,close,open FROM (
+              SELECT ticker,day,close,open,row_number() OVER (PARTITION BY ticker ORDER BY day DESC) rn
+              FROM bars WHERE seq<=? AND volume>0 AND ticker LIKE 's:%'
+            ) WHERE rn<=2 ORDER BY ticker,day""", (version,)):
+            if day >= identities.effective_start(key, book):
+                result.setdefault(key, []).append((day, price, opening))
+    return result
 
 
 def listings(path):

@@ -1,0 +1,244 @@
+"""One checked action plan for charts, daily returns and ranking.
+
+Prices in the immutable store are never rewritten. Public quote values refer
+to the last two *traded* dates. Stock splits and dividends apply strictly
+before the effective date. Never reconstruct a split from a price gap alone.
+"""
+import hashlib
+import json
+import math
+from pathlib import Path
+import threading
+from collections import defaultdict
+
+import duckdb
+import numpy as np
+
+from universe import source_symbol
+import daily_store as store
+
+
+def checked_plan(actions, symbol, days, opens, closes, volumes, baseline):
+    if not days or len({len(days), len(opens), len(closes), len(volumes)}) != 1:
+        raise ValueError("日线与复权日历长度不符")
+    plan = actions.factors(symbol, days, opens, closes, baseline)
+    failures = []
+    seen = set()
+    valid = []
+    for event in plan.events:
+        i, p, v, kind, day, amount = event
+        if (kind not in {"split", "cash", "segment"} or not isinstance(i, (int, np.integer))
+                or not 0 < i < len(days)
+                or not all(math.isfinite(x) and x > 0 for x in (p, v, amount))
+                or (kind == "cash" and (p >= 1 or v != 1))
+                or (kind == "split" and not math.isclose(p*v, 1., rel_tol=1e-9))):
+            raise ValueError(symbol + " 公司行动不合法")
+        if kind != "segment" and (kind, day) in seen:
+            raise ValueError(symbol + " 同一公司行动重复")
+        seen.add((kind, day))
+        if kind != "segment" and days[i] != day:
+            failures.append([day, "除权日与日线不匹配，禁止跨日套用"])
+            continue
+        if kind == "cash" and volumes[i-1] <= 0:
+            previous = i - 1
+            while previous >= 0 and volumes[previous] <= 0:
+                previous -= 1
+            # An unchanged placeholder is redundant if the last actual print
+            # independently gives the very same reference and units.
+            if (previous < 0 or not math.isclose(closes[previous], closes[i-1], rel_tol=1e-10)
+                    or any(previous < step[0] < i for step in plan.events)):
+                failures.append([day, "除息日前收缺少真实成交"])
+                continue
+        if kind == "split" and day > baseline and p != 1.:
+            # Delayed data may arrive pre-adjusted. A gap alone cannot prove
+            # pre-adjustment, so quarantine contradictory observations.
+            key = (source_symbol(symbol), day)
+            if key not in getattr(actions, "manual", ()):
+                gap = float(opens[i] / closes[i-1])
+                if abs(math.log(p)) > .18 and abs(math.log(gap)) + .06 < abs(math.log(gap/p)):
+                    failures.append([day, "增量拆股疑似已调整，暂停重复复权"])
+                    continue
+        valid.append(event)
+    plan.events = valid
+    if failures:
+        # Do not apply dependent cash factors on an invalid split basis.
+        invalid = {d for d, _ in failures}
+        plan.events = [e for e in valid if e[4] not in invalid]
+        plan.issues = sorted(plan.issues + failures)
+    return plan
+
+
+def last_pair(rows, plan=None):
+    indices = [i for i, row in enumerate(rows) if row[5] is None or row[5] > 0]
+    if not indices:
+        return [None, None, None, None, "无成交"]
+    i = indices[-1]
+    last = rows[i][0]
+    close = rows[i][4]
+    if plan and plan.usable_from and last < plan.usable_from:
+        return [last, close, None, None, "复权或证券身份待核实"]
+    if len(indices) == 1:
+        return [last, close, None, None, ""]
+    j = indices[-2]
+    prev = rows[j][4]
+    if plan is None:
+        return [last, close, prev, prev, ""]
+    if plan.usable_from and rows[j][0] < plan.usable_from:
+        return [last, close, None, None, "前一次成交早于可核实的证券区间"]
+    if any(rows[j][0] < day <= last for day, _ in plan.issues):
+        return [last, close, prev, None, "跨期比较待核实"]
+    pf, _ = plan.arrays(len(rows))
+    return [last, close, prev, float(prev*pf[j]/pf[i]), ""]
+
+
+def version(root):
+    try:
+        from corporate_actions import ledger_files
+    except ModuleNotFoundError as exc:
+        if exc.name != "corporate_actions":
+            raise
+        return "source"
+    files = []
+    for path in ledger_files(root):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        files.append((path.name, info.st_size, info.st_mtime_ns))
+    return hashlib.sha256(repr(files).encode()).hexdigest()[:24]
+
+
+def needed(book, symbol, previous, last):
+    key = source_symbol(symbol)
+    return (symbol in book.flags or
+            any(a <= last and b >= previous for a, b, *_ in book.segments.get(symbol, ())) or
+            any(previous < d <= last for d in book.splits.get(key, ())) or
+            any(previous < d <= last for d in book.cash.get(key, ())))
+
+
+def histories(snapshot, keys):
+    """Read event-bearing symbols in a single Parquet scan, not a scan per quote."""
+    rows = defaultdict(list)
+    if not keys:
+        return rows
+    from terminal import FILES
+    path = getattr(snapshot, "files", FILES)["s"][0]
+    names = [k[2:] for k in keys]
+    first = [snapshot.items[k]["first"] for k in keys]
+    with duckdb.connect(config={"threads": 3}) as db:
+        bars = db.execute("""
+            WITH wanted AS (SELECT unnest(?) AS symbol, unnest(?)::DATE AS floor_day)
+            SELECT symbol,date_et::VARCHAR,open,close,volume FROM read_parquet(?)
+            INNER JOIN wanted USING(symbol) WHERE date_et >= floor_day
+            ORDER BY symbol,date_et""", [names, first, str(path)]).fetchall()
+    for sym, day, o, c, v in bars:
+        rows["s:"+sym].append((day, o, None, None, c, v))
+    if snapshot.version and snapshot.dbfile.is_file():
+        with store.connect(snapshot.dbfile) as db:
+            for key, day, o, c, v in db.execute("""
+                SELECT ticker,day,open,close,volume FROM bars
+                WHERE seq<=? AND ticker IN (SELECT value FROM json_each(?))
+                ORDER BY ticker,day""", (snapshot.version, json.dumps(keys))):
+                if day >= snapshot.items[key]["first"]:
+                    rows[key].append((day, o, None, None, c, v))
+    return rows
+
+
+class QuoteBasis:
+    """An action ledger and quote cache scoped to one server, never shared across roots."""
+    def __init__(self, root):
+        self.root = Path(root)
+        self.lock = threading.RLock()
+        self.book = None
+        self.generation = None
+        self.error = ""
+        self.snapshot = None
+        self.reference = None
+
+    def _current(self):
+        rev = version(self.root)
+        if rev != self.generation:
+            self.snapshot = self.book = self.reference = None
+            self.error = ""
+            if rev != "source":
+                from corporate_actions import Actions
+                from screen_data import EVENT_LOCK
+                with EVENT_LOCK:
+                    try:
+                        self.book = Actions(self.root)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        self.error = "公司行动数据校验失败"
+                    if version(self.root) != rev:
+                        raise ValueError("公司行动清单已更新，请重试")
+            self.generation = rev
+        return self.book
+
+    def _plan(self, snapshot, key, rows=None):
+        if rows is None:
+            rows = json.loads(snapshot.bars(key)[0])["rows"]
+        if (not rows or len(rows) != snapshot.items[key]["count"]
+                or rows[-1][0] != snapshot.items[key]["last"]):
+            raise ValueError("报价与当前日线不一致")
+        days = [r[0] for r in rows]
+        plan = checked_plan(self.book, key[2:], days, np.asarray([r[1] for r in rows]),
+                            np.asarray([r[4] for r in rows]), np.asarray([r[5] for r in rows]),
+                            snapshot.baseline["s"])
+        return rows, plan
+
+    def ledger(self, snapshot, key):
+        with self.lock:
+            book = self._current()
+            item = snapshot.items[key]
+            fields = dict(version=snapshot.version, id=key, securityId=item.get("securityId"),
+                          revision=self.generation, through=book.through if book else "",
+                          identityRevision=str(snapshot.issue_stamp))
+            if not book:
+                return dict(**fields, events=[], issues=[[item["last"], self.error or "缺少公司行动"]])
+            rows, plan = self._plan(snapshot, key)
+            result = plan.response()
+            if item.get("identityIssue"):
+                result["issues"].append([item["last"], item["identityIssue"]])
+            return dict(**fields, **result, usableFrom=plan.usable_from, blocked=plan.issues,
+                        pair=last_pair(rows, plan), first=rows[0][0], count=len(rows))
+
+    def quotes(self, snapshot):
+        with self.lock:
+            book = self._current()
+            if self.snapshot is snapshot and self.reference is not None:
+                return self.reference
+            quotes = {}
+            pending = []
+            for key, item in snapshot.items.items():
+                if not key.startswith("s:"):
+                    continue
+                trades = snapshot.trades.get(key, ())
+                if not trades:
+                    quotes[key] = [None, None, None, None, "无成交"]
+                    continue
+                last, close, opening = trades[-1]
+                old, prev, _ = trades[-2] if len(trades) > 1 else (last, None, None)
+                problem = item.get("identityIssue") or self.error
+                if problem:
+                    quotes[key] = [last, close, None, None, problem]
+                elif not book or book.through < item["last"]:
+                    quotes[key] = [last, close, prev, None, "公司行动未就绪"]
+                elif (needed(book, key[2:], old, item["last"]) or
+                      (prev and (opening / prev > 4 or opening / prev < .25 or
+                                 close / prev > 3 or close / prev < 1/3))):
+                    quotes[key] = [last, close, prev, None, "复权数据待核实"]
+                    pending.append(key)
+                else:
+                    quotes[key] = [last, close, prev, prev, ""]
+            bars = histories(snapshot, pending)
+            for key in pending:
+                try:
+                    quotes[key] = last_pair(*self._plan(snapshot, key, bars[key]))
+                except ValueError:
+                    continue
+            if version(self.root) != self.generation:
+                raise ValueError("公司行动清单已更新，请重试")
+            self.snapshot = snapshot
+            self.reference = dict(version=snapshot.version, revision=self.generation,
+                                  identityRevision=str(snapshot.issue_stamp),
+                                  through=book.through if book else "", quotes=quotes)
+            return self.reference

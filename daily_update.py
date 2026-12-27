@@ -12,6 +12,7 @@ import duckdb
 from daily_sources import CBOE, CNYES, KAGGLE, ET, Feeds, Paused, Unavailable
 import daily_store as store
 from listing_history import LISTINGS
+import security_master as identities
 
 UTC = timezone.utc
 DELAY = timedelta(minutes=30)
@@ -84,6 +85,7 @@ class SessionPlan:
             key
             for key in self.missing
             if key[0] == kind and self.checked.get((key, source), ("", 0))[1] <= self.stamp
+            and not self.owner.blocked(key, self.day)
         }
 
     def record(self, keys, source, result, seconds):
@@ -98,7 +100,9 @@ class SessionPlan:
             self.checked[k, source] = result, at
 
     def save(self, rows):
-        n = store.append(self.db, self.day, rows, self.missing)
+        n = store.append(self.db, self.day,
+                         (r for r in rows if not self.owner.blocked(r.ticker, self.day)), self.missing,
+                         book=self.owner.identities)
         self.added += n
         if n:
             self.owner.show(added=self.owner.info["added"] + n)
@@ -116,7 +120,7 @@ class SessionPlan:
             return
         # The market-wide API cannot exclude individual symbols. Never call it for
         # a partially covered day, including the last date in the original snapshot.
-        if len(targets) == len(self.universe["s"]) and targets:
+        if targets and targets == {k for k in self.universe["s"] if not self.owner.blocked(k, self.day)}:
             try:
                 got = client.stocks(self.day, targets)
                 if got:
@@ -253,7 +257,14 @@ class DailyUpdater:
         if directory is None:
             with (store.ROOT / "data/reports/stocks.csv").open(encoding="utf-8-sig", newline="") as f:
                 directory = {"s:" + r["symbol"]: r for r in csv.DictReader(f)}
+            if not directory or not all(row.get("name") for row in directory.values()):
+                raise ValueError("本地证券目录为空或名称缺失，无法确认证券身份")
         self.directory = directory
+        self.data_root = getattr(snapshot, "data_dir", None) or self.path.parent.parent
+        self.identity_day, self.identities = identities.directory(self.path)
+        self.full_directory = bool(self.identities) or bool(directory) and all(
+            row.get("name") for row in directory.values())
+        self.identity_missing = False
         self.first_seen = {}
         self.directory_error = False
         self._load_symbols()
@@ -295,25 +306,61 @@ class DailyUpdater:
             self.directory[key] = row
             self.universe[key[0]].add(key)
 
+    def blocked(self, key, day):
+        if not key.startswith("s:") or day <= self.baseline["s"]:
+            return False
+        if self.full_directory and (self.identity_missing or self.identity_day < day):
+            return True
+        return identities.blocked(self.identities, key, day)
+
     def new_listings(self, db, client, day, stamp):
         self.directory_error = False
-        if not day or day <= self.baseline["s"] or metadata(db, "directory_day") >= day:
+        if not day or day <= self.baseline["s"]:
+            return
+        self.identity_day, self.identities = identities.directory(self.path)
+        self.identity_missing = self.full_directory and self.identity_day < day
+        for key, rec in self.identities.items():
+            if key in self.directory and not rec.status:
+                self.directory[key] = dict(self.directory[key], name=rec.name,
+                                           category=rec.category, exchange_code=rec.exchange_code)
+                if rec.start > self.baseline["s"]:
+                    # A reviewed reissue can have no eligible base bars yet,
+                    # even though the retired code exists in the old catalog.
+                    self.universe["s"].add(key)
+                    self.first_seen[key] = rec.start
+        if metadata(db, "directory_day") >= day and not self.identity_missing:
             return
         if int(metadata(db, "directory_retry", "0")) > stamp:
             self.directory_error = True
             return
         try:
             asof, items = client.listings()
-            if asof < day:
-                raise Unavailable("交易所目录未更新")
+            if asof < day or (self.full_directory and asof != day):
+                raise Unavailable("交易所目录与收盘日期不符")
+            if self.full_directory:
+                if not self.identities:
+                    self.identity_day, self.identities = identities.seed(self.path, self.data_root)
+                    if not self.identities:
+                        self.identities = identities.observe(
+                            self.path, self.baseline["s"], self.directory, source="installed-catalog")
+                refs = identities.fetch_ciks(client) if hasattr(client, "get") else {}
+                self.identities = identities.observe(self.path, asof, items, refs)
+                self.identity_day, self.identity_missing = asof, False
             new = items.keys() - self.universe["s"]
+            if self.full_directory:
+                # A new issue with a documented boundary can reuse an old code.
+                # Preserve its first eligible date even when the directory is newer.
+                new = {k for k in new if not self.identities[k].status}
+                new |= {k for k, rec in self.identities.items() if k in items and not rec.status
+                        and rec.start > self.baseline["s"] and k in self.universe["s"]
+                        and self.first_seen.get(k, "") < rec.start}
             with db:
                 db.executemany(
-                    "INSERT OR IGNORE INTO listings VALUES (?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO listings VALUES (?,?,?,?,?)",
                     [
                         (
                             key,
-                            day,
+                            self.identities[key].start if self.full_directory else day,
                             items[key]["name"],
                             items[key]["category"],
                             items[key]["exchange_code"],
@@ -329,8 +376,9 @@ class DailyUpdater:
             remember(db, "directory_day", day)
         except ISSUES:
             self.directory_error = True
+            self.identity_missing = self.full_directory
             remember(db, "directory_retry", stamp + 3 * 3600)
-            LOG.info("交易所目录尚不可用，沿用现有证券列表")
+            LOG.info("交易所目录尚不可用，暂停未确认的股票写入")
 
     def gaps(self, db, day):
         remaining = set()
@@ -342,6 +390,8 @@ class DailyUpdater:
             r[0] for r in db.execute("SELECT ticker FROM bars WHERE day=?", (day,))
         )
         remaining.difference_update(key for key, start in self.first_seen.items() if start > day)
+        if self.identity_day == day:
+            remaining.difference_update(k for k, rec in self.identities.items() if rec.status == identities.ABSENT)
         remaining.difference_update(
             "s:" + symbol for symbol, (start, _, _) in LISTINGS.items() if start > day
         )
@@ -475,7 +525,7 @@ class DailyUpdater:
         if not candidate:
             return
         day, key = candidate
-        if day not in schedule or key not in self.gaps(db, day):
+        if day not in schedule or key not in self.gaps(db, day) or self.blocked(key, day):
             return
         self.show(message=f"补查 {key[2:]} · {day}")
         requested = stamp + int(time.monotonic() - self.pass_start)
@@ -523,6 +573,9 @@ class DailyUpdater:
             )
         }
         open_keys = missing - empty
+        held = sorted(k for k in open_keys if self.blocked(k, latest))
+        inactive = {k for k, rec in self.identities.items() if rec.status == identities.ABSENT
+                    and self.identity_day == latest}
         retry = db.execute("SELECT min(retry) FROM runs WHERE retry IS NOT NULL").fetchone()[0]
         backlog = db.execute(
             "SELECT count(*) FROM runs WHERE day<? AND retry IS NOT NULL", (latest,)
@@ -550,6 +603,8 @@ class DailyUpdater:
             message = "已核对可用日线"
         else:
             message = "日线已更新至最近收盘"
+        if held:
+            message += f" · 其中 {len(held):,} 个证券身份待核实，已暂停写入"
         self.show(
             day=latest,
             checked=stamp,
@@ -559,9 +614,11 @@ class DailyUpdater:
             message=message,
             empty=len(empty),
             missing=len(open_keys),
-            stocks=len(self.universe["s"] - missing),
+            stocks=len(self.universe["s"] - missing - inactive),
+            stockTotal=len(self.universe["s"] - inactive),
             indices=len(self.universe["i"] - missing),
             missingSymbols=sorted(open_keys),
+            identityHolds=held, directoryDay=self.identity_day,
             emptySymbols=sorted(empty),
             requests=requests,
             backlog=backlog,

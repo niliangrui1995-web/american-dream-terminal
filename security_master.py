@@ -1,0 +1,357 @@
+"""Point-in-time security identities, separate from immutable price files.
+
+Each edition records the exact directory date. A name or exchange change is
+evidence to investigate, never permission to join two price series. Only
+dated listing evidence can release a known identity change automatically.
+"""
+from contextlib import closing
+import csv
+from dataclasses import dataclass
+from datetime import date
+import hashlib
+import json
+from pathlib import Path
+import re
+import sqlite3
+import unicodedata
+
+from listing_history import LISTINGS, first_trade
+
+SOURCE = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqtraded.txt"
+SEC = "https://www.sec.gov/files/company_tickers_exchange.json"
+EXCHANGES = {"Q": "Nasdaq", "N": "NYSE", "A": "NYSE American", "P": "NYSE Arca",
+             "Z": "Cboe BZX", "F": "TXSE"}
+DB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS editions (
+ day TEXT PRIMARY KEY, source TEXT NOT NULL, digest TEXT NOT NULL, count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS firms (
+ sid TEXT PRIMARY KEY, ticker TEXT NOT NULL, name TEXT NOT NULL, category TEXT NOT NULL,
+ exchange_code TEXT NOT NULL, cik INTEGER, start TEXT NOT NULL, evidence TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS observations (
+ day TEXT NOT NULL, ticker TEXT NOT NULL, sid TEXT NOT NULL REFERENCES firms(sid),
+ status TEXT NOT NULL, observed_name TEXT, observed_exchange TEXT, observed_category TEXT,
+ observed_cik INTEGER, PRIMARY KEY(day,ticker)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS issue_history ON observations(ticker,day);
+CREATE TABLE IF NOT EXISTS decisions(
+ day TEXT NOT NULL, ticker TEXT NOT NULL, previous_id TEXT NOT NULL,
+ new_id TEXT NOT NULL, effective TEXT NOT NULL, evidence TEXT NOT NULL,
+ recorded TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(day,ticker)
+);
+"""
+ABSENT = "当期交易所目录未列出"
+RETURNED = "代码重新出现，证券身份待核实"
+DIFFERENT = "同代码的证券名称、股类或交易所变更，待核实"
+CIK_CHANGE = "同代码的发行人 CIK 改变，待核实"
+UNRESOLVED = "交易所目录未就绪，暂停合并新日线"
+
+
+def path_for(dbfile):
+    return Path(dbfile).with_suffix(".securities.sqlite3")
+
+
+def stamp(dbfile):
+    path = path_for(dbfile)
+    if not path.is_file():
+        return 0
+    return path.stat().st_mtime_ns
+
+
+def clean(s):
+    return " ".join(unicodedata.normalize("NFKC", s).casefold().split())
+
+
+def issue_id(ticker, name, category, exchange, start):
+    # A CIK may cover multiple classes, securities of different types, and even
+    # canceled and reissued shares. A rolling history's first bar is not an IPO.
+    key = json.dumps([ticker, clean(name), category, exchange, start], ensure_ascii=False)
+    return "US-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+
+
+def parse_sec(blob):
+    data = json.loads(blob)
+    if data.get("fields") != ["cik", "name", "ticker", "exchange"]:
+        raise ValueError("SEC 发行人目录格式变化")
+    matches = {}
+    for cik, _, symbol, exchange in data["data"]:
+        if not symbol or not exchange or not isinstance(cik, int) or cik <= 0:
+            continue
+        matches.setdefault((symbol, exchange), set()).add(cik)
+    return {k: next(iter(v)) for k, v in matches.items() if len(v) == 1}
+
+
+def cik_for(ticker, row, refs):
+    code = ticker[2:]
+    venue = EXCHANGES.get(row["exchange_code"])
+    if "$" in code or code.endswith((".W", ".R", ".U")):
+        return None
+    return refs.get((code.replace(".", "-"), venue))
+
+
+@dataclass(frozen=True, slots=True)
+class Security:
+    ticker: str
+    sid: str
+    name: str
+    category: str
+    exchange_code: str
+    cik: int | None
+    start: str
+    evidence: str
+    status: str = ""
+
+    def matches(self, row):
+        return (clean(self.name) == clean(row["name"]) and self.category == row["category"]
+                and self.exchange_code == row["exchange_code"])
+
+
+def make_issue(ticker, row, cik=None, *, start=None, evidence=SOURCE):
+    code = ticker[2:]
+    if start is None:
+        start = first_trade(code)
+        if code in LISTINGS:
+            evidence = LISTINGS[code][2]
+    name = row["name"].strip()
+    cat, venue = row["category"], row["exchange_code"]
+    if not (name and cat and venue and re.fullmatch(r"s:[A-Z0-9][A-Z0-9.$-]{0,19}", ticker)):
+        raise ValueError("证券身份字段不完整")
+    sid = issue_id(ticker, name, cat, venue, start)
+    return Security(ticker, sid, name, cat, venue, cik, start, evidence)
+
+
+def _lookup(db, asof=None, exact=False):
+    op = "=" if exact else "<="
+    day = db.execute("SELECT max(day) FROM editions WHERE day " + op + " ?",
+                     (asof or "9999-12-31",)).fetchone()[0]
+    rows = {}
+    if day:
+        for r in db.execute("""SELECT o.ticker,o.sid,
+                                      CASE WHEN o.status='' THEN o.observed_name ELSE f.name END,
+                                      CASE WHEN o.status='' THEN o.observed_category ELSE f.category END,
+                                      CASE WHEN o.status='' THEN o.observed_exchange ELSE f.exchange_code END,
+                                      CASE WHEN o.status='' THEN o.observed_cik ELSE f.cik END,
+                                      f.start,f.evidence,o.status FROM observations o
+                               JOIN firms f USING(sid) WHERE o.day=?""", (day,)):
+            rows[r[0]] = Security(*r)
+    return day or "", rows
+
+
+def directory(dbfile, asof=None, *, exact=False):
+    path = path_for(dbfile)
+    if not path.is_file():
+        return "", {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        return _lookup(db, asof, exact)
+
+
+def _decide(ticker, row, old, day, cik, previous):
+    from dataclasses import replace
+    if row is None:
+        return replace(old, status=ABSENT)
+    bound = first_trade(ticker[2:])
+    # A later, documented security can take over the symbol. The older issue
+    # and every observation stay addressable under the original ID.
+    if old and old.start < bound <= day and bound > previous:
+        return make_issue(ticker, row, cik)
+    if not old:
+        return make_issue(ticker, row, cik, start=None if not previous else max(day, bound))
+    if old.status in (ABSENT, RETURNED):
+        return replace(old, status=RETURNED)
+    if old.cik and cik and old.cik != cik:
+        return replace(old, status=CIK_CHANGE)
+    if not old.matches(row):
+        return replace(old, status=DIFFERENT)
+    if old.status and old.status != ABSENT:
+        return old
+    return replace(old, cik=old.cik or cik)
+
+
+def observe(dbfile, day, items, refs=None, source=SOURCE):
+    """Commit a whole dated Nasdaq directory or none of it. Never backdate."""
+    if date.fromisoformat(day).isoformat() != day or not items or not source:
+        raise ValueError("缺少目录日期、证券或来源")
+    path = path_for(dbfile)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(json.dumps(
+        sorted((k, a["name"], a["category"], a["exchange_code"]) for k, a in items.items()),
+        ensure_ascii=False).encode()).hexdigest()
+    with closing(sqlite3.connect(path, timeout=10)) as db:
+        db.executescript(DB_SCHEMA)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT digest FROM editions WHERE day=?", (day,)).fetchone()
+            if existing:
+                if existing[0] != digest:
+                    raise ValueError("同日目录出现不同版本，必须先核对")
+                same = _lookup(db, day, True)[1]
+                for key, row in items.items():
+                    cik = cik_for(key, row, refs or {})
+                    if (cik and not same[key].status and same[key].cik and same[key].cik != cik):
+                        raise ValueError("同日 SEC 发行人标识冲突，必须先核对")
+                return same
+            previous, before = _lookup(db)
+            if previous and previous > day:
+                raise ValueError("不允许用较早目录覆盖当前身份")
+            active = sum(not r.status for r in before.values())
+            if active and len(items) < active * .85:
+                raise ValueError("交易所目录覆盖骤降，暂停更新")
+            issues, records, result = {}, [], {}
+            for key in sorted(before.keys() | items.keys()):
+                row = items.get(key)
+                cik = cik_for(key, row, refs or {}) if row else None
+                item = _decide(key, row, before.get(key), day, cik, previous)
+                result[key] = item
+                issues[item.sid] = (item.sid, key, item.name, item.category, item.exchange_code,
+                                    item.cik, item.start, item.evidence)
+                seen = row or {}
+                records.append((day, key, item.sid, item.status, seen.get("name"),
+                                seen.get("exchange_code"), seen.get("category"),
+                                cik if item.status else (cik or item.cik)))
+            db.executemany("""INSERT INTO firms VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(sid)
+                              DO UPDATE SET cik=coalesce(firms.cik,excluded.cik)""", issues.values())
+            db.executemany("INSERT INTO observations VALUES(?,?,?,?,?,?,?,?)", records)
+            db.execute("INSERT INTO editions VALUES(?,?,?,?)", (day, source, digest, len(items)))
+            return result
+
+
+def resolve(dbfile, ticker, *, expected_id, expected_name, effective, new_issue, evidence):
+    """Release a quarantined change with explicit evidence, retaining prior editions."""
+    path = path_for(dbfile)
+    if (type(new_issue) is not bool or not path.is_file() or not re.fullmatch(r"https://[^\s]+", evidence)
+            or date.fromisoformat(effective).isoformat() != effective):
+        raise ValueError("复核须有交易日期及原始依据链接")
+    with closing(sqlite3.connect(path, timeout=10)) as db:
+        db.executescript(DB_SCHEMA)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            day, all_items = _lookup(db)
+            item = all_items.get(ticker)
+            if (not item or item.sid != expected_id or item.status in ("", ABSENT)
+                    or effective > day or effective < item.start):
+                raise ValueError("待核身份已变更，或生效日与当前档案不符")
+            name, exchange, category, cik = db.execute(
+                """SELECT observed_name,observed_exchange,observed_category,observed_cik
+                   FROM observations WHERE day=? AND ticker=?""", (day, ticker)).fetchone()
+            if not name or clean(name) != clean(expected_name):
+                raise ValueError("交易所名称与复核对象不符")
+            if new_issue:
+                last = db.execute("""SELECT max(day) FROM observations
+                                   WHERE ticker=? AND sid=? AND status=''""", (ticker, item.sid)).fetchone()[0]
+                if last and effective <= last:
+                    raise ValueError("新证券不能与已确认的上一证券重叠")
+                row = dict(name=name, category=category, exchange_code=exchange)
+                confirmed = make_issue(ticker, row, cik, start=effective, evidence=evidence)
+                db.execute("INSERT INTO firms VALUES(?,?,?,?,?,?,?,?)",
+                           (confirmed.sid, ticker, name, category, exchange, cik, effective, evidence))
+                result = confirmed.sid
+            else:
+                if category != item.category or (item.cik and cik and cik != item.cik):
+                    raise ValueError("发行人或股类冲突，不能作为简单更名")
+                result = item.sid
+            db.execute("""INSERT INTO decisions(day,ticker,previous_id,new_id,effective,evidence)
+                          VALUES(?,?,?,?,?,?)""", (day, ticker, item.sid, result, effective, evidence))
+            db.execute("UPDATE observations SET sid=?,status='' WHERE day=? AND ticker=?",
+                       (result, day, ticker))
+            return result
+
+
+def seed(dbfile, root, refs=None):
+    """Only seed from a dated raw directory that agrees with the installed catalog."""
+    from daily_sources import parse_listings
+    raw = root / "raw" / "nasdaqtraded.txt"
+    report = root / "reports" / "stocks.csv"
+    if not raw.is_file() or not report.is_file():
+        return "", {}
+    day, items = parse_listings(raw.read_bytes())
+    with report.open(encoding="utf-8-sig", newline="") as f:
+        rows = {"s:" + r["symbol"]: r for r in csv.DictReader(f)}
+    if (rows.keys() != items.keys() or any(
+            rows[k][v] != row[v] for k, row in items.items()
+            for v in ("name", "category", "exchange_code"))):
+        raise ValueError("证券目录与基础证券表不一致，不能自动建立身份档案")
+    return day, observe(dbfile, day, items, refs)
+
+
+def install_windows(db, book):
+    # Overlay confirmed issue boundaries on the static listing evidence.
+    values = [(k[2:], r.start, r.name, r.evidence) for k, r in book.items() if r.start > "0001-01-01"]
+    if values:
+        db.executemany("""INSERT INTO listing_dates VALUES(?,?,?,?) ON CONFLICT(symbol) DO UPDATE SET
+                          start_et=greatest(listing_dates.start_et, excluded.start_et),
+                          issuer=excluded.issuer,evidence=excluded.evidence""", values)
+
+
+def identify(items, book):
+    for key, row in list(items.items()):
+        if not key.startswith("s:"):
+            continue
+        issue = book.get(key)
+        if issue:
+            items[key] = dict(row, name=issue.name, exchange=EXCHANGES.get(issue.exchange_code, ""),
+                              category=issue.category, securityId=issue.sid, issuerCik=issue.cik,
+                              identityIssue=issue.status, issueStart=issue.start)
+        else:
+            start = first_trade(key[2:])
+            venue = next((k for k, v in EXCHANGES.items() if v == row.get("exchange")), "")
+            items[key] = dict(row, securityId=issue_id(key, row.get("name", ""), row["category"],
+                                                     venue, start),
+                              issuerCik=None, issueStart=start, identityIssue=UNRESOLVED if book else "")
+
+
+def blocked(book, key, day):
+    if not key.startswith("s:"):
+        return False
+    row = book.get(key)
+    return bool(book) and (not row or bool(row.status) or day < row.start)
+
+
+def effective_start(key, book):
+    rec = book.get(key)
+    return max(first_trade(key[2:]), rec.start if rec else "0001-01-01")
+
+
+def fetch_ciks(client):
+    # One bounded public directory request, never a per-issuer crawl.
+    from daily_sources import Unavailable
+    try:
+        blob, _ = client.get("SEC 发行人目录", SEC, limit=3_000_000, delay=1.1,
+                             headers={"User-Agent": "AmericanDreamTerminal/1.0 "
+                                      "(https://github.com/niliangrui1995-web/american-dream-terminal)"})
+        values = parse_sec(blob)
+        return values if len(values) > 3000 else {}
+    except (Unavailable, ValueError, KeyError, TypeError):
+        return {}
+
+
+def main():
+    import argparse
+    from daily_store import DB, ROOT
+    parser = argparse.ArgumentParser(description="按原始交易所目录建立证券档案并核对 SEC 发行人")
+    parser.add_argument("--sec", type=Path, help="SEC company_tickers_exchange.json")
+    parser.add_argument("--review", type=Path, help="按已复核的 JSON 记录解除一项身份隔离")
+    parser.add_argument("--holds", action="store_true", help="列出当前待核的证券")
+    args = parser.parse_args()
+    if args.holds:
+        day, rows = directory(DB)
+        for k, issue in rows.items():
+            if issue.status:
+                print(day, k, issue.sid, issue.name, issue.status)
+        return
+    if args.review:
+        record = json.loads(args.review.read_bytes())
+        if type(record.get("new_issue")) is not bool:
+            raise SystemExit("new_issue 必须明确指定 true 或 false")
+        print(resolve(DB, **record))
+        return
+    refs = parse_sec(args.sec.read_bytes()) if args.sec else {}
+    day, rows = seed(DB, ROOT / "data", refs)
+    if not day:
+        raise SystemExit("未找到带发布日期的交易所原始目录")
+    print(day, "证券", len(rows), "唯一证券 ID", len({i.sid for i in rows.values()}),
+          "SEC 发行人匹配", sum(bool(i.cik) for i in rows.values()))
+
+
+if __name__ == "__main__":
+    main()
