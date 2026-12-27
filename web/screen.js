@@ -107,9 +107,13 @@
       if(value==null)missingCaps.push(r);
       return view.inCapRange(value,range);
     });
-    screened=fresh?rangedRows.filter(r=>r.status==='pass'&&
-      (!r.securityId||!sec(r.symbol)?.securityId||r.securityId===sec(r.symbol).securityId))
-      .sort((a,b)=>b.rps120-a.rps120).map(r=>'s:'+r.symbol).filter(id=>byId.has(id)):[];
+    const passed=fresh?rangedRows.filter(r=>r.status==='pass'&&sec(r.symbol)&&
+      (!r.securityId||!sec(r.symbol).securityId||r.securityId===sec(r.symbol).securityId))
+      .sort((a,b)=>b.rps120-a.rps120):[];
+    for(const button of $('pickGroups').children){
+      const key=button.dataset.group;
+      screenLists.set(key,new Set(passed.filter(r=>matches(r,key)).map(r=>'s:'+r.symbol)));
+    }
     if(tab==='screen')drawList();
   }
   function changeRange(save=true){
@@ -305,7 +309,7 @@
       }
     }catch{
       if(seq!==token)return;
-      fresh=false;screened=[];$('screenSave').disabled=true;
+      fresh=false;screenLists.clear();$('screenSave').disabled=true;
       if(tab==='screen')drawList();
       $('screenRun').disabled=false;
       notice('未连接到本地选股服务，请检查美国梦是否已启动。');

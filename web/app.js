@@ -31,8 +31,8 @@ function updateReturns(){
   document.querySelector('.listHead [data-key="pct"]').title=quoteMode()==='source'?
     '源行情日涨跌 · 仅比较实际成交日':'复权日涨跌 · 现金分红和拆股按主图口径处理';
 }
-const screenBadges=new Map();
-let screened=[],priceMode=get('priceMode','forward');
+const screenBadges=new Map(),screenLists=new Map();
+let pickGroup='pass',priceMode=get('priceMode','forward');
 if(!['source','forward','backward'].includes(priceMode))priceMode='forward';
 let tab='watch',watch=get('watch',DEFAULTS.slice()),recent=get('recent',[]),sortBy='',direction=1,editing=false;
 let selected='',requestNo=0,filter='all',found=[],focusRow=0,toastTimer;
@@ -91,8 +91,27 @@ const refreshWatchOrder=setupWatchlist($('instruments'),(ids,id,to)=>{
   notify(byId.get(id).symbol+' '+where+(!saved?' · 仅本次有效':sorted?' · 已切换为手动排序':''));
   return true;
 });
+function filteredPicks(){
+  const dual=screenLists.get('both');
+  let visible=[];
+  for(const button of $('pickGroups').children){
+    const key=button.dataset.group, active=key===pickGroup;
+    let ids=Array.from(screenLists.get(key)||[]);
+    if(key.startsWith('path:')){
+      const single=$('onlySingle').checked;
+      if(single)ids=ids.filter(id=>!dual?.has(id));
+      button.title=single?'仅单强，已排除双强股':'包含双强股，可在列表底部勾选「仅单强」';
+    }
+    button.querySelector('b').textContent=qty(ids.length);
+    button.setAttribute('aria-pressed',String(active));
+    if(active)visible=ids;
+  }
+  return visible;
+}
 function drawList(){
-  let ids=(tab==='watch'?watch:tab==='history'?recent:tab==='screen'?screened:[...byId.values()].filter(isIndex).sort((a,b)=>a.rank-b.rank).map(t=>t.id)).filter(id=>byId.has(id));
+  $('pickGroups').hidden=tab!=='screen';
+  $('pickSingle').hidden=tab!=='screen'||!pickGroup.startsWith('path:');
+  let ids=(tab==='watch'?watch:tab==='history'?recent:tab==='screen'?filteredPicks():[...byId.values()].filter(isIndex).sort((a,b)=>a.rank-b.rank).map(t=>t.id)).filter(id=>byId.has(id));
   if(sortBy)ids.sort((a,b)=>{
     const x=byId.get(a)[sortBy],y=byId.get(b)[sortBy];
     return x==null?1:y==null?-1:direction*(typeof x==='string'?x.localeCompare(y):x-y)
@@ -113,7 +132,8 @@ function drawList(){
   refreshWatchOrder(tab==='watch',editing,!!sortBy);
   const limited=tab==='screen'&&$('screenCap').dataset.active==='true';
   if(tab==='screen'&&!ids.length){
-    $('instruments').innerHTML='<div class="blank">'+(limited?'当前市值范围内暂无入选股票':'暂无入选股票')+
+    const message=pickGroup!=='pass'?'当前筛选条件下暂无入选股票':limited?'当前市值范围内暂无入选股票':'暂无入选股票';
+    $('instruments').innerHTML='<div class="blank">'+message+
       '<br><button id="screenEmptyOpen">'+(limited?'调整市值范围':'打开选股')+'</button></div>';
     $('screenEmptyOpen').onclick=()=>$('screenOpen').click();
   }
@@ -330,6 +350,18 @@ $('tabs').onclick=e=>{
   const next=e.target.dataset.tab;
   if(next){tab=next;editing=false;sortBy='';drawList();$('instruments').scrollTop=0}
 };
+function changePickFilter(){
+  drawList();
+  $('instruments').scrollTop=0;
+}
+$('pickGroups').onclick=e=>{
+  const next=e.target.closest('button')?.dataset.group;
+  if(!next||next===pickGroup)return;
+  pickGroup=next;
+  if(!next.startsWith('path:'))$('onlySingle').checked=false;
+  changePickFilter();
+};
+$('onlySingle').onchange=changePickFilter;
 $('basis').onchange=()=>{
   priceMode=$('basis').value;put('priceMode',priceMode);select(selected,false,true);
 };
@@ -425,7 +457,7 @@ async function refreshCatalog(initial=false){
     const old=byId.get(selected);
     catalogVersion=payload.version;capBatch=marketCaps;
     byId.clear();cache.clear();
-    screened=[];
+    screenLists.clear();
     window.asof=payload.asof;
     for(const t of payload.items){
       const names=window.companySearch.labels(t,directory);

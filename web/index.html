@@ -70,9 +70,19 @@
         <button data-tab="screen">入选</button>
         <button id="add" class="icon" data-icon="plus" title="搜索并添加自选" aria-label="搜索并添加自选"></button>
       </div>
+      <div id="pickGroups" role="group" aria-label="入选股票筛选" hidden>
+        <button data-group="pass" aria-pressed="true">全部 <b>0</b></button>
+        <button data-group="both" aria-pressed="false" title="同时符合强势股和趋势股">双强股 <b>0</b></button>
+        <button data-group="path:MRGC" aria-pressed="false">强势股 <b>0</b></button>
+        <button data-group="path:SXHCG" aria-pressed="false">趋势股 <b>0</b></button>
+      </div>
       <div class="listHead"><button data-key="symbol">名称 / 代码</button><button data-key="close">收盘价</button><button data-key="pct">涨跌幅</button></div>
       <div id="instruments"></div>
-      <div class="sideFoot"><span id="listCount"></span><button id="editList"></button></div>
+      <div class="sideFoot">
+        <span id="listCount"></span>
+        <label id="pickSingle" title="强势股和趋势股均排除双强股" hidden><input type="checkbox" id="onlySingle">仅单强</label>
+        <button id="editList"></button>
+      </div>
     </aside>
     <main id="main">
       <section class="quote" id="quote" aria-live="polite"></section>

@@ -93,6 +93,16 @@ aside{width:var(--side);flex:none;background:var(--pane);border-right:1px solid 
 .tabs button.on:after{content:'';position:absolute;bottom:0;left:0;right:0;height:2px;background:#7d9dff}
 .tabs .icon{margin-left:auto;margin-right:-6px}
 .tabs .icon svg{width:21px;height:21px}
+#pickGroups{display:grid;grid-template-columns:repeat(4,1fr);flex:none;gap:3px;margin:10px 12px 0;padding:3px;background:var(--base);border-radius:8px}
+#pickGroups button{padding:4px 0;border-radius:6px;color:var(--muted);font-size:12px;line-height:17px}
+#pickGroups button b{display:block;font-size:13px;font-weight:600}
+#pickGroups button:hover{color:var(--main);background:var(--raise)}
+#pickGroups button[aria-pressed=true]{color:#b9d2ff;background:#24375d;font-weight:600}
+#pickGroups [data-group="both"][aria-pressed=true]{color:#ffda99;background:#493820}
+#pickGroups [data-group="path:MRGC"][aria-pressed=true]{color:#62e0c1;background:#163733}
+#pickGroups [data-group="path:SXHCG"][aria-pressed=true]{color:#d1baff;background:#312a49}
+#pickSingle{display:flex;align-items:center;gap:4px;cursor:pointer;color:var(--muted);white-space:nowrap}
+#onlySingle{accent-color:var(--accent);cursor:pointer;margin:0}
 .listHead,.listRow{display:grid;grid-template-columns:minmax(0,1fr) 27% 28%;padding:0 17px;gap:5px;text-align:right;align-items:center}
 .listHead{height:36px;flex:none}
 .listHead button{color:var(--dim);font-size:11.5px;text-align:right}
@@ -299,6 +309,7 @@ body.focusMode .top,body.focusMode #tape,body.focusMode aside{display:none}
  #chartFoot{padding:0 16px;gap:10px}
 }
 @media(max-width:925px){
+ .work{position:relative}
  .top{padding:0 16px;gap:12px}
  #showList{display:flex;margin-left:-6px}
  .brand{gap:6px;margin-right:10px}
