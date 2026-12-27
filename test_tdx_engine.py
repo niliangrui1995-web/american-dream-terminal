@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from tdx_engine import RuleError, compile_rules, count_series, evaluate, extreme_bars, reference
+from tdx_engine import RuleError, compile_rules, count_series, evaluate, extreme_bars, reference, rolling_drawdown
 
 
 def calculate(text, close, ext=None, **kwargs):
@@ -78,6 +78,49 @@ class FormulaTests(unittest.TestCase):
         got = calculate("N:=HHVBARS(C,3); COUNT(C<3,N)=0;", [1, 2, 7])
         self.assertEqual(got["N"][0], 0)
         self.assertEqual(got[""][0], 0)
+
+    def test_drawdown_survives_recovery_and_excludes_same_day_and_prior_peak(self):
+        # 300 is outside the window. 120 -> 72 is the deepest decline,
+        # even with a new record high today and a very wide first candle.
+        expr = ("D:=MDD(H,L,4); P:=MDDPEAKBARS(H,L,4); T:=MDDTROUGHBARS(H,L,4);"
+                "顶:=REF(H,P); 底:=REF(L,T); D<=0.4;")
+        r = calculate(expr, [300, 115, 80, 95, 150], H=[300, 120, 90, 100, 180],
+                      L=[280, 60, 72, 90, 100])
+        self.assertEqual([r[k][0] for k in ("D", "P", "T", "顶", "底", "")],
+                         [0.4, 3, 2, 120, 72, 1])
+
+    def test_drawdown_full_window_missing_and_thresholds(self):
+        r = calculate("D:=MDD(C,C,3); D<=0.35;",
+                      [[100, 65, 110], [100, 64.99, 110], [10, 20, 30],
+                       [100, np.nan, 70], [100, 0, 110], [np.nan, 90, 10]])
+        np.testing.assert_equal(r[""], [1, 0, 1, np.nan, np.nan, np.nan])
+        self.assertEqual(r["D"][2], 0)
+        self.assertTrue(np.isnan(calculate("MDD(C,C,20)<1;", [5, 6])[""][0]))
+        for n in ("0", "1", "-2", "2.5", "C"):
+            with self.subTest(n=n), self.assertRaises(RuleError):
+                calculate(f"MDD(C,C,{n});", [1, 2, 3])
+
+    def test_drawdown_all_dates_against_ordered_pairs(self):
+        rng = np.random.default_rng(35120)
+        high = rng.integers(50, 150, (3, 153)).astype(float)
+        low = high - rng.integers(0, 25, high.shape)
+        low[1, 21] = np.nan
+        high[2, 4] = np.nan
+        for n in (2, 3, 7, 20, 120):
+            losses, peaks, troughs = rolling_drawdown(high, low, n)
+            first, second = np.triu_indices(n, 1)
+            for i, j in np.ndindex(high.shape):
+                lo = j - n + 1
+                if lo < 0 or not np.isfinite(high[i, lo:j+1] + low[i, lo:j+1]).all():
+                    self.assertTrue(all(np.isnan(x[i, j]) for x in (losses, peaks, troughs)))
+                    continue
+                h, l = high[i, lo+first], low[i, lo+second]
+                loss = max(0., np.max((h-l)/h))
+                self.assertEqual(losses[i, j], loss)
+                if loss:
+                    a, b = j-int(peaks[i, j]), j-int(troughs[i, j])
+                    self.assertTrue(lo <= a < b <= j)
+                    self.assertEqual((high[i, a]-low[i, b])/high[i, a], loss)
 
     def test_expanding_and_full_periods(self):
         got = calculate("顶:=HHV(C,0);底:=LLV(C,0);M:=MA(C,3);EVERY(C>=REF(C,1),2);",

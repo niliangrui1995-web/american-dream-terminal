@@ -11,7 +11,8 @@ import pandas as pd
 
 
 INPUTS = frozenset(("O", "H", "L", "C", "VOL"))
-FUNCTIONS = {"IF": 3, **dict.fromkeys(
+DRAW_DOWN = ("MDD", "MDDPEAKBARS", "MDDTROUGHBARS")
+FUNCTIONS = {"IF": 3, **dict.fromkeys(DRAW_DOWN, 3), **dict.fromkeys(
     "EXTDATA_USER REF MA HHV LLV HHVBARS LLVBARS EVERY COUNT".split(), 2
 )}
 LEVEL = {"OR": 1, "AND": 2, "=": 3, "<>": 3, ">": 3, "<": 3, ">=": 3, "<=": 3,
@@ -215,6 +216,58 @@ def extreme_bars(a, span, high):
     return np.where(valid & np.isfinite(_gather(a, best)), (end - best).astype(float), np.nan)
 
 
+def rolling_drawdown(high, low, span):
+    """Largest decline from a high to a strictly later low in each full window.
+
+    Return fractional loss and offsets of the associated peak and trough.
+    Daily bars cannot establish the order of a high and low on the same day.
+    """
+    if np.ndim(span) != 0 or not (2 <= span <= 1000000 and int(span) == span):
+        raise RuleError("最大回撤需要至少 2 个交易日的固定整数周期")
+    n = int(span)
+    shape = high.shape
+    if n > shape[1]:
+        return tuple(np.full(shape, np.nan) for _ in range(3))
+    bars = np.broadcast_to(np.arange(shape[1], dtype=np.int32), shape)
+    valid = np.isfinite(high) & np.isfinite(low) & (high >= low) & (low > 0)
+    # Each block holds indices of its highest and lowest prices, then its
+    # worst drawdown and the two indices that actually produced that loss.
+    single = (bars, bars, np.where(valid, 0., np.nan), bars, bars)
+
+    def join(left, right):
+        # Sliding blocks are adjacent and disjoint. A peak/trough pair is
+        # entirely in one block or runs from the left high to the right low.
+        a = shape[1] - left[0].shape[1] + 1
+        b = shape[1] - right[0].shape[1] + 1
+        lh, ll, ld, lp, lt = (x[:, :-b] for x in left)
+        rh, rl, rd, rp, rt = (x[:, a:] for x in right)
+        peak, trough = _gather(high, lh), _gather(low, rl)
+        cross = (peak - trough) / peak
+        loss = np.maximum(np.maximum(ld, rd), cross)
+        # Use the latest pair on ties. NaNs invalidate the whole window.
+        take_right = rd == loss
+        take_cross = cross == loss
+        return (np.where(peak > _gather(high, rh), lh, rh),
+                np.where(_gather(low, ll) < trough, ll, rl),
+                loss, np.where(take_right, rp, np.where(take_cross, lh, lp)),
+                np.where(take_right, rt, np.where(take_cross, rl, lt)))
+
+    # Build the exact window in O(log n) vectorized joins, without making
+    # a (securities x history x window) copy or looking outside the window.
+    block = single
+    for digit in bin(n)[3:]:
+        block = join(block, block)
+        if digit == "1":
+            block = join(block, single)
+    _, _, loss, peak, trough = block
+    end = bars[:, n-1:]
+    def pad(values):
+        result = np.full(shape, np.nan)
+        result[:, n-1:] = np.where(np.isfinite(loss), values, np.nan)
+        return result
+    return pad(loss), pad(end - peak), pad(end - trough)
+
+
 def evaluate(rules, inputs, external, *, cumulative=None):
     """Evaluate a batch and return the final observation of every assignment.
 
@@ -227,6 +280,7 @@ def evaluate(rules, inputs, external, *, cumulative=None):
     mask = np.isnan(inputs["C"])
     values = dict(inputs)
     cache = {}
+    drawdowns = {}
 
     def series(v):
         return np.broadcast_to(v, shape)
@@ -255,6 +309,12 @@ def evaluate(rules, inputs, external, *, cumulative=None):
                 v = np.where(np.isnan(a), np.nan, np.where(a != 0, b, compute(args[2])))
             elif op == "REF":
                 v = reference(series(a), b)
+            elif op in DRAW_DOWN:
+                key = tuple(args)
+                if key not in drawdowns:
+                    drawdowns[key] = rolling_drawdown(np.where(mask, np.nan, series(a)),
+                                                     np.where(mask, np.nan, series(b)), compute(args[2]))
+                v = drawdowns[key][DRAW_DOWN.index(op)]
             elif op in ("MA", "HHV", "LLV"):
                 v = moving(series(a), b, op)
             elif op in ("COUNT", "EVERY"):
