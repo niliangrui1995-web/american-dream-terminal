@@ -13,6 +13,12 @@
     if(both(r))return ['双强股',...r.hits.filter(k=>!pathNames.has(k))];
     return r.hits.map(pathName);
   }
+  function routeTag(label,compact=false){
+    const kind=label==='双强股'?' both':label==='趋势股'?' trend':'';
+    const tip=label==='双强股'?'双强股 · 同时符合强势股和趋势股':'单强 · 仅符合'+label;
+    return '<span class="routeTag'+kind+'"'+(compact?' title="'+esc(tip)+'" aria-label="'+esc(tip)+'"':'')+'>'+
+      esc(compact?label.slice(0,-1):label)+'</span>';
+  }
   function matches(r,group){
     if(group==='both')return both(r);
     if(group.startsWith('path:'))return r.status==='pass'&&r.hits.includes(group.slice(5));
@@ -109,8 +115,7 @@
        (field===key?(order<0?' ↓':' ↑'):'')+'</button></th>').join('');
     $('screenList').innerHTML=part.map(r=>{
       const t=sec(r.symbol), code=esc(r.symbol), cap=amount(r);
-      const hits=pathLabels(r).map(x=>'<span class="routeTag'+(x==='双强股'?' both':x==='趋势股'?' trend':'')+
-        '">'+esc(x)+'</span>').join('')||
+      const hits=pathLabels(r).map(x=>routeTag(x)).join('')||
         '<span class="condition '+r.status+'">'+names[r.status]+'</span>';
       return '<tr data-symbol="'+code+'"><td><button class="screenTicker" aria-label="查看 '+code+' 的选股依据"><strong>'+
         code+'</strong><small>'+esc(t?.short||t?.name||'')+'</small></button></td><td>'+price(r.close)+'</td>'+
@@ -225,6 +230,12 @@
         const reply=await load('/api/screen');
         if(seq!==token)return;
         report=reply;
+        screenBadges.clear();
+        for(const row of report.rows){
+          if(row.status!=='pass')continue;
+          const path=row.hits.find(k=>pathNames.has(k));
+          if(path)screenBadges.set('s:'+row.symbol,routeTag(both(row)?'双强股':pathName(path),true));
+        }
         fresh=fresh&&report.version===catalogVersion&&report.signature===state.signature&&report.rows.every(r=>
           !r.securityId||!sec(r.symbol)?.securityId||r.securityId===sec(r.symbol).securityId);
         if(!fresh&&!obsolete)notice('证券身份或行情版本已变化，请重新选股。');

@@ -106,6 +106,15 @@ aside{width:var(--side);flex:none;background:var(--pane);border-right:1px solid 
 .listRow.selected:before{content:'';position:absolute;left:0;width:3px;height:100%;background:var(--accent)}
 .listRow .name{display:flex;align-items:center;gap:10px;text-align:left;min-width:0}
 .listRow .labels{min-width:0}
+.listRow .name:has(.pickCode){container-type:inline-size;gap:6px}
+.pickCode{display:flex;align-items:center;gap:4px}
+.pickCode .routeTag{flex:none;padding:0 4px;font-size:11px;line-height:17px;white-space:nowrap}
+@container (max-width:123px){
+ .listRow .name:has(.pickCode) .logo{width:24px;height:24px}
+}
+@container (max-width:110px){
+ .listRow .name:has(.pickCode) .logo{display:none}
+}
 .listRow .price{font-weight:500;font-family:var(--numbers)}
 .listRow .pill{justify-self:end;min-width:61px;padding:0 5px;line-height:25px;font-size:13px;font-weight:600;border-radius:5px;background:color-mix(in srgb,currentColor 11%,transparent)}
 .watchOrder .listRow{user-select:none;-webkit-touch-callout:none;cursor:grab}

@@ -31,6 +31,7 @@ function updateReturns(){
   document.querySelector('.listHead [data-key="pct"]').title=quoteMode()==='source'?
     '源行情日涨跌 · 仅比较实际成交日':'复权日涨跌 · 现金分红和拆股按主图口径处理';
 }
+const screenBadges=new Map();
 let screened=[],priceMode=get('priceMode','forward');
 if(!['source','forward','backward'].includes(priceMode))priceMode='forward';
 let tab='watch',watch=get('watch',DEFAULTS.slice()),recent=get('recent',[]),sortBy='',direction=1,editing=false;
@@ -104,7 +105,10 @@ function drawList(){
   $('instruments').innerHTML=ids.map(id=>{
     const t=byId.get(id),name=escapeHTML(view.subtitle(t,window.asof));
     const last=editing?'<span class="remove" data-pin="'+id+'" title="移出自选">'+icon('minus',16)+'</span>':'<span class="pill '+trend(t.pct)+'">'+percent(t.pct)+'</span>';
-    return '<button class="listRow '+(id===selected?'selected':'')+'" data-id="'+id+'" title="'+escapeHTML(t.name+' · '+view.title(t,quoteMode()))+'"><div class="name">'+logo(t)+'<div class="labels"><strong class="ellipsis">'+t.symbol+'</strong><small class="ellipsis">'+name+'</small></div></div><span class="price">'+price(t.close)+'</span>'+last+'</button>';
+    const badge=tab==='screen'&&screenBadges.get(id);
+    const code='<strong class="ellipsis">'+escapeHTML(t.symbol)+'</strong>';
+    const heading=badge?'<span class="pickCode">'+code+badge+'</span>':code;
+    return '<button class="listRow '+(id===selected?'selected':'')+'" data-id="'+id+'" title="'+escapeHTML(t.name+' · '+view.title(t,quoteMode()))+'"><div class="name">'+logo(t)+'<div class="labels">'+heading+'<small class="ellipsis">'+name+'</small></div></div><span class="price">'+price(t.close)+'</span>'+last+'</button>';
   }).join('')||'<div class="blank">'+(tab==='watch'?'还没有自选标的':'暂无浏览记录')+'<br><button data-search>搜索股票或指数</button></div>';
   refreshWatchOrder(tab==='watch',editing,!!sortBy);
   if(tab==='screen'&&!ids.length){
