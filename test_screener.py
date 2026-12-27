@@ -112,7 +112,7 @@ class OfflineTests(unittest.TestCase):
         save_json(self.root / "strategy.json", dict(history=279, requireAll=True, branches={"通过": ["强度"]}))
         save_json(self.root / "closing_quotes" / (self.day + ".json"), self.quotes)
 
-    def save_caps(self, day, amount=5_000_000_000):
+    def save_caps(self, day, amount=10_000_000_000):
         entries = {k: [item["securityId"], item["close"], amount] for k, item in self.items.items()}
         save_json(market_cap.cache_path(self.snapshot, day), dict(
             day=day, version=self.snapshot.version, source="Nasdaq", identityRevision="0",
@@ -123,21 +123,21 @@ class OfflineTests(unittest.TestCase):
 
     def test_cap_floor_is_inclusive_preserves_rps_and_invalidates_results(self):
         original = self.run_case()
-        self.assertEqual(original["meta"]["minMarketCap"], 5_000_000_000)
+        self.assertEqual(original["meta"]["minMarketCap"], 10_000_000_000)
         self.assertEqual(original["rows"][2]["status"], "pass")
         service = ScreenService(self.root)
         self.addCleanup(service.close)
         self.assertFalse(service.state(self.snapshot)["stale"])
-        self.save_caps(self.day, 4_999_999_999)
+        self.save_caps(self.day, 9_999_999_999)
         self.assertTrue(service.state(self.snapshot)["stale"])
         reduced = self.run_case()
         row = reduced["rows"][2]
-        self.assertEqual((row["status"], row["hits"], row["marketCap"]), ("fail", [], 4_999_999_999))
+        self.assertEqual((row["status"], row["hits"], row["marketCap"]), ("fail", [], 9_999_999_999))
         self.assertEqual(row["values"], original["rows"][2]["values"])
         self.assertEqual(row["rps250"], 100.)
         self.assertEqual(reduced["samples"], original["samples"])
         self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["selected"], 0)
-        self.save_caps(self.day, 5_000_000_001)
+        self.save_caps(self.day, 10_000_000_001)
         self.assertEqual(self.run_case()["rows"][2]["hits"], ["通过"])
 
     def test_no_cap_cannot_pass_even_with_positive_technical_signal(self):

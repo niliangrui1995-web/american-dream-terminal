@@ -32,7 +32,7 @@ INPUT = store.ROOT / "data" / "美股日线.parquet"
 PERIODS = {1: 120, 2: 250, 3: 50}
 DEMO = "强度:=EXTDATA_USER(3,0)/10; 趋势:=C>MA(C,30); 趋势 AND 强度>=90;"
 SCHEMA = 5
-MIN_MARKET_CAP_USD = 5_000_000_000
+MIN_MARKET_CAP_USD = 10_000_000_000
 RECHECK_QUOTES = {"两源收盘价不符", "两源成交量不符"}
 
 
