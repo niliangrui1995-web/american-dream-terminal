@@ -532,3 +532,29 @@ body.focusMode .top,body.focusMode #tape,body.focusMode aside{display:none}
  .longPrices .value strong{font-size:20px}
  .longPrices .value{gap:6px}
 }
+
+/* Move only the visual layers. The chart measures its final size throughout. */
+html[data-arriving="opening"]::before { animation: dreamRelease 180ms ease-out both; }
+html[data-arriving="opening"]::after {
+  animation: dreamFoldAway 195ms cubic-bezier(.4, 0, .25, 1) both;
+}
+@keyframes dreamFoldAway {
+  to { transform: translate(-50%, -50%) translateY(-5px) scale(1.07); opacity: 0; visibility: hidden; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html[data-arriving="opening"] .top,
+  html[data-arriving="opening"] #tape,
+  html[data-arriving="opening"] .work {
+    animation: dreamSettle 350ms cubic-bezier(.2, .7, .16, 1) backwards;
+  }
+  html[data-arriving="opening"] #tape { animation-delay: 45ms; }
+  html[data-arriving="opening"] .work { animation-delay: 87ms; }
+  @keyframes dreamSettle {
+    from { transform: translateY(7px); opacity: 0; }
+    to { transform: none; opacity: 1; }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  html[data-arriving="opening"]::before,
+  html[data-arriving="opening"]::after { display: none; }
+}

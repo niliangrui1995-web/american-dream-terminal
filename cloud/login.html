@@ -18,7 +18,7 @@
     }
     * { box-sizing: border-box; }
     body, h1, p { margin: 0; }
-    body {
+    body, html[data-departing="closing"] .page::before {
       background:
         radial-gradient(ellipse at 38% 6%, #fffefa 0, #f7f6f2 43%, transparent 80%),
         linear-gradient(#efeee9 0%, #f3f2ee 68%, #eae9e4 87%, #f1f0eb);
@@ -177,6 +177,53 @@
       .motion { z-index: 2; left: auto; bottom: auto; top: 14px; right: 21px; padding: 0; }
       .motion span { position: absolute; width: 1px; height: 1px; overflow: hidden; }
     }
+
+    /* The moving sculpture closes onto the left stroke of this same-origin handoff. */
+    html[data-departing] { background: #101318; color-scheme: dark; }
+    html[data-departing] body { background: none; }
+    html[data-departing]::after {
+      position: fixed;
+      z-index: 2147483646;
+      pointer-events: none;
+      top: 50%;
+      left: 50%;
+      width: 42px;
+      height: 35px;
+      transform: translate(-50%, -50%) scale(1.25);
+      background: linear-gradient(115.82deg, #f34a28 55%, #f4f3ef 55%);
+      clip-path: path("M0 33 15 2H21L6 33ZM9 33 24 2H30L15 33ZM26 17 29 10 41 33H34ZM21 27 24 20 31 33H24Z");
+      content: "";
+    }
+    html[data-departing="closing"] .page { isolation: isolate; }
+    html[data-departing="closing"] .page::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: -1;
+      animation: dreamDim 430ms 40ms cubic-bezier(.53, 0, .24, 1) both;
+    }
+    html[data-departing="closing"] .masthead,
+    html[data-departing="closing"] .motion {
+      animation: dreamDim 145ms ease-out both;
+    }
+    html[data-departing="closing"] .access {
+      animation: dreamDismiss 195ms cubic-bezier(.44, 0, .34, 1) both;
+    }
+    html[data-departing="closing"] #ground { animation: dreamDim 230ms ease-out both; }
+    html[data-departing="closing"] #sculpture { animation: dreamDim 102ms 413ms ease-in both; }
+    html[data-departing="closing"]::after {
+      animation: dreamStamp 132ms 419ms cubic-bezier(.22, .64, .3, 1) both;
+    }
+    html[data-departing="settled"] .page { visibility: hidden; opacity: 0; }
+    @keyframes dreamDim { to { opacity: 0; } }
+    @keyframes dreamDismiss { to { transform: translateX(-14px); opacity: 0; } }
+    @keyframes dreamStamp {
+      from { opacity: 0; transform: translate(-50%, -50%) scale(1.12); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html[data-departing="closing"] .page { visibility: hidden; }
+      html[data-departing="closing"]::after { animation: none; }
+    }
   </style>
 </head>
 <body>
@@ -301,11 +348,15 @@
       return [pearl + 2 - cool, pearl + 1 - .58*cool, pearl - 2 + .7*cool];
     }
 
-    function model(time, mx, my) {
+    function model(time, mx, my, fold = 0) {
       const phase = 1.04 + time * .34;
-      const turn = rotation(.725 + .07*cos(.7*phase) - my*.17,
-        -.29 + .13*sin(.53*phase - .52) + mx*.26, .4 + .06*sin(.83*phase - .8) - mx*.035);
-      const rx = 1.25, ry = 1.065, rise = .234;
+      // On departure turn the ring edge-on, narrowing each slat to a single stroke.
+      const turn = rotation(
+        (.725 + .07*cos(.7*phase) - my*.17) * (1-fold),
+        (-.29 + .13*sin(.53*phase - .52) + mx*.26) * (1-fold) - PI/2*fold,
+        (.4 + .06*sin(.83*phase - .8) - mx*.035) * (1-fold) - Math.atan(15/31)*fold
+      );
+      const rx = 1.25, ry = 1.065, rise = .234 * (1-fold);
       const centers = [], tangent = [], normals = [];
       const spacing = TAU / count;
       for (let j = 0; j < count; j++) {
@@ -324,10 +375,11 @@
       for (let j = 0; j < count; j++) {
         const a = j * spacing, center = centers[j], direction = unit(tangent[j]), radial = normals[j];
         const vermilion = cos(a + 1.26) > .64;
-        const twist = .12 + .5 * (a + phase) + .34 * sin(2*a + phase*.6) + .09 * mx;
+        const twist = .12 + .5 * (a + phase) + .34 * sin(2*a + phase*.6) + .09 * mx + 1.26*fold;
         const long = add(scale(radial, cos(twist)), scale(cross(radial, direction), sin(twist)));
         const short = cross(long, direction);
-        const halfLength = .708 + .076 * sin(2*a + phase*.65), halfWidth = .225, radius = .075;
+        const halfLength = (.708 + .076 * sin(2*a + phase*.65)) * (1-.84*fold);
+        const halfWidth = .225 * (1-.51*fold), radius = .075 * (1-.85*fold);
         const side = direction[2] > 0 ? 1 : -1, normal = scale(direction, side);
         const thickness = scale(tangent[j], spacing * .26 * side);
         const point = (x, y, z) => add(add(center, scale(long, x)), add(scale(short, y), scale(thickness, z)));
@@ -361,6 +413,14 @@
           vertex(b.inset, b.dark); vertex(a.inset, a.dark); vertex(a.face, a.paint);
           vertex(a.face, a.bevel); vertex(a.back, a.lip); vertex(b.back, b.lip);
           vertex(b.back, b.lip); vertex(b.face, b.bevel); vertex(a.face, a.bevel);
+        }
+      }
+      if (fold > .72) {
+        const tint = (fold - .72) / .28;
+        for (let i = 3; i < data.length; i += 6) {
+          data[i] += (243 - data[i]) * tint;
+          data[i+1] += (74 - data[i+1]) * tint;
+          data[i+2] += (40 - data[i+2]) * tint;
         }
       }
       return { x0, x1, y0, y1 };
@@ -529,6 +589,7 @@
     const reduce = matchMedia('(prefers-reduced-motion: reduce)');
     let canvas = document.getElementById('sculpture');
     let paint, accelerated = false;
+    let departure;
     let running = !reduce.matches, raf = 0, previous = 0, elapsed = 0;
     let mx = 0, my = 0, targetX = 0, targetY = 0;
 
@@ -574,6 +635,7 @@
       raf = requestAnimationFrame(animate);
     }
     function refresh() {
+      if (departure) return;
       cancelAnimationFrame(raf);
       previous = 0;
       motion.hidden = !paint;
@@ -618,7 +680,63 @@
       refresh();
     });
     document.addEventListener('visibilitychange', refresh);
-    window.addEventListener('resize', () => { if (!running) render(); });
+    window.addEventListener('resize', () => { if (!departure && !running) render(); });
+
+    // The caller starts this only after authentication succeeds. Keep the last
+    // frame stable until navigation, even when preloading takes longer than usual.
+    window.dreamDeparture = function dreamDeparture() {
+      if (departure) return departure;
+      let resolve;
+      departure = new Promise(done => { resolve = done; });
+      const root = document.documentElement;
+      cancelAnimationFrame(raf);
+      document.body.inert = true;
+
+      function settle() {
+        cancelAnimationFrame(raf);
+        clearTimeout(timeout);
+        document.removeEventListener('visibilitychange', settle);
+        root.dataset.departing = 'settled';
+        resolve();
+      }
+      const timeout = setTimeout(settle, 680);
+      if (reduce.matches || document.hidden) {
+        settle();
+        return departure;
+      }
+
+      document.addEventListener('visibilitychange', settle, { once: true });
+      root.dataset.departing = 'closing';
+      const start = performance.now();
+      const rect = studio.getBoundingClientRect();
+      const anchorX = (innerWidth / 2 - 13.125 - rect.left) / rect.width - .5;
+      const anchorY = (innerHeight / 2 - rect.top) / rect.height - .5;
+
+      function closeRing(now) {
+        const ms = Math.max(0, now - start);
+        if (ms >= 560 || reduce.matches || document.hidden) {
+          settle();
+          return;
+        }
+        if (paint && ms < 515 && rect.width && rect.height) {
+          const t = ms / 515;
+          const fold = t*t*(3-2*t);
+          const shrink = 1 - pow(1-fold, 1.22);
+          const bounds = model(elapsed + ms*.001, mx, my, fold);
+          const view = fit(bounds);
+          // The 15:31 diagonal of the logo is 43 CSS pixels long at 1.25x.
+          const sx = view.sx * (1-shrink) + 20*shrink / rect.width;
+          const sy = view.sy * (1-shrink) + 20*shrink / rect.height;
+          const x = (bounds.x0 + bounds.x1) * (.45 + .05*fold) - anchorX*fold / sx;
+          const y = (bounds.y0 + bounds.y1) * (.45 + .05*fold)
+                  + (anchorY*fold - .025*(1-fold) - .032*sin(PI*fold)) / sy;
+          paint({ x, y, sx, sy });
+        }
+        raf = requestAnimationFrame(closeRing);
+      }
+      raf = requestAnimationFrame(closeRing);
+      return departure;
+    };
 
     // Show local New York time with daylight saving handled by the browser.
     const clock = document.querySelector('.clock');

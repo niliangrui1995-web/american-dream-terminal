@@ -3,6 +3,7 @@ import login from "./login.html";
 
 const CHALLENGE = "__Host-dream-challenge";
 const AUTH = "__Host-dream-google";
+const ENTRY = "__Host-dream-entry";
 const LOGIN_SECONDS = 15 * 60;
 export const SESSION_SECONDS = 7 * 24 * 60 * 60;
 const MAX_CREDENTIAL_BODY = 18 * 1024;
@@ -70,7 +71,16 @@ export async function signIn(req, env, store, defaults) {
   if (!await store.openSession(nonce, session)) return failure(409);
   headers.append("Set-Cookie", cookie(CHALLENGE, "", 0));
   headers.append("Set-Cookie", cookie(AUTH, key, SESSION_SECONDS));
+  if (body.transition === true) headers.append("Set-Cookie", cookie(ENTRY, "1", 15));
   return new Response(null, {status:204, headers});
+}
+
+// A one-navigation visual hint, independent of the authenticated session.
+export function arriving(req) {
+  return (req.headers.get("Cookie") || "").split(";").some(c => c.trim() === ENTRY + "=1");
+}
+export function consumeEntry(headers) {
+  headers.append("Set-Cookie", cookie(ENTRY, "", 0));
 }
 
 export async function signOut(req, env, store, defaults) {
@@ -80,6 +90,7 @@ export async function signOut(req, env, store, defaults) {
   const headers = new Headers(defaults);
   headers.append("Set-Cookie", cookie(AUTH, "", 0));
   headers.append("Set-Cookie", cookie(CHALLENGE, "", 0));
+  consumeEntry(headers);
   return new Response(null, {status:204, headers});
 }
 
@@ -100,15 +111,23 @@ const client = String.raw`
   async function complete({credential}) {
     if (waiting) return;
     waiting = true;
+    const transition = typeof window.dreamDeparture === "function" &&
+      !matchMedia("(prefers-reduced-motion: reduce)").matches;
     show("正在核验账号…");
     try {
       const res = await fetch("/auth/google", {
         method:"POST", credentials:"same-origin", redirect:"error", cache:"no-store",
         headers:{"Content-Type":"application/json","X-Atlas-Request":"google"},
-        body:JSON.stringify({credential})
+        body:JSON.stringify({credential,transition})
       });
       if (res.status === 204) {
-        show("验证通过，正在打开终端…");
+        show(transition ? "" : "正在打开终端…");
+        if (transition) {
+          // Never hold an authenticated user on a failed or throttled animation.
+          try {
+            await Promise.race([window.dreamDeparture(), new Promise(done => setTimeout(done, 1100))]);
+          } catch {}
+        }
         location.replace("/");
         return;
       }

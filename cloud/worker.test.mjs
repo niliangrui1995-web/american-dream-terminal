@@ -67,7 +67,7 @@ function setup(t) {
   const post = (p,body,headers={})=>worker.fetch(new Request(origin+p,{
     method:"POST", body, headers:{"Content-Length":String(Buffer.byteLength(body)),...headers}
   }),env);
-  const auth = (cookie,credential,fields={}) => post("/auth/google",JSON.stringify({credential}),{
+  const auth = (cookie,credential,fields={},transition=false) => post("/auth/google",JSON.stringify({credential,transition}),{
     origin,cookie,"Content-Type":"application/json","X-Atlas-Request":"google",...fields
   });
   const bridge = (path,body,fields={})=>post("/bridge/"+path,body,{Authorization:"Bearer "+publisher,...fields});
@@ -101,14 +101,69 @@ async function challenge(get) {
   assert.ok(!html.includes(raw.split(";")[0].split("=")[1]));
   return {nonce,cookie:raw.split(";")[0],token:issue(nonce)};
 }
-async function signIn(app) {
+async function signIn(app,transition=false) {
   const {cookie, token} = await challenge(app.get);
-  const res = await app.auth(cookie,token);
+  const res = await app.auth(cookie,token,{},transition);
   assert.equal(res.status,204);
+  const entry = res.headers.getSetCookie().find(v=>v.startsWith("__Host-dream-entry=1;"));
+  assert.equal(Boolean(entry),transition);
+  if (entry) assert.match(entry,/; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=15$/);
   const auth = res.headers.getSetCookie().find(v=>v.startsWith("__Host-dream-google="));
   assert.match(auth,/; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=604800$/);
   return auth.split(";")[0];
 }
+
+test("only a successful Google exchange animates, a failed animation never blocks navigation",async t=>{
+  const {get}=setup(t);
+  const html=await (await get("/login")).text();
+  const script=html.match(/<script [^>]*data-challenge="[^"]+">([\s\S]*?)<\/script>/)[1];
+  async function run({status=204,reduce=false,broken=false,stalled=false}={}) {
+    const calls=[], notice={}, timers=new Map();
+    let callback,body;
+    const page={
+      google:{accounts:{id:{
+        initialize:opts=>{callback=opts.callback;},renderButton:()=>{}
+      }}},
+      document:{
+        currentScript:{dataset:{}}, getElementById:()=>notice, createElement:()=>({}),
+        head:{append:js=>js.onload()}
+      },
+      window:{
+        addEventListener:()=>{},
+        dreamDeparture:async()=>{
+          calls.push("out");
+          if (broken) throw Error("No graphics context");
+          if (stalled) return new Promise(()=>{});
+          await Promise.resolve();
+          calls.push("finished");
+        }
+      },
+      matchMedia:()=>({matches:reduce}), location:{replace:url=>calls.push(url)},
+      fetch:async(path,opts)=>{
+        assert.equal(path,"/auth/google");
+        body=JSON.parse(opts.body);
+        return {status};
+      },
+      setTimeout(fn,delay){timers.set(delay,fn);return delay;},
+      clearTimeout(delay){timers.delete(delay);}
+    };
+    new Script(script).runInNewContext(page);
+    const work=callback({credential:"test-only"});
+    if (stalled) {
+      await new Promise(done=>setImmediate(done));
+      assert.deepEqual(calls,["out"]);
+      timers.get(1100)();
+    }
+    await work;
+    assert.equal(body.transition,!reduce);
+    return calls;
+  }
+  assert.deepEqual(await run(),["out","finished","/"]);
+  assert.deepEqual(await run({reduce:true}),["/"]);
+  assert.deepEqual(await run({status:403}),[]);
+  assert.deepEqual(await run({broken:true}),["out","/"]);
+  assert.deepEqual(await run({stalled:true}),["out","/"]);
+});
 
 test("only the login page is public and publishing is independently authenticated", async t => {
   const {get,post,bridge}=setup(t);
@@ -128,6 +183,7 @@ test("only the login page is public and publishing is independently authenticate
   assert.equal((await bridge("install","{}")).status,404);
   assert.equal((await bridge("block","bad",{"X-Block":"site","X-Digest":sha("bad")})).status,422);
   assert.equal((await get("/api/screen",{Authorization:"Bearer "+publisher})).status,401);
+  assert.equal((await get("/api/screen",{cookie:"__Host-dream-entry=1"})).status,401);
 });
 
 test("origin, physical browser challenge, verified Google account and one-time exchange are mandatory", async t=>{
@@ -198,7 +254,9 @@ test("publication verifies complete slots and version, allows only signed-in rea
     assert.equal(r.status,200,slot);
     active[slot]=sum;
   }
-  await upload("site",fixture(site));await upload("api",fixture(api));
+  const homepage = '<html data-published lang="zh-CN"><body>Terminal</body></html>';
+  await upload("site",{...fixture(site),"index.html":gzipSync(homepage)});
+  await upload("api",fixture(api));
   const history=Array.from({length:256},()=>({})), recent=Array.from({length:16},()=>({}));
   const bucket=(s,n)=>[...s].reduce((b,c)=>(b*31+c.charCodeAt(0))%n,0);
   const row=["2026-06-12",80,90,78,85,99], last=["2026-06-15",85,86,77,81,98];
@@ -217,7 +275,7 @@ test("publication verifies complete slots and version, allows only signed-in rea
   }
   for(const [i,group] of history.entries()) await upload("h"+i,group);
   for(const [i,group] of recent.entries()) await upload("d"+i,group);
-  const info={count:tickers.length,version:7,asof:"2026-06-15",basis:"b",identity:"i",
+  const info={count:tickers.length,version:7,asof:"2026-06-15",basis:"b",identity:"i",hasCaps:true,
     update:{version:7,identityRevision:"i",basisRevision:"b"},screen:{version:7,ready:true,generated:1}};
   const change={revision:crypto.randomUUID(),previous:"",info,active};
   const publish=opts=>bridge("publish",JSON.stringify({...change,...opts}));
@@ -225,8 +283,16 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal((await publish()).status,200);
   assert.equal((await publish()).status,200);
   assert.equal((await publish({revision:crypto.randomUUID()})).status,409);
-  const cookie=await signIn(app);
+  assert.equal((await publish({previous:change.revision,revision:crypto.randomUUID(),
+    info:{...info,hasCaps:false}})).status,409);
+  const cookie=await signIn(app,true);
   const read=path=>get(path,{cookie});
+  const first=await get("/",{cookie:cookie+"; __Host-dream-entry=1"});
+  assert.equal(first.status,200);
+  assert.match(first.headers.get("Set-Cookie"),/^__Host-dream-entry=;.*Max-Age=0$/);
+  assert.match(await first.text(),/<html data-published data-arriving="true" lang="zh-CN">/);
+  const refresh=await read("/");
+  assert.equal(gunzipSync(await refresh.arrayBuffer()).toString(),homepage);
   const data=await (await read("/api/bars?id=s%3ASPCX")).json();
   assert.deepEqual(data.rows,[row,last]);
   assert.equal(data.securityId,"current-s:SPCX");

@@ -1,4 +1,30 @@
 'use strict';
+// Only an authenticated navigation marks the document before its first paint.
+window.dreamArrival = (() => {
+  const root = document.documentElement;
+  if (root.dataset.arriving !== 'true') return () => {};
+
+  let timeout;
+  function clearArrival() {
+    clearTimeout(timeout);
+    delete root.dataset.arriving;
+  }
+
+  // CSS also releases the screen if this script or the first quote never loads.
+  timeout = setTimeout(clearArrival, 1300);
+  return function dreamArrival() {
+    if (root.dataset.arriving !== 'true') return;
+    if (document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches ||
+        getComputedStyle(root, '::before').opacity !== '1') {
+      clearArrival();
+      return;
+    }
+    clearTimeout(timeout);
+    root.dataset.arriving = 'opening';
+    timeout = setTimeout(clearArrival, 465);
+  };
+})();
+
 const TICKERS=['i:SPX','i:IXIC','i:DJI','i:NDX','i:VIX'];
 const DEFAULTS=['AAPL','NVDA','TSLA','MSFT','AMZN','GOOGL','AMD','META','NFLX','AVGO','PLTR','INTC'].map(t=>'s:'+t);
 const PRIORITY=[...DEFAULTS,...TICKERS,'i:RUT','i:SOX','i:MID','i:RUA','i:RUI','i:SP600'];
@@ -637,5 +663,6 @@ async function boot(){
   try{
     await refreshCatalog(true);pollUpdates();
   }catch(e){console.error(e);errorNotice('行情服务连接失败，请稍后重试。',boot)}
+  finally{window.dreamArrival()}
 }
 boot();

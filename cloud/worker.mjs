@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
-import { SESSION_SECONDS, digest, matchesHash, sessionId, loginPage, signIn, signOut } from "./access.mjs";
+import { SESSION_SECONDS, digest, matchesHash, sessionId, loginPage, signIn, signOut,
+  arriving, consumeEntry } from "./access.mjs";
 
 const MAX_BLOCK = 4 * 1024 * 1024;
 const enc = new TextEncoder(), dec = new TextDecoder("utf-8", { fatal: true });
@@ -146,6 +147,7 @@ export class TerminalStore extends DurableObject {
     if (!validInfo(info)||!active||!manifestKey.test(revision)||Object.keys(active).length!==slots.length)
       return 422;
     if (previous!==(old?.revision||"")) return 409;
+    if (old && info.asof===old.info.asof && old.info.hasCaps && !info.hasCaps) return 409;
     if (old&&(info.asof<old.info.asof||info.version<old.info.version||
         info.screen.generated<old.info.screen.generated)) return 409;
     const inventory=this.db.exec("SELECT slot,digest,entries FROM blocks").toArray();
@@ -278,6 +280,16 @@ async function handle(request,env) {
     if (reply.value.cloud) reply.value.cloud.signedIn=signedIn;
     if (reply.value.screening?.cloud) reply.value.screening.cloud.signedIn=signedIn;
     return json(reply.value);
+  }
+  if (key==="index.html" && signedIn && arriving(request)) {
+    // The very first paint must match the last sign-in frame, even on a slow connection.
+    const stream = new Blob([reply.bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    const html = await new Response(stream).text();
+    const next = new Headers(headers);
+    next.set("Content-Type",types.html);
+    consumeEntry(next);
+    return new Response(html.replace("<html data-published ", '<html data-published data-arriving="true" '),
+      {headers:next});
   }
   return new Response(reply.bytes,{headers:{...headers,"Content-Type":type,"Content-Encoding":"gzip"},
     encodeBody:"manual"});

@@ -136,6 +136,7 @@ def display(snapshot, pricing, update, screen):
     details = dict(update, version=snapshot.version, identityRevision=identity,
                    capRevision=caps["revision"], basisRevision=quotes["revision"])
     info = dict(asof=snapshot.asof, version=snapshot.version, count=len(snapshot.items),
+                hasCaps=bool(caps.get("caps")),
                 basis=quotes["revision"], identity=identity, update=details, screen=status)
     return info, block
 
@@ -276,7 +277,11 @@ def update_once(snapshot, now, *, offline=False):
         save_json(path, progress)
     if status["day"] != screener.stock_day(snapshot):
         raise ValueError("当日日线未就绪，保留先前已发布的行情")
-    if not offline:
+    if offline and snapshot.directory_day == status["day"]:
+        # Cache schemas can change with the Git release. Rebuild from the original
+        # dated, verified Nasdaq response before fingerprinting the screen.
+        market_cap.revalidate_stored(snapshot, status["day"])
+    elif not offline:
         market_cap.refresh(snapshot)
     screen = screen_once(snapshot, status["day"], now, progress, batches=batches, offline=offline)
     status["pendingReviews"] = progress["pendingReviews"]
@@ -375,9 +380,11 @@ def publish_once(sender, *, offline=False, deploy_site=False, now=None):
     state = sender.state()
     if not deploy_site and "site" not in state["active"]:
         raise ValueError("首次发布请使用 --deploy-site 同步网页")
+    before = state["info"] or {}
+    if (before.get("asof") == info["asof"] and before.get("hasCaps") and not info["hasCaps"]):
+        raise ValueError("同一交易日已发布有效市值，暂不以空数据覆盖")
     marks = blocks.history_keys(snapshot)
     old = prior_keys(state)
-    before = state["info"] or {}
     if source:
         info["source"] = source
     info["builder"] = blocks.builder_revision()

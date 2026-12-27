@@ -257,7 +257,7 @@ class OneShotTests(unittest.TestCase):
 
     def test_missing_caps_may_only_publish_preview_for_same_day(self):
         self.caps["caps"] = {}
-        self.display()
+        self.assertFalse(self.display()[0]["hasCaps"])
         self.report["preliminary"] = False
         with self.assertRaisesRegex(ValueError, "市值"):
             self.display()
@@ -265,6 +265,38 @@ class OneShotTests(unittest.TestCase):
         self.caps["day"] = "2026-12-23"
         with self.assertRaisesRegex(ValueError, "市值"):
             self.display()
+
+    def test_offline_revalidates_saved_batch_before_screen_without_downloading(self):
+        self.snap.directory_day = self.day
+        self.enterContext(patch.object(once, "closed_status", return_value={"day":self.day}))
+        network = self.enterContext(patch.object(once.market_cap, "refresh"))
+        rebind = self.enterContext(patch.object(once.market_cap, "revalidate_stored"))
+
+        def screen(*args, **kwargs):
+            rebind.assert_called_once_with(self.snap, self.day)
+            self.assertTrue(kwargs["offline"])
+            return self.screen
+
+        self.enterContext(patch.object(once, "screen_once", side_effect=screen))
+        self.enterContext(patch.object(once, "read_json", return_value={"pendingReviews":{}}))
+        once.update_once(self.snap, self.now, offline=True)
+        self.snap.directory_day = "2026-12-23"
+        once.update_once(self.snap, self.now, offline=True)
+        rebind.assert_called_once()
+        network.assert_not_called()
+
+    def test_same_day_empty_cap_batch_cannot_displace_verified_values(self):
+        sender = Mock()
+        sender.state.return_value = dict(active={"site":"ok"},info=dict(asof=self.day,hasCaps=True))
+        self.caps["caps"] = {}
+        self.enterContext(patch.object(once.terminal, "Snapshot", return_value=self.snap))
+        self.enterContext(patch.object(once, "QuoteBasis", return_value=self.pricing))
+        self.enterContext(patch.object(once, "update_once", return_value=(
+            self.snap, dict(day=self.day), self.screen)))
+        with self.assertRaisesRegex(ValueError, "空数据覆盖"):
+            once.publish_once(sender, now=self.now, offline=True)
+        sender.block.assert_not_called()
+        sender.publish.assert_not_called()
 
     def test_retry_clock_survives_restarts_and_obeys_early_close(self):
         self.report["rows"][0]["issues"] = ["两源收盘价不符"]

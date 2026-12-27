@@ -5,6 +5,46 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#101318">
   <title>美国梦 · 美股终端</title>
+  <style>
+    /* The login's final frame. This also works before app.css or app.js arrives. */
+    html[data-arriving] {
+      background: #101318;
+      color-scheme: dark;
+    }
+    html[data-arriving]::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      z-index: 2147483645;
+      pointer-events: none;
+      background: #101318;
+    }
+    html[data-arriving]::after {
+      position: fixed;
+      z-index: 2147483646;
+      pointer-events: none;
+      top: 50%;
+      left: 50%;
+      width: 42px;
+      height: 35px;
+      transform: translate(-50%, -50%) scale(1.25);
+      background: linear-gradient(115.82deg, #f34a28 55%, #f4f3ef 55%);
+      clip-path: path("M0 33 15 2H21L6 33ZM9 33 24 2H30L15 33ZM26 17 29 10 41 33H34ZM21 27 24 20 31 33H24Z");
+      content: "";
+    }
+    html[data-arriving="true"]::before,
+    html[data-arriving="true"]::after {
+      animation: dreamRelease 220ms 1050ms ease-out both;
+    }
+    @keyframes dreamRelease {
+      from { opacity: 1; }
+      to { opacity: 0; visibility: hidden; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html[data-arriving="true"]::before,
+      html[data-arriving="true"]::after { animation-duration: 1ms; animation-delay: 350ms; }
+    }
+  </style>
   <link rel="icon" type="image/svg+xml" href="dream.svg">
   <link rel="stylesheet" href="app.css">
   <link rel="stylesheet" href="screen.css">
