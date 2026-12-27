@@ -9,6 +9,7 @@ import time
 
 import duckdb
 
+import close_review
 from daily_sources import CBOE, CNYES, KAGGLE, ET, Feeds, Paused, Unavailable
 import daily_store as store
 from listing_history import LISTINGS
@@ -22,7 +23,7 @@ ISSUES = (Unavailable, KeyError, ValueError, TypeError, IndexError, OverflowErro
 
 
 @lru_cache(maxsize=4)
-def sessions(first, year):
+def session_hours(first, year):
     import exchange_calendars as xc
 
     start = date.fromisoformat(first) - timedelta(days=21)
@@ -30,9 +31,19 @@ def sessions(first, year):
     if start > end:
         raise ValueError("请检查电脑时间")
     market = xc.get_calendar("XNYS", start=start.isoformat(), end=end.isoformat())
-    return tuple(
-        (day.date().isoformat(), stamp.to_pydatetime()) for day, stamp in market.schedule["close"].items()
-    )
+    return tuple((day.date().isoformat(), opening.to_pydatetime(), closing.to_pydatetime())
+                 for day, opening, closing in market.schedule[["open", "close"]].itertuples(name=None))
+
+
+@lru_cache(maxsize=4)
+def sessions(first, year):
+    return tuple((day, close) for day, _, close in session_hours(first, year))
+
+
+def checkpoints(first, now, last_close, next_due):
+    opening = next(opening for _, opening, close in session_hours(first, now.astimezone(ET).year)
+                   if close + DELAY == next_due)
+    return close_review.timetable(last_close, opening)
 
 
 def calendar(first, now):
@@ -64,7 +75,7 @@ def remember(db, name, value):
 class SessionPlan:
     """Delivery receipts for one session. Never use 'latest day' as a global success marker."""
 
-    def __init__(self, owner, db, day, close, now, previous):
+    def __init__(self, owner, db, day, close, now, previous, *, checkpoint=False, finalizing=False):
         self.db = db
         self.owner = owner
         self.day, self.close, self.now = day, close, now
@@ -73,6 +84,9 @@ class SessionPlan:
         self.attempt = (previous["attempts"] if previous else 0) + 1
         self.issues = set()
         self.added = 0
+        self.checkpoint = checkpoint
+        self.finalizing = finalizing
+        self.references = []
         self.universe = owner.universe
         self.missing = owner.gaps(db, day)
         self.checked = {
@@ -84,24 +98,32 @@ class SessionPlan:
         return {
             key
             for key in self.missing
-            if key[0] == kind and self.checked.get((key, source), ("", 0))[1] <= self.stamp
+            if key[0] == kind and (self.checked.get((key, source), ("", 0))[1] <= self.stamp or
+                                   self.checkpoint and self.checked.get((key, source), ("",))[0] == "absent")
             and not self.owner.blocked(key, self.day)
         }
 
+    def priority_gap(self, key):
+        return (self.finalizing and not self.owner.blocked(key, self.day) and
+                (key.startswith("i:") or self.owner.directory[key]["category"] == "equity_candidate")
+                and self.checked.get((key, "quote"), ("",))[0] != "empty")
+
     def record(self, keys, source, result, seconds):
-        at = self.stamp + seconds
         keys = set(keys) & self.missing
+        receipts = [(self.day, k, source, result, self.stamp + (
+            min(seconds, 1800) if result == "absent" and self.priority_gap(k) else seconds)) for k in keys]
         with self.db:
             self.db.executemany(
                 "INSERT OR REPLACE INTO checked VALUES(?,?,?,?,?)",
-                [(self.day, k, source, result, at) for k in keys],
+                receipts,
             )
-        for k in keys:
+        for _, k, _, _, at in receipts:
             self.checked[k, source] = result, at
 
     def save(self, rows):
         n = store.append(self.db, self.day,
-                         (r for r in rows if not self.owner.blocked(r.ticker, self.day)), self.missing,
+                         (r for r in rows if not self.owner.blocked(r.ticker, self.day)
+                          and (r.volume is None or r.volume > 0)), self.missing,
                          book=self.owner.identities)
         self.added += n
         if n:
@@ -114,18 +136,21 @@ class SessionPlan:
             LOG.warning("%s %s %s", self.day, name, type(exc).__name__)
         self.issues.add(name)
 
-    def stocks(self, client, latest):
+    def stocks(self, client, latest, *, audit=False):
         targets = self.want("quote")
-        if not targets:
+        if not targets and not audit:
             return
-        # The market-wide API cannot exclude individual symbols. Never call it for
-        # a partially covered day, including the last date in the original snapshot.
-        if targets and targets == {k for k in self.universe["s"] if not self.owner.blocked(k, self.day)}:
+        eligible = {k for k in self.universe["s"] if not self.owner.blocked(k, self.day)
+                    and self.owner.first_seen.get(k, "") <= self.day}
+        # Outside the independent overnight check, only a completely new day
+        # may request a market file. Keep the successful file for later checks.
+        if eligible and (audit or (targets == eligible and self.attempt == 1)):
             try:
-                got = client.stocks(self.day, targets)
-                if got:
-                    self.save(got)
-                    (client.cache / (self.day + ".parquet")).unlink(missing_ok=True)
+                self.references = close_review.references(
+                    self.owner, client, self.day, eligible,
+                    download=self.day > self.owner.baseline["s"])
+                if self.references:
+                    self.save(self.references)
             except ISSUES as exc:
                 self.failed("市场日文件", exc)
         if self.day != latest:
@@ -198,6 +223,10 @@ class SessionPlan:
             # Keep retrying transport failures. Illiquid instruments may never trade.
             if self.attempt < 8 or message or count > max(1, len(self.universe["s"]) // 3):
                 retry = self.stamp + delay
+            # Do not let a long weekend exhaust retries before late stock/index
+            # prints arrive. The next close restores the historical backoff.
+            if any(self.priority_gap(k) for k in self.missing):
+                retry = self.stamp + min(1800, delay)
         with self.db:
             self.db.execute(
                 "INSERT OR REPLACE INTO runs VALUES(?,?,?,?,?,?)",
@@ -247,6 +276,7 @@ class DailyUpdater:
 
     def __init__(self, snapshot, on_change, *, feeds=Feeds, directory=None, after_close=None):
         self.path = snapshot.dbfile
+        self.base_file = getattr(snapshot, "files", {}).get("s", (None,))[0]
         self.on_change = on_change
         self.after_close = after_close
         self.baseline = snapshot.baseline
@@ -296,6 +326,7 @@ class DailyUpdater:
             emptySymbols=[],
             requests=0,
             backlog=0,
+            stages=[], step=0, review=None,
         )
         self.last_refresh = 0
         self.thread = None
@@ -314,7 +345,7 @@ class DailyUpdater:
             return True
         return identities.blocked(self.identities, key, day)
 
-    def new_listings(self, db, client, day, stamp):
+    def new_listings(self, db, client, day, stamp, *, checkpoint=False):
         self.directory_error = False
         if not day or day <= self.baseline["s"]:
             return
@@ -331,7 +362,7 @@ class DailyUpdater:
                     self.first_seen[key] = rec.start
         if metadata(db, "directory_day") >= day and not self.identity_missing:
             return
-        if int(metadata(db, "directory_retry", "0")) > stamp:
+        if not checkpoint and int(metadata(db, "directory_retry", "0")) > stamp:
             self.directory_error = True
             return
         try:
@@ -468,8 +499,15 @@ class DailyUpdater:
                 phase="checking",
                 message="正在核对美股交易日历",
             )
-            schedule, latest, next_close = calendar(min(self.baseline.values()), now)
-            self.show(day=latest or "", next=int(next_close.timestamp()))
+            first = min(self.baseline.values())
+            schedule, latest, next_close = calendar(first, now)
+            times = checkpoints(first, now, schedule[latest], next_close) if latest in schedule else ()
+            stamp = int(now.timestamp())
+            step = sum(t <= stamp for t in times)
+            stages = [dict(name=name, at=at) for name, at in zip(close_review.STEPS, times)]
+            if latest != self.status()["day"]:
+                self.show(step=0, review=None)
+            self.show(day=latest or "", next=int(next_close.timestamp()), stages=stages)
             with store.writer_lock(self.path) as locked:
                 if not locked:
                     self.next_tick = now.timestamp() + 45
@@ -478,26 +516,38 @@ class DailyUpdater:
                 with store.connect(self.path, write=True) as db:
                     client = self.feeds(self.stop, self.path.parent / "incoming")
                     self._load_symbols()
-                    self.new_listings(db, client, latest, int(now.timestamp()))
+                    review = close_review.read(db, latest) if times else {}
+                    self.show(step=review.get("step", 0))
+                    advance = step > review.get("step", 0)
+                    audit = step >= 3 and (
+                        not review.get("market") or
+                        (review["market"] == "waiting" and (advance or stamp >= review["retry"])))
+                    self.new_listings(db, client, latest, stamp, checkpoint=advance)
                     self.show(stockTotal=len(self.universe["s"]))
                     runs = {r["day"]: r for r in db.execute("SELECT * FROM runs")}
                     plans = []
+                    current_plan = None
                     for day, close in reversed(schedule.items()):
                         previous = runs.get(day)
-                        if previous:
+                        checkpoint = day == latest and advance
+                        check_file = day == latest and audit
+                        if previous and not (checkpoint or check_file):
                             retry = previous["retry"]
                             if not (force and (day == latest or retry)) and (
                                 not retry or retry > now.timestamp()
                             ):
                                 continue
-                        p = SessionPlan(self, db, day, close, now, previous)
-                        if p.missing:
+                        p = SessionPlan(self, db, day, close, now, previous, checkpoint=checkpoint,
+                                        finalizing=day == latest and step == 4)
+                        if day == latest:
+                            current_plan = p
+                        if p.missing or check_file:
                             plans.append(p)
                         elif not previous or previous["retry"]:
                             p.finish()
                     for p in plans:
                         self.show(phase="loading", message=f"{p.day} · 检查股票和指数")
-                        p.stocks(client, latest)
+                        p.stocks(client, latest, audit=audit and p.day == latest)
                         p.indices(client)
                     if plans:
                         self.show(message="正在核对指数发布情况")
@@ -509,8 +559,10 @@ class DailyUpdater:
                         p.finish()
                     self.fill_one(db, client, schedule, now)
                     self.refresh(True)
-                    self.report(db, latest, next_close, now, client.attempts)
-            if self.after_close and latest:
+                    if times:
+                        self.review_day(db, latest, step, review, stamp, audit, current_plan, client)
+                    self.report(db, latest, next_close, now, client.attempts, times, review)
+            if self.after_close and times:
                 self.after_close(tuple(getattr(client, "closing_batches", ())))
             return True
         finally:
@@ -565,7 +617,43 @@ class DailyUpdater:
         ).fetchone()
         return tuple(row) if row else None
 
-    def report(self, db, latest, next_close, now, requests):
+    def review_day(self, db, day, step, review, stamp, audit, plan, client):
+        # A late fill changes the evidence even on a day whose checkpoints
+        # have already run. Recompare locally without downloading the file again.
+        prior = review.copy()
+        seq = db.execute("SELECT coalesce(max(seq),0) FROM bars WHERE day=? AND ticker LIKE 's:%'",
+                         (day,)).fetchone()[0]
+        identity = identities.stamp(self.path)
+        changed = seq != review.get("seq") or identity != review.get("identity")
+        final = step == 4 and review.get("step") != 4
+        if audit or ((changed or final) and review.get("market") in ("ready", "installed")):
+            refs = plan.references if plan else []
+            if not refs and not audit:
+                refs = close_review.references(self, client, day, self.universe["s"], download=False)
+            if refs:
+                review.update(close_review.compare(self, db, day, refs), market="ready", retry=0)
+            elif day <= self.baseline["s"]:
+                # An installed historical day is never re-fetched. Its original
+                # and any saved closing prints are checked by the screen.
+                review.update(market="installed", retry=0)
+            else:
+                review.update(market="waiting", retry=stamp + 3600)
+        # A late "no trade" confirmation clears a pending constituent without
+        # inserting a new bar or incrementing the price sequence.
+        empty = [r[0] for r in db.execute("""SELECT ticker FROM checked
+                     WHERE day=? AND source='quote' AND result='empty' ORDER BY ticker""", (day,))]
+        if step > review.get("step", 0):
+            skipped = range(review.get("step", 0) + 1, step)
+            review["combined"] = [*review.get("combined", []), *skipped]
+        review.update(step=step, seq=seq, identity=identity, empty=empty)
+        if review != prior:
+            review["checked"] = stamp
+            close_review.save(db, day, review)
+            LOG.info("%s %s · 市场日文件 %s · 已对照 %d · 分歧 %d", day, close_review.STEPS[step-1],
+                     review.get("market", "pending"), review.get("compared", 0),
+                     len(review.get("conflicts", {})))
+
+    def report(self, db, latest, next_close, now, requests, times=(), review=None):
         stamp = int(now.timestamp())
         latest = latest or ""
         missing = self.gaps(db, latest) if latest else set()
@@ -597,7 +685,11 @@ class DailyUpdater:
             preview = max(stamp + 1, int(metadata(db, "next_preview", "0")))
             retry = min(retry or preview, preview)
         next_time = int(next_close.timestamp())
-        self.next_tick = min(next_time, retry or next_time)
+        review = review or {}
+        if review.get("retry"):
+            retry = min(retry or review["retry"], review["retry"])
+        upcoming = next((t for t in times if t > stamp), next_time)
+        self.next_tick = min(upcoming, retry or next_time)
         if not latest:
             message = "尚无已收盘交易日"
         elif open_keys:
@@ -625,4 +717,8 @@ class DailyUpdater:
             emptySymbols=sorted(empty),
             requests=requests,
             backlog=backlog,
+            step=review.get("step", 0),
+            review=dict(market=review.get("market"), compared=review.get("compared", 0),
+                        combined=review.get("combined", []), primary=review.get("primary", 0),
+                        conflicts=sorted(review.get("conflicts", {})), checked=review.get("checked")),
         )

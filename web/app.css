@@ -466,6 +466,18 @@ body.focusMode .top,body.focusMode #tape,body.focusMode aside{display:none}
 .syncHeading>span,.syncHint,.syncTimes>div,.syncCounts span{font-size:12px;color:#a4b0c3}
 #syncNote{font-size:12px;line-height:1.65;color:#adbfef;margin:6px 0 12px}
 #updates[data-phase=error]~#updateMenu #syncNote{color:#eabb80}
+#syncProgress{margin-bottom:12px;font-size:12px;color:#b4c2d8}
+#syncStages{list-style:none;padding:0;margin:0 0 7px}
+#syncStages li{display:grid;grid-template-columns:8px 1fr auto auto;gap:9px;align-items:center;min-height:27px}
+#syncStages li::before{content:"";width:6px;height:6px;border-radius:50%;background:#455167}
+#syncStages time{display:block;padding:0;border:0;font:12px var(--numbers);font-variant-numeric:tabular-nums}
+#syncStages small{color:#91a1ba;font-size:11px;min-width:35px;text-align:right}
+#syncStages li.done::before{background:var(--sea)}
+#syncStages li.next::before{background:#84aaff;box-shadow:0 0 0 3px #84aaff22}
+#syncStages .next,#syncStages .next small{color:#9cbcff}
+#syncVerdict,#syncPicks{line-height:1.7;overflow-wrap:anywhere}
+#syncPicks{color:#b8d1ff}
+#syncPicks[data-final=true]{color:var(--sea)}
 .syncCounts{border-radius:8px;background:#10141b;padding:10px 13px;margin-bottom:10px}
 .syncCounts>div{height:26px}
 .syncCounts strong{font-size:14px;letter-spacing:.2px;font-weight:600}

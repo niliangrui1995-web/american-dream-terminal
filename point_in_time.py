@@ -61,14 +61,14 @@ def sid_of(item):
         item.get("category", ""), item.get("exchange", ""), item.get("issueStart", "0001-01-01"))
 
 
-def check_membership(snapshot, day, pool):
-    """Do not release partial rankings while eligible quotes are still arriving."""
+def check_membership(snapshot, day, pool, *, preview=False, pending=()):
+    """Unresolved gaps may appear in a preview, never in an official ranking."""
     if not getattr(snapshot, "directory_day", ""):
-        return
+        return 0
     if snapshot.directory_day != day:
         raise ValueError("不能用其他日期的证券目录确认股票池")
     import daily_store as store
-    missing = []
+    missing = ["s:" + symbol for symbol in pending]
     for symbol, item in pool.items():
         key = item["id"]
         observed = snapshot.issues.get(key)
@@ -77,16 +77,17 @@ def check_membership(snapshot, day, pool):
         if not observed.status and item["last"] != day:
             missing.append(key)
     if not missing:
-        return
+        return 0
     confirmed = set()
     if snapshot.dbfile.is_file():
         with store.connect(snapshot.dbfile) as db:
             confirmed = {r[0] for r in db.execute(
                 "SELECT ticker FROM checked WHERE day=? AND source='quote' AND result='empty'", (day,))}
     gaps = sorted(set(missing) - confirmed)
-    if gaps:
+    if gaps and not preview:
         raise ValueError(f"尚有 {len(gaps)} 只股票缺少当日日线且未确认无成交，暂停发布排名，"
                          + "、".join(k[2:] for k in gaps[:5]))
+    return len(gaps)
 
 
 def unrepresented(snapshot, root):

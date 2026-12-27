@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from corporate_actions import Actions, ledger_files
+import close_review
 import point_in_time as history
 import security_master as identities
 from price_basis import checked_plan
@@ -86,7 +87,7 @@ def fingerprint(snapshot, root=HOME, source=INPUT):
     files += [Path(__file__).with_name(n) for n in ("security_master.py", "price_basis.py", "point_in_time.py")]
     data = [(f.name, f.stat().st_mtime_ns, f.stat().st_size) for f in files if f.is_file()]
     key = (SCHEMA, day, snapshot.version, getattr(snapshot, "issue_stamp", 0),
-           history.signature(root, day), data)
+           history.signature(root, day), close_review.inputs(close_review.current(snapshot, day)), data)
     return hashlib.sha256(str(key).encode()).hexdigest()
 
 
@@ -210,7 +211,7 @@ def quality(record, price, vol, day):
     return ""
 
 
-def prepare(snapshot, pool, quotes, actions, meta, source, progress):
+def prepare(snapshot, pool, quotes, actions, meta, source, progress, conflicts=None):
     x = market_rows(snapshot, pool, source)
     syms = list(pool)
     cuts = validate_rows(x, len(syms))
@@ -266,6 +267,7 @@ def prepare(snapshot, pool, quotes, actions, meta, source, progress):
             reasons.append("无有效成交量")
         ref = quotes.get(sym) if days[-1] == day else None
         bad = quality(ref, c[-1], v[-1], day)
+        discrepancy = (conflicts or {}).get(item["id"]) if days[-1] == day else None
         identity_issue = item.get("identityIssue")
         if ref and ref.get("securityId", history.sid_of(item)) != history.sid_of(item):
             identity_issue = "收盘记录与当前证券身份不一致"
@@ -273,6 +275,8 @@ def prepare(snapshot, pool, quotes, actions, meta, source, progress):
             reasons.append(identity_issue)
         if bad:
             reasons.append(bad)
+        if discrepancy:
+            reasons.append(discrepancy)
         if hi - lo < meta["history"]:
             reasons.append(f"历史不足 {meta['history']} 根")
         recent = min(hi - lo, max(meta["history"], 279))
@@ -286,7 +290,7 @@ def prepare(snapshot, pool, quotes, actions, meta, source, progress):
             prices[times, j] = np.nan
         if usable:
             prices[times[:usable], j] = np.nan
-        if bad:
+        if bad or discrepancy:
             prices[times[-1], j] = np.nan
         row = dict(symbol=sym, first=days[0], last=days[-1], bars=int(hi-lo),
                    securityId=history.sid_of(item), identityIssue=identity_issue or "",
@@ -351,11 +355,26 @@ def run_rules(rules, rows, x, t, cuts, ranks, progress, stop):
 
 def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     check_cutoff(snapshot)
-    history.check_membership(snapshot, stock_day(snapshot), pool)
     signature = fingerprint(snapshot, root, source)
+    day = stock_day(snapshot)
+    review = close_review.current(snapshot, day)
+    pending = history.unrepresented(snapshot, root) if review else []
+    missing = history.check_membership(snapshot, day, pool, preview=bool(review), pending=pending)
+    pending_actions = review.get("step") == 4 and actions.info.get("finalCheck") != day
+    waiting = []
+    if review:
+        if missing:
+            waiting.append(f"{missing} 只股票待补日线")
+        if review["step"] >= 3 and review.get("market") not in ("ready", "installed"):
+            waiting.append("等待全市场日文件")
+        if review["step"] < 4:
+            waiting.append("等待开盘前终核")
+        elif pending_actions:
+            waiting.append("等待复权清单终核")
+    preview = bool(waiting)
     rules, meta = strategy(root)
     x, t, cuts, dates, prices, gaps, rows, ledger = prepare(
-        snapshot, pool, quotes, actions, meta, source, progress)
+        snapshot, pool, quotes, actions, meta, source, progress, review.get("conflicts"))
     day = dates[-1]
     count = len(rows)
     covered = sum(r["last"] == day and r["volume"] > 0 for r in rows)
@@ -389,7 +408,11 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     check_cutoff(snapshot)
     if signature != fingerprint(snapshot, root, source):
         raise ValueError("计算期间输入文件发生变化，请重新选股")
-    write_rps(root, list(pool), dates, t, x, ranks)
+    # Never let an interim cross-section overwrite confirmed historical inputs or exports.
+    verify_final = not preview and review.get("step") == 4
+    output = root / "preview" if preview else root / "pending_final" if verify_final else root
+    output.mkdir(parents=True, exist_ok=True)
+    write_rps(output, list(pool), dates, t, x, ranks)
     branch_indices = {key: next(i for i, rule in enumerate(rules) if rule.name == key)
                       for key in meta["branches"]}
     for row in rows:
@@ -402,13 +425,33 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     payload = dict(day=day, version=snapshot.version, generated=int(time.time()), meta=meta,
                    counts=dict(counts), samples=samples, covered=covered, total=count,
                    eventsThrough=actions.through,
+                   preliminary=preview, step=review.get("step"), waitingFor=waiting,
+                   pendingActions=pending_actions,
                    signature=signature, rows=rows)
     check_cutoff(snapshot)
-    history.check_membership(snapshot, day, pool)
+    history.check_membership(snapshot, day, pool, preview=preview, pending=pending)
     if signature != fingerprint(snapshot, root, source):
         raise ValueError("发布前输入文件发生变化，请重新选股")
-    payload["history"] = {**previous, **history.publish(root, snapshot, pool, quotes, payload)}
-    exports(root, payload, ledger)
+    if preview:
+        payload["history"] = {**previous, "membershipVerified": False, "pendingListings": pending}
+    exports(output, payload, ledger)
+    if verify_final:
+        # Verify by independently sorting the adjusted returns before publishing.
+        from verify_screen import verify
+        progress("开盘前终核 · 复查全市场 RPS、复权及入选名单")
+        del x, t, cuts, ranks
+        verify(snapshot, root=root, source=source, report=payload, output=output)
+        check_cutoff(snapshot)
+        history.check_membership(snapshot, day, pool, pending=pending)
+        if stop.is_set():
+            raise Paused()
+    if not preview:
+        payload["history"] = {**previous, **history.publish(root, snapshot, pool, quotes, payload)}
+    if verify_final:
+        for filename in ("rps.parquet", "screen.csv", "review.csv", "selected.csv",
+                         "price_review.csv", "audit/results.json"):
+            (root / filename).parent.mkdir(parents=True, exist_ok=True)
+            (output / filename).replace(root / filename)
     save_json(root / "latest.json", payload)
     return payload
 
@@ -448,9 +491,10 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
     day = stock_day(snapshot)
     progress(f"{day} · 核对拆合股和现金分红")
     feeds = Feeds(stop, root) if online else None
+    review = close_review.current(snapshot, day)
     try:
         try:
-            sync_events(root, day, feeds)
+            sync_events(root, day, feeds, final=review.get("step") == 4)
         except (Unavailable, KeyError, ValueError, TypeError):
             LOG.warning("未取得完整的公司行动文件")
         # Closing prints are optional corroboration. A delayed manifest must

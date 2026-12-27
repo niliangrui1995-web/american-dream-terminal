@@ -7,6 +7,7 @@ from math import floor
 
 import duckdb
 
+import close_review
 from corporate_actions import Actions, read_table
 from price_basis import checked_plan
 from point_in_time import sid_of
@@ -34,10 +35,15 @@ def rank_by_sort(changes):
     return result
 
 
-def verify(snapshot, *, root=HOME, source=INPUT):
-    report = read_json(root / "latest.json")
+def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
+    if report is None:
+        report = read_json(root / "latest.json")
     check(report and report["signature"] == fingerprint(snapshot, root, source), "结果缺失或已经过期")
     day = report["day"]
+    if output is None:
+        output = root / "preview" if report.get("preliminary") else root
+    review = close_review.current(snapshot, day)
+    conflicts = review.get("conflicts", {})
     pool = dict(sorted(stocks(snapshot, root).items()))
     rows = {r["symbol"]: r for r in report["rows"]}
     check(len(rows) == len(pool) == len(report["rows"]) and set(rows) == set(pool), "股票池不一致")
@@ -62,7 +68,7 @@ def verify(snapshot, *, root=HOME, source=INPUT):
               item["count"] == r["bars"] == len(ts) and r["close"] == prices[-1] and
               r["volume"] == volumes[-1], f"{sym} 原始行情不一致")
         ref = quotes.get(sym, {})
-        bad = quality(ref, prices[-1], volumes[-1], day)
+        bad = quality(ref, prices[-1], volumes[-1], day) or conflicts.get(item["id"])
         eligible = (not bad and ts[-1] == day and volumes[-1] > 0 and not item.get("identityIssue")
                     and ref.get("securityId", sid_of(item)) == sid_of(item))
         if r["status"] == "pass":
@@ -102,7 +108,7 @@ def verify(snapshot, *, root=HOME, source=INPUT):
             returns[n][sym] = float(prices[-1] / (prices[k] * factor) - 1)
     with duckdb.connect(config={"threads": 3}) as db:
         data = db.execute("SELECT symbol,rps50,rps120,rps250 FROM read_parquet(?) WHERE date_et=?::date",
-                          [str(root / "rps.parquet"), day]).fetchall()
+                          [str(output / "rps.parquet"), day]).fetchall()
     cache = {s: dict(zip((50, 120, 250), v, strict=True)) for s, *v in data}
     check(len(cache) == len(data) == sum(r["last"] == day for r in rows.values()), "排名缓存末日条数不符")
     samples = {}
@@ -113,13 +119,13 @@ def verify(snapshot, *, root=HOME, source=INPUT):
         check(not mismatch, f"{n}日排名不一致 {len(mismatch)} 个，示例 {mismatch[:8]}")
         samples[str(n)] = len(ranks)
     check(samples == report["samples"], "排名样本数不一致")
-    csv_rows = read_table(root / "selected.csv")
+    csv_rows = read_table(output / "selected.csv")
     check(len(selected) == len(csv_rows) and {r["代码"] for r in csv_rows} == selected,
           "入选 CSV 与终端名单不一致")
     check(report["signature"] == fingerprint(snapshot, root, source), "校验时行情或公式发生变化")
     details = dict(day=day, symbols=len(rows), ranked=samples, checked=len(rows)*len(returns),
                    selected=len(selected), rules=len(report["meta"]["rules"]), signature=report["signature"])
-    save_json(root / "audit" / "results.json", details)
+    save_json(output / "audit" / "results.json", details)
     return details
 
 

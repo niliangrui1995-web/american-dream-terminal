@@ -35,6 +35,11 @@ class ScreenService:
         self.quote_day, self.quote_attempts = "", 0
         self.result = self.published = None
         self._read_published()
+        if self.result and self.result.get("pendingActions"):
+            # A restart should neither lose the final check nor poll the
+            # manifest again immediately when a recent attempt failed.
+            remaining = self.result["generated"] + 1800 - time.time()
+            self.retry_at = time.monotonic() + max(0, min(1800, remaining))
 
     def _read_published(self):
         path = self.root / "latest.json"
@@ -66,6 +71,9 @@ class ScreenService:
             waiting = bool(expected_day and expected_day > latest)
             return dict(running=self.running, note=self.note, error=self.error,
                         ready=result is not None, day=result["day"] if result else None,
+                        preliminary=bool(result and result.get("preliminary")),
+                        waitingFor=result.get("waitingFor", []) if result else [],
+                        step=result.get("step") if result else None,
                         latest=latest, expectedDay=expected_day or latest, waiting=waiting,
                         retryIn=max(0, int(self.retry_at-time.monotonic())) if self.retry_at else None,
                         signature=result["signature"] if result else None, version=snapshot.version,
@@ -78,6 +86,8 @@ class ScreenService:
                 return False
             if self.running:
                 if not force:
+                    if self.pending and stock_day(self.pending[0]) == stock_day(snapshot):
+                        batches = self.pending[1] + tuple(batches)
                     self.pending = (snapshot, batches)
                 return False
             self._read_published()
@@ -120,6 +130,8 @@ class ScreenService:
                 if force:
                     self.quote_attempts += 1
                 delay = quote_delay(result, self.quote_attempts, time.time())
+                if result.get("pendingActions"):
+                    delay = 1800
                 if delay:
                     self.retry_at = time.monotonic() + delay
             LOG.info("%s 选股核对完成，%s 个标的", result["day"], result["total"])

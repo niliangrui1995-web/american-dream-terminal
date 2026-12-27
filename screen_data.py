@@ -132,7 +132,8 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
                 if issue:
                     record["securityId"] = issue
         return data
-    records = {s: r for s, r in read_json(path, {}).items() if r.get("asof") == day}
+    saved = read_json(path, {})
+    records = {s: r for s, r in saved.items() if r.get("asof") == day}
     def merge(incoming):
         # Fallback quotes can finish out of order. An older print for the same
         # security must never overwrite a newer closing observation.
@@ -149,7 +150,7 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
             records.pop(symbol, None)
     for body in batches:
         merge(parse_closing_quotes(body, day, mapping))
-    if batches:
+    if batches and records != saved:
         save_json(path, records)
     todo = sorted(k for k, s in mapping.items() if s in recheck)
     if feeds:
@@ -165,12 +166,14 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
                 continue
             incoming = parse_closing_quotes(raw, day, {k: mapping[k] for k in request})
             if incoming:
+                prior = records.copy()
                 merge(incoming)
-                save_json(path, records)
+                if records != prior:
+                    save_json(path, records)
     return records
 
 
-def sync_events(root, day, feeds):
+def sync_events(root, day, feeds, *, final=False):
     """Only replace complete files verified against the supplier manifest."""
     source = root / "sources"
     info = read_json(source / "events.json", {})
@@ -179,8 +182,8 @@ def sync_events(root, day, feeds):
     existing = {key: source / (key + ".parquet") for key in EVENT_FILES}
     hashes_now = {key: hashlib.sha256(path.read_bytes()).hexdigest()
                   for key, path in existing.items() if path.is_file()}
-    if info.get("through", "") >= day and len(hashes_now) == len(EVENT_FILES) and (
-            hashes_now == info.get("hashes")):
+    if (info.get("through", "") >= day and len(hashes_now) == len(EVENT_FILES)
+            and hashes_now == info.get("hashes") and (not final or info.get("finalCheck") == day)):
         return info
     manifest = json.loads(feeds.get("公司行动清单", FEED + "spec.json")[0])
     dates, hashes, changes = {}, {}, {}
@@ -194,12 +197,25 @@ def sync_events(root, day, feeds):
         hashes[key] = checksum
         if hashes_now.get(key) == checksum:
             continue
-        blob, _ = feeds.get("公司行动", FEED + "data/" + rel, limit=16000000)
+        # A verified first file survives a failed second transfer. The running
+        # chart and the screener still see the previous complete pair.
+        cached = source / "incoming" / path.name
+        blob = cached.read_bytes() if cached.is_file() else b""
+        reuse = hashlib.sha256(blob).hexdigest() == checksum
+        if not reuse:
+            blob, _ = feeds.get("公司行动", FEED + "data/" + rel, limit=16000000)
         if not (blob.startswith(b"PAR1") and blob.endswith(b"PAR1")) or hashlib.sha256(blob).hexdigest() != checksum:
             raise Unavailable("公司行动文件校验失败")
+        if not reuse:
+            atomic(cached, blob)
         changes[path] = blob
     through = min(dates.values())
-    info = dict(through=through, files=dates, hashes=hashes)
+    verified = dict(through=through, files=dates, hashes=hashes)
+    if final and through >= day:
+        verified["finalCheck"] = day
+    if verified == info and not changes:
+        return info
+    info = verified
     # Do not publish the first file of a pair when the other download failed.
     with EVENT_LOCK:
         originals = {path: path.read_bytes() if path.is_file() else None for path in changes}
@@ -214,4 +230,6 @@ def sync_events(root, day, feeds):
                 else:
                     path.unlink(missing_ok=True)
             raise
+    for path in changes:
+        (source / "incoming" / path.name).unlink(missing_ok=True)
     return info

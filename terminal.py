@@ -313,7 +313,9 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/update/status":
             if self.server.updater is None:
                 return self.problem(503, "自动更新未启用")
-            return self.respond(encode(dict(self.server.updater.status(), version=data.version,
+            update = self.server.updater.status()
+            state = self.server.screen.state(data, update.get("day"))
+            return self.respond(encode(dict(update, version=data.version, screening=state,
                                     identityRevision=str(data.issue_stamp),
                                     capRevision=self.server.cap_revision,
                                     basisRevision=basis_version(self.server.pricing.root))))
@@ -383,7 +385,9 @@ class Handler(BaseHTTPRequestHandler):
         ):
             return self.problem(403, "仅允许从本机终端检查更新")
         if self.path == "/api/screen/run":
-            queued = self.server.screen.request(self.server.snapshot, force=True)
+            # An in-flight daily update already queues a screen on its new snapshot.
+            busy = self.server.updater and self.server.updater.status()["running"]
+            queued = not busy and self.server.screen.request(self.server.snapshot, force=True)
             return self.respond(encode({"queued": queued}), status=202)
         if self.path != "/api/update/check":
             return self.problem(404, "接口不存在")
@@ -449,6 +453,7 @@ def main(*, desktop=False):
         return 1
     with server:
         from daily_update import DailyUpdater
+        from screener import stock_day
 
         def refresh():
             server.snapshot = server.snapshot.refreshed()
@@ -456,9 +461,10 @@ def main(*, desktop=False):
                 server.screen.retry(server.snapshot, server.updater.status().get("day"))
 
         def post_close(batches):
-            # Cap data is display-only. It must never delay the screening worker.
             current = server.snapshot
-            server.screen.request(current, batches=batches)
+            # Do not recalculate yesterday against today's directory if quotes are delayed.
+            if server.updater.status()["day"] == stock_day(current):
+                server.screen.request(current, batches=batches)
             if market_cap.refresh(current) is not None:
                 server.cap_revision += 1
 

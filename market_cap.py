@@ -260,6 +260,29 @@ def _stored_batch(folder, day):
         return None
 
 
+def cached_closes(folder, day, directory):
+    """Read corroborating close and volume from an already validated Nasdaq response."""
+    try:
+        payload = _stored_batch(folder, day)
+        if payload is None:
+            return {}
+        _, rows = _feed(payload, day)
+        prices = {}
+        for symbol, row in rows.items():
+            key = "s:" + symbol
+            name = directory.get(key, {}).get("name")
+            if (not row or not name or not isinstance(row["name"], str)
+                    or not _same_listing(name, row["name"])
+                    or not str(row["lastsale"]).strip().startswith("$")):
+                continue
+            price, volume = _amount(row["lastsale"]), _amount(row["volume"])
+            if price and volume and int(volume) == volume:
+                prices[key] = (float(price), int(volume))
+        return prices
+    except (KeyError, ValueError, TypeError, AttributeError, OSError):
+        return {}
+
+
 def _fetch_validated(snapshot, day, folder):
     """No timer or sleep. Retry only when the existing update loop calls us."""
     now = _now()

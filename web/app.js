@@ -132,7 +132,8 @@ function drawList(){
       '<br><button id="screenEmptyOpen">'+(limited?'调整市值范围':'打开选股')+'</button></div>';
     $('screenEmptyOpen').onclick=()=>$('screenOpen').click();
   }
-  $('listCount').textContent=ids.length+(tab==='index'?' 个指数':tab==='screen'?' 只入选':' 个标的');
+  const pickLabel=$('screenOpen').dataset.preview==='true'?' 只初选':' 只入选';
+  $('listCount').textContent=ids.length+(tab==='index'?' 个指数':tab==='screen'?pickLabel:' 个标的');
   $('editList').hidden=tab==='index'||!ids.length;
   $('editList').innerHTML=tab==='history'?'清空记录':editing?'完成':icon('edit',15)+'编辑自选';
   if(tab==='screen')$('editList').textContent=limited?'调整市值范围':'查看规则与结果';
@@ -499,6 +500,25 @@ function drawGaps(section,title,container,keys,text){
     el.title=byId.get(key)?.name||'尚无可用日线';box.append(el);
   }
 }
+function renderStages(u){
+  const stages=u.stages||[], step=u.step||0, audit=u.review||{}, s=u.screening||{};
+  $('syncProgress').hidden=!stages.length;
+  $('syncStages').innerHTML=stages.map(({name,at},i)=>{
+    const kind=i<step?'done':i===step?'next':'';
+    const done=audit.combined?.includes(i+1)?'已合并':'已检查';
+    const state=i<step?done:i===step?(u.running&&at<=Date.now()/1000?'检查中':'下一步'):'待检查';
+    return '<li class="'+kind+'"><span>'+escapeHTML(name)+'</span><time title="'+localDateTime(at)+'">'+
+      localDateTime(at).slice(5)+'</time><small>'+state+'</small></li>';
+  }).join('');
+  $('syncVerdict').textContent=audit.market==='ready'?'市场日文件已核对 · 跨源比对 '+qty(audit.compared)+' 只':
+    audit.market==='waiting'?'全市场日文件暂未就绪，将自动补查':
+    audit.market==='installed'?'已复用本地历史日线':'';
+  const fresh=s.ready&&!s.stale&&s.day===u.day;
+  $('syncPicks').dataset.final=String(!!(fresh&&!s.preliminary&&!s.running));
+  $('syncPicks').textContent=s.running?'选股中 · '+(s.note||'正在计算'):s.error||
+    (fresh?(s.preliminary?['初选名单',...(s.waitingFor||[])].join(' · '):'正式名单已更新'):'等待当日选股数据');
+  drawGaps('syncConflicts','conflictTitle','conflictRows',audit.conflicts||[],'日线价量待核查');
+}
 function renderUpdate(u){
   const busy=u.running||u.queued, state=busy?'loading':u.phase;
   $('updates').dataset.phase=state;
@@ -507,6 +527,7 @@ function renderUpdate(u){
   $('syncNote').textContent=[u.error,u.message,u.backlog?'另有 '+u.backlog+' 个交易日待复查':''].filter(Boolean).join(' · ');
   $('syncStocks').textContent=qty(u.stocks)+' / '+qty(u.stockTotal);
   $('syncIndices').textContent=qty(u.indices)+' / '+qty(u.indexTotal);
+  renderStages(u);
   $('lastCheck').textContent=localDateTime(u.checked);
   $('nextClose').textContent=localDateTime(u.next);
   $('nextRetry').textContent=localDateTime(u.retry);
@@ -528,7 +549,7 @@ async function pollUpdates(){
     const u=await load('/api/update/status');
     if(token!==syncRequest)return;
     renderUpdate(u);
-    if(u.running||u.queued)delay=1800;
+    if(u.running||u.queued||(u.screening?.running&&!$('updateMenu').hidden))delay=1800;
     else if(!$('updateMenu').hidden)delay=8000;
     if(catalogVersion>=0&&(u.version!==catalogVersion||(u.basisRevision&&u.basisRevision!==basisRevision)||
         (u.identityRevision&&u.identityRevision!==identityRevision)))await refreshCatalog();

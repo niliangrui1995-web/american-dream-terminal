@@ -36,18 +36,24 @@
       <section class="popup menu" id="updateMenu" aria-label="日线更新详情" hidden>
         <div class="syncHeading"><h3>日线自动更新</h3><span id="targetDay"></span></div>
         <div id="syncNote" role="status">正在核对交易日…</div>
+        <div id="syncProgress" hidden>
+          <ol id="syncStages" aria-label="收盘后检查计划，时间为本机时间"></ol>
+          <div id="syncVerdict"></div>
+          <div id="syncPicks" role="status"></div>
+        </div>
         <div class="syncCounts">
           <div><span>股票及其他证券</span><strong id="syncStocks">—</strong></div>
           <div><span>指数</span><strong id="syncIndices">—</strong></div>
         </div>
         <details id="syncGaps" hidden><summary id="gapTitle"></summary><div class="gapRows" id="gapRows"></div></details>
         <details id="syncEmpty" hidden><summary id="emptyTitle"></summary><div class="gapRows" id="emptyRows"></div></details>
+        <details id="syncConflicts" hidden><summary id="conflictTitle"></summary><div class="gapRows" id="conflictRows"></div></details>
         <div class="syncTimes">
           <div><span>上次检查</span><b id="lastCheck"></b></div>
           <div id="retryRow" hidden><span>下次补查</span><b id="nextRetry"></b></div>
           <div><span>下次收盘更新</span><b id="nextClose"></b></div>
         </div>
-        <div class="syncHint">以上为本机时间。美股收盘 30 分钟后检查，休市跳过，启动时补查缺失日线。</div>
+        <div class="syncHint">计划和检查时间均为本机时间。按美东交易日补缺，数据补齐后自动重新选股。</div>
         <button id="checkNow"><i data-icon="sync"></i><span>检查更新</span></button>
       </section>
       <button class="icon" id="settings" aria-label="显示设置" title="显示设置" data-icon="settings"></button>

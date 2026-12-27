@@ -54,7 +54,7 @@
   const reasons=[
     ['history','历史过短',/历史不足/],
     ['gaps','缺交易日或成交量',/缺当日日线|缺 .*交易日|无有效成交量|含零成交|累计 COUNT/],
-    ['conflict','价量冲突',/收盘价不符|两源成交量不符/],
+    ['conflict','价量冲突',/收盘价不符|成交量不符|日文件与本地/],
     ['identity','证券身份',/证券身份|发行人|股类或交易所|身份不一致/],
     ['action','公司行动与行情',/^\d{4}-\d\d-\d\d |证券或公司行动|复权|经核实的连续/],
     ['missing','指标缺数',/规则中|规则所需/]
@@ -259,11 +259,12 @@
   function render(){
     if(!report)return;
     dictionary=new Map(report.meta.rules.map((r,i)=>[r.name,i]));
-    $('screenSub').textContent=report.meta.title+'  /  '+report.day+' 美东 · 前复权';
+    $('screenSub').textContent=report.meta.title+'  /  '+report.day+' 美东 · 前复权'+
+      (report.preliminary?' · 初选':report.step?' · 正式名单':'');
     $('screenInfo').textContent='有成交 '+qty(report.covered)+' / '+qty(report.total)+
       '　RPS 样本 50 日 '+qty(report.samples[50])+' · 120 日 '+qty(report.samples[120])+' · 250 日 '+qty(report.samples[250])+
       '　公司行动截至 '+report.eventsThrough+
-      (report.history?'　归档股票池 '+(report.history.membershipVerified?'已核验':'待核验')+
+      (report.preliminary?'　初选不写入历史排名':report.history?'　归档股票池 '+(report.history.membershipVerified?'已核验':'待核验')+
         (report.history.pendingListings?.length?' · '+qty(report.history.pendingListings.length)+' 只等候首笔成交':'')+
         ' · 另有 '+qty(report.history.priorDays)+' 日历史快照':'');
     filterList(false);
@@ -279,8 +280,9 @@
       if(state.running)wait=1800;
       const obsolete=state.stale||state.version!==catalogVersion;
       const retry=state.retryIn!=null&&!state.running?'约 '+Math.max(1,Math.ceil(state.retryIn/60))+
-        (state.error?' 分钟后重试。':' 分钟后复查有分歧的收盘价量。'):'';
+        (state.error||state.preliminary?' 分钟后重试。':' 分钟后复查有分歧的收盘价量。'):'';
       notice([state.running?state.note:'',state.error,state.waiting?'等待 '+state.expectedDay+' 收盘日线。':'',
+        !obsolete&&state.preliminary&&!state.running?(state.waitingFor||[]).join(' · ')+'，数据更新后自动重算。':'',
         obsolete&&state.ready?'上次结果已过期，请等待新一轮计算。':'',retry,
         !state.ready&&!state.running&&!state.error?'暂无计算结果，点击「重新选股」开始。':''].filter(Boolean).join('　'));
       const changed=state.ready&&(!report||state.generated!==report.generated||state.version!==report.version||
@@ -292,6 +294,7 @@
         const reply=await load('/api/screen');
         if(seq!==token)return;
         report=reply;
+        $('screenOpen').dataset.preview=String(!!report.preliminary);
         screenBadges.clear();
         for(const row of report.rows){
           if(row.status!=='pass')continue;
@@ -372,7 +375,7 @@
       r.volume,names[r.status],pathLabels(r).join(' + '),r.issues.join(' / '),...r.values])];
     const url=URL.createObjectURL(new Blob(['\ufeff',lines.map(line=>line.map(field).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
     const a=document.createElement('a');
-    a.href=url;a.download='美国梦选股-'+report.day+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);
+    a.href=url;a.download='美国梦选股-'+report.day+(report.preliminary?'-初选':'')+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);
   };
   $('eventsOpen').onclick=()=>{
     const ledger=cache.get(selected)?.ledger;
