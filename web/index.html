@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#101318">
+  <title>美国梦 · 美股终端</title>
+  <link rel="icon" type="image/svg+xml" href="dream.svg">
+  <link rel="stylesheet" href="app.css">
+  <script defer src="names.js"></script>
+  <script defer src="icons.js"></script>
+  <script defer src="chart.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <button id="showList" class="icon" data-icon="list" aria-label="行情列表" aria-expanded="false"></button>
+    <div class="brand"><img width="35" height="35" alt="" src="dream.svg"><b>美国梦</b><span>美股终端</span></div>
+    <div class="searchWrap" id="searchWrap">
+      <div class="searchBox"><i data-icon="search"></i><input role="combobox" aria-controls="results" aria-expanded="false" aria-label="搜索股票和指数" id="query" placeholder="搜索股票、指数或公司名称" autocomplete="off" spellcheck="false"><kbd>/</kbd><button id="clearQuery" class="icon" aria-label="关闭搜索" data-icon="close"></button></div>
+      <section id="dropdown" class="popup" hidden>
+        <div id="filters" class="filterBar"><button data-group="all" class="on">全部</button><button data-group="stock">股票</button><button data-group="index">指数</button></div>
+        <div id="resultTitle" class="sub"></div><div id="results" role="listbox"></div>
+        <div class="searchFoot"><span><kbd>↑</kbd> <kbd>↓</kbd> 选择</span><span><kbd>Enter</kbd> 查看</span><span><kbd>Esc</kbd> 关闭</span></div>
+      </section>
+    </div>
+    <div class="topTools">
+      <button id="updates" title="查看日线更新" aria-label="日线自动更新" aria-controls="updateMenu" aria-expanded="false">
+        <span class="status"><em></em><span id="updateState">自动更新</span></span><time id="updated"></time><i data-icon="sync"></i>
+      </button>
+      <section class="popup menu" id="updateMenu" aria-label="日线更新详情" hidden>
+        <div class="syncHeading"><h3>日线自动更新</h3><span id="targetDay"></span></div>
+        <div id="syncNote" role="status">正在核对交易日…</div>
+        <div class="syncCounts">
+          <div><span>股票及其他证券</span><strong id="syncStocks">—</strong></div>
+          <div><span>指数</span><strong id="syncIndices">—</strong></div>
+        </div>
+        <details id="syncGaps" hidden><summary id="gapTitle"></summary><div class="gapRows" id="gapRows"></div></details>
+        <details id="syncEmpty" hidden><summary id="emptyTitle"></summary><div class="gapRows" id="emptyRows"></div></details>
+        <div class="syncTimes">
+          <div><span>上次检查</span><b id="lastCheck"></b></div>
+          <div id="retryRow" hidden><span>下次补查</span><b id="nextRetry"></b></div>
+          <div><span>下次收盘更新</span><b id="nextClose"></b></div>
+        </div>
+        <div class="syncHint">以上为本机时间。美股收盘 30 分钟后检查，休市跳过，启动时补查缺失日线。</div>
+        <button id="checkNow"><i data-icon="sync"></i><span>检查更新</span></button>
+      </section>
+      <button class="icon" id="settings" aria-label="显示设置" title="显示设置" data-icon="settings"></button>
+      <div class="popup menu" id="settingsMenu" hidden>
+        <h3>显示设置</h3>
+        <div class="options"><span>涨跌颜色</span><div class="switch" id="colorMode"><button data-val="red">红涨绿跌</button><button data-val="green">绿涨红跌</button></div></div>
+        <label>图表网格<input id="gridCheck" type="checkbox"></label>
+        <label>区间最高与最低价<input id="extremeCheck" type="checkbox"></label>
+        <label>十字光标详情<input id="tooltipCheck" type="checkbox"></label>
+        <button class="textButton" id="defaults">恢复默认显示</button>
+      </div>
+    </div>
+  </header>
+  <nav id="tape" aria-label="主要指数"></nav>
+  <div class="work">
+    <div id="shade" hidden></div>
+    <aside id="side">
+      <div class="tabs" id="tabs">
+        <button data-tab="watch" class="on">自选</button><button data-tab="index">指数</button><button data-tab="history">最近</button>
+        <button id="add" class="icon" data-icon="plus" title="搜索并添加自选" aria-label="搜索并添加自选"></button>
+      </div>
+      <div class="listHead"><button data-key="symbol">名称 / 代码</button><button data-key="close">收盘价</button><button data-key="pct">涨跌幅</button></div>
+      <div id="instruments"></div>
+      <div class="sideFoot"><span id="listCount"></span><button id="editList"></button></div>
+    </aside>
+    <main id="main">
+      <section class="quote" id="quote" aria-live="polite"></section>
+      <div class="toolbar">
+        <div id="cycles" role="group" aria-label="K线周期">
+          <button data-cycle="day" class="on" aria-pressed="true" title="日线">日K</button>
+          <button data-cycle="week" aria-pressed="false" title="周线 · 周一开始">周K</button>
+          <button data-cycle="month" aria-pressed="false" title="月线">月K</button>
+          <button data-cycle="quarter" aria-pressed="false" title="季度线 · 按自然季度">季K</button>
+          <button data-cycle="year" aria-pressed="false" title="年线 · 按自然年">年K</button>
+        </div>
+        <div class="sep"></div>
+        <div id="ranges" role="group" aria-label="显示范围"><button data-months="1">1个月</button><button data-months="3">3个月</button><button data-months="6" class="on">6个月</button><button data-months="12">1年</button><button data-months="36">3年</button><button data-months="60">5年</button></div>
+        <label id="shortRange"><select id="rangeChoice" aria-label="显示范围"><option value="" disabled>自定义</option></select><i data-icon="down"></i></label>
+        <div class="actions">
+          <button id="indicators" aria-label="技术指标" title="技术指标"><i data-icon="indicator"></i><span>指标</span><i data-icon="down"></i></button>
+          <div id="indicatorMenu" class="popup menu" hidden>
+            <h3 id="maTitle">移动平均线</h3>
+            <div id="maOptions"></div>
+            <label id="volLabel"><span id="volTitle">成交量及 20 日均量</span><input type="checkbox" id="volumeCheck"></label>
+          </div>
+          <div class="sep"></div>
+          <button class="icon" id="reset" data-icon="reset" aria-label="重置视图" title="重置视图（双击图表）"></button>
+          <button class="icon" id="photo" data-icon="camera" aria-label="保存图表" title="保存图表 PNG"></button>
+          <button class="icon" id="expand" data-icon="expand" aria-label="放大图表" title="放大图表"></button>
+        </div>
+      </div>
+      <section id="chartPanel">
+        <canvas id="plot" tabindex="0" aria-label="日K线图，滚轮缩放，拖动平移，左右方向键逐日查看"></canvas>
+        <div class="legend" id="maLegend"></div><div class="legend" id="volLegend"></div>
+        <div id="hover" hidden></div>
+        <div id="zoom"><button class="icon" data-zoom="-1" aria-label="缩小" data-icon="minus"></button><button class="icon" data-zoom="1" aria-label="放大" data-icon="plus"></button><button class="icon" data-zoom="0" data-icon="last" aria-label="回到最新K线" title="回到最新K线"></button></div>
+        <div id="notice">正在读取本地日线…</div>
+      </section>
+      <div id="chartFoot"><div id="dateWindow"></div><div id="flags"></div><div class="help"><i data-icon="mouse"></i>滚轮缩放<span>拖动平移</span>双击复位</div></div>
+    </main>
+  </div>
+  <div role="status" id="toast" hidden></div>
+</body>
+</html>

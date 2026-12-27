@@ -1,0 +1,568 @@
+"""Post-close updates owned by the running local terminal, with restart catch-up."""
+
+import csv
+from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
+import logging
+import threading
+import time
+
+import duckdb
+
+from daily_sources import CBOE, CNYES, KAGGLE, ET, Feeds, Paused, Unavailable
+import daily_store as store
+from listing_history import LISTINGS
+
+UTC = timezone.utc
+DELAY = timedelta(minutes=30)
+LOG = logging.getLogger("daily")
+RETRIES = (20 * 60, 45 * 60, 90 * 60, 3 * 3600, 6 * 3600, 12 * 3600, 24 * 3600)
+ISSUES = (Unavailable, KeyError, ValueError, TypeError, IndexError, OverflowError, duckdb.Error)
+
+
+@lru_cache(maxsize=4)
+def sessions(first, year):
+    import exchange_calendars as xc
+
+    start = date.fromisoformat(first) - timedelta(days=21)
+    end = date(year + 1, 2, 1)
+    if start > end:
+        raise ValueError("请检查电脑时间")
+    market = xc.get_calendar("XNYS", start=start.isoformat(), end=end.isoformat())
+    return tuple(
+        (day.date().isoformat(), stamp.to_pydatetime()) for day, stamp in market.schedule["close"].items()
+    )
+
+
+def calendar(first, now):
+    """Use the exchange session close, including early closes, holidays and DST."""
+    if not now.tzinfo:
+        raise ValueError("时区缺失")
+    schedule = sessions(first, now.astimezone(ET).year)
+    eligible = {}
+    latest = None
+    for day, close in schedule:
+        if close + DELAY > now:
+            return eligible, latest, close + DELAY
+        latest = day
+        if day >= first:
+            eligible[day] = close
+    raise ValueError("交易日历范围不足")
+
+
+def metadata(db, name, default=""):
+    row = db.execute("SELECT value FROM metadata WHERE name=?", (name,)).fetchone()
+    return row[0] if row else default
+
+
+def remember(db, name, value):
+    with db:
+        db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (name, str(value)))
+
+
+class SessionPlan:
+    """Delivery receipts for one session. Never use 'latest day' as a global success marker."""
+
+    def __init__(self, owner, db, day, close, now, previous):
+        self.db = db
+        self.owner = owner
+        self.day, self.close, self.now = day, close, now
+        self.age = (now - close).total_seconds()
+        self.stamp = int(now.timestamp())
+        self.attempt = (previous["attempts"] if previous else 0) + 1
+        self.issues = set()
+        self.added = 0
+        self.universe = owner.universe
+        self.missing = owner.gaps(db, day)
+        self.checked = {
+            (r["ticker"], r["source"]): (r["result"], r["retry"])
+            for r in db.execute("SELECT * FROM checked WHERE day=?", (day,))
+        }
+
+    def want(self, source, kind="s"):
+        return {
+            key
+            for key in self.missing
+            if key[0] == kind and self.checked.get((key, source), ("", 0))[1] <= self.stamp
+        }
+
+    def record(self, keys, source, result, seconds):
+        at = self.stamp + seconds
+        keys = set(keys) & self.missing
+        with self.db:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO checked VALUES(?,?,?,?,?)",
+                [(self.day, k, source, result, at) for k in keys],
+            )
+        for k in keys:
+            self.checked[k, source] = result, at
+
+    def save(self, rows):
+        n = store.append(self.db, self.day, rows, self.missing)
+        self.added += n
+        if n:
+            self.owner.show(added=self.owner.info["added"] + n)
+            self.owner.refresh()
+        return n
+
+    def failed(self, name, exc):
+        if name not in self.issues:
+            LOG.warning("%s %s %s", self.day, name, type(exc).__name__)
+        self.issues.add(name)
+
+    def stocks(self, client, latest):
+        targets = self.want("quote")
+        if not targets:
+            return
+        # The market-wide API cannot exclude individual symbols. Never call it for
+        # a partially covered day, including the last date in the original snapshot.
+        if len(targets) == len(self.universe["s"]) and targets:
+            try:
+                got = client.stocks(self.day, targets)
+                if got:
+                    self.save(got)
+                    (client.cache / (self.day + ".parquet")).unlink(missing_ok=True)
+            except ISSUES as exc:
+                self.failed("市场日文件", exc)
+        if self.day != latest:
+            return
+        pending = sorted(self.want("quote"))
+        for i in range(0, len(pending), 75):
+            keys = pending[i : i + 75]
+            if "腾讯收盘" in client.blocked:
+                break
+            try:
+                rows, empty = client.quotes(keys, self.close)
+                self.save(rows)
+                self.record(empty, "quote", "empty", 6 * 3600 if self.age < 10 * 3600 else 30 * 86400)
+                unresolved = (set(keys) & self.missing) - empty
+                self.record(unresolved, "quote", "absent", 3600 if self.age < 8 * 3600 else 12 * 3600)
+            except ISSUES as exc:
+                self.failed("收盘报价", exc)
+
+    def stock_history(self, client, latest):
+        # Older sessions require explicitly dated bars. No prior day may stand in for this day.
+        keys = self.want("daily")
+        if self.day == latest and self.age < 2 * 3600:
+            return
+        eligible = []
+        for key in keys:
+            if self.checked.get((key, "quote"), ("", 0))[0] == "empty":
+                continue
+            if (
+                self.day == latest
+                and (key, "quote") not in self.checked
+                and "收盘报价" not in self.issues
+            ):
+                continue
+            eligible.append(key)
+        eligible.sort(key=lambda k: (self.owner.directory[k]["category"] != "equity_candidate", k))
+        for key in eligible:
+            if "腾讯日线" in client.blocked:
+                break
+            try:
+                rows = client.kline(key, self.day, self.owner.directory[key]["exchange_code"])
+                if not rows:
+                    self.record([key], "daily", "absent", 6 * 3600 if self.age < 10 * 3600 else 7 * 86400)
+                else:
+                    self.save(rows)
+            except ISSUES as exc:
+                self.failed("个股日线", exc)
+
+    def indices(self, client):
+        for key in sorted(self.want("index", "i")):
+            symbol = key[2:]
+            if symbol not in CNYES:
+                continue
+            try:
+                self.save(client.cnyes(key, self.day))
+            except ISSUES as exc:
+                self.failed("指数日线", exc)
+            if key in self.missing and symbol in ("SPX", "IXIC", "DJI", "NBI", "NDX"):
+                try:
+                    self.save(client.kline(key, self.day))
+                except ISSUES as exc:
+                    self.failed("备用指数", exc)
+
+    def finish(self):
+        no_trade = sum(self.checked.get((key, "quote"), ("", 0))[0] == "empty" for key in self.missing)
+        count = len(self.missing) - no_trade
+        message = "、".join(sorted(self.issues)) if count else ""
+        retry = None
+        if self.missing:
+            delay = RETRIES[min(self.attempt - 1, len(RETRIES) - 1)]
+            # Keep retrying transport failures. Illiquid instruments may never trade.
+            if self.attempt < 8 or message or count > max(1, len(self.universe["s"]) // 3):
+                retry = self.stamp + delay
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO runs VALUES(?,?,?,?,?,?)",
+                (self.day, self.attempt, self.stamp, retry, message, self.added),
+            )
+        LOG.info(
+            "%s 新增 %d 条，未取得 %d，源报无成交 %d，异常 %s",
+            self.day,
+            self.added,
+            count,
+            no_trade,
+            message or "无",
+        )
+
+
+def index_files(plans, client, db, latest):
+    """Coalesce multiple offline days into one tail request per missing index."""
+    for key in sorted(set().union(*(p.want("index", "i") for p in plans))):
+        symbol = key[2:]
+        todo = {p.day: p for p in plans if key in p.missing}
+        if symbol in CBOE:
+            try:
+                tag_name = "etag:" + key
+                rows, tag = client.cboe(
+                    key, {d: p.close for d, p in todo.items()}, latest, metadata(db, tag_name)
+                )
+                for day, p in todo.items():
+                    p.save([b for b in rows if b.day == day])
+                if tag:
+                    remember(db, tag_name, tag)
+            except ISSUES as exc:
+                for p in todo.values():
+                    p.failed("Cboe", exc)
+        todo = {d: p for d, p in todo.items() if key in p.missing}
+        if todo and symbol in KAGGLE:
+            try:
+                rows = client.kaggle(key, set(todo), latest)
+                for day, p in todo.items():
+                    p.save([b for b in rows if b.day == day])
+            except ISSUES as exc:
+                for p in todo.values():
+                    p.failed("Kaggle", exc)
+
+
+class DailyUpdater:
+    """A single in-process worker. The web server never waits for an upstream provider."""
+
+    def __init__(self, snapshot, on_change, *, feeds=Feeds, directory=None):
+        self.path = snapshot.dbfile
+        self.on_change = on_change
+        self.baseline = snapshot.baseline
+        self.universe = {p: {k for k in snapshot.original if k.startswith(p + ":")} for p in ("s", "i")}
+        self.covered = {
+            p: {k for k in keys if snapshot.original[k]["last"] == self.baseline[p]}
+            for p, keys in self.universe.items()
+        }
+        if directory is None:
+            with (store.ROOT / "data/reports/stocks.csv").open(encoding="utf-8-sig", newline="") as f:
+                directory = {"s:" + r["symbol"]: r for r in csv.DictReader(f)}
+        self.directory = directory
+        self.first_seen = {}
+        self.directory_error = False
+        self._load_symbols()
+        self.feeds = feeds
+        self.stop = threading.Event()
+        self.wake = threading.Event()
+        self.lock = threading.Lock()
+        self.running = threading.Lock()
+        self.info = dict(
+            running=False,
+            queued=False,
+            day="",
+            checked=None,
+            next=None,
+            retry=None,
+            message="正在核对美股交易日历",
+            error="",
+            added=0,
+            phase="starting",
+            stocks=0,
+            indices=0,
+            stockTotal=len(self.universe["s"]),
+            indexTotal=len(self.universe["i"]),
+            empty=0,
+            missing=0,
+            delay=30,
+            missingSymbols=[],
+            emptySymbols=[],
+            requests=0,
+            backlog=0,
+        )
+        self.last_refresh = 0
+        self.thread = None
+        self.next_tick = 0
+
+    def _load_symbols(self):
+        for key, row in store.listings(self.path).items():
+            self.first_seen[key] = row["first_seen"]
+            self.directory[key] = row
+            self.universe[key[0]].add(key)
+
+    def new_listings(self, db, client, day, stamp):
+        self.directory_error = False
+        if not day or day <= self.baseline["s"] or metadata(db, "directory_day") >= day:
+            return
+        if int(metadata(db, "directory_retry", "0")) > stamp:
+            self.directory_error = True
+            return
+        try:
+            asof, items = client.listings()
+            if asof < day:
+                raise Unavailable("交易所目录未更新")
+            new = items.keys() - self.universe["s"]
+            with db:
+                db.executemany(
+                    "INSERT OR IGNORE INTO listings VALUES (?,?,?,?,?)",
+                    [
+                        (
+                            key,
+                            day,
+                            items[key]["name"],
+                            items[key]["category"],
+                            items[key]["exchange_code"],
+                        )
+                        for key in new
+                    ],
+                )
+            if new:
+                self._load_symbols()
+                with db:
+                    db.execute("UPDATE runs SET retry=? WHERE day=?", (stamp, day))
+                LOG.info("交易所目录新增 %d 个代码", len(new))
+            remember(db, "directory_day", day)
+        except ISSUES:
+            self.directory_error = True
+            remember(db, "directory_retry", stamp + 3 * 3600)
+            LOG.info("交易所目录尚不可用，沿用现有证券列表")
+
+    def gaps(self, db, day):
+        remaining = set()
+        for prefix, keys in self.universe.items():
+            boundary = self.baseline[prefix]
+            if day >= boundary:
+                remaining.update(keys - self.covered[prefix] if day == boundary else keys)
+        remaining.difference_update(
+            r[0] for r in db.execute("SELECT ticker FROM bars WHERE day=?", (day,))
+        )
+        remaining.difference_update(key for key, start in self.first_seen.items() if start > day)
+        remaining.difference_update(
+            "s:" + symbol for symbol, (start, _, _) in LISTINGS.items() if start > day
+        )
+        return remaining
+
+    def status(self):
+        with self.lock:
+            return self.info.copy()
+
+    def show(self, **info):
+        with self.lock:
+            self.info.update(info)
+
+    def request(self):
+        with self.lock:
+            if self.info["running"] or self.info["queued"]:
+                return False
+            self.info.update(queued=True, message="正在检查缺失的日线")
+            self.wake.set()
+            return True
+
+    def refresh(self, now=False):
+        if now or time.monotonic() - self.last_refresh > 12:
+            self.on_change()
+            self.last_refresh = time.monotonic()
+
+    def start(self):
+        self.thread = threading.Thread(target=self.loop, name="daily-close", daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        self.wake.set()
+        if self.thread:
+            self.thread.join(timeout=4)
+
+    def loop(self):
+        while not self.stop.is_set():
+            try:
+                force = self.status()["queued"]
+                if force or time.time() >= self.next_tick:
+                    self.run(datetime.now(UTC), force=force)
+                else:
+                    self.refresh()
+            except Paused:
+                break
+            except Exception:
+                LOG.exception("行情更新未完成")
+                self.next_tick = time.time() + 300
+                self.show(
+                    error="更新中断，5 分钟后重试",
+                    message="保留已下载的行情",
+                    phase="error",
+                    running=False,
+                    queued=False,
+                    retry=int(self.next_tick),
+                )
+            self.wake.wait(timeout=max(0.1, min(30, self.next_tick - time.time())))
+            self.wake.clear()
+
+    def run(self, now, force=False):
+        if not self.running.acquire(blocking=False):
+            return False
+        client = None
+        self.pass_start = time.monotonic()
+        try:
+            self.show(
+                running=True,
+                queued=False,
+                added=0,
+                requests=0,
+                error="",
+                phase="checking",
+                message="正在核对美股交易日历",
+            )
+            schedule, latest, next_close = calendar(min(self.baseline.values()), now)
+            self.show(day=latest or "", next=int(next_close.timestamp()))
+            with store.writer_lock(self.path) as locked:
+                if not locked:
+                    self.next_tick = now.timestamp() + 45
+                    self.show(phase="busy", message="另一窗口正在更新，稍后自动核对")
+                    return False
+                with store.connect(self.path, write=True) as db:
+                    client = self.feeds(self.stop, self.path.parent / "incoming")
+                    self._load_symbols()
+                    self.new_listings(db, client, latest, int(now.timestamp()))
+                    self.show(stockTotal=len(self.universe["s"]))
+                    runs = {r["day"]: r for r in db.execute("SELECT * FROM runs")}
+                    plans = []
+                    for day, close in reversed(schedule.items()):
+                        previous = runs.get(day)
+                        if previous:
+                            retry = previous["retry"]
+                            if not (force and (day == latest or retry)) and (
+                                not retry or retry > now.timestamp()
+                            ):
+                                continue
+                        p = SessionPlan(self, db, day, close, now, previous)
+                        if p.missing:
+                            plans.append(p)
+                        elif not previous or previous["retry"]:
+                            p.finish()
+                    for p in plans:
+                        self.show(phase="loading", message=f"{p.day} · 检查股票和指数")
+                        p.stocks(client, latest)
+                        p.indices(client)
+                    if plans:
+                        self.show(message="正在核对指数发布情况")
+                        index_files(plans, client, db, latest)
+                        self.refresh(True)
+                    for p in plans:
+                        self.show(message=f"{p.day} · 核对缺失的个股日线")
+                        p.stock_history(client, latest)
+                        p.finish()
+                    self.fill_one(db, client, schedule, now)
+                    self.refresh(True)
+                    self.report(db, latest, next_close, now, client.attempts)
+            return True
+        finally:
+            if client:
+                client.close()
+            self.show(running=False)
+            self.running.release()
+
+    def fill_one(self, db, client, schedule, now):
+        """Date-limited fallback for thinly traded securities, at most one query per 31 s."""
+        stamp = int(now.timestamp())
+        if int(metadata(db, "next_preview", "0")) > stamp:
+            return
+        candidate = self.next_fallback(db, stamp)
+        if not candidate:
+            return
+        day, key = candidate
+        if day not in schedule or key not in self.gaps(db, day):
+            return
+        self.show(message=f"补查 {key[2:]} · {day}")
+        requested = stamp + int(time.monotonic() - self.pass_start)
+        remember(db, "next_preview", requested + 32)
+        try:
+            rows = client.history(key, day)
+            if not store.append(db, day, rows, {key}):
+                result = "absent"
+            else:
+                self.show(added=self.info["added"] + 1)
+                return
+        except ISSUES as exc:
+            result = "failed"
+            LOG.warning("备用日线 %s %s %s", day, key, type(exc).__name__)
+            remember(db, "next_preview", requested + 300)
+        retry = stamp + (3600 if result == "failed" else 180 * 86400)
+        with db:
+            db.execute(
+                "INSERT OR REPLACE INTO checked VALUES(?,?,?,?,?)", (day, key, "history", result, retry)
+            )
+
+    def next_fallback(self, db, stamp):
+        # Prefer recent, unanswered symbols. Never query an already committed key.
+        row = db.execute(
+            """
+            SELECT c.day,c.ticker FROM checked c
+            LEFT JOIN checked h ON h.day=c.day AND h.ticker=c.ticker AND h.source='history'
+            LEFT JOIN bars b ON b.day=c.day AND b.ticker=c.ticker
+            WHERE c.source='daily' AND c.result='absent' AND b.seq IS NULL
+              AND c.day>=? AND coalesce(h.retry,0)<=?
+            ORDER BY c.day DESC, c.ticker LIMIT 1
+        """,
+            ((datetime.fromtimestamp(stamp, ET).date() - timedelta(days=30)).isoformat(), stamp),
+        ).fetchone()
+        return tuple(row) if row else None
+
+    def report(self, db, latest, next_close, now, requests):
+        stamp = int(now.timestamp())
+        latest = latest or ""
+        missing = self.gaps(db, latest) if latest else set()
+        empty = missing & {
+            r[0]
+            for r in db.execute(
+                "SELECT ticker FROM checked WHERE day=? AND source='quote' AND result='empty'", (latest,)
+            )
+        }
+        open_keys = missing - empty
+        retry = db.execute("SELECT min(retry) FROM runs WHERE retry IS NOT NULL").fetchone()[0]
+        backlog = db.execute(
+            "SELECT count(*) FROM runs WHERE day<? AND retry IS NOT NULL", (latest,)
+        ).fetchone()[0]
+        issues = [
+            r[0]
+            for r in db.execute(
+                "SELECT DISTINCT message FROM runs WHERE message!='' AND retry IS NOT NULL"
+            )
+        ]
+        if self.directory_error:
+            issues.append("代码目录")
+            directory_retry = int(metadata(db, "directory_retry", "0"))
+            retry = min(retry or directory_retry, directory_retry)
+        if self.next_fallback(db, stamp):
+            preview = max(stamp + 1, int(metadata(db, "next_preview", "0")))
+            retry = min(retry or preview, preview)
+        next_time = int(next_close.timestamp())
+        self.next_tick = min(next_time, retry or next_time)
+        if not latest:
+            message = "尚无已收盘交易日"
+        elif open_keys:
+            message = f"{len(open_keys):,} 个标的暂无有效日线"
+        elif empty:
+            message = "已核对可用日线"
+        else:
+            message = "日线已更新至最近收盘"
+        self.show(
+            day=latest,
+            checked=stamp,
+            retry=retry if retry and retry < next_time else None,
+            phase="error" if issues else "partial" if open_keys else "current",
+            error="、".join(issues[:3]) + " 暂不可用" if issues else "",
+            message=message,
+            empty=len(empty),
+            missing=len(open_keys),
+            stocks=len(self.universe["s"] - missing),
+            indices=len(self.universe["i"] - missing),
+            missingSymbols=sorted(open_keys),
+            emptySymbols=sorted(empty),
+            requests=requests,
+            backlog=backlog,
+        )

@@ -1,0 +1,176 @@
+r"""Run with .venv\Scripts\python.exe -B -m unittest -v test_terminal."""
+
+from concurrent.futures import ThreadPoolExecutor
+import gzip
+from http.client import HTTPConnection
+import json
+import os
+import subprocess
+from threading import Thread
+import unittest
+from urllib.parse import urlencode
+
+import terminal
+from read_daily import bars
+
+
+@unittest.skipUnless(all(file.exists() for file, _ in terminal.FILES.values()), "需要本机历史日线")
+class TerminalTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = terminal.LocalServer(0, terminal.Snapshot())
+        cls.port = cls.server.server_port
+        cls.thread = Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.catalog = {item["id"]: item for item in json.loads(cls.server.snapshot.catalog[0])["items"]}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.thread.join(timeout=5)
+        cls.server.server_close()
+
+    def request(self, path, status=200, method="GET", headers=None):
+        client = HTTPConnection(terminal.HOST, self.port, timeout=6)
+        try:
+            client.request(method, path, headers=headers or {})
+            response = client.getresponse()
+            payload = response.read()
+            self.assertEqual(response.status, status, (path, payload[:200]))
+            if method == "GET":
+                self.assertEqual(len(payload), int(response.headers["Content-Length"]))
+                if response.headers.get("Content-Encoding") == "gzip":
+                    payload = gzip.decompress(payload)
+            return payload, response.headers
+        finally:
+            client.close()
+
+    def test_health_and_page(self):
+        self.assertTrue(terminal.already_serving(self.port))
+        page, headers = self.request("/")
+        self.assertIn("text/html", headers["Content-Type"])
+        self.assertEqual(page, (terminal.WEB / "index.html").read_bytes())
+        self.assertFalse(self.request("/", method="HEAD")[0])
+        self.assertEqual(self.request("/mark.svg")[1]["Content-Type"], "image/svg+xml")
+
+    def test_catalog(self):
+        raw, headers = self.request("/api/instruments", headers={"Accept-Encoding": "br, gzip, deflate"})
+        self.assertEqual(headers["Content-Encoding"], "gzip")
+        self.assertEqual(raw, self.request("/api/instruments")[0])
+        payload = json.loads(raw)
+        self.assertGreaterEqual(payload["asof"], max(self.server.snapshot.baseline.values()))
+        self.assertEqual(len(payload["items"]), len(self.catalog))
+        self.assertGreaterEqual(len(self.catalog), len(self.server.snapshot.original))
+        self.assertTrue(sum(key.startswith("i:") for key in self.catalog) >= 5)
+        self.assertTrue(all(x["name"] and x["first"] <= x["last"] for x in self.catalog.values()))
+        self.assertEqual(self.catalog["s:AAPL"]["exchange"], "Nasdaq")
+        self.assertIn("Apple Inc.", self.catalog["s:AAPL"]["name"])
+        self.assertEqual(self.catalog["i:SPX"]["name"], "S&P 500")
+        for item in self.catalog.values():
+            if item["count"] == 1:
+                self.assertIsNone(item["prev"])
+
+    def check_id(self, key):
+        payload, _ = self.request(
+            "/api/bars?" + urlencode({"id": key}), headers={"Accept-Encoding": "gzip"}
+        )
+        actual = json.loads(payload)
+        self.assertEqual(actual["id"], key)
+        rows = actual["rows"]
+        item = self.catalog[key]
+        self.assertEqual(len(rows), item["count"])
+        self.assertEqual(rows[0][0], item["first"])
+        self.assertEqual(rows[-1][0], item["last"])
+        self.assertEqual(rows[-1][4], item["close"])
+        self.assertEqual(rows[-2][4] if len(rows) > 1 else None, item["prev"])
+        self.assertEqual([r[0] for r in rows], sorted({r[0] for r in rows}))
+        return rows
+
+    def test_spcx_has_no_pre_ipo_history(self):
+        if "s:SPCX" not in self.catalog:
+            self.skipTest("当前目录没有 SPCX")
+        rows = self.check_id("s:SPCX")
+        self.assertGreaterEqual(rows[0][0], "2026-06-12")
+        self.assertEqual(bars("SPCX", end="2026-06-11")[1], [])
+        if rows[0][0] == "2026-06-12":
+            self.assertEqual(round(rows[0][1], 2), 150)
+            self.assertEqual(round(rows[0][4], 2), 160.95)
+            self.assertGreater(rows[0][5], 0)
+
+    def test_bars_against_originals(self):
+        for key in ("s:AAPL", "s:BRK.B", "s:RWT$B", "s:SVA", "i:NDX", "i:RUT", "i:VIX"):
+            if key not in self.catalog:
+                continue
+            rows = self.check_id(key)
+            is_index = key.startswith("i:")
+            cols, reference = bars(key[2:], index=is_index)
+            selected = [
+                cols.index(c)
+                for c in (
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                    "source",
+                    "review_close" if is_index else "zero_volume",
+                )
+            ]
+            self.assertEqual(
+                rows, [[row[1].isoformat(), *(row[k] for k in selected)] for row in reference]
+            )
+            if is_index:
+                self.assertTrue(all(r[5] is None for r in rows))
+            if not is_index:
+                self.assertTrue(all((r[5] == 0) == r[7] for r in rows))
+
+    def test_sparks_and_parallel_requests(self):
+        keys = ["s:AAPL", "s:MSFT", "s:NVDA", "s:RWT$B", "i:SPX", "i:RUI", "i:DJI", "i:NDX"]
+        keys = [k for k in keys if k in self.catalog]
+        query = urlencode({"ids": ",".join(keys)})
+        payload = json.loads(self.request("/api/sparks?" + query)[0])
+        with ThreadPoolExecutor(4) as pool:
+            for key, rows in zip(keys, pool.map(self.check_id, keys), strict=True):
+                self.assertEqual(payload[key], [r[4] for r in rows[-21:]])
+
+    def test_reject_invalid_ids(self):
+        for path in (
+            "/api/bars",
+            "/api/bars?id=",
+            "/api/bars?id=s:AAPL&id=s:MSFT",
+            "/api/bars?id=s:AAPL,s:MSFT",
+            "/api/sparks?ids=" + "s:AAPL," * 257,
+        ):
+            self.assertIn("error", json.loads(self.request(path, 400)[0]))
+        for path in ("/api/bars?id=i:AAPL", "/api/bars?id=s:%27", "/api/sparks?ids=unknown"):
+            self.assertIn("error", json.loads(self.request(path, 404)[0]))
+
+    def test_restrict_static_files(self):
+        for path in (
+            "/../terminal.py",
+            "/%2E%2E/data/raw/spec.json",
+            "/..%5cterminal.py",
+            "/.venv/",
+            "/data/secret.csv",
+            "/C%3A/boot.ini",
+            "/index.html%00.js",
+        ):
+            self.request(path, 404)
+        self.request("/api/health", 403, headers={"Host": "other-host.invalid"})
+
+    @unittest.skipUnless(os.name == "nt", "Windows launcher")
+    def test_launcher_reuses_server(self):
+        launcher = terminal.ROOT / "启动美股终端.cmd"
+        result = subprocess.run(
+            [os.environ["COMSPEC"], "/d", "/c", str(launcher), "--no-browser", "--port", str(self.port)],
+            capture_output=True,
+            timeout=8,
+            stdin=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("已在运行".encode(), result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

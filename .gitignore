@@ -1,0 +1,41 @@
+# Private quotes, daily exports and runtime state
+/data/
+/.init-cache/
+/.init-*/
+*.sqlite*
+*.db
+*.log
+*.parquet
+*.csv
+*.chunk
+*.zip
+*.lnk
+*.part
+*.lock
+*.tmp
+
+# Secrets and local configuration
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.token
+credentials*.json
+secrets*.json
+config.local.*
+
+# Python and editor state
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+.vscode/
+.idea/
+node_modules/
+.DS_Store
+Thumbs.db
+desktop.ini
