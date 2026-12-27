@@ -92,19 +92,14 @@ const refreshWatchOrder=setupWatchlist($('instruments'),(ids,id,to)=>{
   return true;
 });
 function filteredPicks(){
-  const dual=screenLists.get('both');
   let visible=[];
   for(const button of $('pickGroups').children){
     const key=button.dataset.group, active=key===pickGroup;
-    let ids=Array.from(screenLists.get(key)||[]);
-    if(key.startsWith('path:')){
-      const single=$('onlySingle').checked;
-      if(single)ids=ids.filter(id=>!dual?.has(id));
-      button.title=single?'仅单强，已排除双强股':'包含双强股，可在列表底部勾选「仅单强」';
-    }
-    button.querySelector('b').textContent=qty(ids.length);
+    const ids=screenLists.get(key);
+    if(key.startsWith('path:'))button.title=$('onlySingle').checked?'仅单强，已排除双强股':'包含双强股';
+    button.querySelector('b').textContent=qty(ids?.size??0);
     button.setAttribute('aria-pressed',String(active));
-    if(active)visible=ids;
+    if(active&&ids)visible=Array.from(ids);
   }
   return visible;
 }
@@ -350,18 +345,13 @@ $('tabs').onclick=e=>{
   const next=e.target.dataset.tab;
   if(next){tab=next;editing=false;sortBy='';drawList();$('instruments').scrollTop=0}
 };
-function changePickFilter(){
-  drawList();
-  $('instruments').scrollTop=0;
-}
 $('pickGroups').onclick=e=>{
   const next=e.target.closest('button')?.dataset.group;
   if(!next||next===pickGroup)return;
   pickGroup=next;
-  if(!next.startsWith('path:'))$('onlySingle').checked=false;
-  changePickFilter();
+  drawList();
+  $('instruments').scrollTop=0;
 };
-$('onlySingle').onchange=changePickFilter;
 $('basis').onchange=()=>{
   priceMode=$('basis').value;put('priceMode',priceMode);select(selected,false,true);
 };

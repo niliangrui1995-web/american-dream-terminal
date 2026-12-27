@@ -35,6 +35,9 @@
 #screenStatus,.screenWarnings{padding:9px 20px;font-size:12px;background:#30271e;color:#ecca92;line-height:1.7}
 #screenTools{flex:none;gap:12px;justify-content:space-between;flex-wrap:wrap;padding:12px 20px;border-bottom:1px solid var(--stroke)}
 #screenGroups{gap:4px;flex-wrap:wrap}
+#screenGroupButtons{display:contents}
+#screenGroups label[title]{flex:none;cursor:pointer;white-space:nowrap;font-size:12px;padding:6px 8px}
+#screenGroups input[type=checkbox]{flex:none;width:auto;accent-color:var(--accent);margin:0;cursor:pointer}
 #screenGroups button{font-size:13px;padding:7px 10px;line-height:18px;border-radius:6px;color:#a6b4cc}
 #screenGroups button b{margin-left:3px;font-weight:600;font-size:12px}
 #screenGroups button[aria-pressed=true]{background:#24375d;color:#b9d2ff}

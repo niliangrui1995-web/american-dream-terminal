@@ -80,7 +80,7 @@
       <div id="instruments"></div>
       <div class="sideFoot">
         <span id="listCount"></span>
-        <label id="pickSingle" title="强势股和趋势股均排除双强股" hidden><input type="checkbox" id="onlySingle">仅单强</label>
+        <label id="pickSingle" title="强势股和趋势股均排除双强股" hidden><input type="checkbox" id="onlySingle" checked>仅单强</label>
         <button id="editList"></button>
       </div>
     </aside>
@@ -145,7 +145,10 @@
     </header>
     <div id="screenStatus" role="status" hidden></div>
     <div id="screenTools">
-      <div id="screenGroups" role="group" aria-label="选股结果类型"></div>
+      <div id="screenGroups" role="group" aria-label="选股结果类型">
+        <div id="screenGroupButtons"></div>
+        <label title="强势股和趋势股均排除双强股" hidden><input type="checkbox" id="screenOnlySingle" checked>仅单强</label>
+      </div>
       <select id="screenReason" hidden aria-label="筛选待核查原因"></select>
       <div id="screenFilters">
         <div id="screenCap" role="group" aria-label="市值范围（亿美元）" title="包含上下限，留空表示不限。设置范围后，缺市值的股票不参与筛选。">

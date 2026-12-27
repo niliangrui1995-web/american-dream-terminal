@@ -19,9 +19,13 @@
     return '<span class="routeTag'+kind+'"'+(compact?' title="'+esc(tip)+'" aria-label="'+esc(tip)+'"':'')+'>'+
       esc(compact?label.slice(0,-1):label)+'</span>';
   }
+  const onlySingle=$('onlySingle'),screenOnlySingle=$('screenOnlySingle');
   function matches(r,group){
     if(group==='both')return both(r);
-    if(group.startsWith('path:'))return r.status==='pass'&&r.hits.includes(group.slice(5));
+    if(group.startsWith('path:')){
+      const key=group.slice(5);
+      return r.status==='pass'&&r.hits.includes(key)&&(!onlySingle.checked||!pathNames.has(key)||!both(r));
+    }
     return group==='all'||group===r.status;
   }
   const pageSize=80;
@@ -89,11 +93,12 @@
     const count=id=>rangedRows.filter(r=>matches(r,id)).length;
     const sets=[['pass','全部入选',count('pass')],
       ...branches.map(k=>['path:'+k,pathName(k),count('path:'+k),
-        paired&&pathNames.has(k)?'包含同时满足两条路径的双强股':'']),
+        paired&&pathNames.has(k)?(onlySingle.checked?'仅单强，已排除双强股':'包含双强股'):'']),
       ...(paired?[['both','双强股',count('both'),'同时满足强势股和趋势股条件']]:[]),
       ['review','待核查',count('review')],['all','股票池',rangedRows.length]];
     if(!sets.some(a=>a[0]===group))group='pass';
-    $('screenGroups').innerHTML=sets.map(([k,title,n,tip])=>'<button data-group="'+esc(k)+'"'+
+    screenOnlySingle.parentElement.hidden=!paired;
+    $('screenGroupButtons').innerHTML=sets.map(([k,title,n,tip])=>'<button data-group="'+esc(k)+'"'+
       (tip?' title="'+esc(tip)+'"':'')+' aria-pressed="'+
       (k===group)+'">'+esc(title)+' <b>'+qty(n)+'</b></button>').join('');
   }
@@ -326,6 +331,12 @@
       if(!res.ok)throw Error();
       poll();
     }catch{$('screenRun').disabled=false;notice('未能发起选股，请检查本地终端。')}
+  };
+  onlySingle.onchange=screenOnlySingle.onchange=e=>{
+    onlySingle.checked=screenOnlySingle.checked=e.target.checked;
+    updateUniverse();
+    if(tab==='screen')$('instruments').scrollTop=0;
+    if(dialog.open)filterList();
   };
   $('screenGroups').onclick=e=>{
     const b=e.target.closest('button');
