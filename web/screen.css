@@ -46,6 +46,22 @@
 #screenTools label i,#screenTools svg{width:15px;height:15px}
 #screenTools input{flex:auto;outline:none;width:162px;border:0;background:transparent;color:var(--main);line-height:30px;font-size:13px}
 #screenTools input::placeholder{color:#8290a8}
+#screenFilters,#screenCap,.capBounds{display:flex;align-items:center}
+#screenFilters{gap:10px 16px;min-width:0;flex-wrap:wrap;margin-left:auto}
+#screenCap{gap:6px;font-size:13px;color:#bdc9df;white-space:nowrap}
+#screenCap .capUnit{color:#9eacc2}
+.capBounds{min-width:0;flex:1;gap:5px;color:#76849c}
+#screenCap input{min-width:0;width:82px;padding:0 9px;text-align:right;
+ background:#0f131b;border:1px solid #2b3444;border-radius:6px;font-family:var(--numbers)}
+#screenCap input::placeholder{text-align:center}
+#screenCap[data-active=true] input:not(:placeholder-shown){color:#c8daff;border-color:#466498;background:#18243b}
+#screenCap input:focus{outline:0;border-color:var(--accent);box-shadow:0 0 0 2px #769eff21}
+#screenCap input[aria-invalid=true]{border-color:var(--warm);background:#30271e}
+#screenCapClear{font-size:12px;color:#a9c5ff;padding:7px 5px;border-radius:5px}
+#screenCapClear:disabled{color:#99a6b9}
+#screenCapClear:hover{background:#24375d}
+#screenCapNote{flex:none;padding:6px 20px;font-size:12px;background:#30271e;color:#ecca92}
+#screenFilters label,#screenFind{min-width:0}
 #screenBody{display:grid;grid-template-columns:minmax(0,1fr) clamp(310px,30%,380px);flex:1;min-height:0}
 #screenLeft{display:flex;flex-direction:column;min-width:0;min-height:0}
 #screenScroll,#screenDetail,#actionBody{overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#303c53 transparent}
@@ -117,6 +133,9 @@
  #shortRange{display:flex}
 }
 @media(max-width:1280px){#chartFoot:has(#adjustTools:not([hidden])) .help{display:none}}
+@media(max-width:1180px){
+ #screenFilters{width:100%;justify-content:space-between;gap:8px 12px}
+}
 @media(max-width:1130px){
  .brand span{display:none}
  .top .brand{margin-right:0}
@@ -144,6 +163,9 @@
  #screenDetail{border:0;border-top:1px solid var(--stroke);padding:14px}
  #screenTools{padding:7px 10px}
  #screenTools label,#screenTools input{flex:1}
+ #screenCap{max-width:100%}
+ #screenFilters label{flex:1 1 148px}
+ #screenCapNote{padding-inline:10px}
  #screenGroups{gap:2px}
  #screenGroups button{padding:4px 7px;font-size:12px}
  .screenActions{gap:6px}
@@ -156,6 +178,8 @@
  #screenDlg .researchTitle{position:sticky;top:0;z-index:3;background:var(--pane)}
 }
 @media(max-width:660px){
+ #screenCap{width:100%}
+ #screenCap input{flex:1 1 0}
  #screenOpen{padding-inline:8px;height:30px;gap:4px;font-size:13px}
  #screenOpen i{display:none}
  #chartFoot{gap:7px}
@@ -166,6 +190,11 @@
  .topTools{gap:6px}
 }
 @media(max-width:460px){
+ #screenCap{gap:3px;font-size:12px}
+ #screenCap input{padding-inline:5px}
+ #screenCapClear{padding-inline:3px}
+ #screenPager{padding-inline:10px;gap:5px}
+ #screenCount{font-size:11px}
  #screenSave i,#screenRun i{display:none}
  #screenSave,#screenRun{padding-inline:6px}
  #screenDlg .researchTitle .icon{width:25px}

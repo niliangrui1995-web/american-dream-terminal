@@ -111,14 +111,16 @@ function drawList(){
     return '<button class="listRow '+(id===selected?'selected':'')+'" data-id="'+id+'" title="'+escapeHTML(t.name+' · '+view.title(t,quoteMode()))+'"><div class="name">'+logo(t)+'<div class="labels">'+heading+'<small class="ellipsis">'+name+'</small></div></div><span class="price">'+price(t.close)+'</span>'+last+'</button>';
   }).join('')||'<div class="blank">'+(tab==='watch'?'还没有自选标的':'暂无浏览记录')+'<br><button data-search>搜索股票或指数</button></div>';
   refreshWatchOrder(tab==='watch',editing,!!sortBy);
+  const limited=tab==='screen'&&$('screenCap').dataset.active==='true';
   if(tab==='screen'&&!ids.length){
-    $('instruments').innerHTML='<div class="blank">暂无入选股票<br><button id="screenEmptyOpen">打开选股</button></div>';
+    $('instruments').innerHTML='<div class="blank">'+(limited?'当前市值范围内暂无入选股票':'暂无入选股票')+
+      '<br><button id="screenEmptyOpen">'+(limited?'调整市值范围':'打开选股')+'</button></div>';
     $('screenEmptyOpen').onclick=()=>$('screenOpen').click();
   }
   $('listCount').textContent=ids.length+(tab==='index'?' 个指数':tab==='screen'?' 只入选':' 个标的');
   $('editList').hidden=tab==='index'||!ids.length;
   $('editList').innerHTML=tab==='history'?'清空记录':editing?'完成':icon('edit',15)+'编辑自选';
-  if(tab==='screen')$('editList').textContent='查看规则与结果';
+  if(tab==='screen')$('editList').textContent=limited?'调整市值范围':'查看规则与结果';
 }
 function drawQuote(t){
   const cycle=CYCLES[chart.cycle],r=chart.rows.at(-1);

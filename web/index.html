@@ -136,16 +136,28 @@
     <div id="screenStatus" role="status" hidden></div>
     <div id="screenTools">
       <div id="screenGroups" role="group" aria-label="选股结果类型"></div>
-        <select id="screenReason" hidden aria-label="筛选待核查原因"></select>
-      <label><i data-icon="search"></i><input type="search" id="screenFind" aria-label="在选股结果中搜索" placeholder="查代码或公司名"></label>
+      <select id="screenReason" hidden aria-label="筛选待核查原因"></select>
+      <div id="screenFilters">
+        <div id="screenCap" role="group" aria-label="市值范围（亿美元）" title="包含上下限，留空表示不限。设置范围后，缺市值的股票不参与筛选。">
+          <span>市值<span class="capUnit">（亿美元）</span></span>
+          <div class="capBounds">
+            <input id="screenCapMin" inputmode="decimal" autocomplete="off" spellcheck="false" maxlength="24" placeholder="最低" aria-label="最低市值（亿美元）" aria-describedby="screenCapNote">
+            <span aria-hidden="true">—</span>
+            <input id="screenCapMax" inputmode="decimal" autocomplete="off" spellcheck="false" maxlength="24" placeholder="最高" aria-label="最高市值（亿美元）" aria-describedby="screenCapNote">
+          </div>
+          <button type="button" id="screenCapClear" aria-label="清空市值范围" disabled>清空</button>
+        </div>
+        <label><i data-icon="search"></i><input type="search" id="screenFind" aria-label="在选股结果中搜索" placeholder="查代码或公司名"></label>
+      </div>
     </div>
+    <div id="screenCapNote" role="status" hidden></div>
     <div id="screenBody">
       <section id="screenLeft" aria-label="选股列表">
         <div id="screenScroll"><table id="screenTable"><thead><tr id="screenCols"></tr></thead><tbody id="screenList"></tbody></table>
           <div id="screenEmpty" class="blank" hidden>没有找到相符的股票</div>
         </div>
         <div id="screenPager">
-          <span id="screenCount"></span>
+          <span id="screenCount" aria-live="polite"></span>
           <button class="icon" id="screenPrev" aria-label="上一页" data-icon="left"></button>
           <span id="screenPage"></span>
           <button class="icon" id="screenNext" aria-label="下一页" data-icon="right"></button>

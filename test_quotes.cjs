@@ -44,6 +44,60 @@ function adjust(bars,book,mode) {
   return bars.map((r,i)=>r.map((v,j)=>i===0&&j>0&&j<5&&mode!=='source'?v*book.events[0][1]:v));
 }
 
+test('市值上下限单位为亿美元，空白不限，单边和双边均含边界',()=>{
+  const all=view.capRange('', '  ');
+  assert.equal(all.active,false);
+  assert.equal(view.inCapRange(null,all),true);
+  const range=view.capRange('50','200');
+  assert.equal(range.min,5000000000);
+  assert.equal(range.max,20000000000);
+  assert.equal(range.error,'');
+  for(const value of [null,undefined,0,-1,4999999999,20000000001,NaN]){
+    assert.equal(view.inCapRange(value,range),false);
+  }
+  for(const value of [5000000000,10000000000,20000000000]){
+    assert.equal(view.inCapRange(value,range),true);
+  }
+  assert.equal(view.inCapRange(1,view.capRange('','50')),true);
+  assert.equal(view.inCapRange(5000000000,view.capRange('50','')),true);
+  assert.equal(view.inCapRange(5000000001,view.capRange('50','')),true);
+  assert.equal(view.inCapRange(null,view.capRange('0','')),false);
+  assert.equal(view.inCapRange(1,view.capRange('','0')),false);
+});
+
+test('亿美元小数和精确美元双向换算，不用列表的显示精度筛选',()=>{
+  const narrow=view.capRange('0.29','0.29000001');
+  assert.equal(narrow.min,29000000);
+  assert.equal(narrow.max,29000001);
+  assert.equal(view.capRange(' .5 ','１，０００．５').max,100050000000);
+  assert.equal(view.capRange(' .5 ','１，０００．５').min,50000000);
+  assert.equal(view.capInYi(null),'');
+  assert.equal(view.capInYi(0),'0');
+  assert.equal(view.capInYi(123456789),'1.23456789');
+  for(const n of [1,10,1000,10000000,99999999,1e8,1e12,4135791187051,Number.MAX_SAFE_INTEGER]){
+    const units=view.capInYi(n);
+    const range=view.capRange(units,units);
+    assert.equal(range.min,n);
+    assert.equal(range.max,n);
+    assert.equal(view.inCapRange(n,range),true);
+    assert.equal(view.inCapRange(n+1,range),false);
+    assert.equal(view.inCapRange(n-1,range),false);
+  }
+});
+
+test('市值倒置、负数或错误输入均不返回误选结果',()=>{
+  const reversed=view.capRange('10','2');
+  assert.ok(reversed.error&&reversed.invalidMin&&reversed.invalidMax);
+  assert.equal(view.inCapRange(5e8,reversed),false);
+  for(const s of ['-1','1e2','3..1','1,2','100亿','Infinity','2.345678901','90071993','.','0x10']){
+    const range=view.capRange('',s);
+    assert.ok(range.error);
+    assert.equal(range.invalidMax,true);
+    assert.equal(range.invalidMin,false);
+    assert.equal(view.inCapRange(1e8,range),false);
+  }
+});
+
 test('旧报价列出末次实际成交日，未成交和身份冲突分别显示',()=>{
   const t={...item(),short:'示例'};
   view.apply(t,pair,'forward');

@@ -1,7 +1,7 @@
 'use strict';
 (() => {
   const dialog=$('screenDlg'), actionDialog=$('actionDlg'), esc=escapeHTML;
-  const columns=[['symbol','股票'],['close','收盘'],['marketCap','市值 · 美元'],['rps50','RPS 50'],
+  const columns=[['symbol','股票'],['close','收盘'],['marketCap','市值（亿美元）'],['rps50','RPS 50'],
     ['rps120','RPS 120'],['rps250','RPS 250'],['hits','入选路径']];
   const names={pass:'入选',review:'待核查',fail:'未入选'};
   // Keep the engine's branch IDs for rule lookups. The overlap is a view, not a new signal.
@@ -33,6 +33,11 @@
   const sec=s=>byId.get('s:'+s);
   const amount=r=>r.last===report.day&&report.version===catalogVersion?
     capValue(sec(r.symbol),report.day,r.securityId):null;
+  const capMin=$('screenCapMin'),capMax=$('screenCapMax'),capClear=$('screenCapClear');
+  const capFormat=new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
+  const capText=v=>v==null?'—':v<1e6?'&lt;0.01':capFormat.format(v/1e8);
+  const capTip=v=>(v==null?'':view.capInYi(v)+' 亿美元 · ')+view.capTitle(v,report.day);
+  let range, rangedRows=[], missingCaps=[], missingCount=0;
   const pick=(r,k)=>k==='marketCap'?amount(r):k==='hits'?pathLabels(r).join(' · ')||names[r.status]:r[k];
   const cmp=(a,b)=>{
     const x=pick(a,key),y=pick(b,key);
@@ -72,8 +77,8 @@
     if(el.hidden){el.value='';return}
     el.replaceChildren(new Option('全部待核查原因',''));
     for(const [id,label,pattern] of reasons){
-      const n=report.rows.filter(r=>r.status==='review'&&hasReason(r,pattern)).length;
-      if(n)el.add(new Option(label+' · '+qty(n),id));
+      const n=rangedRows.filter(r=>r.status==='review'&&hasReason(r,pattern)).length;
+      if(n||id===saved)el.add(new Option(label+' · '+qty(n),id));
     }
     el.value=saved;
     if(el.selectedIndex<0)el.selectedIndex=0;
@@ -81,29 +86,74 @@
   function refreshGroups(){
     const branches=Object.keys(report.meta.branches);
     const paired=branches.includes('MRGC')&&branches.includes('SXHCG');
-    const sets=[['pass','全部入选',report.counts.pass||0],
-      ...branches.map(k=>['path:'+k,pathName(k),report.rows.filter(r=>matches(r,'path:'+k)).length,
+    const count=id=>rangedRows.filter(r=>matches(r,id)).length;
+    const sets=[['pass','全部入选',count('pass')],
+      ...branches.map(k=>['path:'+k,pathName(k),count('path:'+k),
         paired&&pathNames.has(k)?'包含同时满足两条路径的双强股':'']),
-      ...(paired?[['both','双强股',report.rows.filter(both).length,'同时满足强势股和趋势股条件']]:[]),
-      ['review','待核查',report.counts.review||0],['all','股票池',report.total]];
+      ...(paired?[['both','双强股',count('both'),'同时满足强势股和趋势股条件']]:[]),
+      ['review','待核查',count('review')],['all','股票池',rangedRows.length]];
     if(!sets.some(a=>a[0]===group))group='pass';
     $('screenGroups').innerHTML=sets.map(([k,title,n,tip])=>'<button data-group="'+esc(k)+'"'+
       (tip?' title="'+esc(tip)+'"':'')+' aria-pressed="'+
       (k===group)+'">'+esc(title)+' <b>'+qty(n)+'</b></button>').join('');
   }
+  // Apply market cap after the full-market ranks and signals are published.
+  // Keep the list used by chart navigation in the same range as the dialog.
+  function updateUniverse(){
+    const source=report?.rows||[];
+    missingCaps=[];
+    rangedRows=range.error?[]:!range.active?source:source.filter(r=>{
+      const value=amount(r);
+      if(value==null)missingCaps.push(r);
+      return view.inCapRange(value,range);
+    });
+    screened=fresh?rangedRows.filter(r=>r.status==='pass'&&
+      (!r.securityId||!sec(r.symbol)?.securityId||r.securityId===sec(r.symbol).securityId))
+      .sort((a,b)=>b.rps120-a.rps120).map(r=>'s:'+r.symbol).filter(id=>byId.has(id)):[];
+    if(tab==='screen')drawList();
+  }
+  function changeRange(save=true){
+    range=view.capRange(capMin.value,capMax.value);
+    capMin.setAttribute('aria-invalid',String(range.invalidMin));
+    capMax.setAttribute('aria-invalid',String(range.invalidMax));
+    capClear.disabled=!capMin.value&&!capMax.value;
+    $('screenCap').dataset.active=String(range.active);
+    $('screenCapNote').textContent=range.error;
+    $('screenCapNote').hidden=!range.error;
+    if(save&&!range.error)put('screenCapRange',[view.capInYi(range.min),view.capInYi(range.max)]);
+    updateUniverse();
+    if(dialog.open){current='';filterList()}
+  }
+  function restoreRange(){
+    const saved=get('screenCapRange',null);
+    const valid=Array.isArray(saved)&&saved.length===2&&saved.every(v=>typeof v==='string'&&v.length<=24)
+      &&!view.capRange(...saved).error;
+    [capMin.value,capMax.value]=valid?saved:['',''];
+    changeRange(false);
+  }
+  capMin.oninput=capMax.oninput=()=>changeRange();
+  capClear.onclick=()=>{
+    capMin.value=capMax.value='';
+    changeRange();
+    capMin.focus();
+  };
+  dialog.addEventListener('close',()=>{if(range.error)restoreRange()});
+  restoreRange();
   function filterList(reset=true){
     if(!report)return;
     refreshGroups();
     refreshReasons();
     const pattern=reasons.find(r=>r[0]===$('screenReason').value)?.[2];
     const term=normal($('screenFind').value.trim());
-    rows=report.rows.filter(r=>{
+    const include=r=>{
       if(!matches(r,group))return false;
       if(pattern&&!hasReason(r,pattern))return false;
       if(!term)return true;
       const t=sec(r.symbol);
       return normal(r.symbol).includes(term)||t?.en.includes(term)||t?.labels.some(x=>x.includes(term));
-    }).sort(cmp);
+    };
+    rows=rangedRows.filter(include).sort(cmp);
+    missingCount=missingCaps.filter(include).length;
     if(reset)page=0;
     page=Math.max(0,Math.min(page,Math.ceil(rows.length/pageSize)-1));
     drawPage();
@@ -119,14 +169,17 @@
         '<span class="condition '+r.status+'">'+names[r.status]+'</span>';
       return '<tr data-symbol="'+code+'"><td><button class="screenTicker" aria-label="查看 '+code+' 的选股依据"><strong>'+
         code+'</strong><small>'+esc(t?.short||t?.name||'')+'</small></button></td><td>'+price(r.close)+'</td>'+
-        '<td title="'+esc(view.capTitle(cap,report.day))+'">'+view.capText(cap)+'</td>'+
+        '<td title="'+esc(capTip(cap))+'">'+capText(cap)+'</td>'+
         [50,120,250].map(n=>'<td class="'+(r['rps'+n]>=95?'leading':'')+'">'+num(r['rps'+n])+'</td>').join('')+
         '<td>'+hits+'</td></tr>';
     }).join('');
     $('screenScroll').scrollTop=0;
     const pages=Math.ceil(rows.length/pageSize);
     $('screenEmpty').hidden=!!rows.length;
-    $('screenCount').textContent='共 '+qty(rows.length)+' 只';
+    $('screenEmpty').textContent=range.error?'请调整市值范围':range.active&&missingCaps.length===report.rows.length?
+      '暂无可核实的当日市值，清空范围可查看股票':'没有找到相符的股票';
+    $('screenCount').textContent='共 '+qty(rows.length)+' 只'+(missingCount?' · 缺市值 '+qty(missingCount)+' 只':'');
+    $('screenCount').title=missingCount?'缺少当日可核实市值的股票已排除，清空范围可查看':'';
     $('screenPage').textContent=(pages?page+1:0)+' / '+pages;
     $('screenPrev').disabled=page===0;
     $('screenNext').disabled=page+1>=pages;
@@ -173,7 +226,7 @@
       (issues.length?'<div class="screenWarnings">'+issues.map(esc).join('<br>')+'</div>':'')+
       reviewGuide(row,meta)+
       '<div class="screenMetrics">'+metric('收盘价',price(row.close))+metric('成交股数',qty(row.volume))+
-        metric('市值 · 美元',view.capText(cap),view.capTitle(cap,report.day))+
+        metric('市值 · 亿美元',capText(cap),capTip(cap))+
         metric('RPS 50',num(row.rps50))+metric('RPS 120',num(row.rps120))+
         metric('RPS 250',num(row.rps250))+'</div>'+
       '<div class="signalLegend"><span class="yes">● 通过</span><span class="no">● 未过</span><span class="na">● 缺数</span></div>'+
@@ -206,7 +259,7 @@
         ' · 另有 '+qty(report.history.priorDays)+' 日历史快照':'');
     filterList(false);
   }
-  async function poll(){
+  async function poll(catalogChanged=false){
     clearTimeout(timer);
     const seq=++token;
     let wait=45000;
@@ -246,11 +299,8 @@
           if(previous&&chart.item?.id===selected)select(selected,false,true);
         }
       }
-      if(changed||wasFresh!==fresh||(!screened.length&&fresh&&report.counts.pass)){
-        screened=fresh?report.rows.filter(r=>r.status==='pass'&&
-          (!r.securityId||!sec(r.symbol)?.securityId||r.securityId===sec(r.symbol).securityId)).sort((a,b)=>b.rps120-a.rps120)
-          .map(r=>'s:'+r.symbol).filter(id=>byId.has(id)):[];
-        if(tab==='screen')drawList();
+      if(changed||wasFresh!==fresh||catalogChanged){
+        updateUniverse();
         if(dialog.open)render();
       }
     }catch{
@@ -283,7 +333,7 @@
   };
   $('screenReason').onchange=()=>filterList();
   $('screenFind').oninput=()=>{
-    if($('screenFind').value&&group!=='both'&&!group.startsWith('path:'))group='all';
+    if($('screenFind').value&&!range.active&&group!=='both'&&!group.startsWith('path:'))group='all';
     filterList();
   };
   $('screenPrev').onclick=()=>{if(page>0){page--;drawPage()}};
@@ -296,14 +346,14 @@
   };
   $('screenSave').onclick=()=>{
     if(!fresh||!rows.length)return;
-    const head=['美东日期','代码','证券 ID','公司名','收盘价','市值（美元）','RPS50','RPS120','RPS250','成交量','状态','路径','待核查',
+    const head=['美东日期','代码','证券 ID','公司名','收盘价','市值（亿美元）','市值（美元）','RPS50','RPS120','RPS250','成交量','状态','路径','待核查',
       ...report.meta.rules.map(r=>pathName(r.name)||'最终输出')];
     const field=v=>{
       let s=String(v??'');
       if(typeof v==='string'&&/^[\s]*[=+@\x2d]/.test(s))s="'"+s;
       return '"'+s.replaceAll('"','""')+'"';
     };
-    const lines=[head,...rows.map(r=>[report.day,r.symbol,r.securityId,sec(r.symbol)?.name,r.close,amount(r),r.rps50,r.rps120,r.rps250,
+    const lines=[head,...rows.map(r=>[report.day,r.symbol,r.securityId,sec(r.symbol)?.name,r.close,view.capInYi(amount(r)),amount(r),r.rps50,r.rps120,r.rps250,
       r.volume,names[r.status],pathLabels(r).join(' + '),r.issues.join(' / '),...r.values])];
     const url=URL.createObjectURL(new Blob(['\ufeff',lines.map(line=>line.map(field).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
     const a=document.createElement('a');
@@ -339,7 +389,10 @@
     el.querySelector('[data-dismiss]').onclick=()=>el.close();
     el.addEventListener('click',e=>{if(e.target===el)el.close()});
   }
-  window.addEventListener('caps-ready',()=>{if(dialog.open&&report)filterList(false)});
-  window.addEventListener('market-ready',poll);
+  window.addEventListener('caps-ready',()=>{
+    updateUniverse();
+    if(dialog.open&&report)filterList(false);
+  });
+  window.addEventListener('market-ready',()=>poll(true));
   if(catalogVersion>=0)poll();
 })();

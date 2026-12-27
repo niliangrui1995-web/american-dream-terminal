@@ -102,11 +102,40 @@ window.quoteView = (() => {
       day + ' 美东收盘 · Nasdaq 市值 ' + value.toLocaleString('en-US') +
       ' 美元 · 多股类或存托凭证按来源口径展示，请勿跨代码相加';
   }
+  // Convert 亿美元 to whole dollars by shifting decimal digits. Comparing a
+  // rounded display string (or multiplying a float) loses exact endpoints.
+  function capLimit(text) {
+    const input = text.normalize('NFKC').trim();
+    if (!input) return null;
+    if (!/^(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{0,8})?|\.\d{1,8})$/.test(input)) return NaN;
+    const [whole, fraction=''] = input.replaceAll(',', '').split('.');
+    const dollars = Number(whole + fraction.padEnd(8, '0'));
+    return Number.isSafeInteger(dollars) ? dollars : NaN;
+  }
+  function capRange(low, high) {
+    const min = capLimit(low), max = capLimit(high);
+    const reversed = min != null && max != null && min > max;
+    const invalidMin = reversed || Number.isNaN(min), invalidMax = reversed || Number.isNaN(max);
+    const error = reversed ? '最低市值不能高于最高市值' :
+      invalidMin || invalidMax ? '市值请填非负数字，最多保留 8 位小数' : '';
+    return {min, max, active:min != null || max != null, invalidMin, invalidMax, error};
+  }
+  function inCapRange(value, range) {
+    if (!range.active) return true;
+    return !range.error && Number.isSafeInteger(value) && value > 0 &&
+      (range.min == null || value >= range.min) && (range.max == null || value <= range.max);
+  }
+  function capInYi(value) {
+    if (!Number.isSafeInteger(value) || value < 0) return '';
+    const digits = String(value).padStart(9, '0');
+    return (digits.slice(0,-8) + '.' + digits.slice(-8)).replace(/\.?0+$/, '');
+  }
   function sameIssue(ids, identities, lookup) {
     return ids.filter(id => {
       const item = lookup.get(id);
       return item && (!identities[id] || !item.securityId || identities[id] === item.securityId);
     });
   }
-  return {apply, title, subtitle, verify, series, compare, sameIssue, marketCap, capText, capTitle};
+  return {apply, title, subtitle, verify, series, compare, sameIssue, marketCap, capText, capTitle,
+    capRange, inCapRange, capInYi};
 })();
