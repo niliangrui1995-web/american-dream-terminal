@@ -35,8 +35,13 @@
   const pct=x=>x==null?'—':price(x,2)+'%';
   const notice=s=>{$('screenStatus').hidden=!s;$('screenStatus').textContent=s};
   const sec=s=>byId.get('s:'+s);
-  const amount=r=>r.last===report.day&&report.version===catalogVersion?
-    capValue(sec(r.symbol),report.day,r.securityId):null;
+  const amount=r=>{
+    const t=sec(r.symbol);
+    if(r.last!==report.day||report.version!==catalogVersion||!t||t.identityIssue||
+       t.securityId!==r.securityId||t.last!==report.day)return null;
+    return 'marketCap' in r?r.marketCap:capValue(t,report.day,r.securityId);
+  };
+  const capRule=meta=>'市值 ≥ '+view.capInYi(meta.minMarketCap)+' 亿美元';
   const capMin=$('screenCapMin'),capMax=$('screenCapMax'),capClear=$('screenCapClear');
   const capFormat=new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
   const capText=v=>v==null?'—':v<1e6?'&lt;0.01':capFormat.format(v/1e8);
@@ -56,6 +61,7 @@
     ['gaps','缺交易日或成交量',/缺当日日线|缺 .*交易日|无有效成交量|含零成交|累计 COUNT/],
     ['conflict','价量冲突',/收盘价不符|成交量不符|日文件与本地/],
     ['identity','证券身份',/证券身份|发行人|股类或交易所|身份不一致/],
+    ['marketCap','市值待核实',/当日市值/],
     ['action','公司行动与行情',/^\d{4}-\d\d-\d\d |证券或公司行动|复权|经核实的连续/],
     ['missing','指标缺数',/规则中|规则所需/]
   ];
@@ -63,6 +69,7 @@
   function reviewGuide(row,meta){
     if(row.status!=='review')return '';
     const tips=[];
+    if(hasReason(row,/当日市值/))tips.push('当日市值核实后重新选股。');
     if(row.tradedBars!=null&&row.tradedBars<meta.history){
       tips.push('本策略需要 '+qty(meta.history)+' 个有效成交日，当前可用 '+qty(row.tradedBars)+' 个。');
     }
@@ -222,7 +229,9 @@
             (val(row,name)===1?'通过':val(row,name)===0?'未通过':'缺数')+'</span></div>';
         }).join('')+'</section>';
     }).join('');
-    const ruleList=meta.rules.map((r,i)=>'<div class="rawRule"><div><b>'+esc(pathName(r.name)||'最终输出')+
+    const gate=meta.minMarketCap?'<section class="pathGroup"><div class="pathHeader"><b>入选条件 · '+
+      capRule(meta)+'</b>'+badge(cap==null?null:Number(cap>=meta.minMarketCap))+'</div></section>':'';
+    const ruleList=meta.rules.map((r,i)=>'<div class="rawRule"><div><b>'+esc(pathName(r.name)||'技术公式输出')+
       '</b><span>'+ruleValue(row,i,r)+'</span></div><code>'+esc(r.expr)+'</code></div>').join('');
     const issues=row.issues.concat(row.notes.map(n=>'历史提示 · '+n));
     const paths=pathLabels(row);
@@ -239,7 +248,7 @@
         metric('RPS 50',num(row.rps50))+metric('RPS 120',num(row.rps120))+
         metric('RPS 250',num(row.rps250))+'</div>'+
       '<div class="signalLegend"><span class="yes">● 通过</span><span class="no">● 未过</span><span class="na">● 缺数</span></div>'+
-      summary+'<details class="ruleDetails"><summary>公式逐项值 · '+meta.rules.length+' 项</summary>'+ruleList+'</details>';
+      gate+summary+'<details class="ruleDetails"><summary>公式逐项值 · '+meta.rules.length+' 项</summary>'+ruleList+'</details>';
     $('screenChart').onclick=()=>{
       dialog.close();
       if(row.status==='pass'&&fresh){tab='screen';editing=false;sortBy=''}
@@ -260,6 +269,7 @@
     if(!report)return;
     dictionary=new Map(report.meta.rules.map((r,i)=>[r.name,i]));
     $('screenSub').textContent=report.meta.title+'  /  '+report.day+' 美东 · 前复权'+
+      (report.meta.minMarketCap?' · 入选须满足'+capRule(report.meta):'')+
       (report.preliminary?' · 初选':report.step?' · 正式名单':'');
     $('screenInfo').textContent='有成交 '+qty(report.covered)+' / '+qty(report.total)+
       '　RPS 样本 50 日 '+qty(report.samples[50])+' · 120 日 '+qty(report.samples[120])+' · 250 日 '+qty(report.samples[250])+
@@ -271,6 +281,8 @@
   }
   async function poll(catalogChanged=false){
     clearTimeout(timer);
+    // Wait for market-ready before matching screened caps to the security directory.
+    if(catalogVersion<0)return;
     const seq=++token;
     let wait=45000;
     try{
@@ -365,14 +377,14 @@
   $('screenSave').onclick=()=>{
     if(!fresh||!rows.length)return;
     const head=['美东日期','代码','证券 ID','公司名','收盘价','市值（亿美元）','市值（美元）','RPS50','RPS120','RPS250','成交量','状态','路径','待核查',
-      ...report.meta.rules.map(r=>pathName(r.name)||'最终输出')];
+      '最低市值（美元）',...report.meta.rules.map(r=>pathName(r.name)||'技术公式输出')];
     const field=v=>{
       let s=String(v??'');
       if(typeof v==='string'&&/^[\s]*[=+@\x2d]/.test(s))s="'"+s;
       return '"'+s.replaceAll('"','""')+'"';
     };
     const lines=[head,...rows.map(r=>[report.day,r.symbol,r.securityId,sec(r.symbol)?.name,r.close,view.capInYi(amount(r)),amount(r),r.rps50,r.rps120,r.rps250,
-      r.volume,names[r.status],pathLabels(r).join(' + '),r.issues.join(' / '),...r.values])];
+      r.volume,names[r.status],pathLabels(r).join(' + '),r.issues.join(' / '),report.meta.minMarketCap,...r.values])];
     const url=URL.createObjectURL(new Blob(['\ufeff',lines.map(line=>line.map(field).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
     const a=document.createElement('a');
     a.href=url;a.download='美国梦选股-'+report.day+(report.preliminary?'-初选':'')+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);

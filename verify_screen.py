@@ -8,11 +8,12 @@ from math import floor
 import duckdb
 
 import close_review
+import market_cap
 from corporate_actions import Actions, read_table
 from price_basis import checked_plan
 from point_in_time import sid_of
 from screen_data import HOME, read_json, save_json, stocks
-from screener import (INPUT, PERIODS, calendar_index, fingerprint, market_rows, quality,
+from screener import (INPUT, MIN_MARKET_CAP_USD, PERIODS, calendar_index, fingerprint, market_rows, quality,
                       validate_rows)
 
 
@@ -40,6 +41,8 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         report = read_json(root / "latest.json")
     check(report and report["signature"] == fingerprint(snapshot, root, source), "结果缺失或已经过期")
     day = report["day"]
+    check(report["meta"].get("minMarketCap") == MIN_MARKET_CAP_USD, "最低市值条件不一致")
+    caps = market_cap.screen_caps(snapshot, day)
     if output is None:
         output = root / "preview" if report.get("preliminary") else root
     review = close_review.current(snapshot, day)
@@ -64,6 +67,11 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         volumes = x["v"][lo:hi]
         plan = checked_plan(book, sym, ts, x["o"][lo:hi], prices, volumes, snapshot.baseline["s"])
         check(sid_of(item) == r["securityId"], f"{sym} 证券身份有变更")
+        cap = caps.get(item["id"])
+        check(r["marketCap"] == cap, f"{sym} 市值与当日快照不一致")
+        if r["values"][-1] == 1 and not r["issues"]:
+            expected = "pass" if cap is not None and cap >= MIN_MARKET_CAP_USD else "fail"
+            check(cap is not None and r["status"] == expected, f"{sym} 市值筛选结果不一致")
         check(item["last"] == r["last"] == ts[-1] and r["first"] == ts[0] and
               item["count"] == r["bars"] == len(ts) and r["close"] == prices[-1] and
               r["volume"] == volumes[-1], f"{sym} 原始行情不一致")
@@ -122,6 +130,9 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     csv_rows = read_table(output / "selected.csv")
     check(len(selected) == len(csv_rows) and {r["代码"] for r in csv_rows} == selected,
           "入选 CSV 与终端名单不一致")
+    check(all(r["市值（美元）"] == str(caps.get("s:" + r["代码"])) and
+              r["最低市值（美元）"] == str(MIN_MARKET_CAP_USD) for r in csv_rows),
+          "入选 CSV 市值与当日快照不一致")
     check(report["signature"] == fingerprint(snapshot, root, source), "校验时行情或公式发生变化")
     details = dict(day=day, symbols=len(rows), ranked=samples, checked=len(rows)*len(returns),
                    selected=len(selected), rules=len(report["meta"]["rules"]), signature=report["signature"])

@@ -462,11 +462,12 @@ def main(*, desktop=False):
 
         def post_close(batches):
             current = server.snapshot
+            # Publish the matching cap batch before the screen takes its input fingerprint.
+            if market_cap.refresh(current) is not None:
+                server.cap_revision += 1
             # Do not recalculate yesterday against today's directory if quotes are delayed.
             if server.updater.status()["day"] == stock_day(current):
                 server.screen.request(current, batches=batches)
-            if market_cap.refresh(current) is not None:
-                server.cap_revision += 1
 
         server.updater = DailyUpdater(snapshot, refresh, after_close=post_close)
         tray = None

@@ -116,6 +116,10 @@ def _folder(snapshot):
     return Path(snapshot.dbfile).parent / "market_caps"
 
 
+def cache_path(snapshot, day):
+    return _folder(snapshot) / f"{day}.json"
+
+
 def _root(snapshot):
     return Path(snapshot.files["s"][0]).parent / "screening"
 
@@ -229,7 +233,7 @@ def _download():
 
 def _cache_read(snapshot, day):
     try:
-        data = screen_data.read_json(_folder(snapshot) / f"{day}.json")
+        data = screen_data.read_json(cache_path(snapshot, day))
     except (ValueError, OSError):
         return None
     if (isinstance(data, dict) and isinstance(data.get("entries"), dict)
@@ -327,7 +331,7 @@ def _refresh(snapshot, day):
         payload = _stored_batch(folder, day)
         result = _validate(snapshot, day, payload) if payload is not None else _fetch_validated(snapshot, day, folder)
         if result and _current(snapshot, day):
-            screen_data.save_json(folder / f"{day}.json", result)
+            screen_data.save_json(cache_path(snapshot, day), result)
             return len(result["entries"])
 
 
@@ -346,24 +350,30 @@ def refresh(snapshot, *, progress=None):
         return None
 
 
-def catalog(snapshot):
-    """Read local values only. Do not expose another day or another issue's record."""
-    day = _day(snapshot)
-    result = dict(day=day, version=snapshot.version, identityRevision=str(snapshot.issue_stamp),
-                  source="Nasdaq", caps={})
+def screen_caps(snapshot, day, *, live=False):
+    """Use only the verified batch matching the screen's session, data and issue IDs."""
+    if not day or day != _day(snapshot) or getattr(snapshot, "directory_day", "") not in ("", day):
+        return {}
     try:
-        if not _current(snapshot, day):
-            return result
+        if live and not _current(snapshot, day):
+            return {}
         cache = _cache_read(snapshot, day)
         if not cache:
-            return result
+            return {}
         valid = {}
         for key, (sid, close, amount) in cache["entries"].items():
             item = snapshot.items.get(key)
             if (item and item["id"] == key and _eligible(item, day) and item["securityId"] == sid
                     and item["close"] == close and type(amount) is int and 0 < amount <= MAX_USD):
                 valid[key] = amount
-        result["caps"] = valid
+        return valid
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         LOG.warning("本地市值缓存不可用", exc_info=True)
-    return result
+        return {}
+
+
+def catalog(snapshot):
+    """The live quote page additionally requires the latest closed session."""
+    day = _day(snapshot)
+    return dict(day=day, version=snapshot.version, identityRevision=str(snapshot.issue_stamp),
+                source="Nasdaq", caps=screen_caps(snapshot, day, live=True))

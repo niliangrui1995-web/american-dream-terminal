@@ -13,6 +13,8 @@ import duckdb
 import numpy as np
 
 import daily_store as store
+import market_cap
+from point_in_time import sid_of
 from daily_update import sessions
 from screen_data import save_json
 from screen_service import ScreenService, quote_delay
@@ -99,15 +101,54 @@ class OfflineTests(unittest.TestCase):
                 self.quotes[symbol] = dict(asof=self.day, price=close, volume=volume)
             db.executemany("INSERT INTO samples VALUES (?,?,?,?,?,?,?)", rows)
             db.execute("COPY samples TO ? (FORMAT PARQUET)", [str(self.src)])
-        self.snapshot = SimpleNamespace(items=self.items, baseline={"s": self.day}, version=1, dbfile=self.db)
+        self.snapshot = SimpleNamespace(items=self.items, baseline={"s": self.day}, version=1, dbfile=self.db,
+                                        files={"s": (self.src, None)}, issue_stamp=0)
+        for item in self.items.values():
+            item["securityId"] = sid_of(item)
+        self.save_caps(self.day)
         save_events(self.root, cash=[("ZZXA", self.days[10], 2.)], end=self.day)
         self.strategy = self.root / "strategy.tdx"
         self.strategy.write_text("强度:=EXTDATA_USER(2,0)/10; 通过:=强度>=80; 通过 AND VOL>0;", encoding="utf-8")
         save_json(self.root / "strategy.json", dict(history=279, requireAll=True, branches={"通过": ["强度"]}))
         save_json(self.root / "closing_quotes" / (self.day + ".json"), self.quotes)
 
+    def save_caps(self, day, amount=5_000_000_000):
+        entries = {k: [item["securityId"], item["close"], amount] for k, item in self.items.items()}
+        save_json(market_cap.cache_path(self.snapshot, day), dict(
+            day=day, version=self.snapshot.version, source="Nasdaq", identityRevision="0",
+            files=market_cap._stamp(self.snapshot), entries=entries))
+
     def run_case(self):
         return screener.execute(self.snapshot, root=self.root, source=self.src, online=False, progress=str)
+
+    def test_cap_floor_is_inclusive_preserves_rps_and_invalidates_results(self):
+        original = self.run_case()
+        self.assertEqual(original["meta"]["minMarketCap"], 5_000_000_000)
+        self.assertEqual(original["rows"][2]["status"], "pass")
+        service = ScreenService(self.root)
+        self.addCleanup(service.close)
+        self.assertFalse(service.state(self.snapshot)["stale"])
+        self.save_caps(self.day, 4_999_999_999)
+        self.assertTrue(service.state(self.snapshot)["stale"])
+        reduced = self.run_case()
+        row = reduced["rows"][2]
+        self.assertEqual((row["status"], row["hits"], row["marketCap"]), ("fail", [], 4_999_999_999))
+        self.assertEqual(row["values"], original["rows"][2]["values"])
+        self.assertEqual(row["rps250"], 100.)
+        self.assertEqual(reduced["samples"], original["samples"])
+        self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["selected"], 0)
+        self.save_caps(self.day, 5_000_000_001)
+        self.assertEqual(self.run_case()["rows"][2]["hits"], ["通过"])
+
+    def test_no_cap_cannot_pass_even_with_positive_technical_signal(self):
+        market_cap.cache_path(self.snapshot, self.day).unlink()
+        result = self.run_case()
+        row = result["rows"][2]
+        self.assertIsNone(row["marketCap"])
+        self.assertEqual((row["status"], row["hits"]), ("review", []))
+        self.assertIn("缺少已核实的当日市值", row["issues"])
+        self.assertEqual(result["rows"][0]["status"], "fail")
+        self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["selected"], 0)
 
     def test_price_only_strategy_needs_no_side_files(self):
         (self.root/"closing_quotes"/(self.day+".json")).unlink()
@@ -142,6 +183,7 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(json.loads((self.root/"latest.json").read_bytes()), previous)
         self.assertTrue(ScreenService(self.root).state(self.snapshot)["stale"])
         save_events(self.root, splits=[("ZZXC", following, "2:1")], end=following)
+        self.save_caps(following)
         current = self.run_case()
         self.assertEqual(current["day"], following)
         evidence = json.loads((self.root/"closing_quotes"/(following+".json")).read_bytes())
@@ -223,7 +265,7 @@ class OfflineTests(unittest.TestCase):
         def worker(snap, **kwargs):
             ready.set()
             release.wait(5)
-            return dict(signature=screener.fingerprint(snap, self.root), day=self.day, total=4, generated=1)
+            return dict(signature=screener.fingerprint(snap, self.root, self.src), day=self.day, total=4, generated=1)
         with patch("screen_service.execute", side_effect=worker) as execute:
             self.assertTrue(service.request(self.snapshot))
             self.assertTrue(ready.wait(5))

@@ -17,6 +17,7 @@ import pandas as pd
 
 from corporate_actions import Actions, ledger_files
 import close_review
+import market_cap
 import point_in_time as history
 import security_master as identities
 from price_basis import checked_plan
@@ -30,7 +31,8 @@ LOG = logging.getLogger("screener")
 INPUT = store.ROOT / "data" / "美股日线.parquet"
 PERIODS = {1: 120, 2: 250, 3: 50}
 DEMO = "强度:=EXTDATA_USER(3,0)/10; 趋势:=C>MA(C,30); 趋势 AND 强度>=90;"
-SCHEMA = 4
+SCHEMA = 5
+MIN_MARKET_CAP_USD = 5_000_000_000
 RECHECK_QUOTES = {"两源收盘价不符", "两源成交量不符"}
 
 
@@ -84,9 +86,10 @@ def fingerprint(snapshot, root=HOME, source=INPUT):
              Path(__file__), Path(__file__).with_name("tdx_engine.py"), Path(__file__).with_name("listing_history.py"),
              Path(__file__).with_name("corporate_actions.py"), Path(__file__).with_name("screen_data.py"),
              root / "sources" / "funds.csv", *ledger_files(root)]
+    files += [market_cap.cache_path(snapshot, day), Path(market_cap.__file__)]
     files += [Path(__file__).with_name(n) for n in ("security_master.py", "price_basis.py", "point_in_time.py")]
     data = [(f.name, f.stat().st_mtime_ns, f.stat().st_size) for f in files if f.is_file()]
-    key = (SCHEMA, day, snapshot.version, getattr(snapshot, "issue_stamp", 0),
+    key = (SCHEMA, MIN_MARKET_CAP_USD, day, snapshot.version, getattr(snapshot, "issue_stamp", 0),
            history.signature(root, day), close_review.inputs(close_review.current(snapshot, day)), data)
     return hashlib.sha256(str(key).encode()).hexdigest()
 
@@ -353,6 +356,20 @@ def run_rules(rules, rows, x, t, cuts, ranks, progress, stop):
             row["status"] = "review" if row["issues"] else "pass" if signal == 1 else "fail"
 
 
+def apply_market_cap(rows, caps):
+    """Apply the USD floor after ranking. Keep the raw technical signal for inspection."""
+    for row in rows:
+        amount = caps.get("s:" + row["symbol"])
+        row["marketCap"] = amount
+        if row["status"] != "pass":
+            continue
+        if amount is None:
+            row["issues"].append("缺少已核实的当日市值")
+            row["status"] = "review"
+        elif amount < MIN_MARKET_CAP_USD:
+            row["status"] = "fail"
+
+
 def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     check_cutoff(snapshot)
     signature = fingerprint(snapshot, root, source)
@@ -404,6 +421,8 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
             if None in row["values"] and not row["issues"]:
                 row["issues"].append("规则中存在缺失指标")
                 row["status"] = "review"
+    meta["minMarketCap"] = MIN_MARKET_CAP_USD
+    apply_market_cap(rows, market_cap.screen_caps(snapshot, day))
     progress("核对结果并写入本地")
     check_cutoff(snapshot)
     if signature != fingerprint(snapshot, root, source):
@@ -420,6 +439,7 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
                        if row["values"][i] == 1 and row["status"] == "pass"]
     counts = Counter(r["status"] for r in rows)
     if any(r["status"] == "pass" and (r["last"] != day or r["volume"] <= 0
+                                       or (r["marketCap"] or 0) < MIN_MARKET_CAP_USD
                                        or r["issues"] or r["values"][-1] != 1) for r in rows):
         raise ValueError("选股结果未通过完整性校验")
     payload = dict(day=day, version=snapshot.version, generated=int(time.time()), meta=meta,
@@ -467,15 +487,16 @@ def exports(root, payload, ledger):
     rows = payload["rows"]
     header = ["美东日期", "代码", "结果", "路径", "收盘价", "成交股数",
               "RPS50", "RPS120", "RPS250", "首根日线", "末日", "日线数", "参与计算的成交日", "待核查", "历史提示"]
-    header.append("证券 ID")
-    header.extend(x["name"] or "最终输出" for x in payload["meta"]["rules"])
+    header.extend(["证券 ID", "市值（美元）", "最低市值（美元）"])
+    header.extend(x["name"] or "技术公式输出" for x in payload["meta"]["rules"])
 
     def fields(r):
         return [payload["day"], r["symbol"],
                 {"pass": "入选", "fail": "未入选", "review": "待核查"}[r["status"]],
                 " + ".join(r["hits"]), r["close"], r["volume"],
                 r["rps50"], r["rps120"], r["rps250"], r["first"], r["last"], r["bars"],
-                r["tradedBars"], " / ".join(r["issues"]), " / ".join(r["notes"]), r["securityId"], *r["values"]]
+                r["tradedBars"], " / ".join(r["issues"]), " / ".join(r["notes"]), r["securityId"],
+                r["marketCap"], payload["meta"]["minMarketCap"], *r["values"]]
 
     csvfile("screen.csv", header, map(fields, rows))
     csvfile("selected.csv", header, (fields(r) for r in rows if r["status"] == "pass"))
@@ -489,6 +510,8 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
     stop = stop or threading.Event()
     pool = dict(sorted(stocks(snapshot, root).items()))
     day = stock_day(snapshot)
+    if online and not market_cap.screen_caps(snapshot, day):
+        market_cap.refresh(snapshot, progress=progress)
     progress(f"{day} · 核对拆合股和现金分红")
     feeds = Feeds(stop, root) if online else None
     review = close_review.current(snapshot, day)
