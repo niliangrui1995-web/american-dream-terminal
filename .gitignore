@@ -1,5 +1,6 @@
 # Private quotes, daily exports and runtime state
 /data/
+/web/company-names.local.json
 /.init-cache/
 /.init-*/
 *.sqlite*

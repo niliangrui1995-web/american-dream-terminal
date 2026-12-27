@@ -15,7 +15,7 @@ let tab='watch',watch=get('watch',DEFAULTS.slice()),recent=get('recent',[]),sort
 let selected='',requestNo=0,filter='all',found=[],focusRow=0,toastTimer;
 const query=$('query');
 const escapeHTML=str=>String(str).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const normal=s=>s.toLowerCase().normalize('NFKC').replace(/[\s.&^,_\-\/]/g,'');
+const normal=s=>s.normalize('NFKC').toLowerCase().replace(/[\s.&^,_\-\/·・]/g,'');
 const qty=n=>n.toLocaleString('en-US');
 const priceDiff=(v,p)=>p==null?'—':signed(v-p,Math.abs(v)<1?4:2);
 const isIndex=t=>t.category==='index';
@@ -133,12 +133,13 @@ async function select(id,remember=true,refresh=false){
 function rank(t,q,raw){
   if(raw.startsWith('^')&&!isIndex(t))return 99;
   if(raw===t.symbol.toLowerCase()||raw==='^'+t.symbol.toLowerCase())return 0;
-  if(t.labels.includes(q))return 1;
-  if(t.code===q)return 2;
+  if(t.code===q)return 1;
+  if(t.labels.includes(q))return 2;
   if(t.code.startsWith(q))return 3;
   if(t.labels.some(x=>x.startsWith(q)))return 4;
   if(t.en.startsWith(q))return 5;
-  if(t.labels.some(x=>x.includes(q)))return 6;
+  // Short initials should match a name prefix, not the middle of "pingguo".
+  if(!/^[a-z]{1,2}$/.test(q)&&t.labels.some(x=>x.includes(q)))return 6;
   if(t.code.includes(q))return 7;
   if(t.en.includes(q))return 8;
   return 99;
@@ -167,7 +168,7 @@ function renderResults(reset=true){
   $('results').innerHTML=found.map((t,i)=>
     '<div role="option" id="result'+i+'" class="result '+(i===focusRow?'focused':'')+'" data-k="'+i+'" data-id="'+t.id+'" aria-selected="'+(i===focusRow)+'">'+logo(t)+
     '<div class="labels"><strong class="ellipsis">'+t.symbol+'<span>'+escapeHTML(t.short)+'</span></strong><small class="ellipsis">'+escapeHTML(t.name)+'</small></div>'+
-    '<span class="type">'+(cats[t.category]||'证券')+'</span>'+starButton(t.id)+'</div>').join('')||'<div class="blank">没有匹配的标的<br>请换用代码、公司名或常用中文名</div>';
+    '<span class="type">'+(cats[t.category]||'证券')+'</span>'+starButton(t.id)+'</div>').join('')||'<div class="blank">没有匹配的标的<br>可试试代码、英文名、中文名或拼音首字母</div>';
   if(found.length)query.setAttribute('aria-activedescendant','result'+focusRow);else query.removeAttribute('aria-activedescendant');
   document.querySelectorAll('#filters button').forEach(b=>b.classList.toggle('on',b.dataset.group===filter));
 }
@@ -330,14 +331,14 @@ $('defaults').onclick=()=>{Object.assign(prefs,initialPrefs);updatePrefs();close
 let catalogVersion=-1,loadNumber=0,syncTimer=0,syncRequest=0,userChecking=false;
 async function refreshCatalog(initial=false){
     const sequence=++loadNumber;
-    const payload=await load('/api/instruments');
+    const [payload,directory]=await Promise.all([load('/api/instruments'),window.companySearch.load()]);
     if(sequence!==loadNumber)return;
     const old=byId.get(selected);
     catalogVersion=payload.version;
     byId.clear();cache.clear();
     window.asof=payload.asof;
     for(const t of payload.items){
-      const names=window.securityNames?.[t.id]||[];
+      const names=window.companySearch.labels(t,directory);
       t.short=names[0]||t.name.replace(/\s+(-\s+)?(Common Stock|Ordinary Shares|Class [A-Z] Common Stock|American Depositary Shares).*$/i,'');
       t.pct=change(t.close,t.prev);t.en=normal(t.name);t.code=normal(t.symbol);t.labels=names.map(normal);
       t.rank=PRIORITY.includes(t.id)?PRIORITY.indexOf(t.id):names.length?100:500;
