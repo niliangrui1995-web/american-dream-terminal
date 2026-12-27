@@ -68,7 +68,9 @@
 .routeTag,.ruleFlag,.detailStatus{font:550 11px var(--ui);padding:3px 6px;border-radius:5px}
 .routeTag,.detailStatus.pass,.ruleFlag.yes{color:var(--sea);background:#163733}
 .routeTag+.routeTag{margin-left:4px}
-.routeTag:nth-child(even){color:#cdb7ff;background:#312a49}
+.routeTag.trend{color:#cdb7ff;background:#312a49}
+.routeTag.both,.detailStatus.both{color:#f4cc87;background:#3c3020}
+#screenGroups [data-group="both"][aria-pressed=true]{color:#ffda99;background:#493820}
 .condition{font-size:12px;color:#98a5bb}
 #screenPager{flex:none;gap:9px;padding:6px 15px;color:#a6b3c7;font-size:12px;border-top:1px solid var(--stroke)}
 #screenCount{margin-right:auto}

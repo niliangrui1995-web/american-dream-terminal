@@ -4,6 +4,20 @@
   const columns=[['symbol','股票'],['close','收盘'],['marketCap','市值 · 美元'],['rps50','RPS 50'],
     ['rps120','RPS 120'],['rps250','RPS 250'],['hits','入选路径']];
   const names={pass:'入选',review:'待核查',fail:'未入选'};
+  // Keep the engine's branch IDs for rule lookups. The overlap is a view, not a new signal.
+  const pathNames=new Map([['MRGC','强势股'],['SXHCG','趋势股']]);
+  const pathName=k=>pathNames.get(k)??k;
+  const both=r=>r.status==='pass'&&r.hits.includes('MRGC')&&r.hits.includes('SXHCG');
+  function pathLabels(r){
+    if(r.status!=='pass')return [];
+    if(both(r))return ['双强股',...r.hits.filter(k=>!pathNames.has(k))];
+    return r.hits.map(pathName);
+  }
+  function matches(r,group){
+    if(group==='both')return both(r);
+    if(group.startsWith('path:'))return r.status==='pass'&&r.hits.includes(group.slice(5));
+    return group==='all'||group===r.status;
+  }
   const pageSize=80;
   let report=null, key='rps120', order=-1, page=0, group='pass', current='', rows=[], timer, token=0;
   let dictionary=new Map(), fresh=false;
@@ -13,7 +27,7 @@
   const sec=s=>byId.get('s:'+s);
   const amount=r=>r.last===report.day&&report.version===catalogVersion?
     capValue(sec(r.symbol),report.day,r.securityId):null;
-  const pick=(r,k)=>k==='marketCap'?amount(r):k==='hits'?r.hits.join(' · ')||names[r.status]:r[k];
+  const pick=(r,k)=>k==='marketCap'?amount(r):k==='hits'?pathLabels(r).join(' · ')||names[r.status]:r[k];
   const cmp=(a,b)=>{
     const x=pick(a,key),y=pick(b,key);
     if(x==null||y==null)return (x==null)-(y==null)||a.symbol.localeCompare(b.symbol);
@@ -60,11 +74,15 @@
   }
   function refreshGroups(){
     const branches=Object.keys(report.meta.branches);
+    const paired=branches.includes('MRGC')&&branches.includes('SXHCG');
     const sets=[['pass','全部入选',report.counts.pass||0],
-      ...branches.map(k=>['path:'+k,k,report.rows.filter(r=>r.hits.includes(k)).length]),
+      ...branches.map(k=>['path:'+k,pathName(k),report.rows.filter(r=>matches(r,'path:'+k)).length,
+        paired&&pathNames.has(k)?'包含同时满足两条路径的双强股':'']),
+      ...(paired?[['both','双强股',report.rows.filter(both).length,'同时满足强势股和趋势股条件']]:[]),
       ['review','待核查',report.counts.review||0],['all','股票池',report.total]];
     if(!sets.some(a=>a[0]===group))group='pass';
-    $('screenGroups').innerHTML=sets.map(([k,title,n])=>'<button data-group="'+esc(k)+'" aria-pressed="'+
+    $('screenGroups').innerHTML=sets.map(([k,title,n,tip])=>'<button data-group="'+esc(k)+'"'+
+      (tip?' title="'+esc(tip)+'"':'')+' aria-pressed="'+
       (k===group)+'">'+esc(title)+' <b>'+qty(n)+'</b></button>').join('');
   }
   function filterList(reset=true){
@@ -74,7 +92,7 @@
     const pattern=reasons.find(r=>r[0]===$('screenReason').value)?.[2];
     const term=normal($('screenFind').value.trim());
     rows=report.rows.filter(r=>{
-      if(group!=='all'&&group!==r.status&&!(group.startsWith('path:')&&r.hits.includes(group.slice(5))))return false;
+      if(!matches(r,group))return false;
       if(pattern&&!hasReason(r,pattern))return false;
       if(!term)return true;
       const t=sec(r.symbol);
@@ -91,7 +109,8 @@
        (field===key?(order<0?' ↓':' ↑'):'')+'</button></th>').join('');
     $('screenList').innerHTML=part.map(r=>{
       const t=sec(r.symbol), code=esc(r.symbol), cap=amount(r);
-      const hits=r.hits.map(x=>'<span class="routeTag">'+esc(x)+'</span>').join('')||
+      const hits=pathLabels(r).map(x=>'<span class="routeTag'+(x==='双强股'?' both':x==='趋势股'?' trend':'')+
+        '">'+esc(x)+'</span>').join('')||
         '<span class="condition '+r.status+'">'+names[r.status]+'</span>';
       return '<tr data-symbol="'+code+'"><td><button class="screenTicker" aria-label="查看 '+code+' 的选股依据"><strong>'+
         code+'</strong><small>'+esc(t?.short||t?.name||'')+'</small></button></td><td>'+price(r.close)+'</td>'+
@@ -128,7 +147,7 @@
     const cap=amount(row);
     const metric=(label,v,title='')=>'<div title="'+esc(title)+'"><small>'+label+'</small><strong>'+v+'</strong></div>';
     const summary=Object.entries(meta.branches).map(([k,children])=>{
-      return '<section class="pathGroup"><div class="pathHeader"><b>'+esc(k)+'</b>'+badge(val(row,k))+'</div>'+
+      return '<section class="pathGroup"><div class="pathHeader"><b>'+esc(pathName(k))+'</b>'+badge(val(row,k))+'</div>'+
         children.map(name=>{
           const rule=meta.rules[dictionary.get(name)];
           return '<div class="pathLine"><span class="signalDot '+dot(val(row,name))+'"></span><div><b>'+
@@ -136,13 +155,14 @@
             (val(row,name)===1?'通过':val(row,name)===0?'未通过':'缺数')+'</span></div>';
         }).join('')+'</section>';
     }).join('');
-    const ruleList=meta.rules.map((r,i)=>'<div class="rawRule"><div><b>'+esc(r.name||'最终输出')+
+    const ruleList=meta.rules.map((r,i)=>'<div class="rawRule"><div><b>'+esc(pathName(r.name)||'最终输出')+
       '</b><span>'+ruleValue(row,i,r)+'</span></div><code>'+esc(r.expr)+'</code></div>').join('');
     const issues=row.issues.concat(row.notes.map(n=>'历史提示 · '+n));
+    const paths=pathLabels(row);
     host.innerHTML='<div class="detailHeading"><div><div class="detailCode"><b>'+esc(current)+'</b>'+
       (t?starButton(t.id):'')+'</div><small>'+esc(t?.short||'')+'</small></div>'+
       '<button id="screenChart"'+(t?'':' disabled')+'>看 K 线 <i>'+icon('candle',15)+'</i></button></div>'+
-      '<div class="detailStatus '+row.status+'">'+names[row.status]+(row.hits.length?' · '+row.hits.map(esc).join(' + '):'')+
+      '<div class="detailStatus '+row.status+(both(row)?' both':'')+'">'+names[row.status]+(paths.length?' · '+paths.map(esc).join(' + '):'')+
       '</div><div class="detailTime">'+row.first+' 至 '+row.last+' · '+qty(row.bars)+' 根'+
         (row.tradedBars!=null&&row.tradedBars!==row.bars?' · '+qty(row.tradedBars)+' 个成交日参与计算':'')+'</div>'+
       (issues.length?'<div class="screenWarnings">'+issues.map(esc).join('<br>')+'</div>':'')+
@@ -251,7 +271,10 @@
     if(field){order=field===key?-order:field==='symbol'?1:-1;key=field;filterList()}
   };
   $('screenReason').onchange=()=>filterList();
-  $('screenFind').oninput=()=>{if($('screenFind').value)group='all';filterList()};
+  $('screenFind').oninput=()=>{
+    if($('screenFind').value&&group!=='both'&&!group.startsWith('path:'))group='all';
+    filterList();
+  };
   $('screenPrev').onclick=()=>{if(page>0){page--;drawPage()}};
   $('screenNext').onclick=()=>{if((page+1)*pageSize<rows.length){page++;drawPage()}};
   $('screenList').onclick=e=>{
@@ -263,14 +286,14 @@
   $('screenSave').onclick=()=>{
     if(!fresh||!rows.length)return;
     const head=['美东日期','代码','证券 ID','公司名','收盘价','市值（美元）','RPS50','RPS120','RPS250','成交量','状态','路径','待核查',
-      ...report.meta.rules.map(r=>r.name||'最终输出')];
+      ...report.meta.rules.map(r=>pathName(r.name)||'最终输出')];
     const field=v=>{
       let s=String(v??'');
       if(typeof v==='string'&&/^[\s]*[=+@\x2d]/.test(s))s="'"+s;
       return '"'+s.replaceAll('"','""')+'"';
     };
     const lines=[head,...rows.map(r=>[report.day,r.symbol,r.securityId,sec(r.symbol)?.name,r.close,amount(r),r.rps50,r.rps120,r.rps250,
-      r.volume,names[r.status],r.hits.join(' + '),r.issues.join(' / '),...r.values])];
+      r.volume,names[r.status],pathLabels(r).join(' + '),r.issues.join(' / '),...r.values])];
     const url=URL.createObjectURL(new Blob(['\ufeff',lines.map(line=>line.map(field).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
     const a=document.createElement('a');
     a.href=url;a.download='美国梦选股-'+report.day+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);
