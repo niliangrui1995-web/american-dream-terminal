@@ -9,6 +9,7 @@ import subprocess
 from threading import Thread
 import unittest
 from urllib.parse import urlencode
+from unittest.mock import patch
 
 import terminal
 from read_daily import bars
@@ -144,6 +145,26 @@ class TerminalTests(unittest.TestCase):
             self.assertIn("error", json.loads(self.request(path, 400)[0]))
         for path in ("/api/bars?id=i:AAPL", "/api/bars?id=s:%27", "/api/sparks?ids=unknown"):
             self.assertIn("error", json.loads(self.request(path, 404)[0]))
+
+    def test_read_actions_and_protect_screening_request(self):
+        self.request("/api/actions", 400)
+        self.request("/api/actions?id=i:SPX", 404)
+        self.request("/api/screen/run", 403, method="POST")
+        self.request("/api/screen/status?bogus=1", 400)
+        state = json.loads(self.request("/api/screen/status")[0])
+        self.assertFalse(state["running"])
+        with patch.object(self.server.screen, "request", return_value=True) as run:
+            payload = self.request("/api/screen/run", 202, method="POST", headers={
+                "Origin": f"http://127.0.0.1:{self.port}", "X-Atlas-Request": "update"})[0]
+            self.assertTrue(json.loads(payload)["queued"])
+            run.assert_called_once_with(self.server.snapshot, force=True)
+        result = json.loads(self.request("/api/actions?id=s:AAPL")[0])
+        self.assertEqual(result["id"], "s:AAPL")
+        self.assertEqual(result["version"], state["version"])
+        for i, price, volume, kind, day, amount in result["events"]:
+            self.assertGreater(i, 0)
+            self.assertLess(i, self.catalog["s:AAPL"]["count"])
+            self.assertGreater(min(price, volume), 0)
 
     def test_restrict_static_files(self):
         for path in (

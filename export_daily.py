@@ -2,6 +2,7 @@
 
 import csv
 import hashlib
+import json
 from itertools import groupby
 from pathlib import Path
 import re
@@ -10,8 +11,8 @@ import zipfile
 from build import STOCK, INDEX, DATA, REPORT
 from universe import INDEX as INDEX_NAMES
 import duckdb
+import numpy as np
 
-ZIP = DATA / "五年日线_按代码CSV.zip"
 CAT = {
     "equity_candidate": "普通股、存托股等（名称初筛）",
     "preferred": "优先股类",
@@ -31,7 +32,7 @@ ST = {
 }
 
 
-def catalog():
+def catalog(report=REPORT, destination=DATA / "代码覆盖表.csv"):
     from init_data import INDEX as STARTER_NAMES
 
     labels = dict(STARTER_NAMES)
@@ -47,7 +48,14 @@ def catalog():
         DJTA="Dow Jones Transportation Average",
         DJUA="Dow Jones Utility Average",
     )
-    with (DATA / "代码覆盖表.csv").open("w", newline="", encoding="utf-8-sig") as out:
+    with (report / "sessions.csv").open(encoding="utf-8-sig") as f:
+        sessions = sum(1 for _ in csv.DictReader(f))
+    checked = {}
+    if (report / "index_audit.csv").exists():
+        with (report / "index_audit.csv").open(encoding="utf-8-sig") as f:
+            checked = {r["symbol"]: int(r["review_close"]) for r in csv.DictReader(f)}
+    tmp = destination.with_suffix(".part")
+    with tmp.open("w", newline="", encoding="utf-8-sig") as out:
         w = csv.writer(out)
         w.writerow(
             [
@@ -64,15 +72,17 @@ def catalog():
             ]
         )
         for name in ["indices", "stocks"]:
-            with (REPORT / (name + ".csv")).open(encoding="utf-8-sig") as inp:
+            with (report / (name + ".csv")).open(encoding="utf-8-sig") as inp:
                 for row in csv.DictReader(inp):
                     cat = row.get("category", "index")
                     n = int(row["bars"])
-                    gaps = 1255 - int(row.get("market_sessions", n))
-                    note = ST.get(row.get("status"), "有缺日" if gaps else "覆盖全部交易日")
+                    gaps = sessions - n
+                    if cat == "index":
+                        gaps = int(row["missing_sessions"])
+                    note = ST.get(row.get("status"), "期间有缺日" if gaps else "覆盖发布期交易日")
                     if cat != "index" and n and int(row["traded_days"]) == 0:
                         note = "只有零成交量记录"
-                    if cat == "index" and row["symbol"] in ("RUT", "RUI"):
+                    if cat == "index" and checked.get(row["symbol"]):
                         note += "，个别收盘待复核"
                     w.writerow(
                         [
@@ -88,20 +98,91 @@ def catalog():
                             row["source"],
                         ]
                     )
+    tmp.replace(destination)
+    return sessions
+
+
+def export_actions(db, archive, folder, stock=STOCK, home=DATA / "screening"):
+    """Store the compact chart ledger next to the original daily observations.
+
+    These steps apply to strictly earlier rows of the exported base file.
+    Do not attach an incomplete ledger to a more recent base snapshot.
+    """
+    from corporate_actions import Actions
+    from price_basis import checked_plan
+
+    if not (home / "sources/events.json").exists():
+        return
+    ledger = Actions(home)
+    counts = db.execute("SELECT symbol,count(*),max(date_et)::varchar FROM read_parquet(?) "
+                        "GROUP BY symbol ORDER BY symbol", [str(stock)]).fetchall()
+    through = max(t[2] for t in counts)
+    if ledger.through < through:
+        raise ValueError("公司行动文件尚未覆盖完整基础行情")
+    data = db.execute("""
+        SELECT (date_et - DATE '1970-01-01')::INTEGER AS day,open,close,volume
+        FROM read_parquet(?) ORDER BY symbol,date_et
+    """, [str(stock)]).fetchnumpy()
+    lo, hi = int(data["day"].min()), int(data["day"].max())
+    dates = np.arange(lo, hi + 1).astype("datetime64[D]").astype(str).astype(object)
+    actions, issues = folder / "company_actions.csv", folder / "action_review.csv"
+    offset = 0
+    with actions.open("w", encoding="utf-8-sig", newline="") as a, issues.open(
+            "w", encoding="utf-8-sig", newline="") as b:
+        events, notes = csv.writer(a), csv.writer(b)
+        events.writerow(["symbol", "event_date", "effective_bar", "type", "price_multiplier",
+                         "volume_multiplier", "cash_per_share", "split_price_ratio"])
+        notes.writerow(["symbol", "date_et", "level", "reason"])
+        for symbol, size, last in counts:
+            section = slice(offset, offset+size)
+            offset += size
+            days = dates[data["day"][section] - lo].tolist()
+            if days[-1] != last:
+                raise ValueError(f"{symbol} 导出日期不一致")
+            plan = checked_plan(ledger, symbol, days, data["open"][section],
+                                data["close"][section], data["volume"][section], through)
+            for i, p, v, kind, d, value in plan.events:
+                events.writerow([symbol, d, days[i], kind, p, v, value if kind == "cash" else None,
+                                 value if kind == "split" else None])
+            for level, entries in (("review", plan.issues), ("note", plan.warnings)):
+                notes.writerows([symbol, day, level, note] for day, note in entries)
+    if offset != len(data["day"]):
+        raise ValueError("公司行动与基础库行数不符")
+    for path in (actions, issues):
+        archive.write(path, path.name)
+    archive.writestr("action_manifest.json", json.dumps(
+        {"baseThrough": through, "events": ledger.info}, ensure_ascii=False, indent=2))
+    archive.writestr("复权说明.txt", (
+        "stocks 为来源行情，可能已含拆股，不代表逐笔成交原价。zero_volume 为真时不画交易蜡烛。\r\n"
+        "company_actions 仅对应本压缩包。按代码，把 effective_bar 严格之前的 OHLC 乘 price_multiplier，"
+        "成交股数乘 volume_multiplier，多条取乘积。先在完整历史上复权，再过滤零量和截取日期。\r\n"
+        "split_price_ratio 为实际股数变化对应的价格倍率。已包含在源价格中的拆股，应用倍率为 1。"
+        "cash_per_share 为折算后的每股美元。segment 为局部口径修正。切勿重复乘算。\r\n"
+        "这样得到前复权。后复权价格再除以首行价格累计倍率。成交量仅统一至末日股数单位。\r\n"
+        "action_review 记录争议日期及提示。指数没有成交量，_eod 来源只有收盘点位。\r\n"
+    ).encode("utf-8-sig"))
 
 
 def export():
-    catalog()
+    sessions = catalog()
+    span = "十年" if sessions >= 2400 else "五年" if 1200 <= sessions <= 1300 else "历史"
+    archive = DATA / (span + "日线_按代码CSV.zip")
     with duckdb.connect() as db, tempfile.TemporaryDirectory(dir=DATA) as directory:
         db.execute("set threads=4")
+        db.execute("set memory_limit='1800MB'")
         tmp = Path(directory)
         with zipfile.ZipFile(
-            tmp / ZIP.name, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=5
+            tmp / archive.name, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=5
         ) as z:
             for f, group in ((INDEX, "indices"), (STOCK, "stocks")):
                 p = tmp / "rows.csv"
+                fields = "*"
+                if group == "indices":
+                    fields += " REPLACE (" + ",".join(
+                        f"if(ends_with(source,'_eod'),NULL,{col}) AS {col}" for col in ("open", "high", "low")
+                    ) + ")"
                 db.execute(
-                    "copy (select * from read_parquet(?) order by symbol,date_et) to ? (format csv,header true)",
+                    f"copy (select {fields} from read_parquet(?) order by symbol,date_et) to ? (format csv,header true)",
                     [str(f), str(p)],
                 )
                 total = count = 0
@@ -121,18 +202,23 @@ def export():
                 ).fetchone()
                 assert (total, count) == expected
                 print(group, count, total, flush=True)
+            export_actions(db, z, tmp)
             z.write(DATA / "代码覆盖表.csv", "代码覆盖表.csv")
-            z.write(REPORT / "index_disagreements.csv", "index_disagreements.csv")
-        with zipfile.ZipFile(tmp / ZIP.name) as z:
+            for name in ("index_disagreements.csv", "index_gaps.csv", "index_audit.csv"):
+                if (REPORT / name).exists():
+                    z.write(REPORT / name, name)
+        with zipfile.ZipFile(tmp / archive.name) as z:
             bad = z.testzip()
             if bad:
                 raise ValueError(f"Corrupt output: {bad}")
             print("CSV verified", len(z.namelist()))
-        (tmp / ZIP.name).replace(ZIP)
-    with (REPORT / "sha256.txt").open("w", encoding="utf8") as out:
-        for f in [ZIP, STOCK, INDEX, DATA / "代码覆盖表.csv"]:
+        (tmp / archive.name).replace(archive)
+    manifest = REPORT / "sha256.part"
+    with manifest.open("w", encoding="utf8") as out:
+        for f in [archive, STOCK, INDEX, DATA / "代码覆盖表.csv"]:
             with f.open("rb") as src:
                 print(hashlib.file_digest(src, "sha256").hexdigest(), f.name, file=out)
+    manifest.replace(REPORT / "sha256.txt")
 
 
 if __name__ == "__main__":

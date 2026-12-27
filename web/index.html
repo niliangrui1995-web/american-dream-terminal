@@ -7,12 +7,14 @@
   <title>美国梦 · 美股终端</title>
   <link rel="icon" type="image/svg+xml" href="dream.svg">
   <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="screen.css">
   <script defer src="names.js"></script>
   <script defer src="icons.js"></script>
   <script defer src="chart.js"></script>
   <script defer src="watchlist.js"></script>
   <script defer src="quotes.js"></script>
   <script defer src="app.js"></script>
+  <script defer src="screen.js"></script>
 </head>
 <body>
   <header class="top">
@@ -27,6 +29,7 @@
       </section>
     </div>
     <div class="topTools">
+      <button id="screenOpen" aria-haspopup="dialog" title="按日线规则筛选股票"><i data-icon="screen"></i>选股</button>
       <button id="updates" title="查看日线更新" aria-label="日线自动更新" aria-controls="updateMenu" aria-expanded="false">
         <span class="status"><em></em><span id="updateState">自动更新</span></span><time id="updated"></time><i data-icon="sync"></i>
       </button>
@@ -64,6 +67,7 @@
     <aside id="side">
       <div class="tabs" id="tabs">
         <button data-tab="watch" class="on">自选</button><button data-tab="index">指数</button><button data-tab="history">最近</button>
+        <button data-tab="screen">入选</button>
         <button id="add" class="icon" data-icon="plus" title="搜索并添加自选" aria-label="搜索并添加自选"></button>
       </div>
       <div class="listHead"><button data-key="symbol">名称 / 代码</button><button data-key="close">收盘价</button><button data-key="pct">涨跌幅</button></div>
@@ -81,7 +85,7 @@
           <button data-cycle="year" aria-pressed="false" title="年线 · 按自然年">年K</button>
         </div>
         <div class="sep"></div>
-        <div id="ranges" role="group" aria-label="显示范围"><button data-months="1">1个月</button><button data-months="3">3个月</button><button data-months="6" class="on">6个月</button><button data-months="12">1年</button><button data-months="36">3年</button><button data-months="60">5年</button></div>
+        <div id="ranges" role="group" aria-label="显示范围"><button data-months="1">1个月</button><button data-months="3">3个月</button><button data-months="6" class="on">6个月</button><button data-months="12">1年</button><button data-months="36">3年</button><button data-months="60">5年</button><button data-months="120">10年</button></div>
         <label id="shortRange"><select id="rangeChoice" aria-label="显示范围"><option value="" disabled>自定义</option></select><i data-icon="down"></i></label>
         <div class="actions">
           <button id="indicators" aria-label="技术指标" title="技术指标"><i data-icon="indicator"></i><span>指标</span><i data-icon="down"></i></button>
@@ -103,9 +107,53 @@
         <div id="zoom"><button class="icon" data-zoom="-1" aria-label="缩小" data-icon="minus"></button><button class="icon" data-zoom="1" aria-label="放大" data-icon="plus"></button><button class="icon" data-zoom="0" data-icon="last" aria-label="回到最新K线" title="回到最新K线"></button></div>
         <div id="notice">正在读取本地日线…</div>
       </section>
-      <div id="chartFoot"><div id="dateWindow"></div><div id="flags"></div><div class="help"><i data-icon="mouse"></i>滚轮缩放<span>拖动平移</span>双击复位</div></div>
+      <div id="chartFoot">
+        <div id="dateWindow"></div>
+        <div id="adjustTools" hidden>
+          <select id="basis" aria-label="价格复权方式">
+            <option value="forward">前复权</option><option value="backward">后复权</option><option value="source">源行情</option>
+          </select>
+          <button id="eventsOpen" aria-haspopup="dialog" title="拆股、分红与数据核验">除权记录</button>
+        </div>
+        <div id="flags"></div><div class="help"><i data-icon="mouse"></i>滚轮缩放<span>拖动平移</span>双击复位</div>
+      </div>
     </main>
   </div>
   <div role="status" id="toast" hidden></div>
+  <dialog id="actionDlg" class="research" aria-labelledby="actionTitle">
+    <header class="researchTitle"><h2 id="actionTitle">除权记录</h2><button class="icon" data-dismiss data-icon="close" aria-label="关闭"></button></header>
+    <div id="actionBody"></div>
+  </dialog>
+  <dialog id="screenDlg" class="research" aria-labelledby="screenTitle">
+    <header class="researchTitle">
+      <div><h2 id="screenTitle">条件选股</h2><div id="screenSub">正在读取本地日线…</div></div>
+      <div class="screenActions">
+        <button id="screenSave" disabled><i data-icon="download"></i>导出<span> CSV</span></button>
+        <button id="screenRun"><i data-icon="sync"></i>重新选股</button>
+        <button class="icon" data-dismiss data-icon="close" aria-label="关闭选股"></button>
+      </div>
+    </header>
+    <div id="screenStatus" role="status" hidden></div>
+    <div id="screenTools">
+      <div id="screenGroups" role="group" aria-label="选股结果类型"></div>
+        <select id="screenReason" hidden aria-label="筛选待核查原因"></select>
+      <label><i data-icon="search"></i><input type="search" id="screenFind" aria-label="在选股结果中搜索" placeholder="查代码或公司名"></label>
+    </div>
+    <div id="screenBody">
+      <section id="screenLeft" aria-label="选股列表">
+        <div id="screenScroll"><table id="screenTable"><thead><tr id="screenCols"></tr></thead><tbody id="screenList"></tbody></table>
+          <div id="screenEmpty" class="blank" hidden>没有找到相符的股票</div>
+        </div>
+        <div id="screenPager">
+          <span id="screenCount"></span>
+          <button class="icon" id="screenPrev" aria-label="上一页" data-icon="left"></button>
+          <span id="screenPage"></span>
+          <button class="icon" id="screenNext" aria-label="下一页" data-icon="right"></button>
+        </div>
+      </section>
+      <section id="screenDetail" aria-label="选股依据"></section>
+    </div>
+    <footer id="screenInfo"></footer>
+  </dialog>
 </body>
 </html>

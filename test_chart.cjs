@@ -11,7 +11,8 @@ const getElementById = (id) => {
   if (!parts.has(id)) parts.set(id, { style:{}, classList:{ toggle() {} } });
   return parts.get(id);
 };
-const {Chart,groupSessions,periodKey} = vm.runInNewContext(code + '\n({Chart:DailyChart,groupSessions,periodKey});', {
+const {Chart,groupSessions,periodKey,adjustedDaily,onlyClose,average} = vm.runInNewContext(
+  code + '\n({Chart:DailyChart,groupSessions,periodKey,adjustedDaily,onlyClose,average});', {
   document: { getElementById, querySelectorAll: () => [] },
   window: { asof: '2026-02-01' }, icon: ()=>'',
 });
@@ -41,6 +42,16 @@ test('volume uses the current bar and 19 prior bars even when zoomed', () => {
   assert.equal(chart.ma[10][9],12);
   assert.equal(chart.ma[20][19],12);
 });
+test('long moving averages use whole windows, including after very large old prices', () => {
+  const chart=sample(280);
+  assert.equal(chart.ma[200][198],null);
+  assert.equal(chart.ma[200][199],12);
+  assert.equal(chart.ma[250][248],null);
+  assert.equal(chart.ma[250][249],12);
+  assert.deepEqual([...average([[1e19],[1],[2],[3]],0,2)].slice(2),[1.5,2.5]);
+  chart.range(120);
+  assert.equal(chart.n,280);
+});
 test('one volume legend, a matching hover value and no fabricated short average', () => {
   const chart = sample(40);
   const describe = active => chart.describe({active,enabled:[5,10],hasVol:true,
@@ -62,6 +73,43 @@ const stock = Object.freeze([
   ['2026-03-31',9,11,7,8,50,'b',false],
   ['2026-04-01',8,10,6,9,10,'b',false],
 ].map(Object.freeze));
+
+test('split and cash events apply to earlier daily prices before weekly aggregation', () => {
+  const ledger={events:[[2,.5,2,'split'],[2,.8,1,'cash']]};
+  const rows=adjustedDaily(stock,ledger,'forward');
+  assert.equal(rows[0][1],4);
+  assert.equal(rows[0][5],200);
+  assert.equal(rows[1][5],400);
+  assert.equal(rows[2][4],10);
+  assert.equal(rows[2][5],300);
+  const week=groupSessions(rows,'week')[0];
+  assert.equal(week[1],4);
+  assert.equal(week[2],14);
+  assert.equal(week[3],3.2);
+  assert.equal(week[4],10);
+  assert.equal(week[5],900);
+  const back=adjustedDaily(stock,ledger,'backward');
+  assert.equal(back[0][1],stock[0][1]);
+  assert.equal(back[2][4],25);
+  assert.equal(back[1][5],rows[1][5]);
+  assert.equal(stock[1][5],200);
+  assert.equal(adjustedDaily(stock,ledger,'source'),stock);
+  assert.equal(adjustedDaily(stock,{events:[]},'forward'),stock);
+});
+test('invalid adjustment offsets and nonfinite factors cannot produce candles', () => {
+  for(const args of [[0,1,1],[6,1,1],[1,Infinity,1],[2,-1,1],[1,1,0],[1.2,1,1]]){
+    assert.throws(()=>adjustedDaily(stock,{events:[args]},'forward'));
+  }
+});
+test('a close-only index observation stays marked in aggregated periods', () => {
+  const mixed=stock.slice(0,3).map(r=>[...r.slice(0,5),null,'feed',false]);
+  mixed[1][6]='official_eod';
+  assert.ok(onlyClose(mixed[1]));
+  const week=groupSessions(mixed,'week')[0];
+  assert.ok(onlyClose(week));
+  assert.equal(week[4],10);
+  assert.equal(week[5],null);
+});
 
 test('weekly bars use US trading dates, including the holiday week across New Year', () => {
   assert.equal(periodKey('2026-01-02','week'),'2025-12-29');
@@ -92,6 +140,19 @@ test('index review flags survive aggregation and stock zero-volume flags describ
   const zero=[...stock[0].slice(0,5),0,'a',true];
   assert.equal(groupSessions([zero],'month')[0][7],true);
   assert.equal(groupSessions([zero,stock[1]],'month')[0][7],false);
+});
+test('zero volume placeholders are not rendered as trades or counted in price averages', () => {
+  const chart=sample(7);
+  const blank=['2025-12-30',500,500,500,500,0,'feed',true];
+  chart.install(chart.item,[stock[0],blank,...stock.slice(1)]);
+  assert.equal(chart.omitted,1);
+  assert.equal(chart.rows.length,6);
+  assert.equal(chart.ma[5][4],(12+13+10+9+8)/5);
+  chart.changeCycle('month');
+  assert.equal(chart.rows[0][2],16);
+  chart.install(chart.item,[blank]);
+  assert.equal(chart.rows.length,0);
+  assert.equal(chart.n,0);
 });
 test('changing scale recomputes MAs from full bars and restores the unmodified daily history', () => {
   const chart=sample(730),daily=chart.rows;

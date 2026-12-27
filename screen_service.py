@@ -1,0 +1,144 @@
+"""Non-blocking bridge between the post-close update and the local screen."""
+from datetime import datetime
+import logging
+import threading
+import time
+
+import daily_store as store
+from daily_sources import ET, Paused
+from screen_data import HOME, market_close, read_json
+from screener import INPUT, execute, fingerprint, quote_gaps, stock_day
+
+LOG = logging.getLogger("screen")
+CAPITAL_RETRIES = (1800, 5400)
+
+
+def capital_delay(result, attempts, now):
+    """A short, bounded grace period for feeds that lag the closing auction."""
+    day = result["day"]
+    if attempts >= len(CAPITAL_RETRIES) or not quote_gaps(result, day):
+        return 0
+    close = datetime.fromisoformat(market_close(day)).replace(tzinfo=ET).timestamp()
+    delay = CAPITAL_RETRIES[attempts]
+    return delay if close <= now and now + delay <= close + 6 * 3600 else 0
+
+
+class ScreenService:
+    def __init__(self, root=HOME):
+        self.root = root
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.running = False
+        self.retry_at = 0
+        self.note = self.error = ""
+        self.thread = self.pending = None
+        self.capital_day, self.capital_attempts = "", 0
+        self.result = self.published = None
+        self._read_published()
+
+    def _read_published(self):
+        path = self.root / "latest.json"
+        if self.running:
+            return
+        try:
+            if not path.is_file():
+                if self.published:
+                    self.result = self.published = None
+                return
+            stamp = path.stat().st_mtime_ns
+            if stamp != self.published:
+                result = read_json(path)
+                if not isinstance(result, dict) or not {"day","signature","generated","rows"} <= result.keys():
+                    raise ValueError("选股快照无效")
+                self.result, self.published = result, stamp
+        except (ValueError, OSError):
+            self.result = self.published = None
+
+    def _signature(self, snapshot):
+        source = snapshot.files["s"][0] if hasattr(snapshot, "files") else INPUT
+        return fingerprint(snapshot, self.root, source)
+
+    def state(self, snapshot, expected_day=None):
+        with self.lock:
+            self._read_published()
+            result = self.result
+            latest = stock_day(snapshot)
+            waiting = bool(expected_day and expected_day > latest)
+            return dict(running=self.running, note=self.note, error=self.error,
+                        ready=result is not None, day=result["day"] if result else None,
+                        latest=latest, expectedDay=expected_day or latest, waiting=waiting,
+                        retryIn=max(0, int(self.retry_at-time.monotonic())) if self.retry_at else None,
+                        signature=result["signature"] if result else None, version=snapshot.version,
+                        generated=result["generated"] if result else None,
+                        stale=waiting or not result or result["signature"] != self._signature(snapshot))
+
+    def request(self, snapshot, *, batches=(), force=False):
+        with self.lock:
+            if self.stop.is_set():
+                return False
+            if self.running:
+                if not force:
+                    self.pending = (snapshot, batches)
+                return False
+            self._read_published()
+            if not force and self.result and self.result["signature"] == self._signature(snapshot):
+                return False
+            self.running = True
+            self.retry_at = 0
+            self.note, self.error = "正在准备全市场数据", ""
+            self.thread = threading.Thread(target=self._work, args=(snapshot, batches, force),
+                                           name="stock-screen", daemon=True)
+            self.thread.start()
+            return True
+
+    def retry(self, snapshot, expected_day=None):
+        # Called from the existing post-close loop. A delayed manifest must
+        # not cause a new download of already committed market bars.
+        with self.lock:
+            due = (self.retry_at and time.monotonic() >= self.retry_at and not self.running
+                   and (not expected_day or stock_day(snapshot) >= expected_day))
+        if due:
+            self.request(snapshot, force=True)
+
+    def update(self, message):
+        with self.lock:
+            self.note = message
+
+    def _work(self, snapshot, batches, force):
+        try:
+            with store.writer_lock(self.root / "screen.sqlite3") as acquired:
+                if not acquired:
+                    raise ValueError("另一进程正在计算，稍后重新选股")
+                result = execute(snapshot, root=self.root, progress=self.update, stop=self.stop,
+                                 source=snapshot.files["s"][0] if hasattr(snapshot,"files") else INPUT,
+                                 batches=batches, retry=force)
+            with self.lock:
+                self.result = result
+                self.note = "计算完成"
+                if self.capital_day != result["day"]:
+                    self.capital_day, self.capital_attempts = result["day"], 0
+                if force:
+                    self.capital_attempts += 1
+                delay = capital_delay(result, self.capital_attempts, time.time())
+                if delay:
+                    self.retry_at = time.monotonic() + delay
+            LOG.info("%s 选股核对完成，%s 个标的", result["day"], result["total"])
+        except Paused:
+            pass
+        except Exception as exc:
+            LOG.exception("选股更新失败")
+            with self.lock:
+                self.error = str(exc)[:160] if isinstance(exc, ValueError) else "选股失败，请检查本机数据源"
+                self.note = ""
+                self.retry_at = time.monotonic() + 1800
+        finally:
+            with self.lock:
+                self.running = False
+                pending, self.pending = self.pending, None
+            if pending:
+                self.request(pending[0], batches=pending[1])
+
+    def close(self):
+        self.stop.set()
+        if self.thread:
+            self.thread.join(timeout=4)

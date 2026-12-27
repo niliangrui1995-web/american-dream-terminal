@@ -1,4 +1,4 @@
-"""Append-only US daily bars. The original five-year Parquet files stay immutable."""
+"""Append-only US daily bars. Daily refreshes keep base Parquet files immutable."""
 
 from contextlib import contextmanager, closing
 from dataclasses import dataclass

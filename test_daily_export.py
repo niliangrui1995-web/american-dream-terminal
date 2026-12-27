@@ -1,0 +1,80 @@
+"""Basis selection and auditability in CLI and offline exports."""
+import csv
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from zipfile import ZipFile
+
+import duckdb
+import numpy as np
+
+from export_daily import export_actions
+from read_daily import bars
+from test_screen_data import DAY, DAYS, save_events
+
+
+class DailyExportTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.data = Path(directory.name)
+        self.home = self.data / "screening"
+        self.home.mkdir()
+        self.file = self.data / "美股日线.parquet"
+        self.dbfile = self.data / "updates.sqlite"
+        save_events(self.home, [("ZZ", DAYS[2], "2:1")], [("ZZ", DAYS[1], 1)])
+        with duckdb.connect() as db:
+            db.execute("""CREATE TABLE raw(symbol VARCHAR, date_et DATE, open DOUBLE, high DOUBLE,
+                low DOUBLE, close DOUBLE, volume DOUBLE, adjustment VARCHAR)""")
+            db.executemany("INSERT INTO raw VALUES ('ZZ',?,?,?,?,?,?,'unknown')",
+                           [(d, p, p, p, p, v) for d,p,v in zip(
+                               DAYS, [100, 98, 49, 50], [1000, 0, 2000, 4000], strict=True)])
+            db.execute("COPY raw TO ? (FORMAT PARQUET)", [str(self.file)])
+
+    def read(self, **kwargs):
+        fields, rows = bars("zz", dbfile=self.dbfile, data_dir=self.data, **kwargs)
+        return [dict(zip(fields, row, strict=True)) for row in rows]
+
+    def test_complete_basis_before_date_slice(self):
+        self.assertEqual(len(self.read()), 4)
+        adjusted = self.read(basis="forward")
+        self.assertEqual(len(adjusted), 3)
+        self.assertEqual([r["volume"] for r in adjusted], [2000, 2000, 4000])
+        np.testing.assert_allclose([r["close"] for r in adjusted], [49, 49, 50])
+        self.assertEqual(self.read(end=DAYS[1], basis="forward"), adjusted[:1])
+        rear = self.read(basis="backward")
+        self.assertEqual(self.read(start=DAYS[2], basis="backward"), rear[1:])
+        self.assertAlmostEqual(rear[0]["close"], 100)
+        self.assertAlmostEqual(rear[-1]["close"], 50/.49)
+        with self.assertRaises(ValueError):
+            self.read(index=True, basis="forward")
+
+    def test_zip_event_ledger_replays_forward_prices(self):
+        path = self.data / "case.zip"
+        with duckdb.connect() as db, ZipFile(path, "w") as archive:
+            export_actions(db, archive, self.data, stock=self.file, home=self.home)
+        with ZipFile(path) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(json.loads(archive.read("action_manifest.json"))["baseThrough"], DAY)
+            steps = list(csv.DictReader(io.StringIO(archive.read("company_actions.csv").decode("utf-8-sig"))))
+        self.assertEqual([r["type"] for r in steps], ["cash", "split"])
+        np.testing.assert_allclose([float(r["price_multiplier"]) for r in steps], [.98, .5])
+        self.assertEqual([r["effective_bar"] for r in steps], DAYS[1:3])
+
+    def test_zip_blocks_cash_with_untraded_reference(self):
+        # A non-traded day differs from the previous traded close.
+        save_events(self.home, [], [("ZZ", DAYS[2], 1)])
+        path = self.data / "case.zip"
+        with duckdb.connect() as db, ZipFile(path, "w") as archive:
+            export_actions(db, archive, self.data, stock=self.file, home=self.home)
+        with ZipFile(path) as archive:
+            steps = list(csv.DictReader(io.StringIO(archive.read("company_actions.csv").decode("utf-8-sig"))))
+            notes = archive.read("action_review.csv").decode("utf-8-sig")
+        self.assertFalse(any(step["type"] == "cash" for step in steps))
+        self.assertIn("除息日前收缺少真实成交", notes)
+
+
+if __name__ == "__main__":
+    unittest.main()

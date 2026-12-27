@@ -245,9 +245,10 @@ def index_files(plans, client, db, latest):
 class DailyUpdater:
     """A single in-process worker. The web server never waits for an upstream provider."""
 
-    def __init__(self, snapshot, on_change, *, feeds=Feeds, directory=None):
+    def __init__(self, snapshot, on_change, *, feeds=Feeds, directory=None, after_close=None):
         self.path = snapshot.dbfile
         self.on_change = on_change
+        self.after_close = after_close
         self.baseline = snapshot.baseline
         self.universe = {p: {k for k in snapshot.original if k.startswith(p + ":")} for p in ("s", "i")}
         self.covered = {
@@ -509,6 +510,8 @@ class DailyUpdater:
                     self.fill_one(db, client, schedule, now)
                     self.refresh(True)
                     self.report(db, latest, next_close, now, client.attempts)
+            if self.after_close and latest:
+                self.after_close(tuple(getattr(client, "capital_batches", ())))
             return True
         finally:
             if client:

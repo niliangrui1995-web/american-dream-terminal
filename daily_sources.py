@@ -258,6 +258,7 @@ class Feeds:
         self.attempts = 0
         self.failures = {}
         self.blocked = set()
+        self.capital_batches = []
 
     def close(self):
         self.client.close()
@@ -349,6 +350,8 @@ class Feeds:
         data, _ = self.get("腾讯收盘", "https://qt.gtimg.cn/q=" + query)
         if not data.lstrip().startswith((b"v_us", b"v_pv_none_match")):
             raise Unavailable("收盘字段格式不符")
+        # Retain the in-memory US quote for the post-close share-count check.
+        self.capital_batches.append(data)
         return parse_quotes(data, close, mapping)
 
     def kline(self, key, day, exchange=None):

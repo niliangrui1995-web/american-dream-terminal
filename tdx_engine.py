@@ -1,0 +1,283 @@
+"""A small, non-executable subset of daily Tongdaxin expressions.
+
+Series are float64 arrays of shape (securities, bars), newest on the right.
+True / false / unavailable are 1, 0 and NaN. No evaluation of Python source.
+"""
+from dataclasses import dataclass
+import re
+
+import numpy as np
+import pandas as pd
+
+
+INPUTS = frozenset(("O", "H", "L", "C", "VOL", "CAPITAL"))
+FUNCTIONS = {"IF": 3, **dict.fromkeys(
+    "EXTDATA_USER REF MA HHV LLV HHVBARS LLVBARS EVERY COUNT".split(), 2
+)}
+LEVEL = {"OR": 1, "AND": 2, "=": 3, "<>": 3, ">": 3, "<": 3, ">=": 3, "<=": 3,
+         "+": 4, "-": 4, "*": 5, "/": 5}
+TOKEN = re.compile(r"\s+|[^\W\d]\w*|(?:\d+(?:\.\d*)?|\.\d+)|:=|>=|<=|<>|[()+*/=,<>-]")
+
+
+class RuleError(ValueError):
+    pass
+
+
+class Parser:
+    def __init__(self, text, known):
+        self.tokens = []
+        self.known = known
+        self.pos = 0
+        offset = 0
+        while offset < len(text):
+            m = TOKEN.match(text, offset)
+            if not m:
+                raise RuleError(f"不支持的字符 {text[offset:offset+8]}")
+            offset = m.end()
+            if not m[0].isspace():
+                self.tokens.append(m[0].upper())
+        if len(self.tokens) > 256:
+            raise RuleError("单条表达式过长")
+
+    def peek(self):
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else ""
+
+    def take(self, expected=None):
+        word = self.peek()
+        if not word or (expected and word != expected):
+            raise RuleError(f"需要 {expected or '数值或变量'}，遇到 {word or '结尾'}")
+        self.pos += 1
+        return word
+
+    def expression(self, minimum=1):
+        word = self.take()
+        if word == "(":
+            node = self.expression()
+            self.take(")")
+        elif word in ("-", "+"):
+            node = ("neg" if word == "-" else "pos", self.expression(6))
+        elif word[0].isdigit() or word[0] == ".":
+            node = float(word)
+            if not np.isfinite(node):
+                raise RuleError("数值溢出")
+        elif word in FUNCTIONS:
+            self.take("(")
+            args = [self.expression()]
+            for _ in range(1, FUNCTIONS[word]):
+                self.take(",")
+                args.append(self.expression())
+            self.take(")")
+            if word == "EXTDATA_USER" and (args[0] not in (1, 2, 3) or args[1] != 0):
+                raise RuleError("只支持扩展序列 1、2、3 和不平滑模式 0")
+            node = (word, *args)
+        elif word in self.known:
+            node = word
+        else:
+            raise RuleError(f"未知函数或变量 {word}")
+        while (level := LEVEL.get(self.peek(), 0)) >= minimum:
+            op = self.take()
+            node = (op, node, self.expression(level + 1))
+        return node
+
+
+@dataclass(frozen=True)
+class Rule:
+    name: str
+    source: str
+    tree: object
+
+
+def compile_rules(text):
+    """Compile assignments followed by one expression. Reject unsupported syntax."""
+    if len(text) > 65536:
+        raise RuleError("规则文件超过 64 KiB")
+    text = re.sub(r"\{[^{}]*\}", " ", text.lstrip("\ufeff")).replace("\\", "")
+    lines = [s.strip() for s in text.split(";") if s.strip()]
+    if not 1 <= len(lines) <= 160:
+        raise RuleError("需要 1 至 160 条表达式")
+    known = set(INPUTS)
+    rules = []
+    for i, line in enumerate(lines, 1):
+        try:
+            name = ""
+            if ":=" in line:
+                if i == len(lines):
+                    raise RuleError("缺少最后一条选股输出")
+                name, line = (s.strip() for s in line.split(":=", 1))
+                name = name.upper()
+                if (not re.fullmatch(r"[^\W\d]\w{0,63}", name) or name in known
+                        or name in FUNCTIONS or name in LEVEL):
+                    raise RuleError(f"重复或无效变量 {name}")
+            elif i < len(lines):
+                raise RuleError("中间变量需要 :=")
+            parser = Parser(line, known)
+            tree = parser.expression()
+            if parser.peek():
+                raise RuleError("多余内容 " + parser.peek())
+            rules.append(Rule(name, " ".join(line.split()), tree))
+            known.add(name)
+        except RuleError as exc:
+            raise RuleError(f"第 {i} 项 · {exc}") from exc
+    return rules
+
+
+def truth(a):
+    return np.where(np.isnan(a), np.nan, np.not_equal(a, 0).astype(float))
+
+
+def binary(op, a, b):
+    if op in ("AND", "OR"):
+        x, y = truth(a), truth(b)
+        # An available true branch settles OR, an available false settles AND.
+        if op == "OR":
+            return np.where((x == 1) | (y == 1), 1., np.maximum(x, y))
+        return np.where((x == 0) | (y == 0), 0., np.minimum(x, y))
+    if op in ("+", "-", "*", "/"):
+        result = {"+": np.add, "-": np.subtract, "*": np.multiply, "/": np.divide}[op](a, b)
+        return np.where(np.isfinite(result), result, np.nan)
+    cmp = {"=": np.equal, "<>": np.not_equal, ">": np.greater, ">=": np.greater_equal,
+           "<": np.less, "<=": np.less_equal}[op]
+    return np.where(np.isnan(a) | np.isnan(b), np.nan, cmp(a, b).astype(float))
+
+
+def _gather(a, index):
+    return np.take_along_axis(a, index, axis=1)
+
+
+def _period(value, shape, *, positive=False, allow_negative=False):
+    n = np.broadcast_to(value, shape)
+    valid = np.isfinite(n)
+    if np.any(valid & ((n != np.trunc(n)) | (n > 1000000) | (n < -1000000))):
+        raise RuleError("周期须为合理范围内的整数")
+    if not allow_negative and np.any(valid & (n < int(positive))):
+        raise RuleError("均线和 EVERY 周期须为正，其他周期不能为负")
+    return np.where(valid, n, 0).astype(np.int32), valid
+
+
+def reference(a, offset):
+    k, valid = _period(offset, a.shape)
+    pos = np.arange(a.shape[1], dtype=np.int32) - k
+    return np.where(valid & (pos >= 0), _gather(a, np.maximum(0, pos)), np.nan)
+
+
+def count_series(a, span, every):
+    """Variable lookback. COUNT(x, 0) counts from the first available value."""
+    n, valid = _period(span, a.shape, positive=every, allow_negative=not every)
+    end = np.arange(1, a.shape[1] + 1, dtype=np.int32)
+    left = np.where(n <= 0, 0, np.maximum(end - n, 0))
+
+    def total(mask):
+        accum = np.zeros((a.shape[0], a.shape[1] + 1), dtype=np.int32)
+        np.cumsum(mask, axis=1, out=accum[:, 1:])
+        return accum[:, 1:] - _gather(accum, left)
+
+    seen = total(~np.isnan(a))
+    hits = total((a != 0) & ~np.isnan(a))
+    if every:
+        return np.where(valid & (seen == n), (hits == n).astype(float), np.nan)
+    return np.where(valid & (seen > 0), hits.astype(float), np.nan)
+
+
+def moving(a, span, fn):
+    if np.ndim(span) != 0 or not (0 <= span <= 1000000 and int(span) == span):
+        raise RuleError(f"{fn} 需要固定的整数周期")
+    n = int(span)
+    if fn == "MA" and not n:
+        raise RuleError("MA 周期须为正")
+    window = pd.DataFrame(a.T).rolling(n or a.shape[1], min_periods=n if fn == "MA" else 1)
+    return getattr(window, {"MA": "mean", "HHV": "max", "LLV": "min"}[fn])().to_numpy().T
+
+
+def extreme_bars(a, span, high):
+    """Rolling arg-extrema using overlapping power-of-two blocks. Ties use the latest bar."""
+    n, valid = _period(span, a.shape)
+    end = np.arange(a.shape[1], dtype=np.int32)
+    width = np.where(n == 0, end + 1, np.minimum(n, end + 1))
+    left = end + 1 - width
+    price = np.where(np.isnan(a), -np.inf, a if high else -a)
+    pos = np.broadcast_to(end, a.shape).copy()
+    best = np.empty_like(pos)
+    size = 1
+    limit = int(width.max())
+    # Each price / pos pair holds the best value and index in the block ending here.
+    while size <= limit:
+        use = (width >= size) & (width < size * 2)
+        if np.any(use):
+            other = np.minimum(left + size - 1, end)
+            choose = _gather(price, other) > price
+            np.copyto(best, np.where(choose, _gather(pos, other), pos), where=use)
+        if 2 * size > limit:
+            break
+        take_left = price[:, :-size] > price[:, size:]
+        pos[:, size:] = np.where(take_left, pos[:, :-size], pos[:, size:])
+        price[:, size:] = np.maximum(price[:, :-size], price[:, size:])
+        size *= 2
+    return np.where(valid & np.isfinite(_gather(a, best)), (end - best).astype(float), np.nan)
+
+
+def evaluate(rules, inputs, external, *, cumulative=None):
+    """Evaluate a batch and return the final observation of every assignment.
+
+    Missing history stays unavailable, including a missing EXTDATA_USER value in
+    an IF condition. Intermediate time series live only for this batch.
+    """
+    shape = inputs["C"].shape
+    if len(shape) != 2 or not all(shape):
+        raise RuleError("日线必须为非空二维数组")
+    mask = np.isnan(inputs["C"])
+    values = dict(inputs)
+    cache = {}
+
+    def series(v):
+        return np.broadcast_to(v, shape)
+
+    def compute(node):
+        if isinstance(node, float):
+            return node
+        if isinstance(node, str):
+            if node not in values:
+                raise RuleError(f"缺少输入 {node}")
+            return values[node]
+        if node in cache:
+            return cache[node]
+        op, *args = node
+        if op == "EXTDATA_USER":
+            v = external.get(int(args[0]), np.nan)
+        elif op in ("pos", "neg"):
+            v = compute(args[0])
+            if op == "neg":
+                v = -v
+        else:
+            a, b = compute(args[0]), compute(args[1])
+            if op in LEVEL:
+                v = binary(op, a, b)
+            elif op == "IF":
+                v = np.where(np.isnan(a), np.nan, np.where(a != 0, b, compute(args[2])))
+            elif op == "REF":
+                v = reference(series(a), b)
+            elif op in ("MA", "HHV", "LLV"):
+                v = moving(series(a), b, op)
+            elif op in ("COUNT", "EVERY"):
+                if op == "COUNT" and cumulative is not None:
+                    # Variable COUNT(...,0) reaches the earliest available bar.
+                    # Let callers validate that history even for a short strategy.
+                    cumulative[:] |= series(b)[:, -1] <= 0
+                v = count_series(series(a), b, op == "EVERY")
+            elif op in ("HHVBARS", "LLVBARS"):
+                v = extreme_bars(series(a), b, op == "HHVBARS")
+            else:
+                raise RuleError(f"不支持 {op}")
+        if np.ndim(v) != 0 and op not in ("EXTDATA_USER",):
+            v = np.where(mask, np.nan, v)
+        cache[node] = v
+        return v
+
+    latest = {}
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        for rule in rules:
+            v = compute(rule.tree)
+            if not rule.name:
+                v = truth(v)
+            values[rule.name] = v
+            latest[rule.name] = series(v)[:, -1].copy()
+    return latest

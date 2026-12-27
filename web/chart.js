@@ -1,6 +1,6 @@
 'use strict';
-const MA_COLORS={5:'#efb453',10:'#739aff',20:'#cc8efc',60:'#53d4df',120:'#e692ba'};
-const MA_PERIODS=[5,10,20,60,120];
+const MA_COLORS={5:'#efb453',10:'#739aff',20:'#cc8efc',60:'#53d4df',120:'#e692ba',200:'#c2d677',250:'#ecd7b4'};
+const MA_PERIODS=[5,10,20,60,120,200,250];
 const VOLUME_PERIOD=20;
 const VOLUME_COLOR=MA_COLORS[VOLUME_PERIOD];
 const CYCLES={
@@ -12,6 +12,31 @@ const CYCLES={
 };
 const firstDate=row=>row[8]??row[0];
 const quarterOf=day=>Math.ceil(Number(day.slice(5,7))/3);
+const onlyClose=row=>row[6]?.endsWith('_eod');
+// Apply event factors to daily observations before aggregating or drawing MAs.
+// Entries take effect at the indicated index, so they never affect that day's bar.
+function adjustedDaily(original,ledger,mode){
+  if(mode==='source'||!ledger?.events?.length)return original;
+  const priceStep=new Float64Array(original.length).fill(1);
+  const volStep=new Float64Array(original.length).fill(1);
+  for(const [i,p,v] of ledger.events){
+    if(!Number.isInteger(i)||i<1||i>=original.length||!Number.isFinite(p)||!Number.isFinite(v)||!(p>0&&v>0))throw Error('复权日期或倍率异常');
+    priceStep[i-1]*=p;volStep[i-1]*=v;
+  }
+  let priceFactor=1,volFactor=1;
+  for(let i=original.length-1;i>=0;i--){
+    priceFactor*=priceStep[i];volFactor*=volStep[i];
+    if(!Number.isFinite(priceFactor)||!Number.isFinite(volFactor)||priceFactor<=0||volFactor<=0)throw Error('复权超出可计算范围');
+    priceStep[i]=priceFactor;volStep[i]=volFactor;
+  }
+  const anchor=mode==='backward'?priceStep[0]:1;
+  return original.map((bar,i)=>{
+    const row=bar.slice(),factor=priceStep[i]/anchor;
+    for(let j=1;j<=4;j++)row[j]*=factor;
+    if(row[5]!=null)row[5]*=volStep[i];
+    return row;
+  });
+}
 function periodKey(day,cycle){
   // Input dates already name US trading sessions. Use UTC only for calendar arithmetic.
   if(cycle==='week'){
@@ -43,7 +68,7 @@ function groupSessions(daily,cycle){
     bar[3]=Math.min(bar[3],row[3]);
     bar[4]=row[4];
     if(bar[5]!==null)bar[5]+=row[5];
-    if(bar[6]!==row[6])bar[6]='mixed';
+    if(bar[6]!==row[6])bar[6]=onlyClose(bar)||onlyClose(row)?'mixed_eod':'mixed';
     bar[7]=bar[5]===null?bar[7]||row[7]:bar[5]===0;
     bar[9]++;
   }
@@ -76,11 +101,13 @@ function volume(x){
   return x==null?'—':x>=1e8?price(x/1e8,2)+'亿':x>=1e4?price(x/1e4,2)+'万':price(x,0);
 }
 function average(rows,col,n){
-  let sum=0;
   return rows.map((r,i)=>{
-    sum+=r[col];
-    if(i>=n)sum-=rows[i-n][col];
-    return i<n-1?null:sum/n;
+    if(i<n-1)return null;
+    // Very old reverse-split prices can exceed later prices by 15+ digits.
+    // Sum this window alone so an expired price cannot corrupt a later MA.
+    let sum=0;
+    for(let j=i-n+1;j<=i;j++)sum+=rows[j][col];
+    return sum/n;
   });
 }
 function niceStep(target) {
@@ -102,7 +129,7 @@ class DailyChart{
     this.ranges={};
     for(const [key,settings] of Object.entries(CYCLES)){
       const n=scale.ranges?.[key];
-      this.ranges[key]=[1,3,6,12,36,60].includes(n)&&n>=settings.min?n:settings.span;
+      this.ranges[key]=[1,3,6,12,36,60,120].includes(n)&&n>=settings.min?n:settings.span;
     }
     this.months=this.ranges[this.cycle];
     this.pointer=null;this.contacts=new Map();this.frame=0;
@@ -113,9 +140,19 @@ class DailyChart{
   install(item,dailyRows){
     this.item=item;this.dailyRows=dailyRows;this.legendKey='';
     this.cycle??='day';
-    const rows=this.rows=groupSessions(dailyRows,this.cycle);
-    this.geom=null;this.drag=null;this.contacts?.clear();
     this.index=item.category==='index';
+    // Some archives repeat yesterday's price throughout halts. Keep those
+    // source records for audit, never draw them as traded candles.
+    const traded=!this.index&&dailyRows.some(r=>r[5]===0)?dailyRows.filter(r=>r[5]>0):dailyRows;
+    this.omitted=dailyRows.length-traded.length;
+    const rows=this.rows=groupSessions(traded,this.cycle);
+    this.geom=null;this.drag=null;this.contacts?.clear();
+    if(!rows.length){
+      this.start=this.n=0;this.defaultStart=0;this.pointer=null;
+      this.ctx?.clearRect(0,0,this.canvas.width,this.canvas.height);
+      for(const id of ['dateWindow','flags','maLegend','volLegend'])$(id).textContent='';
+      return;
+    }
     this.ma={};
     for(const n of MA_PERIODS)this.ma[n]=average(rows,4,n);
     this.volMA=this.index?[]:average(rows,5,VOLUME_PERIOD);
@@ -356,6 +393,10 @@ class DailyChart{
         ctx.fillStyle=color;ctx.globalAlpha=.66;
         ctx.fillRect(l,vy(v),bw,Math.max(1,vBase-vy(v)));ctx.globalAlpha=1;
       }
+      if(onlyClose(rows[i])){
+        ctx.beginPath();ctx.fillStyle='#a0bcff';ctx.arc(xx,y(close),Math.min(3,Math.max(1,bw/3)),0,Math.PI*2);
+        ctx.fill();continue;
+      }
       line(xx,y(high),xx,y(low),color,step<2?.7:1);
       ctx.fillStyle=color;
       ctx.fillRect(l,y(Math.max(open,close)),bw,Math.max(1,Math.abs(y(open)-y(close))));
@@ -416,8 +457,10 @@ class DailyChart{
     const unit=CYCLES[this.cycle].unit;
     $('dateWindow').innerHTML=icon('calendar',14)+firstDate(this.rows[this.start])+' — '+end+'<span>·　'+this.n+' 根'+unit+'K</span>';
     const msg=[];
-    if(this.item.last<window.asof)msg.push('末日 '+this.item.last);
-    if(this.rows.every(b=>b[5]===0))msg.push('仅有零成交量记录');
+    if(this.index&&this.rows.slice(this.start,this.start+this.n).some(onlyClose))msg.push('含仅收盘点位');
+    if(!this.index&&this.actionWarning)msg.push(this.actionWarning);
+    if(this.rows.at(-1)[0]<window.asof)msg.push('末日 '+this.rows.at(-1)[0]);
+    if(this.omitted)msg.push('已略过 '+this.omitted+' 条零成交记录');
     else if(this.index&&this.rows.some(b=>b[7]))msg.push('部分收盘待复核');
     else if(this.item.count<100)msg.push('历史 '+this.item.count+' 日');
     const flags=$('flags');
@@ -426,10 +469,10 @@ class DailyChart{
     tip.hidden=!cursor||!this.prefs.tooltip;
     if(!tip.hidden){
       const pair=(k,v,cls='')=>'<p><span>'+k+'</span><b class="'+cls+'">'+v+'</b></p>';
-      const warning=r[7]?(this.index?'收盘点位待复核':'零成交量记录'):'';
+      const warning=onlyClose(r)?'仅收盘点位，缺完整四价':r[7]?(this.index?'收盘点位待复核':'零成交量记录'):r[6]==='tencent_otc'?'场外交易记录':'';
       const dates=this.cycle==='day'?'':'<time>'+barDates(r)+'</time>';
       tip.innerHTML='<header>'+cycleTitle(r,this.cycle)+(dates?' · '+r[9]+' 个交易日':'')+dates+'</header>'+
-        ['开盘','最高','最低','收盘'].map((k,i)=>pair(k,fmt(r[i+1]),prev==null?'':trend(r[i+1]-prev))).join('')+
+        ['开盘','最高','最低','收盘'].map((k,i)=>pair(k,i<3&&onlyClose(r)?'—':fmt(r[i+1]),prev==null?'':trend(r[i+1]-prev))).join('')+
         pair('涨跌幅',percent(pct),trend(pct))+
         (this.index?'':pair('成交量',price(r[5],0)))+
         (hasVol?pair('20'+unit+'均量',volume(this.volMA[active])):'')+

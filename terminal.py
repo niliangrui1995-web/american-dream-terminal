@@ -74,11 +74,16 @@ def compressed(data):
 class Snapshot:
     """Load the search index once. Use a separate DuckDB connection on each cache miss."""
 
-    def __init__(self, dbfile=store.DB):
+    def __init__(self, dbfile=store.DB, *, data_dir=None):
         self.dbfile = dbfile
-        with (DATA / "reports/stocks.csv").open(encoding="utf-8-sig", newline="") as f:
+        self.data_dir = data_dir
+        self.files = FILES if data_dir is None else {
+            k: (data_dir / path.name, flag) for k, (path, flag) in FILES.items()
+        }
+        root = data_dir or DATA
+        with (root / "reports/stocks.csv").open(encoding="utf-8-sig", newline="") as f:
             stocks = {r["symbol"]: r for r in csv.DictReader(f)}
-        with (DATA / "代码覆盖表.csv").open(encoding="utf-8-sig", newline="") as f:
+        with (root / "代码覆盖表.csv").open(encoding="utf-8-sig", newline="") as f:
             indices = {r["代码"]: r["证券名称"] for r in csv.DictReader(f) if r["类型"] == "指数"}
         self.items = {}
         self.issue_stamp = identities.stamp(dbfile)
@@ -90,7 +95,7 @@ class Snapshot:
         with duckdb.connect(config={"threads": 4}) as db:
             install_boundaries(db)
             identities.install_windows(db, self.issues)
-            for prefix, (file, _) in FILES.items():
+            for prefix, (file, _) in self.files.items():
                 records = db.execute(
                     """
                     SELECT symbol, min(date_et), max(date_et), count(*), arg_max(close, date_et, 21),
@@ -141,9 +146,10 @@ class Snapshot:
         if seq == self.version:
             return self
         if seq < self.version:
-            return Snapshot(self.dbfile)
+            return Snapshot(self.dbfile, data_dir=self.data_dir)
         other = object.__new__(Snapshot)
         other.dbfile, other.version = self.dbfile, seq
+        other.files, other.data_dir = self.files, self.data_dir
         other.original, other.base_closes = self.original, self.base_closes
         other.base_trades = self.base_trades
         other.issue_stamp, other.directory_day, other.issues = self.issue_stamp, self.directory_day, self.issues
@@ -201,7 +207,7 @@ class Snapshot:
 
     def _bars(self, key):
         prefix, symbol = key.split(":", 1)
-        file, flag = FILES[prefix]
+        file, flag = self.files[prefix]
         with duckdb.connect(config={"threads": 2}) as db:
             # Only the fixed column name comes from FILES. Symbol is always a query parameter.
             rows = db.execute(
@@ -227,9 +233,12 @@ class LocalServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
 
     def __init__(self, port, snapshot, web=WEB):
+        from screen_service import ScreenService
+
         self.snapshot = snapshot
         self.pricing = QuoteBasis((getattr(snapshot, "data_dir", None) or DATA) / "screening")
         self.updater = None
+        self.screen = ScreenService(self.pricing.root)
         self.web = web.resolve()
         super().__init__((HOST, port), Handler)
         self.authorities = {f"{host}:{self.server_port}" for host in (HOST, "localhost")}
@@ -274,6 +283,17 @@ class Handler(BaseHTTPRequestHandler):
             if query:
                 return self.problem(400, "报价不接受查询参数")
             payload = encode(self.server.pricing.quotes(data))
+            return self.respond(payload, compressed(payload))
+        if route in ("/api/screen", "/api/screen/status"):
+            if query:
+                return self.problem(400, "选股结果不接受查询参数")
+            if route.endswith("/status"):
+                target = self.server.updater.status().get("day") if self.server.updater else None
+                return self.respond(encode(self.server.screen.state(data, target)))
+            result = self.server.screen.result
+            if not result:
+                return self.problem(503, "选股结果尚未生成")
+            payload = encode(result)
             return self.respond(payload, compressed(payload))
         if route == "/api/actions":
             if set(query) != {"id"} or len(query["id"]) != 1:
@@ -353,6 +373,9 @@ class Handler(BaseHTTPRequestHandler):
             or self.headers.get("Content-Length", "0") != "0"
         ):
             return self.problem(403, "仅允许从本机终端检查更新")
+        if self.path == "/api/screen/run":
+            queued = self.server.screen.request(self.server.snapshot, force=True)
+            return self.respond(encode({"queued": queued}), status=202)
         if self.path != "/api/update/check":
             return self.problem(404, "接口不存在")
         updater = self.server.updater
@@ -420,8 +443,13 @@ def main(*, desktop=False):
 
         def refresh():
             server.snapshot = server.snapshot.refreshed()
+            if server.updater and not server.updater.status()["running"]:
+                server.screen.retry(server.snapshot, server.updater.status().get("day"))
 
-        server.updater = DailyUpdater(snapshot, refresh)
+        def post_close(batches):
+            server.screen.request(server.snapshot, batches=batches)
+
+        server.updater = DailyUpdater(snapshot, refresh, after_close=post_close)
         tray = None
         if desktop:
             from tray_windows import Tray
@@ -442,6 +470,7 @@ def main(*, desktop=False):
             LOG.info("美股终端已关闭。")
         finally:
             server.updater.close()
+            server.screen.close()
             if tray:
                 tray.close()
     return 0
