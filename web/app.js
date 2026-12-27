@@ -55,6 +55,18 @@ function tape(data){
     return '<button class="ticker" data-id="'+id+'" title="'+t.symbol+' · 近21日走势"><div><span>'+titles[i]+'</span><strong>'+price(t.close)+'</strong><b class="'+cl+'">'+percent(t.pct)+'</b></div>'+spark(data[id],t.symbol,cl)+'</button>';
   }).join('');
 }
+const refreshWatchOrder=setupWatchlist($('instruments'),(ids,id,to)=>{
+  const before=new Set(watch);
+  if(tab!=='watch'||ids.length!==watch.length||ids.some(key=>!before.delete(key)))return false;
+  const sorted=!!sortBy;
+  watch=ids;sortBy='';direction=1;
+  put('watch',watch);
+  drawList();
+  const where=to===0?'已置顶':to===ids.length-1?'已置底':'已移至第 '+(to+1)+' 位';
+  const saved=JSON.stringify(get('watch',null))===JSON.stringify(watch);
+  notify(byId.get(id).symbol+' '+where+(!saved?' · 仅本次有效':sorted?' · 已切换为手动排序':''));
+  return true;
+});
 function drawList(){
   let ids=(tab==='watch'?watch:tab==='history'?recent:[...byId.values()].filter(isIndex).sort((a,b)=>a.rank-b.rank).map(t=>t.id)).slice();
   if(sortBy)ids.sort((a,b)=>{
@@ -71,6 +83,7 @@ function drawList(){
     const last=editing?'<span class="remove" data-pin="'+id+'" title="移出自选">'+icon('minus',16)+'</span>':'<span class="pill '+trend(t.pct)+'">'+percent(t.pct)+'</span>';
     return '<button class="listRow '+(id===selected?'selected':'')+'" data-id="'+id+'" title="'+escapeHTML(t.name)+' · '+t.last+'"><div class="name">'+logo(t)+'<div class="labels"><strong class="ellipsis">'+t.symbol+'</strong><small class="ellipsis">'+name+'</small></div></div><span class="price">'+price(t.close)+'</span>'+last+'</button>';
   }).join('')||'<div class="blank">'+(tab==='watch'?'还没有自选标的':'暂无浏览记录')+'<br><button data-search>搜索股票或指数</button></div>';
+  refreshWatchOrder(tab==='watch',editing,!!sortBy);
   $('listCount').textContent=ids.length+(tab==='index'?' 个指数':' 个标的');
   $('editList').hidden=tab==='index'||!ids.length;
   $('editList').innerHTML=tab==='history'?'清空记录':editing?'完成':icon('edit',15)+'编辑自选';

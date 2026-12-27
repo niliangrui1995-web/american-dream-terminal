@@ -108,6 +108,34 @@ aside{width:var(--side);flex:none;background:var(--pane);border-right:1px solid 
 .listRow .labels{min-width:0}
 .listRow .price{font-weight:500;font-family:var(--numbers)}
 .listRow .pill{justify-self:end;min-width:61px;padding:0 5px;line-height:25px;font-size:13px;font-weight:600;border-radius:5px;background:color-mix(in srgb,currentColor 11%,transparent)}
+.watchOrder .listRow{user-select:none;-webkit-touch-callout:none;cursor:grab}
+.watchOrder .listRow:active,.watchOrder .listRow.watchMoving{cursor:grabbing}
+.watchOrder .listRow .remove{cursor:pointer}
+.watchOrder .listRow .logo,.watchEditing .listRow{touch-action:none}
+.watchOrder .listRow:hover .name:before,.watchEditing .listRow .name:before{
+  content:'';position:absolute;left:4px;top:calc(50% - 7px);width:8px;height:15px;
+  background:radial-gradient(circle,var(--muted) 1px,transparent 1.25px) 0 0/4px 5px;
+}
+.listRow.watchMoving{opacity:.38}
+.listRow.watchTarget{background:var(--select);box-shadow:inset 0 0 0 1px #85a3ff55}
+.listRow.watchBefore:after,.listRow.watchAfter:after{
+  content:'';position:absolute;left:6px;right:6px;height:2px;background:var(--accent);border-radius:3px;pointer-events:none;
+}
+.listRow.watchBefore:after{top:0}
+.listRow.watchAfter:after{bottom:0}
+#watchDrag{position:fixed;z-index:45;pointer-events:none;padding:6px 11px;background:#213150;box-shadow:0 6px 18px #0007;border:1px solid #5875bb;color:#e1ebff;border-radius:7px;font-size:13px;white-space:nowrap}
+#watchMenu{position:fixed;z-index:44;width:186px;padding:5px;max-height:calc(100dvh - 12px);overflow:auto}
+.watchCaption{display:flex;gap:8px;align-items:baseline;padding:6px 10px 9px;margin-bottom:4px;border-bottom:1px solid #323949;color:var(--muted);font-size:12px}
+.watchCaption strong{font-size:13px;color:var(--main)}
+#watchMenu button{width:100%;display:flex;align-items:center;gap:10px;padding:0 11px;height:36px;border-radius:6px;font-size:13px;text-align:left}
+#watchMenu button svg{color:var(--accent)}
+#watchMenu button[data-edge="bottom"] svg{transform:rotate(180deg)}
+#watchMenu button:hover,#watchMenu button:focus-visible{background:#2a3854}
+#watchMenu button:disabled{opacity:.38}
+.watchSortHint{padding:7px 10px;color:var(--muted);font-size:11px;border-top:1px solid #323949}
+@media(pointer:coarse){#watchMenu button{height:44px}}
+@media(pointer:coarse){.watchOrder+.sideFoot #listCount:after{content:' · 拖图标排序'}}
+.watchEditing+.sideFoot #listCount:after{content:' · 拖动排序'}
 .logo{width:31px;height:31px;overflow:hidden;border-radius:50%}
 .logo svg{width:100%;height:100%}
 .logo.fallback{color:hsl(var(--h) 72% 77%);background:hsl(var(--h) 35% 24%);font-weight:600}
