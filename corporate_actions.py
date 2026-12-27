@@ -84,8 +84,13 @@ class Actions:
                         raise ValueError(f"{symbol} {day} 同类公司行动重复，需核实后合并")
                     previous = (symbol, day)
                     if key == "stock_split_events":
-                        x, y = map(float, value.split(":"))
-                        if x > 0 and y > 0 and x != y:
+                        try:
+                            x, y = map(float, value.split(":"))
+                            if not all(0 < f < float("inf") for f in (x, y, y / x)):
+                                raise ValueError
+                        except (ValueError, AttributeError, ZeroDivisionError) as exc:
+                            raise ValueError(f"{symbol} {day} 拆股比例无效，等待核验") from exc
+                        if x != y:
                             self.splits[symbol][day] = y / x
                     else:
                         self.cash[symbol][day] = float(value)

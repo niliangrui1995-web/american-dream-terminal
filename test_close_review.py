@@ -3,8 +3,10 @@ from datetime import timedelta
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -135,6 +137,28 @@ class StagedJob(unittest.TestCase):
         self.assertEqual(self.seen[-1], (5, 4))
         self.assertEqual(self.job.next_tick, utc("2026-12-29T21:30").timestamp())
 
+    def test_fallback_moves_past_frozen_and_confirmed_empty_symbols(self):
+        stamp = int(self.start.timestamp())
+        schedule, latest, next_close = calendar(BASE, self.start)
+        self.job.pass_start = time.monotonic()
+        with store.connect(self.path, write=True) as db, \
+                patch.object(self.job, "blocked", side_effect=lambda key, _: key == "s:AAPL"):
+            with db:
+                db.executemany("INSERT INTO checked VALUES(?,?,'daily','absent',0)",
+                               [(NEXT, "s:AAPL"), (NEXT, "s:ABR$D"), ("2026-12-27", "s:ABR$D")])
+            self.assertEqual(self.job.next_fallback(db, stamp, schedule), (NEXT, "s:ABR$D"))
+            self.job.fill_one(db, self.feed, schedule, self.start)
+            self.assertEqual(self.feed.calls, [("history", "s:ABR$D", NEXT)])
+            with db:
+                db.execute("DELETE FROM checked WHERE source='history'")
+                db.execute("INSERT INTO checked VALUES(?,'s:ABR$D','quote','empty',1)", (NEXT,))
+            self.assertIsNone(self.job.next_fallback(db, stamp + 60, schedule))
+            now = self.start + timedelta(seconds=60)
+            self.job.fill_one(db, self.feed, schedule, now)
+            self.job.report(db, latest, next_close, now, 0, schedule=schedule)
+            self.assertEqual(self.job.next_tick, next_close.timestamp())
+            self.assertEqual(len(self.feed.calls), 1)
+
     def test_only_gaps_and_no_trade_are_distinct(self):
         self.feed.gap = "s:ABR$D"
         self.job.run(self.start)
@@ -253,6 +277,8 @@ class StagedScreen(unittest.TestCase):
         self.snap = case.snapshot
         self.snap.files = {"s": (case.src, None)}
         self.day = case.day
+        self.snap.directory_day = self.day
+        self.snap.issues = {k: SimpleNamespace(status="", sid=v["securityId"]) for k, v in self.snap.items.items()}
         self.service = ScreenService(self.root)
         self.addCleanup(self.service.close)
 
@@ -322,6 +348,72 @@ class StagedScreen(unittest.TestCase):
         self.assertFalse(self.service.result["preliminary"])
         self.assertTrue((self.root / "selected.csv").exists())
 
+    def test_step_four_without_same_day_directory_stays_preliminary(self):
+        self.stage(4, market="ready")
+        self.snap.directory_day = ""
+        with patch.object(Feeds, "get", return_value=(self.manifest(), {})):
+            result = self.run_service()
+        self.assertTrue(result["preliminary"])
+        self.assertIn("等待当日证券目录", result["waitingFor"])
+        self.assertFalse((self.root / "point_in_time.sqlite3").exists())
+        self.snap.directory_day = self.day
+        self.assertTrue(self.service.state(self.snap)["stale"])
+
+    def test_locked_export_rolls_back_entire_edition_and_retry_commits(self):
+        import point_in_time as history
+        import screen_publication
+        from contextlib import closing
+        self.stage(3, market="ready")
+        preview = self.case.run_case()
+        self.stage(4, market="ready")
+        for name in ("screen.csv", "selected.csv", "review.csv"):
+            (self.root / name).write_text("previous", encoding="utf8")
+        original = Path.replace
+
+        def locked(src, dest):
+            if dest == self.root / "selected.csv" and src.name == "selected.csv":
+                raise PermissionError("file in use")
+            return original(src, dest)
+
+        with patch.object(Feeds, "get", return_value=(self.manifest(), {})), \
+                patch.object(Path, "replace", locked), self.assertRaises(PermissionError):
+            screener.execute(self.snap, root=self.root, source=self.case.src, progress=str)
+        self.assertFalse(screen_publication.journal(self.root).exists())
+        self.assertEqual(screen_data.read_json(self.root / "latest.json"), preview)
+        self.assertFalse((self.root / "rps.parquet").exists())
+        for name in ("screen.csv", "selected.csv", "review.csv"):
+            self.assertEqual((self.root / name).read_bytes(), b"previous")
+        with closing(history.read(self.root)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM editions").fetchone()[0], 0)
+        final = self.case.run_case()
+        self.assertTrue(screen_publication.verified(final))
+        self.assertTrue(history.archived(self.root, final))
+        self.assertTrue(self.service.state(self.snap)["ready"])
+        final["rows"][0]["close"] += 1
+        self.assertFalse(history.archived(self.root, final))
+        final = screen_data.read_json(self.root / "latest.json")
+        import sqlite3
+        with closing(sqlite3.connect(history.path(self.root))) as db, db:
+            db.execute("UPDATE members SET close=close+1 WHERE symbol='ZZXA'")
+        self.assertFalse(history.archived(self.root, final))
+        self.assertFalse(self.service.state(self.snap)["ready"])
+
+    def test_recover_uncommitted_export_at_restart(self):
+        import screen_publication
+        marker = screen_publication.journal(self.root)
+        stage = marker.parent
+        (stage / "previous").mkdir(parents=True)
+        (stage / "previous/screen.csv").write_bytes(b"last good")
+        (self.root / "screen.csv").write_bytes(b"orphan")
+        (self.root / "rps.parquet").write_bytes(b"bad")
+        (stage / "latest.json").write_bytes(b"not replaced")
+        screen_data.save_json(marker, dict(edition=1, signature="batch", prior=["screen.csv"]))
+        screen_publication.recover(self.root)
+        screen_publication.recover(self.root)
+        self.assertEqual((self.root / "screen.csv").read_bytes(), b"last good")
+        self.assertFalse((self.root / "rps.parquet").exists())
+        self.assertFalse(marker.exists())
+
     def test_failed_final_validation_keeps_preview_and_prior_exports_intact(self):
         self.stage(3, market="ready")
         preview = self.case.run_case()
@@ -386,11 +478,6 @@ class StagedScreen(unittest.TestCase):
         self.assertEqual(requests, ["stock_split_events", "stock_dividend_events", "stock_dividend_events"])
 
     def test_confirmed_empty_clears_the_last_pool_gap_then_automatically_publishes(self):
-        self.snap.directory_day = self.day
-        from types import SimpleNamespace
-        import point_in_time
-        self.snap.issues = {key: SimpleNamespace(status="", sid=point_in_time.sid_of(item))
-                            for key, item in self.snap.items.items()}
         self.snap.issues["s:IPO"] = SimpleNamespace(status="", sid="IPO", category="equity_candidate",
                                                     name="New Corp")
         self.stage(4, market="ready")

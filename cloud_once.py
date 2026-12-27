@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-from contextlib import closing
 from datetime import datetime, timezone
 import json
 import logging
@@ -23,9 +22,10 @@ import close_review
 import daily_store as store
 from daily_update import DailyUpdater, calendar, checkpoints
 import market_cap
-import point_in_time as history
+from point_in_time import archived
 from price_basis import QuoteBasis
 import screener
+import screen_publication
 from screen_data import read_json, save_json
 from screen_service import ScreenService, quote_retry_due
 import terminal
@@ -117,6 +117,12 @@ def display(snapshot, pricing, update, screen):
     caps = market_cap.catalog(snapshot)
     if not report.get("preliminary") and not caps.get("caps"):
         raise ValueError("没有已核实的当日市值，保留上一版正式选股结果")
+    if not report.get("preliminary") and (not screen_publication.verified(report)
+            or getattr(snapshot, "directory_day", "") != report["day"]):
+        raise ValueError("当日证券目录或独立终核凭据不完整")
+    if any(status.get(field) != report.get(field) for field in
+           ("signature", "generated", "step", "preliminary")):
+        raise ValueError("发布期间选股批次发生变化")
     caps["revision"] = blocks.digest(terminal.encode(caps))[:16]
     identity = str(snapshot.issue_stamp)
     if (quotes["through"] < report["day"] or caps["day"] != report["day"]
@@ -136,6 +142,7 @@ def display(snapshot, pricing, update, screen):
     details = dict(update, version=snapshot.version, identityRevision=identity,
                    capRevision=caps["revision"], basisRevision=quotes["revision"])
     info = dict(asof=snapshot.asof, version=snapshot.version, count=len(snapshot.items),
+                layout=2, ledgerThrough=quotes["through"],
                 hasCaps=bool(caps.get("caps")),
                 basis=quotes["revision"], identity=identity, update=details, screen=status)
     return info, block
@@ -150,7 +157,7 @@ def closed_status(snapshot, now):
     with store.connect(snapshot.dbfile) as db:
         review = close_review.read(db, day) if times else {}
         updater.show(day=day, stages=[dict(name=n, at=t) for n, t in zip(close_review.STEPS, times)])
-        updater.report(db, day, next_due, now, 0, times, review)
+        updater.report(db, day, next_due, now, 0, times, review, schedule=schedule)
         row = db.execute("SELECT checked FROM runs WHERE day=?", (day,)).fetchone()
         updater.show(checked=row[0] if row else review.get("checked"))
     return updater.status()
@@ -164,18 +171,6 @@ def retry_due(report, status, now, attempts=0):
     if report.get("pendingActions"):
         return elapsed >= 1800 or status.get("retryIn") == 0
     return quote_retry_due(report, attempts, now.timestamp())
-
-
-def archived(root, report):
-    """Check the committed edition independently of the latest.json pointer."""
-    meta = report.get("history") or {}
-    if not meta.get("edition") or not history.path(root).is_file():
-        return False
-    with closing(history.read(root)) as db:
-        row = db.execute("""SELECT day,signature,digest,size,
-                            (SELECT count(*) FROM members WHERE edition=e.id)
-                            FROM editions e WHERE id=?""", (meta["edition"],)).fetchone()
-    return row == (report["day"], report["signature"], meta.get("digest"), report["total"], report["total"])
 
 
 def screen_once(snapshot, day, now, progress, *, batches=(), force=False, offline=False):
@@ -305,10 +300,11 @@ def comparable(info):
     return value
 
 
-def upload(sender, state, info, jobs, *, parallel=3, validate=None):
+def upload(sender, state, info, jobs, *, parallel=3, validate=None, rebuild_quarters=False):
     """Content-identical blocks already staged on the edge need no second upload."""
     inventory = {(v["slot"], v["digest"]): v.get("stamp") for v in state["inventory"]}
-    active = state["active"].copy()
+    active = {k: v for k, v in state["active"].items()
+              if not rebuild_quarters or not k.startswith("q")}
     # A repacked Parquet source changes its fingerprints even for unchanged
     # output bytes. Remember those new marks in the atomically committed metadata.
     marks = dict((state.get("info") or {}).get("historyStamps", {}))
@@ -356,6 +352,8 @@ def upload(sender, state, info, jobs, *, parallel=3, validate=None):
         info.pop("historyStamps", None)
     if active == state["active"] and comparable(info) == comparable(state["info"]):
         revision = state["revision"]
+        if sender.state()["revision"] != revision:
+            raise ValueError("发布期间远端版本已变化，需重新核对")
     else:
         revision = sender.publish(state, info, active)
     return dict(revision=revision, blocks=count, bytes=size, day=info["asof"], count=info["count"])
@@ -381,6 +379,9 @@ def publish_once(sender, *, offline=False, deploy_site=False, now=None):
     if not deploy_site and "site" not in state["active"]:
         raise ValueError("首次发布请使用 --deploy-site 同步网页")
     before = state["info"] or {}
+    if before.get("asof") == info["asof"] and before.get("screen", {}).get("preliminary") is False \
+            and info["screen"]["preliminary"]:
+        raise ValueError("同一交易日已有正式结果，保留到新一轮终核完成")
     if (before.get("asof") == info["asof"] and before.get("hasCaps") and not info["hasCaps"]):
         raise ValueError("同一交易日已发布有效市值，暂不以空数据覆盖")
     marks = blocks.history_keys(snapshot)
@@ -389,8 +390,7 @@ def publish_once(sender, *, offline=False, deploy_site=False, now=None):
         info["source"] = source
     info["builder"] = blocks.builder_revision()
     same = (all(info[field] == before.get(field) for field in
-                ("asof", "version", "count", "identity", "basis"))
-            and info.get("source") == before.get("source")
+                ("asof", "version", "count", "identity", "basis", "layout", "ledgerThrough"))
             and info["builder"] == before.get("builder") and marks == old)
 
     def resources():
@@ -411,7 +411,7 @@ def publish_once(sender, *, offline=False, deploy_site=False, now=None):
                 marks != blocks.history_keys(snapshot)):
             raise ValueError("发布时行情或复权版本发生变化，保留上一版")
 
-    result = upload(sender, state, info, resources(), validate=validate)
+    result = upload(sender, state, info, resources(), validate=validate, rebuild_quarters=not same)
     path = terminal.DATA / "updates" / "cloud-progress.json"
     progress = read_json(path, {})
     if progress.get("pendingPublish") == dict(day=status["day"], signature=info["screen"]["signature"]):

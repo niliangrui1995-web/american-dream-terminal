@@ -10,7 +10,9 @@ import threading
 import duckdb
 
 import daily_store as store
+import security_master
 from listing_history import valid_identity
+from market_sessions import session_close
 from daily_sources import CBOE, CNYES, KAGGLE, Feeds, Unavailable
 from daily_update import calendar, ISSUES
 
@@ -39,7 +41,11 @@ def save(folder, directory, quotes):
     grouped = {}
     for b in quotes:
         if b.valid() and b.ticker in directory and valid_identity(b.ticker, b.day):
-            grouped.setdefault(b.ticker, {})[b.day] = b
+            session_close(b.day)
+            rows = grouped.setdefault(b.ticker, {})
+            if b.day in rows and rows[b.day] != b:
+                raise ValueError(f"{b.ticker} 在 {b.day} 存在冲突行情")
+            rows[b.day] = b
     if not any(k.startswith("s:") for k in grouped) or not any(k.startswith("i:") for k in grouped):
         raise ValueError("缺少股票或指数数据，请稍后重试")
     path = folder / "reports"
@@ -153,8 +159,11 @@ def bootstrap(root, days=3, now=None, provider=Feeds):
         feed = provider(threading.Event(), root / ".init-cache")
         rows = []
         try:
-            _, directory = feed.listings()
+            asof, directory = feed.listings()
+            if asof != latest:
+                raise ValueError("初装证券目录与最近收盘日不一致，请等待同日目录后重试")
             symbols = set(directory)
+            security_master.observe(folder / "updates/daily.sqlite3", asof, directory)
             for s, name in INDEX.items():
                 directory["i:" + s] = dict(name=name, category="index", exchange_code="")
             for day in targets:

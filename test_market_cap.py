@@ -61,13 +61,17 @@ class MarketCapTests(unittest.TestCase):
         return market.catalog(self.snap)["caps"]
 
     def test_signed_snapshot_and_read_only_catalog(self):
+        empty = market.revision(self.snap)
         self.assertEqual(self.caps(), {})
         self.request.assert_not_called()
         self.assertFalse(market._folder(self.snap).exists())
         self.assertEqual(market.refresh(self.snap), 1)
+        published = market.revision(self.snap)
+        self.assertNotEqual(published, empty)
         self.assertEqual(market.catalog(self.snap), dict(day=DAY, version=0, identityRevision="0",
                                                         source="Nasdaq", asOf=DAY, caps={"s:ABC": 45679}))
         market.refresh(self.snap)
+        self.assertEqual(published, market.revision(self.snap))
         self.request.assert_called_once_with()
 
     def test_empty_date_requires_both_coverage_and_a_large_matching_batch(self):
@@ -83,10 +87,12 @@ class MarketCapTests(unittest.TestCase):
 
     def test_holiday_is_not_a_session_and_old_caps_expire_after_next_close(self):
         market.refresh(self.snap)
+        previous = market.revision(self.snap)
         self.assertEqual(market._latest(NOW), DAY)
         self.assertEqual(market._latest(datetime(2026, 12, 24, 13, 29, tzinfo=market.ET)), "2026-12-23")
         self.assertEqual(market._latest(datetime(2026, 12, 24, 13, 30, tzinfo=market.ET)), DAY)
         self.now.return_value = datetime(2026, 12, 28, 16, 31, tzinfo=market.ET)
+        self.assertNotEqual(previous, market.revision(self.snap))
         self.assertEqual(self.caps(), {})
         self.snap.asof = "2026-12-28"
         self.assertEqual(self.caps(), {})

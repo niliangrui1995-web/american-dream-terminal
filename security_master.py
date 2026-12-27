@@ -168,7 +168,7 @@ def _decide(ticker, row, old, day, cik, previous):
     return replace(old, cik=old.cik or cik)
 
 
-def observe(dbfile, day, items, refs=None, source=SOURCE):
+def observe(dbfile, day, items, refs=None, source=SOURCE, *, installed=None):
     """Commit a whole dated Nasdaq directory or none of it. Never backdate."""
     if date.fromisoformat(day).isoformat() != day or not items or not source:
         raise ValueError("缺少目录日期、证券或来源")
@@ -194,6 +194,11 @@ def observe(dbfile, day, items, refs=None, source=SOURCE):
             previous, before = _lookup(db)
             if previous and previous > day:
                 raise ValueError("不允许用较早目录覆盖当前身份")
+            if not previous and installed:
+                # A legacy, undated catalog is useful for detecting a change
+                # but cannot establish membership on a past trading date.
+                before = {key: make_issue(key, row, evidence="installed-catalog")
+                          for key, row in installed.items() if key.startswith("s:")}
             active = sum(not r.status for r in before.values())
             if active and len(items) < active * .85:
                 raise ValueError("交易所目录覆盖骤降，暂停更新")
@@ -201,7 +206,7 @@ def observe(dbfile, day, items, refs=None, source=SOURCE):
             for key in sorted(before.keys() | items.keys()):
                 row = items.get(key)
                 cik = cik_for(key, row, refs or {}) if row else None
-                item = _decide(key, row, before.get(key), day, cik, previous)
+                item = _decide(key, row, before.get(key), day, cik, previous or (day if before else ""))
                 result[key] = item
                 issues[item.sid] = (item.sid, key, item.name, item.category, item.exchange_code,
                                     item.cik, item.start, item.evidence)
@@ -237,6 +242,8 @@ def resolve(dbfile, ticker, *, expected_id, expected_name, effective, new_issue,
             if not name or clean(name) != clean(expected_name):
                 raise ValueError("交易所名称与复核对象不符")
             if new_issue:
+                from market_sessions import session_close
+                session_close(effective)
                 last = db.execute("""SELECT max(day) FROM observations
                                    WHERE ticker=? AND sid=? AND status=''""", (ticker, item.sid)).fetchone()[0]
                 if last and effective <= last:
@@ -252,8 +259,10 @@ def resolve(dbfile, ticker, *, expected_id, expected_name, effective, new_issue,
                 result = item.sid
             db.execute("""INSERT INTO decisions(day,ticker,previous_id,new_id,effective,evidence)
                           VALUES(?,?,?,?,?,?)""", (day, ticker, item.sid, result, effective, evidence))
-            db.execute("UPDATE observations SET sid=?,status='' WHERE day=? AND ticker=?",
-                       (result, day, ticker))
+            # A rename does not discard the known issuer when today's SEC
+            # directory is missing. A reissue must never inherit that issuer.
+            db.execute("UPDATE observations SET sid=?,status='',observed_cik=? WHERE day=? AND ticker=?",
+                       (result, cik if new_issue else (cik or item.cik), day, ticker))
             return result
 
 

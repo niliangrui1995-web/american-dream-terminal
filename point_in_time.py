@@ -148,7 +148,46 @@ def initialize(db):
         db.execute("DROP TABLE old_members")
 
 
-def publish(root, snapshot, pool, quotes, payload):
+def verified_members(db, index, size, digest):
+    """Check the exact edition, including changes that leave its count intact."""
+    members = db.execute("SELECT * FROM members WHERE edition=? ORDER BY symbol", (index,)).fetchall()
+    if len(members) != size:
+        raise ValueError("历史快照缺少证券")
+    if checksum([tuple(r)[1:] for r in members]) != digest:
+        raise ValueError("历史快照内容与记录不一致")
+    return members
+
+
+def archived(root, report):
+    """Validate a committed screen even when a newer edition exists for the day."""
+    meta = report.get("history") or {}
+    if not meta.get("edition") or not path(root).is_file():
+        return False
+    with closing(read(root)) as db:
+        db.execute("BEGIN")
+        row = db.execute("SELECT day,signature,digest,size FROM editions WHERE id=?",
+                         (meta["edition"],)).fetchone()
+        if row != (report["day"], report["signature"], meta.get("digest"), report["total"]):
+            return False
+        try:
+            members = verified_members(db, meta["edition"], report["total"], meta["digest"])
+            # The edition may be intact but latest.json may be from another run.
+            by_symbol = {r["symbol"]: r for r in report["rows"]}
+            if len(by_symbol) != len(members) or len(by_symbol) != len(report["rows"]):
+                return False
+            for member in members:
+                r = by_symbol[member[2]]
+                today = r["last"] == report["day"]
+                if (member[1] != r["securityId"] or member[4:10] != (
+                        r["status"], r["volume"] if today else None, r["close"] if today else None,
+                        *pack_ranks(r)) or member[12] != " / ".join(r["issues"])):
+                    return False
+        except (KeyError, IndexError, TypeError, ValueError):
+            return False
+        return True
+
+
+def publish(root, snapshot, pool, quotes, payload, *, before_commit=None):
     """Persist the full universe including rejected and nontrading constituents."""
     day, available = payload["day"], payload["generated"]
     edition = getattr(snapshot, "directory_day", "")
@@ -202,9 +241,13 @@ def publish(root, snapshot, pool, quotes, payload):
             else:
                 index = db.execute("""SELECT id FROM editions WHERE day=? AND signature=? AND digest=?""",
                                    (day, payload["signature"], digest)).fetchone()[0]
-        return dict(edition=index, directoryDay=getattr(snapshot, "directory_day", ""),
-                    traded=eligible, membershipVerified=day == edition,
-                    pendingListings=pending, digest=digest)
+            verified_members(db, index, len(records), digest)
+            result = dict(edition=index, directoryDay=getattr(snapshot, "directory_day", ""),
+                          traded=eligible, membershipVerified=day == edition,
+                          pendingListings=pending, digest=digest)
+            if before_commit:
+                before_commit(result)
+        return result
 
 
 def replay(root, day, *, known_at=None):
@@ -219,14 +262,7 @@ def replay(root, day, *, known_at=None):
                              (day, cutoff)).fetchone()
         if edition is None:
             return None
-        members = db.execute("SELECT * FROM members WHERE edition=? ORDER BY symbol",
-                            (edition["id"],)).fetchall()
-        if len(members) != edition["size"]:
-            raise ValueError("历史快照缺少证券")
-        raw = [tuple(r)[1:] for r in members]
-        digest = checksum(raw)
-        if digest != edition["digest"]:
-            raise ValueError("历史快照内容与记录不一致")
+        members = verified_members(db, edition["id"], edition["size"], edition["digest"])
         rows = []
         for member in members:
             if len(member) != 13:

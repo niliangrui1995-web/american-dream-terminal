@@ -35,6 +35,10 @@
   const pct=x=>x==null?'—':price(x,2)+'%';
   const notice=s=>{$('screenStatus').hidden=!s;$('screenStatus').textContent=s};
   const sec=s=>byId.get('s:'+s);
+  function chartItem(row){
+    const t=sec(row.symbol);
+    return row.securityId&&t?.securityId&&t.securityId!==row.securityId?null:t;
+  }
   const amount=r=>{
     const t=sec(r.symbol);
     if(r.last!==report.day||report.version!==catalogVersion||!t||t.identityIssue||
@@ -119,8 +123,7 @@
       if(value==null)missingCaps.push(r);
       return view.inCapRange(value,range);
     });
-    const passed=fresh?rangedRows.filter(r=>r.status==='pass'&&sec(r.symbol)&&
-      (!r.securityId||!sec(r.symbol).securityId||r.securityId===sec(r.symbol).securityId))
+    const passed=fresh?rangedRows.filter(r=>r.status==='pass')
       .sort((a,b)=>b.rps120-a.rps120):[];
     for(const button of $('pickGroups').children){
       const key=button.dataset.group;
@@ -129,6 +132,7 @@
     if(tab==='screen')drawList();
   }
   function changeRange(save=true){
+    endScreenSequence();
     range=view.capRange(capMin.value,capMax.value);
     capMin.setAttribute('aria-invalid',String(range.invalidMin));
     capMax.setAttribute('aria-invalid',String(range.invalidMax));
@@ -156,6 +160,7 @@
   dialog.addEventListener('close',()=>{if(range.error)restoreRange()});
   restoreRange();
   function filterList(reset=true){
+    if(reset)endScreenSequence();
     if(!report)return;
     refreshGroups();
     refreshReasons();
@@ -171,6 +176,10 @@
     rows=rangedRows.filter(include).sort(cmp);
     missingCount=missingCaps.filter(include).length;
     if(reset)page=0;
+    else if(screenSequence&&screenSequence.ids.includes(selected)){
+      const at=rows.findIndex(row=>'s:'+row.symbol===selected);
+      if(at>=0){page=Math.floor(at/pageSize);current=rows[at].symbol}
+    }
     page=Math.max(0,Math.min(page,Math.ceil(rows.length/pageSize)-1));
     drawPage();
   }
@@ -202,6 +211,7 @@
     $('screenSave').disabled=!rows.length||!fresh;
     const active=part.find(r=>r.symbol===current)||part[0];
     display(active);
+    if(dialog.open&&active)revealChoice();
   }
   function ruleValue(r,i,rule){
     const v=r.values[i];
@@ -215,9 +225,12 @@
     host.scrollTop=0;
     if(!row){host.replaceChildren();return}
     current=row.symbol;
-    document.querySelectorAll('#screenList tr').forEach(e=>e.classList.toggle('on',e.dataset.symbol===current));
-    const meta=report.meta,candidate=sec(current);
-    const t=row.securityId&&candidate?.securityId&&candidate.securityId!==row.securityId?null:candidate;
+    document.querySelectorAll('#screenList tr').forEach(e=>{
+      const chosen=e.dataset.symbol===current;
+      e.classList.toggle('on',chosen);
+      e.querySelector('button').setAttribute('aria-current',String(chosen));
+    });
+    const meta=report.meta,t=chartItem(row);
     const cap=amount(row);
     const metric=(label,v,title='')=>'<div title="'+esc(title)+'"><small>'+label+'</small><strong>'+v+'</strong></div>';
     const summary=Object.entries(meta.branches).map(([k,children])=>{
@@ -250,11 +263,20 @@
       '<div class="signalLegend"><span class="yes">● 通过</span><span class="no">● 未过</span><span class="na">● 缺数</span></div>'+
       gate+summary+'<details class="ruleDetails"><summary>公式逐项值 · '+meta.rules.length+' 项</summary>'+ruleList+'</details>';
     $('screenChart').onclick=()=>{
+      if(!fresh||chartItem(row)!==t)return;
       dialog.close();
-      if(row.status==='pass'&&fresh){tab='screen';editing=false;sortBy=''}
+      endScreenSequence();
+      if(fresh&&report.version===catalogVersion){
+        if(row.status==='pass'){
+          tab='screen';editing=false;sortBy='';
+          pickGroup=screenLists.get(group)?.has(t.id)?group:'pass';
+        }
+        const label=$('screenGroups').querySelector('[aria-pressed=true]')?.firstChild.textContent.trim();
+        screenSequence={label:'选股 · '+(label||'结果'),ids:rows.map(chartItem).filter(Boolean).map(item=>item.id)};
+      }
       chart.changeCycle('day');syncScale();rememberScale();
       if(priceMode!=='forward'){priceMode='forward';put('priceMode',priceMode)}
-      select(t.id);
+      select(t.id,true,false,true);
     };
     const star=host.querySelector('[data-pin]');
     if(star)star.onclick=e=>{
@@ -264,6 +286,33 @@
       star.setAttribute('aria-label',star.title);
     };
   }
+
+  function revealChoice(focus=false){
+    const row=$('screenList').querySelector('tr.on');
+    if(!row)return;
+    row.scrollIntoView({block:'nearest',inline:'nearest'});
+    if(focus)row.querySelector('button').focus({preventScroll:true});
+  }
+  // Arrow keys traverse the full filtered sort. Inputs retain their native
+  // editing behavior, including IME selection and the market-cap bounds.
+  dialog.addEventListener('keydown',e=>{
+    if(e.defaultPrevented||e.isComposing||e.keyCode===229||e.shiftKey||e.altKey||e.ctrlKey||e.metaKey)return;
+    if(!rows.length||e.target.matches('select,input:not(#screenFind)'))return;
+    const finder=e.target===$('screenFind');
+    if(e.key==='Enter'&&(finder||e.target.closest('.screenTicker'))){
+      e.preventDefault();if(!e.repeat)$('screenChart')?.click();return;
+    }
+    if(!['ArrowDown','ArrowUp'].includes(e.key))return;
+    if(e.target.closest('#screenDetail')||e.target.closest('#screenStatus'))return;
+    e.preventDefault();
+    const pos=rows.findIndex(r=>r.symbol===current);
+    const target=Math.max(0,Math.min(rows.length-1,pos+(e.key==='ArrowDown'?1:-1)));
+    const next=Math.floor(target/pageSize);
+    if(next!==page){
+      current=rows[target].symbol;page=next;drawPage();
+    }else display(rows[target]);
+    revealChoice(!finder);
+  });
 
   function render(){
     if(!report)return;
@@ -280,6 +329,16 @@
         ' · 另有 '+qty(report.history.priorDays)+' 日历史快照':'');
     filterList(false);
   }
+  function invalidate(){
+    endScreenSequence();fresh=false;screenLists.clear();screenBadges.clear();
+    $('screenSave').disabled=true;
+    if(tab==='screen')drawList();
+  }
+  function matchesBatch(data,state){
+    return data&&data.signature===state.signature&&data.generated===state.generated&&
+      data.version===(state.reportVersion??state.version)&&data.day===state.day&&
+      (!catalogRevision||data.cloudRevision===catalogRevision);
+  }
   async function poll(catalogChanged=false){
     clearTimeout(timer);
     if(publishedTerminal&&document.hidden)return;
@@ -293,54 +352,66 @@
       $('screenRun').disabled=state.running;
       if(state.cloud)wait=dialog.open?30000:120000;
       if(state.running)wait=1800;
-      const obsolete=state.stale||state.version!==catalogVersion;
+      const obsolete=state.stale||state.waiting||state.version!==catalogVersion||
+        (state.reportVersion!=null&&state.reportVersion!==catalogVersion)||
+        (catalogRevision&&state.cloud?.revision!==catalogRevision);
       const retry=state.retryIn!=null&&!state.running?'约 '+Math.max(1,Math.ceil(state.retryIn/60))+
         (state.error||state.preliminary?' 分钟后重试。':' 分钟后复查有分歧的收盘价量。'):'';
       notice([state.running?state.note:'',state.error,state.waiting?'等待 '+state.expectedDay+' 收盘日线。':'',
         !obsolete&&state.preliminary&&!state.running?(state.waitingFor||[]).join(' · ')+'，数据更新后自动重算。':'',
         obsolete&&state.ready?'上次结果已过期，请等待新一轮计算。':'',retry,
         !state.ready&&!state.running&&!state.error?'暂无计算结果，点击「重新选股」开始。':''].filter(Boolean).join('　'));
-      const changed=state.ready&&(!report||state.generated!==report.generated||state.version!==report.version||
-        state.signature!==report.signature);
+      const ready=state.ready&&!obsolete&&!state.running&&!state.error;
+      const changed=ready&&!matchesBatch(report,state);
       const wasFresh=fresh;
-      fresh=state.ready&&!obsolete;
+      if(!ready||changed)invalidate();
       if(changed){
-        const initial=!report;
         const reply=await load('/api/screen');
         if(seq!==token)return;
+        if(!matchesBatch(reply,state)){
+          notice('行情与选股正在切换，稍后自动核对。');
+          wait=5000;return;
+        }
         report=reply;
         $('screenOpen').dataset.preview=String(!!report.preliminary);
+      }
+      // Every poll must enforce identity checks, even when the report is cached.
+      fresh=!!(ready&&matchesBatch(report,state)&&report.total===report.rows.length&&
+        report.rows.every(r=>{
+          const item=sec(r.symbol);
+          return item&&item.securityId===r.securityId&&(!identityRevision||!!r.securityId)&&
+            !(r.status==='pass'&&item.identityIssue);
+        }));
+      if(!fresh&&ready)notice('证券身份或行情版本已变化，请重新选股。');
+      if(fresh&&(changed||!wasFresh||catalogChanged)){
         screenBadges.clear();
         for(const row of report.rows){
           if(row.status!=='pass')continue;
           const path=row.hits.find(k=>pathNames.has(k));
           if(path)screenBadges.set('s:'+row.symbol,routeTag(both(row)?'双强股':pathName(path),true));
         }
-        fresh=fresh&&report.version===catalogVersion&&report.signature===state.signature&&report.rows.every(r=>
-          !r.securityId||!sec(r.symbol)?.securityId||r.securityId===sec(r.symbol).securityId);
-        if(!fresh&&!obsolete)notice('证券身份或行情版本已变化，请重新选股。');
-        if(fresh&&(!initial||(cache.has(selected)&&!isIndex(byId.get(selected))&&
-          (cache.get(selected).ledger?.through||'')<report.eventsThrough))){
-          const previous=cache.get(selected);
-          cache.clear();
-          if(previous&&chart.item?.id===selected)select(selected,false,true);
+        const entry=cache.get(selected);
+        if(entry&&!isIndex(byId.get(selected))&&chart.item?.id===selected&&
+            (entry.ledger?.through||'')<report.eventsThrough){
+          entry.ledger=null;
+          select(selected,false,true);
         }
       }
       if(changed||wasFresh!==fresh||catalogChanged){
+        endScreenSequence();
         updateUniverse();
         if(dialog.open)render();
       }
     }catch{
       if(seq!==token)return;
-      fresh=false;screenLists.clear();$('screenSave').disabled=true;
-      if(tab==='screen')drawList();
+      invalidate();
       $('screenRun').disabled=false;
       notice('未连上选股服务，请稍后重试。');
     }finally{if(seq===token)timer=setTimeout(poll,wait)}
   }
   $('screenOpen').onclick=()=>{
     closePopups();showList(false);
-    dialog.showModal();render();poll();
+    dialog.showModal();render();revealChoice(true);poll();
   };
   $('screenRun').onclick=async()=>{
     $('screenRun').disabled=true;
@@ -351,6 +422,7 @@
     }catch{$('screenRun').disabled=false;notice('未能发起选股，请稍后重试。')}
   };
   onlySingle.onchange=screenOnlySingle.onchange=e=>{
+    endScreenSequence();
     onlySingle.checked=screenOnlySingle.checked=e.target.checked;
     updateUniverse();
     if(tab==='screen')$('instruments').scrollTop=0;
@@ -376,6 +448,7 @@
     if(!tr)return;
     display(rows.find(r=>r.symbol===tr.dataset.symbol));
     if(matchMedia('(max-width:770px)').matches)$('screenDetail').scrollIntoView({block:'start'});
+    else tr.querySelector('button').focus({preventScroll:true});
   };
   $('screenSave').onclick=()=>{
     if(!fresh||!rows.length)return;
@@ -406,7 +479,7 @@
     $('actionTitle').textContent=selected.slice(2)+' · 除权与核验';
     const notes=ledger?.issues||[];
     const steps=[...(ledger?.events||[])].reverse();
-    const lines=steps.map(([,p,v,kind,d,amount])=>{
+    const lines=steps.map(([,p,,kind,d,amount])=>{
       const desc=kind==='cash'?'每股折合 '+Number(amount.toPrecision(8))+' 美元':
         kind==='segment'?'核验区间修正':(amount>1?'合股 · '+num(amount,3)+' 股合 1 股':'拆股 · 1 股拆 '+num(1/amount,3)+' 股');
       return '<tr><td>'+esc(d)+'</td><td>'+desc+'</td><td>'+(p===1&&kind==='split'?'源价已调整':'× '+Number(p.toPrecision(8)))+'</td></tr>';
@@ -424,10 +497,11 @@
     el.addEventListener('click',e=>{if(e.target===el)el.close()});
   }
   window.addEventListener('caps-ready',()=>{
-    updateUniverse();
+    endScreenSequence();updateUniverse();
     if(dialog.open&&report)filterList(false);
   });
   if(publishedTerminal)document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()});
+  window.addEventListener('market-changing',()=>{++token;clearTimeout(timer);invalidate()});
   window.addEventListener('market-ready',()=>poll(true));
   if(catalogVersion>=0)poll();
 })();

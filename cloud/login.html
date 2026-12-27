@@ -2,228 +2,102 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#101318">
   <title>登录美国梦 · 个人美股终端</title>
   <style>
-    :root {
-      --ink: #1b1b19;
-      --mute: #61615b;
-      --red: #ec3a18;
-      --gutter: clamp(32px, 4.25vw, 100px);
-      --bound: clamp(24px, 5.4vh, 72px);
-      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
-      color: var(--ink);
-      background: #f2f1ed;
+    :root{
+      --edge:clamp(28px,4.2vw,110px);
+      --bound:clamp(23px,5vh,72px);
+      --muted:#abb3be;
+      background:#101318;
+      color:#f4f3ef;
+      font:15px/1.6 "Segoe UI","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
     }
-    * { box-sizing: border-box; }
-    body, h1, p { margin: 0; }
-    body, html[data-departing="closing"] .page::before {
-      background:
-        radial-gradient(ellipse at 38% 6%, #fffefa 0, #f7f6f2 43%, transparent 80%),
-        linear-gradient(#efeee9 0%, #f3f2ee 68%, #eae9e4 87%, #f1f0eb);
+    *{box-sizing:border-box}
+    body,h1,p{margin:0}
+    [hidden]{display:none!important}
+    ::selection{color:white;background:#a13822}
+    .page{
+      position:relative;
+      min-height:max(530px,100dvh);
+      display:grid;
+      grid-template-columns:61% 39%;
+      align-items:center;
+      overflow:hidden;
     }
-    ::selection { background: #ffcbb9; color: #241b17; }
-    .page {
-      position: relative;
-      min-height: 100vh;
-      min-height: 100svh;
-      display: grid;
-      grid-template-columns: 62% 38%;
-      align-items: center;
+    .masthead,.signature,.clock,.category,.controls,.controls button{display:flex;align-items:center}
+    .masthead{position:absolute;inset:var(--bound) var(--edge) auto;justify-content:space-between;z-index:1}
+    .signature{gap:14px;font:600 14px/1 "Segoe UI",Arial,sans-serif;letter-spacing:.18em;text-transform:uppercase}
+    .signature svg{width:34px}
+    .clock{gap:10px;color:var(--muted);font-size:13px}
+    .clock svg{width:16px;height:16px}
+    .clock time{color:#f1f1ed;font:600 15px/1 "Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+    .studio{
+      justify-self:center;
+      width:min(100%,108vh);height:auto;min-width:0;
+      aspect-ratio:5/4;
+      display:block;
+      pointer-events:none;
+      mask-image:linear-gradient(90deg,transparent,#000 9%,#000 89%,transparent);
     }
-    .masthead {
-      z-index: 1;
-      position: absolute;
-      inset: var(--bound) var(--gutter) auto;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
+    .access{position:relative;justify-self:center;margin-right:4vw;width:336px;padding:98px 0}
+    .category{gap:14px;font-size:14px;letter-spacing:.22em;color:#c3cad2}
+    .category::before{content:"";width:26px;height:2px;background:#fa502d}
+    h1{width:clamp(219px,17.5vw,286px);margin:24px 0 0 -5px}
+    .title{display:block;width:100%;stroke:currentColor;stroke-width:.75px}
+    .instruction{margin-top:32px;color:var(--muted);letter-spacing:.035em}
+    #google-login{display:flex;align-items:center;width:336px;min-height:40px;margin-top:clamp(28px,4.8vh,46px);border-radius:40px}
+    #google-login:not(:empty){box-shadow:0 0 0 1px #555d66,0 8px 28px #03060930}
+    #google-login:focus-within,.controls button:focus-visible{outline:2px solid #ff8769;outline-offset:4px}
+    #login-status,noscript{position:absolute;margin-top:16px;color:#ffc4b0;font-size:14px;overflow-wrap:anywhere}
+    #login-status a{color:#f4f3ef;text-underline-offset:4px}
+    .controls{position:absolute;left:calc(var(--edge) - 5px);bottom:calc(var(--bound) - 7px);gap:8px}
+    .controls button{justify-content:center;background:none;cursor:pointer;color:var(--muted);width:42px;height:42px;border:0;padding:0;border-radius:50%}
+    .controls svg{width:32px;height:32px;border:1px solid #454e59;border-radius:50%}
+    .controls button:hover,.controls button:hover svg{color:#ff8769;border-color:currentColor}
+    .motion .play,.motion.still .pause{display:none}
+    .motion.still .play{display:block}
+    @media(max-width:1050px){
+      .page{grid-template-columns:56% 44%}
+      .access{margin:0}
     }
-    .signature, .clock, .motion, .category {
-      display: flex;
-      align-items: center;
+    @media(min-width:821px) and (max-height:560px){
+      .page{min-height:max(354px,100dvh)}
+      .masthead{top:17px}
+      .controls{bottom:10px}
+      .studio{width:min(100%,99vh)}
+      .access{padding:51px 0}
+      h1{width:195px;margin-top:14px}
+      .instruction{margin-top:19px}
+      #google-login{margin-top:23px}
+      #login-status,noscript{margin-top:11px}
     }
-    .signature {
-      gap: 11px;
-      font: 600 clamp(18px, 1.42vw, 24px)/1 Arial, sans-serif;
-      letter-spacing: -.047em;
+    @media(max-width:820px){
+      .page{grid-template-columns:minmax(0,1fr);align-content:center;justify-items:center;padding:76px 0}
+      .masthead{inset:24px 20px auto}
+      .studio{width:min(98vw,57vh,500px)}
+      .access{padding:0 0 36px}
+      .category{font-size:12px}
+      h1{width:174px;margin:12px 0 0 -3px}
+      .instruction{margin-top:17px;font-size:14px}
+      #google-login{margin-top:21px}
+      .controls{left:16px;bottom:15px}
     }
-    .signature svg { width: 1.85em; height: 1.55em; }
-    .clock {
-      gap: 11px;
-      color: var(--mute);
-      font-size: 13px;
-      letter-spacing: .085em;
+    @media(max-width:495px){
+      .clock{display:none}
+      .signature{font-size:12px}
+      .signature svg{width:27px}
+      .controls{inset:16px 14px auto auto;z-index:2;gap:1px}
     }
-    .clock[hidden], .motion[hidden] { display: none; }
-    .clock time {
-      font: 500 15px/1.25 "SFMono-Regular", Consolas, monospace;
-      color: var(--ink);
-      letter-spacing: .015em;
-    }
-    .clock svg { width: 17px; height: 17px; color: var(--ink); }
-    .studio {
-      position: relative;
-      margin-left: 1.8vw;
-      height: 100vh;
-      height: 100svh;
-      min-height: 460px;
-      pointer-events: none;
-    }
-    .studio canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
-    .studio #ground { top: auto; height: 44%; }
-    .access {
-      width: min(336px, 100%);
-      justify-self: center;
-      position: relative;
-      left: -4.15vw;
-      padding: 80px 0 90px;
-    }
-    .category {
-      gap: 12px;
-      font-size: 14px;
-      font-weight: 500;
-      letter-spacing: .22em;
-    }
-    .category::before {
-      content: "";
-      width: 25px;
-      height: 3px;
-      background: var(--red);
-    }
-    h1 {
-      width: clamp(202px, 16.35vw, 256px);
-      margin: clamp(23px, 3.3vh, 34px) 0 0 -.23em;
-    }
-    .title { display: block; width: 100%; height: auto; }
-    .instruction {
-      margin: 27px 0 0;
-      color: var(--mute);
-      font-size: 15px;
-      letter-spacing: .018em;
-      line-height: 1.75;
-    }
-    #google-login {
-      margin-top: clamp(27px, 4.7vh, 46px);
-      width: 336px;
-      max-width: 100%;
-      height: 44px;
-      display: flex;
-      align-items: center;
-    }
-    #login-status {
-      position: absolute;
-      width: 100%;
-      margin-top: 16px;
-      color: #81422e;
-      font-size: 14px;
-      line-height: 1.65;
-      overflow-wrap: anywhere;
-    }
-    .motion {
-      position: absolute;
-      left: var(--gutter);
-      bottom: calc(var(--bound) - 6px);
-      gap: 12px;
-      min-height: 44px;
-      padding: 0 8px 0 0;
-      color: var(--mute);
-      background: transparent;
-      border: 0;
-      font: inherit;
-      font-size: 13px;
-      letter-spacing: .08em;
-      cursor: pointer;
-    }
-    .motion svg {
-      width: 34px;
-      height: 34px;
-      border: 1px solid #1c1c1b42;
-      color: var(--ink);
-      border-radius: 50%;
-    }
-    .motion:hover, .motion:hover svg { color: var(--red); border-color: currentColor; }
-    .motion:focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; border-radius: 24px; }
-    .motion .play, .motion.still .pause { display: none; }
-    .motion.still .play { display: block; }
-    @media (max-width: 1100px) {
-      .page { grid-template-columns: 56% 44%; }
-      .access { left: 0; }
-      .studio { margin-left: 0; }
-    }
-    @media (max-width: 870px) {
-      :root { --gutter: 24px; --bound: 22px; }
-      .page {
-        justify-items: center;
-        grid-template-columns: 1fr;
-        grid-template-rows: minmax(245px, 1fr) auto;
-        padding: 65px 20px 80px;
-      }
-      .clock { display: none; }
-      .studio {
-        min-height: 0;
-        width: min(100%, 580px);
-        height: min(45vh, 490px);
-        height: min(45svh, 490px);
-      }
-      .access { text-align: center; padding: 0; }
-      .category { justify-content: center; font-size: 12px; }
-      .category::before { width: 18px; height: 2px; }
-      .category::after { content: ""; width: 18px; height: 2px; background: var(--red); }
-      h1 { width: 171px; margin: 15px auto 0; }
-      .instruction { font-size: 14px; margin-top: 14px; }
-      #google-login { margin: 22px auto 0; justify-content: center; }
-      .motion { z-index: 2; left: auto; bottom: auto; top: 14px; right: 21px; padding: 0; }
-      .motion span { position: absolute; width: 1px; height: 1px; overflow: hidden; }
-    }
-
-    /* The moving sculpture closes onto the left stroke of this same-origin handoff. */
-    html[data-departing] { background: #101318; color-scheme: dark; }
-    html[data-departing] body { background: none; }
-    html[data-departing]::after {
-      position: fixed;
-      z-index: 2147483646;
-      pointer-events: none;
-      top: 50%;
-      left: 50%;
-      width: 42px;
-      height: 35px;
-      transform: translate(-50%, -50%) scale(1.25);
-      background: linear-gradient(115.82deg, #f34a28 55%, #f4f3ef 55%);
-      clip-path: path("M0 33 15 2H21L6 33ZM9 33 24 2H30L15 33ZM26 17 29 10 41 33H34ZM21 27 24 20 31 33H24Z");
-      content: "";
-    }
-    html[data-departing="closing"] .page { isolation: isolate; }
-    html[data-departing="closing"] .page::before {
-      content: "";
-      position: absolute;
-      inset: 0;
-      z-index: -1;
-      animation: dreamDim 430ms 40ms cubic-bezier(.53, 0, .24, 1) both;
-    }
-    html[data-departing="closing"] .masthead,
-    html[data-departing="closing"] .motion {
-      animation: dreamDim 145ms ease-out both;
-    }
-    html[data-departing="closing"] .access {
-      animation: dreamDismiss 195ms cubic-bezier(.44, 0, .34, 1) both;
-    }
-    html[data-departing="closing"] #ground { animation: dreamDim 230ms ease-out both; }
-    html[data-departing="closing"] #sculpture { animation: dreamDim 102ms 413ms ease-in both; }
-    html[data-departing="closing"]::after {
-      animation: dreamStamp 132ms 419ms cubic-bezier(.22, .64, .3, 1) both;
-    }
-    html[data-departing="settled"] .page { visibility: hidden; opacity: 0; }
-    @keyframes dreamDim { to { opacity: 0; } }
-    @keyframes dreamDismiss { to { transform: translateX(-14px); opacity: 0; } }
-    @keyframes dreamStamp {
-      from { opacity: 0; transform: translate(-50%, -50%) scale(1.12); }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      html[data-departing="closing"] .page { visibility: hidden; }
-      html[data-departing="closing"]::after { animation: none; }
-    }
+    @media(max-width:359px){.access{transform:scale(.88)}}
+    @media(max-width:820px) and (max-height:625px){.studio,.controls{display:none}}
+    .seal{position:fixed;left:50%;top:50%;width:160px;height:64px;transform:translate(-50%,-50%);pointer-events:none;opacity:0;overflow:visible}
+    html[data-departing] .page{animation:dim 340ms ease-out both}
+    html[data-departing] .seal{opacity:1}
+    html[data-departing="settled"] .page{visibility:hidden}
+    @keyframes dim{from{opacity:1}to{opacity:0}}
   </style>
 </head>
 <body>
@@ -231,7 +105,7 @@
     <header class="masthead">
       <div class="signature" lang="en">
         <svg viewBox="0 0 42 35" fill="currentColor" aria-hidden="true">
-          <path fill="#ec3a18" d="M0 33 15 2H21L6 33ZM9 33 24 2H30L15 33Z"/>
+          <path fill="#f34a28" d="M0 33 15 2H21L6 33ZM9 33 24 2H30L15 33Z"/>
           <path d="M26 17 29 10 41 33H34ZM21 27 24 20 31 33H24Z"/>
         </svg>
         American Dream
@@ -245,10 +119,7 @@
         纽约时间 <time></time>
       </div>
     </header>
-    <div class="studio" aria-hidden="true">
-      <canvas id="ground" width="400" height="96"></canvas>
-      <canvas id="sculpture"></canvas>
-    </div>
+    <canvas class="studio" id="sculpture" width="800" height="640" aria-hidden="true"></canvas>
     <section class="access" aria-labelledby="brand">
       <p class="category">个人美股终端</p>
       <h1 id="brand" aria-label="美国梦">
@@ -272,474 +143,572 @@
       <p class="instruction">请使用已授权的 Google 账号登录</p>
       <div id="google-login"></div>
       <p id="login-status" role="status" aria-live="polite"></p>
+      <noscript>请启用 JavaScript 后重新加载，以使用 Google 登录。</noscript>
     </section>
-    <button class="motion" type="button" hidden>
-      <svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
-        <path class="pause" d="M12 11H14.6V21H12ZM17.4 11H20V21H17.4Z"/>
-        <path class="play" d="M12.5 10 22 16 12.5 22Z"/>
-      </svg>
-      <span>暂停动画</span>
-    </button>
+    <div class="controls" hidden>
+      <button class="motion" type="button" aria-label="暂停动画" title="暂停动画">
+        <svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
+          <path class="pause" d="M12 11H14.6V21H12ZM17.4 11H20V21H17.4Z"/>
+          <path class="play" d="M12.5 10 22 16 12.5 22Z"/>
+        </svg>
+      </button>
+      <button class="replay" type="button" aria-label="重播动画" title="重播动画">
+        <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <path d="M10 14a6.6 6.6 0 1 1 .1 5M10 9v5h5"/>
+        </svg>
+      </button>
+    </div>
   </main>
+  <svg class="seal" viewBox="0 0 160 64" fill="none" aria-hidden="true">
+    <path d="M2 54H30L53 32L72 43L109 11L126 23L158 3" stroke="#fa502d" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>
   <script>
   (() => {
     'use strict';
-    const { sin, cos, PI, min, max, abs, sqrt, pow } = Math;
-    const TAU = 2 * PI;
-    const count = 136;
-    const contour = [];
-    const scale = (a, t) => [a[0] * t, a[1] * t, a[2] * t];
-    const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    const unit = a => scale(a, 1 / sqrt(dot(a, a)));
-    const cross = (a, b) => [
-      a[1] * b[2] - a[2] * b[1],
-      a[2] * b[0] - a[0] * b[2],
-      a[0] * b[1] - a[1] * b[0]
-    ];
+    const root=document.documentElement,canvas=document.getElementById('sculpture');
+    const controls=document.querySelector('.controls'),motion=document.querySelector('.motion');
+    const reduce=matchMedia('(prefers-reduced-motion: reduce)');
+const ctx=canvas.getContext('2d'), paths=new Map();
+const {sin,cos,min,max,PI}=Math;
+const ink='#11151c',night='#090d15',ivory='#fff2d1',bone='#dec8a5',
+  burg='#581822',shade='#9c2420',rust='#d6341c',red='#fa4a23',fire='#ff7d41',sun='#ffb060',
+  steel='#576778',fur='#bfc7c9',silver='#e8e5d9',slate='#303d4d';
+const clamp=x=>min(1,max(0,x)), lerp=(a,b,x)=>a+(b-a)*x;
+function ease(x){x=clamp(x);return x*x*(3-2*x)}
+function key(t,...p){
+  for(let i=2;i<p.length;i+=2)if(t<p[i])return lerp(p[i-1],p[i+1],ease((t-p[i-2])/(p[i]-p[i-2])));
+  return p[p.length-1];
+}
+function go(x=0,y=0,r=0,s=1,v=s){
+  ctx.save();ctx.translate(x,y);ctx.rotate(r);ctx.scale(s,v);
+}
+function back(){ctx.restore()}
+function path(c,d){
+  if(!paths.has(d))paths.set(d,new Path2D(d));
+  ctx.fillStyle=c;ctx.fill(paths.get(d));
+}
+function oval(c,x,y,w,h=w,r=0){
+  ctx.fillStyle=c;ctx.beginPath();ctx.ellipse(x,y,w,h,r,0,2*PI);ctx.fill();
+}
+function grad(x,y,u,v,...stops){
+  const g=ctx.createLinearGradient(x,y,u,v);
+  stops.forEach((c,i)=>g.addColorStop(i/(stops.length-1),c));
+  return g;
+}
+function joint(x,y,u,v,h,w=1){
+  go(x,y,Math.atan2(x-u,v-y),w,Math.hypot(u-x,v-y)/h);
+}
+function hatch(c,x,y,r,n,len,gap){
+  go(x,y,r);ctx.fillStyle=c;ctx.beginPath();
+  for(let i=0;i<n;i++){const u=i*gap;ctx.moveTo(u,0);ctx.lineTo(u+1.7,2);ctx.lineTo(u+1,len*(1-i/n));}
+  ctx.fill();back();
+}
+// Shoulder, rib cage and the heavy arch of the neck.
+function mantle(breath,wave,nod){
+ go(0,53,0,1,1+breath);
+ path(ink,'M-195-35C-205-103-178-146-124-145L-46-143C-11-142 17-189 67-190Q102-199 152-153L186-103L157-13L113 41Q79 49 22 26Q-69 21-97 2L-164 12Z');
+ path(grad(-50,-148,-43,30,red,rust,shade,burg),'M-191-35C-198-105-176-143-124-142L-45-140C-3-141 13-184 68-187Q111-194 163-136L161-21Q131 46 88 38L45 23Q-36 21-88-1L-136 1Z');
+ path(ink,'M-143-71Q-125-97-84-89Q-57-83-30-107Q-50-72-105-67L-82-74L-134-53L-99-56Q-26 8 15-15L4-66Q30 0 92-7L83-58L145-107L149-38Q139 47 88 42L38 25Q-65 19-118-8Z');
+ path(shade,'M-69-70Q-7-94 2-130L-11-77L4-98Q3-48 33-24Q-12-34-6-69L-18-47L-13-69L-35-42Z');
+ path(red,'M-176-77Q-164-138-124-138Q-68-132-39-138Q-83-113-122-113ZM-65-88Q-28-103-15-125Q-32-82-80-77Z');
+ path(fire,'M-190-77Q-181-140-135-143L-53-141Q-66-134-108-135L-95-131Q-152-143-190-77Z');
+ path(red,'M-12-113Q2-174 64-187Q113-195 154-148L156-93L114-103L67-149Z');
+ path(fire,'M-39-139C3-150 23-193 76-188L99-183L60-181L68-179Q23-178-12-142L0-153Z');
+ path(sun,'M-20-147Q23-183 58-187L23-176ZM-167-129L-149-141L-121-143L-150-138Z');
+ path(ink,'M127-157Q103-174 57-170L94-166L41-143Q103-155 138-139ZM84-132L147-139L110-92L118-45Q154-11 143 3L136-7L133 17L131 6L122 30L121 19L113 43L79-6L59-110Z');
+ path(burg,'M100-153L133-149L113-128L81-120ZM109-101L143-119L135-62L126-73L129-35Z');
+ path(burg,'M-87-64Q-37-48 7-68L-16-32L-18-43L-46-38L-42-44Z');
+ path(shade,'M-92-15Q-68 3-6 9L-40 8Z');
+ hatch(shade,-70,-102,-.85,9,27,4);
+ hatch(burg,-72,-53,-.59,7,32,3.4);
+ hatch(burg,-48,-70,.33,8,28,3.5);
+ go(73,-139,0,1,1+nod*.003);
+ path(ink,'M5-33Q85-51 117 43L96 128L83 121L78 152L68 144L63 163L53 139L37 113L28 48Z');
+ path(shade,'M3-37Q77-56 112 38L91 108L78 70L69 83L49 35L52 56L14-6Z');
+ path(rust,'M0-33Q83-57 112 50L89 36L96 52L66 15L61 26L49 2L20-19Z');
+ path(fire,'M13-35Q68-50 102 14L75-10L83 2L53-21L61-10Z');
+ path(ink,'M16-19Q62 7 71 58L36 12L48 34L25 10Z');
+ back();
+ go(132,-147+nod*.31,wave);
+ path(rust,'M-4 0L-54-39L-41-34L-56-48Q-22-45 6-27L-17-47L16-30L13-37L37-11L13-2Z');
+ path(fire,'M-50-46Q-19-43 8-25L-5-39L20-24L13-33L34-12L-6-23Z');
+ back();back();
+}
+function leg(front,near,x,y,u,v,k){
+ const a=lerp(x,u,.58)+(front?1:-1)*(front?9:34+k),
+       b=lerp(y,v,.58)+(front?-2:6);
+ const light=near?rust:burg,dark=near?burg:night;
+ joint(a,b,u,v,75,1.15);
+ path(ink,'M-16-7Q-21 12-12 31L-10 62L-13 79L-4 86L11 80L8 65L13 14L18-5Z');
+ path(near?red:shade,'M-18-4L-12 29L-10 57L-8 29Z');
+ path(dark,'M-14 1L-8 34L-6 69L6 67L11 4Z');
+ path(light,'M-13 3L-6 21L-6 44L1 24L-2 56L10 13Z');
+ if(near)path(fire,'M-13 5L-9 33L-8 68L-6 29L-5 19Z');
+ back();
+ go(u,v,clamp((u-x)/95)*-.17+k*.013);
+ path(night,'M-12-9L8-14L18 4L32 21L31 27L-11 27L-14 22L-10 9Z');
+ path(dark,'M-11-3L7-12L15 3L-5 7ZM-10 11L4 9L12 23L-10 22Z');
+ path(near?fire:bone,'M-12 11L1 7L-9 14L-11 21ZM9 8L15 6L29 21Z');
+ back();
+ joint(x,y,a,b,108,near?1.17:1);
+ if(front){
+ path(ink,'M-35-39Q-61 2-32 47L-25 70L-21 101L-16 120L8 119L19 105Q16 84 31 63Q45 41 42-6L29-33Z');
+ path(light,'M-34-37Q-57 3-26 45L-23 25L-16 74L-17 106L-5 101L-3 94L3 103L13 80L17 51L33 31L40-15L22-34Z');
+ path(dark,'M34-7Q4 14 5 66L-4 51L-6 83L5 105L17 80L11 85L29 43L20 49Z');
+ if(near){
+ path(red,'M-44-2Q-43-54-7-63L24-48Q-22-40-23-13L-7-30Q-30 6-18 37L-31 17L-30 32Z');
+ path(fire,'M-41 7Q-62-28-21-67Q-31-50-30-44L-19-54Q-46-21-41 7ZM-20 49L-14 73L-16 86Z');
+ path(ink,'M-43 9L-29 41L-20 48L-34 48ZM-8 15Q8-3 29-3L5 1Z');
+ hatch(shade,-7,-14,.77,6,32,4);
+ }
+ }else{
+ path(ink,'M-46-10Q-49-65-18-68Q23-81 36-45Q53-13 32 38Q31 52 10 94L13 112L4 121L-18 108L-22 101L-21 65Z');
+ path(light,'M-44-7Q-50-70-13-70Q37-78 36-23L17 15L10 10L19 40L2 84L-5 93L-17 65L-12 31L-22 45Z');
+ path(dark,'M29-40Q53 15 17 49L7 73L-1 62L-14 83L-14 61L2 28L-9 32Z');
+ if(near){
+ path(red,'M-44 7C-58-64-10-94 30-53Q-8-45-11 13L-28-14L-24 7L-36-9Z');
+ path(fire,'M-47-6Q-54-62-11-73Q-38-56-39-27L-33-33L-44-7L-40 15ZM-17 65L-16 88L-12 93Z');
+ path(ink,'M-28-27Q-11-52 20-44L2-40L15-38Q-2-31-2 1L-8-19L-14-6Q-10-32 0-36Z');
+ hatch(shade,-3,-4,-.07,7,36,4);
+ }
+ }
+ back();
+}
+// Foreshortening of the near horn as the head turns through the camera.
+function sweep(turn){
+ const mix=(a,b)=>lerp(a,b,turn);
+ const x=mix(-17,-40)-13*sin(turn*PI),y=mix(-28,-58);
+ const u=mix(154,-161),v=mix(-58,-112)-23*sin(turn*PI);
+ const mid=mix(85,-131),bottom=mix(-7,-25);
+ ctx.beginPath();ctx.moveTo(x,y);
+ ctx.quadraticCurveTo(mid,mix(-19,-57),u,v);
+ ctx.quadraticCurveTo(mix(90,-132)-17*sin(turn*PI),mix(-5,-7),x+mix(4,12)+22*sin(turn*PI),bottom);
+ ctx.fillStyle=grad(0,v,0,bottom,ivory,bone,'#af8560');ctx.fill();
+ ctx.beginPath();ctx.moveTo(x,y);
+ ctx.quadraticCurveTo(mid,mix(-19,-57),u,v);
+ ctx.quadraticCurveTo(mix(88,-133),mix(-12,-20),x,y+6);
+ ctx.fillStyle=ivory;ctx.fill();
+}
+function horn(side,scale){
+ go(side*40,-37,-side*.12,side*scale,scale);
+ path(ink,'M-13 12C19 34 94 16 109-85C84-51 35-30-3-33Z');
+ path(grad(0,-42,19,22,ivory,bone,'#9c7255'),'M-9 10Q80 37 107-80Q63-26-3-30Z');
+ path(ivory,'M-2-30Q63-26 107-80Q77-17 9-9L25-6L-8 2Z');
+ path('#9f6644','M7 7Q59 7 93-44Q61 12 7 13ZM14-26L10-20L12-26ZM21-26L16-17L18-26Z');
+ back();
+}
+function ear(s,r){
+ go(45*s,-12,s*r,s,1);
+ path(ink,'M0-3Q16-26 62-13Q36 25 2 13Z');
+ path(red,'M4-5Q19-23 59-12Q30-10 13 6Z');
+ path(shade,'M7 13L45-8L35 4L42 1Q28 14 7 13Z');
+ back();
+}
+function snout(shift,flare){
+ go(shift,67);
+ path(ink,'M-35-12Q-32-34 18-29L35-17L38 4L29 20Q26 34-11 32L-24 26Z');
+ path(burg,'M-21 23Q13 27 27 18L20 25L-10 30Z');
+ go(0,0,0,1+.042*flare,1);
+ path(grad(-4,-22,2,21,steel,slate,ink),'M-35-7Q-31-24-14-23L7-21Q33-30 36-5L30 9L11 18L-16 16L-32 10Z');
+ path('#9c9590','M-32-5Q-27-29-5-20L12-19L-2-15L-9-16Q-23-23-32-5ZM18-19L27-18L30-13Z');
+ path(night,'M-25-4Q-25-19-10-6L-4 4Q-22 12-25-4ZM17 6Q18-7 29-9Q35 5 17 6Z');
+ back();
+ go(3,7,.06*flare);
+ path('#b87532','M-14-6C-27 0-20 30 1 28C22 27 24 4 13-5L10-2C18 10 12 22 1 22Q-17 21-11-4Z');
+ path(ivory,'M-14-5Q-22 6-14 18Q-17 6-11-4ZM15 0Q20 14 8 23Q25 17 15 0Z');
+ back();back();
+}
+function face(blink,twitch,breathe,turn){
+ horn(1,.88);
+ if(turn>.93)horn(-1,1.05);
+ const side=1-turn;
+ ear(1,-.1);ear(-1,twitch+.45*side);
+ go(19*side,0,0,1-.1*side,1);
+ path(ink,'M-60 0Q-67-29-34-56L-5-67L22-59L43-55L55-38L58-16L53 12L57 27L44 58L20 89L-22 80L-61 38L-53 39L-66 20L-57 21Z');
+ path(shade,'M-53-6L-51-32L-17-54L39-49L56-22L47 22L49 39L22 74L-33 37L-26 49L-57 17Z');
+ path(red,'M-50-25L-28-52L24-57L50-34L48-10L30 11L25 39L38 48L-15 58L-28 16L-47 3Z');
+ path(ink,'M-51-15L-6 5L8 17L18 10L55-14L49 3L35 20L24 24L29 8L13 22L6 25L-2 19L-6 35L-21 27L-14 37L-41 19L-29 21L-49 7Z');
+ path(ink,'M-51 7L-24 30L-35 25L-13 49L-18 66L-49 42L-42 43L-59 23L-41 31ZM45 23L33 33L43 51L51 34Z');
+ go(-24+23*side,8,.35,1,blink);
+ path(ivory,'M-10-3L10-1Q6 8-5 4Z');
+ oval(ink,3,0,2.6,4);
+ back();
+ go(40+15*side,7,-.57,.8*turn,blink);
+ path(ivory,'M-9-1L8-3Q7 7-6 4Z');
+ oval(ink,-2,0,2,4);back();
+ path(fire,'M-49-26L-31-11L-10-1L-46-11L-44-6L-52-10ZM30-2L50-23L45-9ZM-32 10L-26 16L-14 18L-24 18ZM7 15L15 21L20 39L32 49L12 45L5 38Z');
+ path(burg,'M-5 24L-2 42L-10 51L2 47L7 29ZM26 24L24 41L40 50Z');
+ path(ink,'M-46-31L-24-59L-37-57L-9-74L-11-68L19-70L11-65Q40-63 47-37L21-24L15-10L-4-24L-6-16L-30-37L-25-22Z');
+ go(-3,-51,.19*twitch);
+ path(shade,'M-37 4L-16-17L-19-11L6-23L0-14L28-9L44 9L24 5L22 16L-1 21L-17 7L-22 11Z');
+ path(red,'M-34-7L-15-20L-18-12L5-25L-2-13L11-18L31-8L16-7L30-1L6-2L14 8L-9 0L-13 5Z');
+ path(fire,'M-20-12L2-24L-5-14L17-14L-6-9Z');
+ back();snout(10+43*side,breathe);back(); if(turn<=.93)sweep(turn);
+}
+function profile(breathe,turn){
+ path(bone,'M34-27Q111-49 134-102Q127-32 54-3Z');
+ path(ink,'M-53 25L-38-34L-8-62L-17-65L18-67L14-76L54-60L82-22L67 12L95 40L72 86L53 80L32 71L4 64L9 72L-20 53L-18 62L-51 42Z');
+ path(shade,'M-51-4L-29-45L-7-50L21-71L57-45L79-21L63 14L88 43L53 60L-19 22Z');
+ path(red,'M-8-62L15-64L10-71L57-56L50-51L80-23L68-9L54-17L58 18L77 37L48 39L23 8L-7-1Z');
+ path(fire,'M-6-59L32-59L18-65L50-54L44-50L73-34L50-39L62-32L29-42ZM55 11L79 34L70 28Z');
+ path(ink,'M-39-37L4-24L60-17L34 12L2 22L15 16L-10 23L10 38L-20 30L-17 41L-51 17Z');
+ path(ivory,'M23 2L49-4Q43 12 23 2Z');oval(ink,42,0,3,4);
+ ear(-1,.38);
+ sweep(turn);
+ go(25,5,-.44,.86,.86);snout(11,breathe);back();
+}
+function paw(s,x,y,r,bend,feet){
+ const h=feet?91:76;
+ go(x,y,s*r,s,1);
+ path(ink,'M-39-21Q-55 15-34 57L-35 48L-30 75Q-34 97-10 106L29 98L43 69L38 74L42 37L44 45Q55-10 27-29Q-23-56-39-21Z');
+ path(steel,'M-36-26Q-45 11-32 34L-28 18L-26 57L-19 45L-19 84L9 92L35 67L30 68L40 26L44 37Q47-12 25-28L-2-40Z');
+ path(fur,'M-30-25L5-39L28-22L43 7L35 4L39 35L23 24L19 55L13 48L6 78L-9 45L2 51L-15-3L-28 11Z');
+ path(silver,'M0-35Q42-27 43 18L31-6L34 7L15-15L18-5Z');
+ path('#bd6751','M40 5L46 22L40 38L37 31Z');hatch(slate,-27,14,-.26,5,31,4);
+ go(0,h,bend);
+ path(ink,'M-24-6Q7-32 34-3L32 55L42 68L39 80L31 82L24 88L9 89L-3 87L-19 91L-32 78L-34 55L-28 14Z');
+ path(slate,'M-21-6Q8-31 31 3L28 38L25 32L28 54L17 42L-22 59Z');
+ path(steel,'M-18 1L7-18L27-5L28 14L23 8L19 33L12 21L-3 38L0 20L-17 39Z');
+ path(fur,'M24-6L28 26L22 13L14 17Z');
+ if(feet){
+ path(ink,'M-24 50L-37 67L-45 78L-43 91L36 91L27 55Z');
+ path(slate,'M-37 73L-27 60L-4 57L-13 66L8 60L21 70Z');
+ }
+ for(let i=0;i<4;i++){
+   go(-23+16*i,feet?76:68,.07*(2-i));
+   oval(slate,0,0,7,9);path(bone,'M-5 2Q-6 11-8 15Q1 11 3 5Z');back();
+ }
+ back();back();
+}
+function coat(){
+ path(ink,'M-144-55L-160-40Q-162-105-93-142L-112-139L-47-167L11-173L88-149L81-156Q144-129 161-49L146-60L152-33L124-48L114-5Q134 54 87 88L90 82L34 105L-47 104L-90 88Q-131 50-112-9L-130-47Z');
+ path(slate,'M-154-61Q-137-129-52-148L8-166L116-124L148-79L123-86L108-23L114 31L96 19L92 53L67 73L65 63L43 87L40 80L-31 99L-85 80L-101 39L-94 49L-107-12L-135-74Z');
+ path(steel,'M-155-50Q-153-104-95-129L-102-135L-44-162L34-150L98-134L138-101L126-102L151-63L127-80L109-37L107-74L61-14L74-41L22-5L26-18L-12 13L-11 3L-50 30L-80 1L-74 12L-107-28L-102-9L-128-68Z');
+ path(fur,'M-147-77Q-122-127-67-145L-31-161L59-143L56-154Q106-138 130-103L89-114L82-85L71-87L47-57L53-78L23-46L22-59L-32-29L-46-18L-73-43L-75-32L-106-74L-105-57L-126-83Z');
+ path(silver,'M-148-77Q-133-124-85-128L-96-123L-100-98L-108-109L-132-80L-128-95ZM-25-149L55-154L99-130L70-133L94-116L62-124L59-101Z');
+ path(slate,'M-110-102L-70-94L47-124L70-121L27-64L33-83L-16-53L-6-63L-49-46L-73-63L-71-51Z');
+ path(ink,'M-95-94L-104-106L-15-126L46-108L16-82L20-99L-8-73L-13-81L-48-69Z');
+ path(steel,'M-84-14L-53 19L-26 18L-45 27L-29 29L-56 35L-75 18ZM30 70L72 53L54 69L63 69L28 88L38 74Z');
+ hatch(slate,49,-35,.68,6,35,4);hatch(steel,-43,42,.42,8,31,4);
+}
+function skull(surprise,wink){
+ for(const s of [-1,1]){
+   go(s*51,-42+surprise*7,.2*s);
+   oval(ink,0,0,23,26);oval(silver,0,-3,21,22);oval(slate,-4,-1,14,16);oval(ink,-6,3,9,12);back();
+ }
+ path(ink,'M-70-17L-64-45L-36-66L-40-69L-7-74L-11-80L31-71L57-49L76-21L70-25L83 18L75 13L71 50L67 40L31 76L36 65L-23 87L-17 81L-61 78L-78 58L-78 21Z');
+ path(fur,'M-68-23L-46-55L-26-64L-32-68L-5-70L-7-76L31-67L56-45L73-23L63-27L77 10L67 4L67 33L54 20L46 43L26 49L-17 61L-75 48Z');
+ path(silver,'M-67-23Q-59-55-15-68L-24-64L4-75L34-61L14-63L35-51L-3-53L14-42L-24-47L-41-28L-46-39Z');
+ path(steel,'M-72-8L-47-28L-30-12L-5-23L25-28L37-40L52-19L63-18L51-11L60 1L48-4L51 18L36 12L48 35L26 29L13 43L0 59L-60 64L-71 28Z');
+ path(slate,'M-67-15L-48-21L-33-3L-8-14L20-13L40-30L41-16L35-6L47-7L28 7L44 5L10 20L5 44L-10 59L-55 59Z');
+ go(-17,2-surprise*7,.06*surprise);
+ path(ink,'M-45-1L-47-14L-32-14L-24-4L-5-1L20-12L44-16L31 3L36 0L19 11L-18 10L-33 6Z');
+ for(const s of [-1,1]){
+   go(s*23-2,0,-s*.21*(1-surprise),s>0?1:.63,wink);
+   oval(ivory,0,-1,13,4+surprise*5);oval(ink,-4,-1,4,4+3*surprise);back();
+ }
+ go(0,-surprise*8,-.07*surprise);
+ path(steel,'M-52-19L-32-27L-23-11L-25-16L-8-6L28-23L45-20L36-12L5-3L-9-2L-29-7L-36-14L-47-10Z');
+ path(silver,'M-8-8L27-25L45-24L21-17L30-17L-6-5ZM-47-23L-38-28L-32-19Z');
+ back();back();
+ go(-45,31,.09*surprise);
+ path(slate,'M-29 5L17 4L61-3L57 19L37 37L41 29L18 45L-15 41L-35 21Z');
+ go(0,16,0,1,1+surprise*.55);
+ path(night,'M-42-16L33-23L50-16L37 5L13 16L-23 15L-39 8Z');
+ path(fur,'M-32 9Q10 22 39 2L22 20L14 18L4 22L-19 19Z');
+ path(ivory,'M-31-4L-25 3L-21-4L12-3L21 3L24-10Z');
+ if(surprise>.45)oval(shade,-2,9,16,3);
+ back();
+ go(0,3-10*surprise,-.17);
+ path(bone,'M-44 11L-46-7L-22-30L7-32L33-18L39 4L57-3Q36 18 15 17L0 21L-17 17L-28 20Z');
+ path(ivory,'M-46 1L-39-14L-14-33L4-32L29-13L6-17L17-9L3-6L20 7L5 3L-13 15L-38 6Z');
+ path(ink,'M-47-13Q-38-29-8-23L-2-14L-8-4L-24 3L-35 0L-47-5Z');
+ path(steel,'M-44-14Q-36-26-9-21L-15-16L-35-17Z');oval(night,-11,-10,5,4);
+ path(ink,'M-31 0L-28 12L-23 9L-26-3ZM25 9Q37 11 49-5L44-6L54-10L54-2L52-5Q41 13 25 9Z');
+ for(const [x,y] of [[0,2],[5,6],[8,1]])oval(slate,x,y,1.35);
+ back();back();
+}
+function tail(t,speed){
+ const swing=sin(t*2.5)+sin(t*5.3)*.35;
+ const a=-33-81*speed+16*swing,b=56-86*speed+32*sin(t*2.3-1.1),
+       c=-91-52*speed+23*sin(t*2.45-1.3),d=-1-89*speed+45*sin(t*2.45-1.9);
+ go(-164,-64);
+ ctx.beginPath();ctx.moveTo(0,0);
+ ctx.bezierCurveTo(-48,-44,a+21,b,a-17,b);
+ ctx.bezierCurveTo(a-62,b,c+5,d+26,c,d);
+ ctx.bezierCurveTo(c-4,d+33,a-63,b+6,a-16,b+6);
+ ctx.bezierCurveTo(a+33,b+5,-33,-26,0,22);
+ ctx.fillStyle=red;ctx.fill();
+ go(c,d,.45*swing-.87*speed);
+ path(ink,'M0 17L-20-3L-23-29L-39-64Q-5-55 2-31L8-43L6-13L14-19L11-6Z');
+ path(rust,'M-2 10L-19-24L-11-14L-34-58Q-7-49 0-18L5-25Z');
+ path(fire,'M-32-55L-17-44L-8-30L-13-33L-3-10Z');
+ back();back();
+}
+// Bend at the hocks and carpi. Planted hooves counter-rotate under the torso.
+function bull(t){
+ const K=(...p)=>key(t,...p),v=K(2.18,1,2.24,0),phase=(min(0,t-2.24)+max(0,t-2.33))*14,
+   breath=sin(3*t-.7),stamp=K(3.38,0,3.68,1,3.94,0),
+   x=t<2.24?224+(t-2.24)*829:K(2.24,224,2.33,224,2.84,395,3.19,407,3.76,354),
+   s=K(2.24,.81,2.85,.9,3.83,1.02),
+   y=K(2.24,14,2.33,14,2.59,-40,2.97,21,3.2,0,3.43,8,3.76,-13,3.99,7,4.26,-3,4.58,0)-v*(12-12*cos(phase)),
+   pitch=K(2.24,.13,2.33,.13,2.59,-.22,2.98,.075,3.25,0,3.5,.06,3.77,-.08,4,.022,4.43,0)+.055*v*sin(phase),
+   lift=K(2.24,34,2.33,34,2.57,-106,2.93,10,3.13,-4,3.42,27,3.81,-86,4,-58,4.33,-80,4.68,-73)+3*breath,
+   turn=K(3.4,0,3.72,1);
+ go(x,528-(214-y)*s,pitch,s);
+ tail(t,v+.68*K(2.3,1,2.98,0));
+ function run(front,near){
+   const a=front?(near?73:120):(near?-135:-110),b=front?(near?23:18):(near?8:5);
+   const p=phase+(front?0:3.45)+(near?0:1.87);
+   const drive=K(2.24,1,2.66,0),skid=K(2.25,0,2.62,1,3.36,.8,3.87,0);
+   let u=(front?(near?124:187):(near?-201:-88))+
+      drive*((front?0:18)+78*sin(p))+(front?53:-28)*skid;
+   const settle=K(2.9,0,3.09,1);
+   const step=front?(near?3.36:3.08):(near?3.09:3.4);
+   const planted=K(step,0,step+.33,1);
+   const ground=front?(near?560:622):(near?203:303);
+   const final=354+1.02*(front?(near?124:187):(near?-201:-88));
+   const flex=sin(planted*PI);
+   u=lerp(u,(lerp(ground,final,planted)-x)/s,settle);
+   const v=(near?187:176)-y-drive*88*max(0,cos(p))-
+      (front?(skid*max(0,-pitch)*360+(near?65*stamp:36*flex)):27*flex);
+   leg(front,near,a,b,u*cos(pitch)+v*sin(pitch),v*cos(pitch)-u*sin(pitch),drive*14*sin(p));
+ }
+ run(0,0);run(1,0);
+ mantle(.016*breath,.05*sin(4*t)+.3*v*cos(phase),lift+75);
+ run(0,1);run(1,1);
+ const yaw=K(2.24,.08,2.33,.08,2.59,-.42,2.95,.09,3.42,.27,3.61,-.31,3.86,-.1,4.11,.04,4.42,-.09)+.018*breath;
+ go(178+18*sin(turn*PI),lift,yaw,1+.06*turn);
+ if(turn<.34)profile(breath,turn);
+ else{
+   const blink=1-.99*max(clamp(1-16*Math.abs(t-4.105)),clamp(1-15*Math.abs(t%5.4-1.32)));
+   face(blink,.075*sin(t*3)+.46*Math.pow(max(0,cos(6*t)),12),breath,turn);
+ }
+ back();back();
+}
+function grizzly(t){
+ const K=(...p)=>key(t,...p),u=max(0,t-2.33),shock=K(1.88,0,2.04,1),s=K(1.43,.96,2.17,.82,2.33,.82,3.15,.59),
+   x=K(0,395,.53,408,1.47,405,2.12,559,2.24,574)+460*u+75*u*u,
+   y=K(0,7,.25,12,.68,-2,.94,3,1.43,-4,1.85,8,2.01,-8,2.12,1,2.24,7)-1280*u+1270*u*u,
+   angle=K(0,-.012,.71,.052,1.5,.012,1.86,-.05,2.09,.083,2.24,.13)+u*7.9,
+   arm=K(0,-.24,.38,-.68,.63,-.56,1.4,-.62,1.8,-.42,2.02,-1.34,2.24,-1.27,2.48,-2.04,2.82,-1),
+   elbow=K(0,.18,.39,1.62,.6,1.46,1.53,1.59,1.85,.79,2.02,-.86,2.24,-1.44,2.7,-.14);
+ go(x,525-225*s+y,angle,s);
+ const kick=K(2.33,0,2.56,1,2.96,.24);
+ const stance=angle-u*7.9;
+ paw(-1,-48,50,-.34+stance-.85*kick,.28+.42*kick,true);
+ paw(1,54,50,-.4-stance-.47*kick,.37+.52*kick,true);
+ go(0,39,0,1,1+max(-.008,min(.008,y*.0007)));
+ go(0,-39);coat();
+ paw(-1,-106,-77,arm,elbow);
+ paw(1,107,-78,arm+.08+.28*shock,elbow+.27*shock);
+ const nod=K(0,.06,.28,-.1,.62,.32,.82,.24,1.28,.35,1.59,.33,1.89,-.2,2.03,-.34,2.24,-.29,2.56,.26,2.87,-.32);
+ go(-22+27*nod,-139-18*nod,nod);
+ skull(shock,1-.98*max(0,1-14*Math.abs(t-1.64)));back();back();back();back();
+}
+function play(t){
+ if(t<3.42)grizzly(t);
+ if(t>1.57)bull(t);
+}
+// A small, fixed dry-ink texture. It never flickers between frames.
+function printGrain(){
+ const paper=document.createElement('canvas');
+ paper.width=paper.height=149;
+ const g=paper.getContext('2d');
+ if(!g)return;
+ const wash=g.createImageData(149,149);
+ let seed=2317;
+ for(let i=0;i<wash.data.length;i+=4){
+   seed=Math.imul(1664525,seed)+1013904223|0;
+   const c=seed<0?0:255;
+   wash.data[i]=wash.data[i+1]=wash.data[i+2]=c;
+   wash.data[i+3]=seed&7;
+ }
+ g.putImageData(wash,0,0);
+ return ctx.createPattern(paper,'repeat');
+}
+const grain=ctx&&printGrain();
+const grid=(color,x,y,w,h=1)=>{ctx.fillStyle=color;ctx.fillRect(x,y,w,h)};
+function city(t,drift){
+ go(drift);
+ const cx=392,cy=262,r=203;
+ oval(grad(405,57,405,442,'#ce3b22','#872922','#351d23'),cx,cy,r);
+ go();
+ ctx.beginPath();ctx.arc(cx,cy,r,0,2*PI);ctx.clip();
+ for(let i=0;i<20;i++)grid('#12151bb0',cx-r,212+i*12,r*2,.65+i*.32);
+ grid(grad(0,84,0,430,'#ffe5c500','#ffb6800a','#10131877'),cx-r,cy-r,r*2,r*2);
+ back();
+ // Each narrow tower has a wick, receding from silhouettes to a price trace.
+ for(let i=0;i<41;i++){
+   const x=i*21-36,y=331+47*sin(i*.74)+32*cos(i*2.73)-23*cos(i*.38);
+   const c=i%4?'#303640':'#522924';
+   grid(c,x+4,y-16-(i*17%33),1,139);
+   grid(c,x,y,9,17+i*37%78);
+ }
+ for(let i=0;i<35;i++){
+   const x=i*26-47,h=102+48*sin(i*1.76)+22*sin(i*1.03);
+   grid('#1b212b',x,505-h,24,h);grid('#1b212b',x+7,501-h,10,7);
+ }
+ back();
+ go(drift*1.55);
+ function tower(x,y,w,h,tip){
+   go(x,y,0,w/40,h/200);
+   path('#222933','M-22 201V64H-16V42H-11V33H-9V26H9V33H11V42H16V64H22V201Z');
+   path('#141921','M-4 201V26H9V33H11V42H16V64H22V201Z');
+   if(tip)path('#39404b','M-10 34L-4 14V4H-2L0-32L2 4H4V15L9 32L2 27V44H-1V16Z');
+   for(let k=0;k<5;k++)grid(k==2?'#ad5639':'#3e4048',-13+k*6,49,1,117);
+   back();
+ }
+ tower(159,192,42,313,true);tower(236,289,51,240,false);tower(633,242,43,260,true);
+ for(let i=0;i<30;i++){
+   const x=i*31-61,h=41+54*(1+cos(i*1.93))+((i*23)%32),w=25+(i*21)%29;
+   grid('#141921',x,515-h,w,h);grid('#2a2930',x,515-h,w*.18,h);
+   for(let k=0;k<15;k++){
+     const p=(i*31+k*23)%127;
+     grid(p>91?'#a04c34':'#38414b',x+4+4*(p%5),518-h+(p%13)*5,2,2);
+   }
+ }
+ back();
+ grid(grad(0,298,0,534,'#10131800','#10131888','#101318'),0,298,800,236);
+}
+function floor(t,x,spread){
+ const wash=ctx.createRadialGradient(0,0,12,0,0,360);
+ wash.addColorStop(0,'#7b3529');wash.addColorStop(1,'#251d1c00');
+ go(399,526,0,1,.21);grid(wash,-360,-360,720,720);back();
+ const floorInk=grad(80,0,716,0,'#a1907c00','#a1907c3d','#a1907c00');
+ for(let i=0;i<13;i++){
+   const y=496+i*i*.79;grid(floorInk,82,y,635,.6);
+ }
+ for(let i=0;i<13;i++){
+   const u=38+i*61;
+   go(u,532,(6-i)*.227);grid(grad(0,-33,0,65,'#a5887c00','#a5887c3a','#a5887c00'),0,-34,1,100);back();
+ }
+ oval('#070b10b0',x+18,522,223*spread,24);
+ oval('#080b11',x,525,216*spread,9);
+ grid(grad(82,0,730,0,'#fa502d00','#fa502d','#fa502d00'),86,531,650,1.4);
+}
+function debris(t,at,x,y,power,n){
+ const u=(t-at)/.53;
+ if(u<=0||u>=1)return;
+ go(x,y);ctx.globalAlpha=1-u*u;
+ for(let i=0;i<n;i++){
+   const d=i*2.399,m=(47+i*21%96)*power;
+   go(m*cos(d)*u,m*sin(d)*u+97*u*u-47*u,d+2*u);
+   grid(i%3?red:ivory,0,0,(3+i*13%13)*power,1+i%3);back();
+ }
+ back();
+}
+function film(t){
+ const K=(...p)=>key(t,...p);
+ const jolt=K(2.21,0,2.24,1,2.33,1,2.62,0,2.9,0,2.98,.58,3.12,0,3.9,0,3.96,.32,4.13,0);
+ const thud=jolt*(t<2.33?1:cos(78*t)),drift=K(1.5,0,2.1,33,2.84,-21,3.75,0);
+ const center=K(1.54,396,2.22,568,2.6,321,2.98,412,3.91,366);
+ go(5*thud,6*thud);
+ city(t,drift);
+ const pull=K(2.33,0,2.62,1,2.95,1,3.49,0),zoom=1-.19*pull;
+ floor(t,lerp(236,center,zoom),zoom*K(1.48,.65,2.2,.55,2.61,.89,3.76,1.11));
+ go(236*(1-zoom),523*(1-zoom),0,zoom);
+ if(t>1.6&&t<2.45){
+   go(0,0);ctx.globalAlpha=K(1.6,0,1.97,1,2.29,.8,2.45,0);
+   oval('#090b10',224+(min(t,2.24)-2.24)*829,523,187,13);
+   for(let i=0;i<11;i++){
+     const x0=350*((t*2+i*.14)%1)-150;
+     grid(i%2?'#ff5c3266':'#d9d5c033',x0,308+i*19,100+i*7,1.6);
+   }
+   back();
+ }
+ play(t);
+ if(t>=2.24&&t<2.55){
+   const p=clamp((t-2.33)*4.6);
+   go(490,393);ctx.globalAlpha=1-p;
+   for(let i=0;i<12;i++){
+     go(0,0,i*2.4,.4+(i*23%8)*.14+p);
+     path(i%3?ivory:fire,'M3 0L19-4L63 0L13 2Z');back();
+   }
+   back();
+ }
+ debris(t,2.23,490,389,1.45,26);debris(t,2.92,542,519,.77,23);debris(t,3.93,486,521,.64,18);
+ back();back();
+ if(grain){go();ctx.globalCompositeOperation='source-atop';grid(grain,0,0,800,640);back()}
+}
+let frame,previous,departure;
+let running=!reduce.matches,time=running?0:4.7;
+function render(){
+ const w=canvas.width,h=canvas.height;
+ ctx.setTransform(w/800,0,0,h/640,0,0);
+ ctx.clearRect(0,0,800,640);
+ film(time);
+}
+function animate(now){
+ const dt=now-previous;
+ if(dt>=(time>4.7?40:15)){
+   previous=now;time+=min(80,dt)/1000;render();
+ }
+ frame=requestAnimationFrame(animate);
+}
+function refresh(){
+ if(departure)return;
+ cancelAnimationFrame(frame);
+ if(document.hidden||!ctx)return;
+ const {width,height}=canvas.getBoundingClientRect();
+ controls.hidden=!width;
+ if(!width||!height)return;
+ motion.classList.toggle('still',!running);
+ motion.title=running?'暂停动画':'播放动画';
+ motion.setAttribute('aria-label',motion.title);
+ const ratio=min(2,max(devicePixelRatio,1.3),Math.sqrt(1650000/(width*height)));
+ const w=Math.round(width*ratio),h=Math.round(height*ratio);
+ if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+ render();previous=performance.now();
+ if(running)frame=requestAnimationFrame(animate);
+}
+motion.addEventListener('click',()=>{
+ if(reduce.matches&&!running&&time>=4.7)time=0;
+ running=!running;refresh();
+});
+document.querySelector('.replay').addEventListener('click',()=>{time=0;running=true;refresh()});
+reduce.addEventListener('change',()=>{running=!reduce.matches;time=4.7;refresh()});
+window.addEventListener('resize',refresh);
+document.addEventListener('visibilitychange',refresh);
 
-    // One rounded rectangular lamella. Each corner has its own exposure sample.
-    for (let corner = 0; corner < 4; corner++) {
-      for (let step = 0; step <= 4; step++) {
-        const arc = (corner + step / 4) * PI / 2;
-        contour.push([corner, cos(arc), sin(arc)]);
-      }
-    }
-    const data = new Float32Array(count * contour.length * 5 * 3 * 6);
-    const footprints = new Float32Array(count * 3);
-    const light = unit([-.62, .95, .28]);
-    const halfway = unit(add(light, [0, 0, 1]));
-    const fill = unit([.91, .4, .21]);
-
-    function rotation(x, y, z) {
-      const sx = sin(x), cx = cos(x), sy = sin(y), cy = cos(y), sz = sin(z), cz = cos(z);
-      return (a, b, c) => {
-        const d = c * cx + b * sx, e = b * cx - c * sx, f = a * cy + d * sy;
-        return [f * cz - e * sz, f * sz + e * cz, d * cy - a * sy];
-      };
-    }
-
-    // A broad key light above the ring, with soft occlusion from its opposite arc.
-    function exposure(p, j, centers) {
-      let block = 0, ambient = 0;
-      for (let i = 0; i < count; i += 4) {
-        const gap = abs(i - j);
-        const weight = min(1, max(0, (min(gap, count - gap) - 13) / 12));
-        if (!weight) continue;
-        const q = centers[i], x = q[0] - p[0], y = q[1] - p[1], z = q[2] - p[2];
-        const dist = x*x + y*y + z*z;
-        const along = x * light[0] + y * light[1] + z * light[2];
-        if (along > 0) {
-          const r = dist - along*along;
-          block += weight / (1 + 3*r + 10*r*r);
-        }
-        ambient += weight / (.1 + dist*dist);
-      }
-      return .12 + .88 / (1 + .34 * block + .026 * ambient);
-    }
-
-    function shade(n, p, exposure, rim, vermilion) {
-      const diffuse = .44 + .29 * dot(n, light) + .042 * n[1] + .043 * dot(n, fill)
-                    + .022 * (p[1] + p[2]) + (rim ? .05 : 0);
-      const glow = .68 * pow(max(0, dot(n, halfway)), 28) + .15 * pow(1 - abs(n[2]), 3);
-      const v = sqrt(max(.001, exposure * diffuse)), s = glow * exposure;
-      if (vermilion) return [min(255, 14 + v*316 + s*60), 6 + v*v*v*96 + s*146, 2 + v*v*41 + s*119];
-      const pearl = min(251, 8 + v*247 + s*116), cool = (1-v) * 7;
-      return [pearl + 2 - cool, pearl + 1 - .58*cool, pearl - 2 + .7*cool];
-    }
-
-    function model(time, mx, my, fold = 0) {
-      const phase = 1.04 + time * .34;
-      // On departure turn the ring edge-on, narrowing each slat to a single stroke.
-      const turn = rotation(
-        (.725 + .07*cos(.7*phase) - my*.17) * (1-fold),
-        (-.29 + .13*sin(.53*phase - .52) + mx*.26) * (1-fold) - PI/2*fold,
-        (.4 + .06*sin(.83*phase - .8) - mx*.035) * (1-fold) - Math.atan(15/31)*fold
-      );
-      const rx = 1.25, ry = 1.065, rise = .234 * (1-fold);
-      const centers = [], tangent = [], normals = [];
-      const spacing = TAU / count;
-      for (let j = 0; j < count; j++) {
-        const a = spacing * j;
-        const wave = 2*a + 1.4 + phase*.3;
-        centers.push(turn(rx*cos(a), ry*sin(a), rise*sin(wave)));
-        tangent.push(turn(-rx*sin(a), ry*cos(a), 2*rise*cos(wave)));
-        normals.push(unit(turn(cos(a)/rx, sin(a)/ry, 0)));
-      }
-
-      let offset = 0, x0 = 4, x1 = -4, y0 = 4, y1 = -4;
-      function vertex(p, c) {
-        data[offset++] = p[0]; data[offset++] = p[1]; data[offset++] = p[2];
-        data[offset++] = c[0]; data[offset++] = c[1]; data[offset++] = c[2];
-      }
-      for (let j = 0; j < count; j++) {
-        const a = j * spacing, center = centers[j], direction = unit(tangent[j]), radial = normals[j];
-        const vermilion = cos(a + 1.26) > .64;
-        const twist = .12 + .5 * (a + phase) + .34 * sin(2*a + phase*.6) + .09 * mx + 1.26*fold;
-        const long = add(scale(radial, cos(twist)), scale(cross(radial, direction), sin(twist)));
-        const short = cross(long, direction);
-        const halfLength = (.708 + .076 * sin(2*a + phase*.65)) * (1-.84*fold);
-        const halfWidth = .225 * (1-.51*fold), radius = .075 * (1-.85*fold);
-        const side = direction[2] > 0 ? 1 : -1, normal = scale(direction, side);
-        const thickness = scale(tangent[j], spacing * .26 * side);
-        const point = (x, y, z) => add(add(center, scale(long, x)), add(scale(short, y), scale(thickness, z)));
-        const front = add(center, thickness);
-        const deep = shade(normal, front, .024, false, vermilion);
-        const edge = [];
-        let lowest = center, open, x, y;
-        for (const [corner, nx, ny] of contour) {
-          x = (corner === 0 || corner === 3 ? 1 : -1) * (halfLength - radius) + nx*radius;
-          y = (corner < 2 ? 1 : -1) * (halfWidth - radius) + ny*radius;
-          const face = point(x, y, 1), back = point(x, y, -1), inset = point(x*.76, y*.65, 1);
-          if (edge.length % 5 === 0) open = exposure(face, j, centers);
-          const n = add(scale(long, nx), scale(short, ny));
-          edge.push({
-            face, back, inset,
-            paint: shade(normal, face, open, false, vermilion),
-            dark: shade(normal, inset, open*.12, false, vermilion),
-            bevel: shade(n, face, open*1.2, true, vermilion),
-            lip: shade(n, back, open*.88, true, vermilion)
-          });
-          x0 = min(x0, face[0], back[0]); x1 = max(x1, face[0], back[0]);
-          y0 = min(y0, face[1], back[1]); y1 = max(y1, face[1], back[1]);
-          if (face[1] < lowest[1]) lowest = face;
-        }
-        footprints[3*j] = lowest[0]; footprints[3*j+1] = lowest[1];
-        footprints[3*j+2] = lowest[2];
-        for (let k = 0; k < edge.length; k++) {
-          const a = edge[k], b = edge[(k + 1) % edge.length];
-          vertex(front, deep); vertex(a.inset, a.dark); vertex(b.inset, b.dark);
-          vertex(a.face, a.paint); vertex(b.face, b.paint); vertex(b.inset, b.dark);
-          vertex(b.inset, b.dark); vertex(a.inset, a.dark); vertex(a.face, a.paint);
-          vertex(a.face, a.bevel); vertex(a.back, a.lip); vertex(b.back, b.lip);
-          vertex(b.back, b.lip); vertex(b.face, b.bevel); vertex(a.face, a.bevel);
-        }
-      }
-      if (fold > .72) {
-        const tint = (fold - .72) / .28;
-        for (let i = 3; i < data.length; i += 6) {
-          data[i] += (243 - data[i]) * tint;
-          data[i+1] += (74 - data[i+1]) * tint;
-          data[i+2] += (40 - data[i+2]) * tint;
-        }
-      }
-      return { x0, x1, y0, y1 };
-    }
-
-    // Both backends share the same live mesh, camera and lighting.
-    function gpu(canvas) {
-      const gl = canvas.getContext('webgl', {
-        alpha: true, antialias: true, depth: true, powerPreference: 'low-power'
-      });
-      if (!gl) return null;
-      const program = gl.createProgram();
-      function stage(type, source) {
-        const shader = gl.createShader(type);
-        gl.shaderSource(shader, source);
-        gl.compileShader(shader);
-        gl.attachShader(program, shader);
-        gl.deleteShader(shader);
-      }
-      stage(gl.VERTEX_SHADER, `
-        attribute vec3 position;
-        attribute vec3 pigment;
-        uniform vec4 view;
-        varying mediump vec3 material;
-        void main() {
-          gl_Position = vec4((position.xy - view.xy) * view.zw, -position.z * .33, 1.);
-          material = pigment / 255.;
-        }`);
-      stage(gl.FRAGMENT_SHADER, `
-        precision mediump float;
-        varying mediump vec3 material;
-        void main() {
-          float grain = fract(52.982 * fract(dot(gl_FragCoord.xy, vec2(.06711, .00584))));
-          gl_FragColor = vec4(material + (grain - .5) * .012, 1.);
-        }`);
-      gl.linkProgram(program);
-      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
-      gl.useProgram(program);
-      gl.enable(gl.DEPTH_TEST);
-      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-      gl.bufferData(gl.ARRAY_BUFFER, data.byteLength, gl.DYNAMIC_DRAW);
-      const view = gl.getUniformLocation(program, 'view');
-      for (const [name, offset] of [['position', 0], ['pigment', 12]]) {
-        const slot = gl.getAttribLocation(program, name);
-        gl.enableVertexAttribArray(slot);
-        gl.vertexAttribPointer(slot, 3, gl.FLOAT, false, 24, offset);
-      }
-      return ({ x, y, sx, sy }) => {
-        gl.viewport(0, 0, canvas.width, canvas.height);
-        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-        gl.uniform4f(view, x, y, sx*2, sy*2);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
-        gl.drawArrays(gl.TRIANGLES, 0, data.length / 6);
-      };
-    }
-
-    // Orthographic depth and barycentric color interpolation for devices without WebGL.
-    function software(canvas) {
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return null;
-      let image, depth;
-      return ({ x: cx, y: cy, sx, sy }) => {
-        const w = canvas.width, h = canvas.height;
-        if (!image || image.width !== w || image.height !== h) {
-          image = ctx.createImageData(w, h);
-          depth = new Float32Array(w * h);
-        }
-        depth.fill(-4);
-        const pixels = image.data;
-        pixels.fill(0);
-        for (let i = 0; i < data.length; i += 18) {
-          const ax = (.5 + (data[i]-cx)*sx)*w, ay = (.5 + (cy-data[i+1])*sy)*h;
-          const bx = (.5 + (data[i+6]-cx)*sx)*w, by = (.5 + (cy-data[i+7])*sy)*h;
-          const ex = (.5 + (data[i+12]-cx)*sx)*w, ey = (.5 + (cy-data[i+13])*sy)*h;
-          const u = bx-ax, v = by-ay, s = ex-ax, t = ey-ay, det = u*t-s*v;
-          if (abs(det) < 1e-6) continue;
-          const x0 = max(0, Math.ceil(min(ax,bx,ex))), x1 = min(w-1, Math.floor(max(ax,bx,ex)));
-          const y0 = max(0, Math.ceil(min(ay,by,ey))), y1 = min(h-1, Math.floor(max(ay,by,ey)));
-          const dx = t/det, dy = -s/det, fx = -v/det, fy = u/det;
-          // Limit each scanline to the intersection of its three edge half-planes.
-          // Many edge-on fins cover less than a pixel in a row of a very wide bounding box.
-          const gx = -dx-fx, eps = 1e-6;
-          for (let y = y0; y <= y1; y++) {
-            const b0 = (y-ay)*dy - ax*dx, c0 = (y-ay)*fy - ax*fx, a0 = 1-b0-c0;
-            let left = x0, right = x1;
-            if (dx > 0) left = max(left, (-eps-b0)/dx);
-            else if (dx < 0) right = min(right, (-eps-b0)/dx);
-            else if (b0 < -eps) continue;
-            if (fx > 0) left = max(left, (-eps-c0)/fx);
-            else if (fx < 0) right = min(right, (-eps-c0)/fx);
-            else if (c0 < -eps) continue;
-            if (gx > 0) left = max(left, (-eps-a0)/gx);
-            else if (gx < 0) right = min(right, (-eps-a0)/gx);
-            else if (a0 < -eps) continue;
-            for (let x = Math.ceil(left); x <= right; x++) {
-              const b = b0 + x*dx, c = c0 + x*fx, a = 1-b-c;
-              const z = data[i+2]*a + data[i+8]*b + data[i+14]*c, idx = y*w+x;
-              if (z <= depth[idx]) continue;
-              depth[idx] = z;
-              for (let k = 0; k < 3; k++) {
-                pixels[4*idx+k] = data[i+3+k]*a + data[i+9+k]*b + data[i+15+k]*c;
-              }
-              pixels[4*idx+3] = 255;
-            }
-          }
-        }
-        ctx.putImageData(image, 0, 0);
-      };
-    }
-
-    // Sum soft projected footprints in linear floating point. Compositing a stack of
-    // translucent canvas gradients would quantize every layer and leave visible rings.
-    const ground = document.getElementById('ground');
-    const floor = ground.getContext('2d');
-    const gw = ground.width, gh = ground.height;
-    const shadowImage = floor && floor.createImageData(gw, gh);
-    const opacity = new Float32Array(gw * gh);
-    const strip = new Float32Array(gw);
-    const grain = new Float32Array(gw * gh);
-    for (let i = 0; i < grain.length; i++) {
-      grain[i] = (52.982 * ((i % gw * .06711 + Math.floor(i/gw) * .00584) % 1)) % 1;
-    }
-
-    function shadow({ x, y, sx, sy }, bottom) {
-      if (!floor) return;
-      const baseline = .5 + (y-bottom)*sy + .047;
-      opacity.fill(0);
-      for (let i = 0; i < footprints.length; i += 3) {
-        const lift = footprints[i+1] - bottom;
-        const spread = lift / (1 + lift);
-        const cx = (.5 + ((footprints[i] - x)*.91 + .083 + spread*.32)*sx) * gw;
-        const cy = (baseline + footprints[i+2]*.008 - .56) * gh / .44;
-        const rx = (.277 + spread*.36) * sx * gw;
-        const ry = (.017 + spread*.022) * gh / .44;
-        const fade = .0092 / (1 + lift*4.9);
-        const left = max(0, Math.floor(cx-3.75*rx)), right = min(gw-1, Math.ceil(cx+3.75*rx));
-        const top = max(0, Math.floor(cy-3.75*ry)), end = min(gh-1, Math.ceil(cy+3.75*ry));
-        for (let col = left; col <= right; col++) {
-          const u = (col-cx) / rx;
-          strip[col] = fade * Math.exp(-.5*u*u);
-        }
-        for (let row = top; row <= end; row++) {
-          const v = (row-cy) / ry, weight = Math.exp(-.5*v*v), start = row * gw;
-          for (let col = left; col <= right; col++) opacity[start+col] += weight*strip[col];
-        }
-      }
-      const pixels = shadowImage.data;
-      const tail = gh - 8;
-      for (let row = tail; row < gh; row++) {
-        const fade = (gh - 1 - row) / 7;
-        const smooth = fade * fade * (3 - 2*fade);
-        for (let col = 0; col < gw; col++) opacity[row*gw + col] *= smooth;
-      }
-      for (let i = 0; i < opacity.length; i++) {
-        const j = 4*i;
-        pixels[j] = 49;
-        pixels[j+1] = 39;
-        pixels[j+2] = 30;
-        pixels[j+3] = Math.floor(255*opacity[i] + grain[i]);
-      }
-      floor.putImageData(shadowImage, 0, 0);
-    }
-
-    const studio = document.querySelector('.studio');
-    const motion = document.querySelector('.motion');
-    const reduce = matchMedia('(prefers-reduced-motion: reduce)');
-    let canvas = document.getElementById('sculpture');
-    let paint, accelerated = false;
-    let departure;
-    let running = !reduce.matches, raf = 0, previous = 0, elapsed = 0;
-    let mx = 0, my = 0, targetX = 0, targetY = 0;
-
-    function fit({ x0, x1, y0, y1 }) {
-      const width = studio.clientWidth, height = studio.clientHeight;
-      const limit = accelerated ? 1800000 : running ? 545000 : 1450000;
-      const ratio = min(2, max(1.35, window.devicePixelRatio || 1), sqrt(limit / (width*height)));
-      const pw = max(1, Math.round(width * ratio)), ph = max(1, Math.round(height * ratio));
-      if (pw !== canvas.width || ph !== canvas.height) {
-        canvas.width = pw;
-        canvas.height = ph;
-      }
-      // Compose around the changing silhouette without snapping between width and height limits.
-      const wide = width / height;
-      const expand = 1 + .065 * min(1, max(0, (wide - 1)*2));
-      const wx = max(3.46, x1-x0) * expand / (.877 * width);
-      const wy = max(2.61, y1-y0) / (.73 * height);
-      const span = .5 * (wx + wy + Math.hypot(wx-wy, .2 / height));
-      const sx = expand / (span * width), sy = 1 / (span * height);
-      return { x: (x0+x1)*.45, y: (y0+y1)*.45 - .025/sy, sx, sy };
-    }
-
-    function render() {
-      if (!paint || document.hidden || !studio.clientWidth || !studio.clientHeight) return;
-      const bounds = model(elapsed, mx, my);
-      const view = fit(bounds);
-      paint(view);
-      shadow(view, bounds.y0);
-    }
-    function animate(now) {
-      if (document.hidden || !running) return;
-      const delta = previous ? (now-previous) / 1000 : 0;
-      const interval = accelerated ? 1/30 : 1/12;
-      if (!previous || delta >= interval - .001) {
-        previous = now;
-        const dt = min(.14, delta);
-        elapsed += dt;
-        const ease = 1 - Math.exp(-dt*4.4);
-        mx += (targetX - mx) * ease;
-        my += (targetY - my) * ease;
-        render();
-      }
-      raf = requestAnimationFrame(animate);
-    }
-    function refresh() {
-      if (departure) return;
-      cancelAnimationFrame(raf);
-      previous = 0;
-      motion.hidden = !paint;
-      motion.classList.toggle('still', !running);
-      motion.querySelector('span').textContent = running ? '暂停动画' : '播放动画';
-      if (!paint || document.hidden) return;
-      render();
-      if (running) {
-        previous = performance.now();
-        raf = requestAnimationFrame(animate);
-      }
-    }
-    function useSoftware() {
-      const replacement = canvas.cloneNode(false);
-      canvas.replaceWith(replacement);
-      canvas = replacement;
-      accelerated = false;
-      paint = software(canvas);
-      refresh();
-    }
-    try { paint = gpu(canvas); } catch { paint = null; }
-    if (paint) {
-      accelerated = true;
-      canvas.addEventListener('webglcontextlost', useSoftware, { once: true });
-      refresh();
-    } else {
-      useSoftware();
-    }
-
-    window.addEventListener('pointermove', event => {
-      if (!running || event.pointerType === 'touch') return;
-      targetX = event.clientX * 2 / window.innerWidth - 1;
-      targetY = event.clientY * 2 / window.innerHeight - 1;
-    }, { passive: true });
-    document.documentElement.addEventListener('pointerleave', () => { targetX = targetY = 0; });
-    motion.addEventListener('click', () => {
-      running = !running;
-      refresh();
-    });
-    reduce.addEventListener('change', () => {
-      running = !reduce.matches;
-      refresh();
-    });
-    document.addEventListener('visibilitychange', refresh);
-    window.addEventListener('resize', () => { if (!departure && !running) render(); });
-
-    // The caller starts this only after authentication succeeds. Keep the last
-    // frame stable until navigation, even when preloading takes longer than usual.
-    window.dreamDeparture = function dreamDeparture() {
-      if (departure) return departure;
-      let resolve;
-      departure = new Promise(done => { resolve = done; });
-      const root = document.documentElement;
-      cancelAnimationFrame(raf);
-      document.body.inert = true;
-
-      function settle() {
-        cancelAnimationFrame(raf);
-        clearTimeout(timeout);
-        document.removeEventListener('visibilitychange', settle);
-        root.dataset.departing = 'settled';
-        resolve();
-      }
-      const timeout = setTimeout(settle, 680);
-      if (reduce.matches || document.hidden) {
-        settle();
-        return departure;
-      }
-
-      document.addEventListener('visibilitychange', settle, { once: true });
-      root.dataset.departing = 'closing';
-      const start = performance.now();
-      const rect = studio.getBoundingClientRect();
-      const anchorX = (innerWidth / 2 - 13.125 - rect.left) / rect.width - .5;
-      const anchorY = (innerHeight / 2 - rect.top) / rect.height - .5;
-
-      function closeRing(now) {
-        const ms = Math.max(0, now - start);
-        if (ms >= 560 || reduce.matches || document.hidden) {
-          settle();
-          return;
-        }
-        if (paint && ms < 515 && rect.width && rect.height) {
-          const t = ms / 515;
-          const fold = t*t*(3-2*t);
-          const shrink = 1 - pow(1-fold, 1.22);
-          const bounds = model(elapsed + ms*.001, mx, my, fold);
-          const view = fit(bounds);
-          // The 15:31 diagonal of the logo is 43 CSS pixels long at 1.25x.
-          const sx = view.sx * (1-shrink) + 20*shrink / rect.width;
-          const sy = view.sy * (1-shrink) + 20*shrink / rect.height;
-          const x = (bounds.x0 + bounds.x1) * (.45 + .05*fold) - anchorX*fold / sx;
-          const y = (bounds.y0 + bounds.y1) * (.45 + .05*fold)
-                  + (anchorY*fold - .025*(1-fold) - .032*sin(PI*fold)) / sy;
-          paint({ x, y, sx, sy });
-        }
-        raf = requestAnimationFrame(closeRing);
-      }
-      raf = requestAnimationFrame(closeRing);
-      return departure;
-    };
-
-    // Show local New York time with daylight saving handled by the browser.
-    const clock = document.querySelector('.clock');
+// Continue the red floor line into the exact opening trace of the terminal.
+window.dreamDeparture=function dreamDeparture(){
+ if(departure)return departure;
+ let resolve;
+ departure=new Promise(done=>{resolve=done});
+ document.body.inert=true;cancelAnimationFrame(frame);
+ const stroke=document.querySelector('.seal path'),d=stroke.getAttribute('d');
+ const timeout=setTimeout(settle,800);
+ function settle(){
+   clearTimeout(timeout);cancelAnimationFrame(frame);
+   document.removeEventListener('visibilitychange',settle);
+   stroke.setAttribute('d',d);root.dataset.departing='settled';resolve();
+ }
+ const box=canvas.getBoundingClientRect();
+ if(document.hidden||reduce.matches||!box.width){settle();return departure}
+ const x=box.left+box.width*.19-innerWidth/2+80,y=box.top+box.height*531/640-innerHeight/2+32;
+ const points=[[2,54],[30,54],[53,32],[72,43],[109,11],[126,23],[158,3]];
+ document.addEventListener('visibilitychange',settle,{once:true});
+ root.dataset.departing='closing';
+ const start=performance.now();
+ function draw(now){
+   const t=max(0,now-start);
+   if(t>=600||document.hidden||reduce.matches)return settle();
+   const head=ease(t/385),tail=ease((t-185)/345);
+   const w=lerp(box.width*.56,156,head);
+   const px=lerp(x,2,tail),end=lerp(x+w,158,head);
+   const pen=ease(t/223);
+   stroke.setAttribute('d',points.map(([a,b],i)=>{
+     const f=(a-2)/156;
+     const rise=ease((t-24*(6-i))/375)*ease((pen-f+.22)/.22);
+     return (i?'L':'M')+lerp(px,end,min(pen,f))+' '+lerp(y,b,rise);
+   }).join(''));
+   frame=requestAnimationFrame(draw);
+ }
+ draw(start);return departure;
+};
+refresh();
+const clock = document.querySelector('.clock');
     const zone = new Intl.DateTimeFormat('en-GB', {
       timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
     });

@@ -6,43 +6,28 @@
   <meta name="theme-color" content="#101318">
   <title>美国梦 · 美股终端</title>
   <style>
-    /* The login's final frame. This also works before app.css or app.js arrives. */
-    html[data-arriving] {
-      background: #101318;
-      color-scheme: dark;
-    }
-    html[data-arriving]::before {
-      content: "";
-      position: fixed;
-      inset: 0;
-      z-index: 2147483645;
-      pointer-events: none;
-      background: #101318;
-    }
-    html[data-arriving]::after {
-      position: fixed;
-      z-index: 2147483646;
-      pointer-events: none;
-      top: 50%;
-      left: 50%;
-      width: 42px;
-      height: 35px;
-      transform: translate(-50%, -50%) scale(1.25);
-      background: linear-gradient(115.82deg, #f34a28 55%, #f4f3ef 55%);
-      clip-path: path("M0 33 15 2H21L6 33ZM9 33 24 2H30L15 33ZM26 17 29 10 41 33H34ZM21 27 24 20 31 33H24Z");
-      content: "";
-    }
-    html[data-arriving="true"]::before,
-    html[data-arriving="true"]::after {
-      animation: dreamRelease 220ms 1050ms ease-out both;
-    }
-    @keyframes dreamRelease {
-      from { opacity: 1; }
-      to { opacity: 0; visibility: hidden; }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      html[data-arriving="true"]::before,
-      html[data-arriving="true"]::after { animation-duration: 1ms; animation-delay: 350ms; }
+    /* Match the last login frame even if the external styles fail to load. */
+    html[data-published] { color-scheme: dark; background: #101318; }
+    #dreamIntro { display: none; }
+    @media (prefers-reduced-motion: no-preference) {
+      html[data-published] #dreamIntro {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483646;
+        pointer-events: none;
+        display: grid;
+        place-items: center;
+        background: #101318;
+        --open: 398ms;
+        animation: dreamRelease calc(var(--open) + 480ms) linear both;
+      }
+      html[data-arriving] #dreamIntro { --open: 224ms; }
+      #dreamIntro svg { width: 160px; height: 64px; overflow: visible; }
+      #dreamIntro .openingCandles { opacity: 0; }
+      @keyframes dreamRelease {
+        0%, 54% { opacity: 1; }
+        100% { opacity: 0; visibility: hidden; }
+      }
     }
   </style>
   <link rel="icon" type="image/svg+xml" href="dream.svg">
@@ -57,11 +42,48 @@
   <script defer src="screen.js"></script>
 </head>
 <body>
+  <div id="dreamIntro" aria-hidden="true">
+    <svg viewBox="0 0 160 64" fill="none" aria-hidden="true">
+      <path class="openingLine" pathLength="1" d="M2 54H30L53 32L72 43L109 11L126 23L158 3"
+        stroke="#fa502d" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+      <g class="openingCandles" fill="#fa502d" stroke="#fa502d" stroke-width="1.4">
+        <path d="M12 45V65M9 50h6v8H9z"/>
+        <path d="M29 43V62M26 48h6v9h-6z" fill="#43b992" stroke="#43b992"/>
+        <path d="M46 25V54M43 33h6v14h-6z"/>
+        <path d="M63 27V47M60 34h6v8h-6z" fill="#43b992" stroke="#43b992"/>
+        <path d="M80 25V54M77 32h6v12h-6z"/>
+        <path d="M97 9V37M94 16h6v16h-6z"/>
+        <path d="M114 5V29M111 12h6v8h-6z" fill="#43b992" stroke="#43b992"/>
+        <path d="M131 10V34M128 15h6v10h-6z"/>
+        <path d="M148 -4V20M145 2h6v13h-6z"/>
+      </g>
+    </svg>
+  </div>
   <header class="top">
     <button id="showList" class="icon" data-icon="list" aria-label="行情列表" aria-expanded="false"></button>
-    <div class="brand"><img width="35" height="35" alt="" src="dream.svg"><b>美国梦</b><span>美股终端</span></div>
+    <div class="brand">
+      <img width="33" height="28" src="dream.svg" alt="">
+      <b aria-label="美国梦"><svg class="wordmark" viewBox="0 0 326 100" fill="currentColor" aria-hidden="true">
+          <path d="M26 4Q42 6 42 13C42 19 35 21 33 16Q31 10 25 6ZM62 3L74 7L60 20H55Z
+                   M12 20H76L82 14L90 21V23.5H12ZM18 33H71L77 27L85 34V36.5H18ZM45 22H55V48H45Z
+                   M5 46H81L87 40L95 47V49.5H5ZM8 62H78L84 56L92 63V65.7H8Z
+                   M45 52H56Q55 87 6 96L5 93Q43 80 45 52ZM53 64Q66 82 96 85L89 95Q61 88 50 64Z"/>
+          <path transform="translate(113)" d="M9.5 5L19 9V93L9.5 95ZM16 9H79L84 4L94 11L90 14V93L80 95V12.7H16ZM17 85H83V89H17Z
+                   M25 25H63L68 20L75 26V28.5H25ZM28 45H61L66 40L73 46V48.5H28Z
+                   M45 27H54V69H45ZM23 68H65L70 63L77 69V71.5H23Z
+                   M59 52Q72 53 70 59C69 63 64 63 63 59Q62 56 58 54Z"/>
+          <path transform="translate(226)" d="M24 5H33V48L24 50ZM6 17H38L43 12L49 18V20.5H6Z
+                   M24 20H32Q24 38 5 48L3 46Q18 34 24 20ZM32 24Q48 27 46 34C45 39 40 39 38 35Q36 30 31 26Z
+                   M65 5H74V47L65 49ZM51 17H83L88 12L95 18V20.5H51Z
+                   M65 20H73Q65 37 45 46L43 44Q58 32 65 20ZM74 20Q82 32 98 36L92 45Q77 37 71 20Z
+                   M39 48L50 52Q36 69 9 77L8 74Q29 63 39 48ZM39 57H72L78 52L88 60L83 62Q65 92 12 97L11 94Q55 84 71 61H39Z
+                   M34 68Q51 69 49 75C48 80 43 79 41 76Q39 72 33 70Z"/>
+        </svg></b>
+      <span>美股终端</span>
+      <button class="icon" id="dock" data-icon="dock" aria-label="收起行情列表" aria-expanded="true" aria-controls="side" title="收起行情列表"></button>
+    </div>
     <div class="searchWrap" id="searchWrap">
-      <div class="searchBox"><i data-icon="search"></i><input role="combobox" aria-controls="results" aria-expanded="false" aria-label="按代码、中英文名或拼音首字母搜索股票和指数" id="query" placeholder="代码、中文名或拼音首字母" autocomplete="off" spellcheck="false"><kbd>/</kbd><button id="clearQuery" class="icon" aria-label="关闭搜索" data-icon="close"></button></div>
+      <div class="searchBox"><i data-icon="search"></i><input role="combobox" aria-controls="results" aria-expanded="false" aria-label="按代码、中英文名或拼音首字母搜索股票和指数" id="query" type="text" placeholder="搜索代码、公司名或拼音首字母" aria-autocomplete="list" aria-keyshortcuts="/ Control+k Meta+k" autocomplete="off" spellcheck="false"><kbd>/</kbd><button id="clearQuery" class="icon" aria-label="关闭搜索" data-icon="close"></button></div>
       <section id="dropdown" class="popup" hidden>
         <div id="filters" class="filterBar"><button data-group="all" class="on">全部</button><button data-group="stock">股票</button><button data-group="index">指数</button></div>
         <div id="resultTitle" class="sub"></div><div id="results" role="listbox"></div>
@@ -69,6 +91,7 @@
       </section>
     </div>
     <div class="topTools">
+      <span class="nyClock" id="nyClock" hidden>纽约 <time id="nyTime"></time></span>
       <button id="screenOpen" aria-haspopup="dialog" title="按日线规则筛选股票"><i data-icon="screen"></i>选股</button>
       <button id="updates" title="查看日线更新" aria-label="日线自动更新" aria-controls="updateMenu" aria-expanded="false">
         <span class="status"><em></em><span id="updateState">自动更新</span></span><time id="updated"></time><i data-icon="sync"></i>
@@ -100,7 +123,7 @@
         </div>
         <button id="checkNow"><i data-icon="sync"></i><span>检查更新</span></button>
       </section>
-      <button class="icon" id="settings" aria-label="显示设置" title="显示设置" data-icon="settings"></button>
+      <button class="icon" id="settings" aria-expanded="false" aria-controls="settingsMenu" aria-label="显示设置" title="显示设置" data-icon="settings"></button>
       <div class="popup menu" id="settingsMenu" hidden>
         <h3>显示设置</h3>
         <div class="options"><span>涨跌颜色</span><div class="switch" id="colorMode"><button data-val="red">红涨绿跌</button><button data-val="green">绿涨红跌</button></div></div>
@@ -115,7 +138,7 @@
   <div class="work">
     <div id="shade" hidden></div>
     <aside id="side">
-      <div class="tabs" id="tabs">
+      <div class="tabs" id="tabs" role="group" aria-label="行情列表">
         <button data-tab="watch" class="on">自选</button><button data-tab="index">指数</button><button data-tab="history">最近</button>
         <button data-tab="screen">入选</button>
         <button id="add" class="icon" data-icon="plus" title="搜索并添加自选" aria-label="搜索并添加自选"></button>
@@ -126,8 +149,8 @@
         <button data-group="path:MRGC" aria-pressed="false">强势股 <b>0</b></button>
         <button data-group="path:SXHCG" aria-pressed="false">趋势股 <b>0</b></button>
       </div>
-      <div class="listHead"><button data-key="symbol">名称 / 代码</button><button data-key="close">收盘价</button><button data-key="pct">涨跌幅</button></div>
-      <div id="instruments"></div>
+      <div class="listHead"><button data-key="symbol">代码 / 名称</button><button data-key="close">收盘价</button><button data-key="pct">日涨跌幅</button></div>
+      <div id="instruments" role="group" aria-label="行情标的"></div>
       <div class="sideFoot">
         <span id="listCount"></span>
         <label id="pickSingle" title="强势股和趋势股均排除双强股" hidden><input type="checkbox" id="onlySingle" checked>仅单强</label>
@@ -135,7 +158,7 @@
       </div>
     </aside>
     <main id="main">
-      <section class="quote" id="quote" aria-live="polite"></section>
+      <section class="quote" id="quote" aria-live="polite" aria-atomic="true"></section>
       <div class="toolbar">
         <div id="cycles" role="group" aria-label="K线周期">
           <button data-cycle="day" class="on" aria-pressed="true" title="日线">日K</button>
@@ -148,7 +171,13 @@
         <div id="ranges" role="group" aria-label="显示范围"><button data-months="1">1个月</button><button data-months="3">3个月</button><button data-months="6" class="on">6个月</button><button data-months="12">1年</button><button data-months="36">3年</button><button data-months="60">5年</button><button data-months="120">10年</button></div>
         <label id="shortRange"><select id="rangeChoice" aria-label="显示范围"><option value="" disabled>自定义</option></select><i data-icon="down"></i></label>
         <div class="actions">
-          <button id="indicators" aria-label="技术指标" title="技术指标"><i data-icon="indicator"></i><span>指标</span><i data-icon="down"></i></button>
+          <div id="adjustTools" hidden>
+            <label class="basisChoice"><select id="basis" aria-label="价格复权方式">
+              <option value="forward">前复权</option><option value="backward">后复权</option><option value="source">源行情</option>
+            </select><i data-icon="down"></i></label>
+            <button id="eventsOpen" aria-haspopup="dialog" title="拆股、分红与数据核验">除权记录</button>
+          </div>
+          <button id="indicators" aria-expanded="false" aria-controls="indicatorMenu" aria-label="技术指标" title="技术指标"><i data-icon="indicator"></i><span>指标</span><i data-icon="down"></i></button>
           <div id="indicatorMenu" class="popup menu" hidden>
             <h3 id="maTitle">移动平均线</h3>
             <div id="maOptions"></div>
@@ -169,13 +198,29 @@
       </section>
       <div id="chartFoot">
         <div id="dateWindow"></div>
-        <div id="adjustTools" hidden>
-          <select id="basis" aria-label="价格复权方式">
-            <option value="forward">前复权</option><option value="backward">后复权</option><option value="source">源行情</option>
-          </select>
-          <button id="eventsOpen" aria-haspopup="dialog" title="拆股、分红与数据核验">除权记录</button>
+        <div id="flags" role="status"></div>
+        <div class="browse" id="browse" role="group" aria-label="按列表顺序切换标的" hidden>
+          <span id="browsePosition"></span>
+          <button id="resumeScreen" title="返回选股结果" hidden></button>
+          <button class="icon" id="endSequence" data-icon="close" title="结束本次选股浏览，按左侧列表切换" aria-label="结束选股浏览" hidden></button>
+          <button class="icon" id="previousSymbol" data-icon="left" aria-label="上一个标的" aria-keyshortcuts="ArrowUp"></button>
+          <button class="icon" id="nextSymbol" data-icon="right" aria-label="下一个标的" aria-keyshortcuts="ArrowDown"></button>
         </div>
-        <div id="flags"></div><div class="help"><i data-icon="mouse"></i>滚轮缩放<span>拖动平移</span>双击复位</div>
+        <button class="icon" id="shortcuts" data-icon="keyboard" title="键盘与鼠标操作（?）" aria-label="键盘与鼠标操作" aria-expanded="false" aria-controls="shortcutMenu"></button>
+        <section class="popup menu" id="shortcutMenu" hidden>
+          <h3>键盘与鼠标</h3>
+          <dl>
+            <dt>搜索股票和指数</dt><dd><kbd>/</kbd> 或直接输入字母</dd>
+            <dt>按列表切换标的</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd>
+            <dt>切换 K 线周期</dt><dd><kbd>1</kbd> 至 <kbd>5</kbd></dd>
+            <dt>切换放大视图</dt><dd><kbd>Shift</kbd> <kbd>Enter</kbd></dd>
+            <dt>逐根查看 K 线</dt><dd>点击图表后 <kbd>←</kbd> <kbd>→</kbd></dd>
+            <dt>缩放与平移</dt><dd>滚轮与拖动</dd>
+            <dt>重置视图</dt><dd>双击图表</dd>
+            <dt>自选排序</dt><dd>拖动或右键</dd>
+            <dt>关闭或返回</dt><dd><kbd>Esc</kbd></dd>
+          </dl>
+        </section>
       </div>
     </main>
   </div>
@@ -216,11 +261,12 @@
     <div id="screenCapNote" role="status" hidden></div>
     <div id="screenBody">
       <section id="screenLeft" aria-label="选股列表">
-        <div id="screenScroll"><table id="screenTable"><thead><tr id="screenCols"></tr></thead><tbody id="screenList"></tbody></table>
+        <div id="screenScroll"><table id="screenTable" aria-label="选股结果，按上下键查看依据，回车看 K 线"><thead><tr id="screenCols"></tr></thead><tbody id="screenList"></tbody></table>
           <div id="screenEmpty" class="blank" hidden>没有找到相符的股票</div>
         </div>
         <div id="screenPager">
           <span id="screenCount" aria-live="polite"></span>
+          <span id="screenKeys"><kbd>↑</kbd> <kbd>↓</kbd> 浏览　<kbd>Enter</kbd> 看 K 线</span>
           <button class="icon" id="screenPrev" aria-label="上一页" data-icon="left"></button>
           <span id="screenPage"></span>
           <button class="icon" id="screenNext" aria-label="下一页" data-icon="right"></button>

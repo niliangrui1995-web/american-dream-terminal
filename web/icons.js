@@ -1,4 +1,7 @@
 const drawPaths={
+ dock:'<rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M9 4v16M16 9l-3 3 3 3"/>',
+ undock:'<rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M9 4v16M14 9l3 3-3 3"/>',
+ keyboard:'<rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M5.5 9h.1m3.1 0h.1m3.1 0h.1m3.1 0h.1m3.1 0h.1M5.5 12h.1m3.1 0h.1m3.1 0h.1m3.1 0h.1m3.1 0h.1M9 15h6"/>',
  screen:'<path d="M3 5h18l-7 8v6l-4 2v-8Z"/>',
  download:'<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>',
  sync:'<path d="M20 5v5h-5M4 19v-5h5M5.5 8A7.6 7.6 0 0 1 20 10M18.5 16A7.6 7.6 0 0 1 4 14"/>',

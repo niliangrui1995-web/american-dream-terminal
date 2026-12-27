@@ -1,8 +1,7 @@
 """Post-close updates owned by the running local terminal, with restart catch-up."""
 
 import csv
-from datetime import date, datetime, timedelta, timezone
-from functools import lru_cache
+from datetime import datetime, timedelta, timezone
 import logging
 import threading
 import time
@@ -13,6 +12,7 @@ import close_review
 from daily_sources import CBOE, CNYES, KAGGLE, ET, Feeds, Paused, Unavailable
 import daily_store as store
 from listing_history import LISTINGS
+from market_sessions import session_hours, sessions
 import security_master as identities
 
 UTC = timezone.utc
@@ -20,24 +20,6 @@ DELAY = timedelta(minutes=30)
 LOG = logging.getLogger("daily")
 RETRIES = (20 * 60, 45 * 60, 90 * 60, 3 * 3600, 6 * 3600, 12 * 3600, 24 * 3600)
 ISSUES = (Unavailable, KeyError, ValueError, TypeError, IndexError, OverflowError, duckdb.Error)
-
-
-@lru_cache(maxsize=4)
-def session_hours(first, year):
-    import exchange_calendars as xc
-
-    start = date.fromisoformat(first) - timedelta(days=21)
-    end = date(year + 1, 2, 1)
-    if start > end:
-        raise ValueError("请检查电脑时间")
-    market = xc.get_calendar("XNYS", start=start.isoformat(), end=end.isoformat())
-    return tuple((day.date().isoformat(), opening.to_pydatetime(), closing.to_pydatetime())
-                 for day, opening, closing in market.schedule[["open", "close"]].itertuples(name=None))
-
-
-@lru_cache(maxsize=4)
-def sessions(first, year):
-    return tuple((day, close) for day, _, close in session_hours(first, year))
 
 
 def checkpoints(first, now, last_close, next_due):
@@ -285,13 +267,13 @@ class DailyUpdater:
             p: {k for k in keys if snapshot.original[k]["last"] == self.baseline[p]}
             for p, keys in self.universe.items()
         }
+        self.data_root = getattr(snapshot, "data_dir", None) or self.path.parent.parent
         if directory is None:
-            with (store.ROOT / "data/reports/stocks.csv").open(encoding="utf-8-sig", newline="") as f:
+            with (self.data_root / "reports/stocks.csv").open(encoding="utf-8-sig", newline="") as f:
                 directory = {"s:" + r["symbol"]: r for r in csv.DictReader(f)}
             if not directory or not all(row.get("name") for row in directory.values()):
                 raise ValueError("本地证券目录为空或名称缺失，无法确认证券身份")
         self.directory = directory
-        self.data_root = getattr(snapshot, "data_dir", None) or self.path.parent.parent
         self.identity_day, self.identities = identities.directory(self.path)
         self.full_directory = bool(self.identities) or bool(directory) and all(
             row.get("name") for row in directory.values())
@@ -372,11 +354,8 @@ class DailyUpdater:
             if self.full_directory:
                 if not self.identities:
                     self.identity_day, self.identities = identities.seed(self.path, self.data_root)
-                    if not self.identities:
-                        self.identities = identities.observe(
-                            self.path, self.baseline["s"], self.directory, source="installed-catalog")
                 refs = identities.fetch_ciks(client) if hasattr(client, "get") else {}
-                self.identities = identities.observe(self.path, asof, items, refs)
+                self.identities = identities.observe(self.path, asof, items, refs, installed=self.directory)
                 self.identity_day, self.identity_missing = asof, False
             new = items.keys() - self.universe["s"]
             if self.full_directory:
@@ -597,7 +576,7 @@ class DailyUpdater:
                     self.refresh(True)
                     if times:
                         self.review_day(db, latest, step, review, stamp, audit, current_plan, client)
-                    self.report(db, latest, next_close, now, client.attempts, times, review)
+                    self.report(db, latest, next_close, now, client.attempts, times, review, schedule=schedule)
             if self.after_close and times:
                 self.after_close(tuple(getattr(client, "closing_batches", ())))
             return True
@@ -612,12 +591,10 @@ class DailyUpdater:
         stamp = int(now.timestamp())
         if int(metadata(db, "next_preview", "0")) > stamp:
             return
-        candidate = self.next_fallback(db, stamp)
+        candidate = self.next_fallback(db, stamp, schedule)
         if not candidate:
             return
         day, key = candidate
-        if day not in schedule or key not in self.gaps(db, day) or self.blocked(key, day):
-            return
         self.show(message=f"补查 {key[2:]} · {day}")
         requested = stamp + int(time.monotonic() - self.pass_start)
         remember(db, "next_preview", requested + 32)
@@ -638,20 +615,30 @@ class DailyUpdater:
                 "INSERT OR REPLACE INTO checked VALUES(?,?,?,?,?)", (day, key, "history", result, retry)
             )
 
-    def next_fallback(self, db, stamp):
-        # Prefer recent, unanswered symbols. Never query an already committed key.
-        row = db.execute(
+    def next_fallback(self, db, stamp, schedule):
+        # Use exactly the same eligibility check for waking and fetching. A
+        # suspended issue must not block later symbols or cause a one-second loop.
+        candidates = db.execute(
             """
             SELECT c.day,c.ticker FROM checked c
             LEFT JOIN checked h ON h.day=c.day AND h.ticker=c.ticker AND h.source='history'
+            LEFT JOIN checked q ON q.day=c.day AND q.ticker=c.ticker AND q.source='quote'
             LEFT JOIN bars b ON b.day=c.day AND b.ticker=c.ticker
             WHERE c.source='daily' AND c.result='absent' AND b.seq IS NULL
-              AND c.day>=? AND coalesce(h.retry,0)<=?
-            ORDER BY c.day DESC, c.ticker LIMIT 1
+              AND coalesce(q.result,'')<>'empty' AND c.day>=? AND coalesce(h.retry,0)<=?
+            ORDER BY c.day DESC, c.ticker
         """,
             ((datetime.fromtimestamp(stamp, ET).date() - timedelta(days=30)).isoformat(), stamp),
-        ).fetchone()
-        return tuple(row) if row else None
+        )
+        last_day, gaps = None, set()
+        for day, key in candidates:
+            if day not in schedule or self.blocked(key, day):
+                continue
+            if day != last_day:
+                last_day, gaps = day, self.gaps(db, day)
+            if key in gaps:
+                return day, key
+        return None
 
     def review_day(self, db, day, step, review, stamp, audit, plan, client):
         # A late fill changes the evidence even on a day whose checkpoints
@@ -689,7 +676,7 @@ class DailyUpdater:
                      review.get("market", "pending"), review.get("compared", 0),
                      len(review.get("conflicts", {})))
 
-    def report(self, db, latest, next_close, now, requests, times=(), review=None):
+    def report(self, db, latest, next_close, now, requests, times=(), review=None, *, schedule):
         stamp = int(now.timestamp())
         latest = latest or ""
         missing = self.gaps(db, latest) if latest else set()
@@ -717,7 +704,7 @@ class DailyUpdater:
             issues.append("代码目录")
             directory_retry = int(metadata(db, "directory_retry", "0"))
             retry = min(retry or directory_retry, directory_retry)
-        if self.next_fallback(db, stamp):
+        if self.next_fallback(db, stamp, schedule):
             preview = max(stamp + 1, int(metadata(db, "next_preview", "0")))
             retry = min(retry or preview, preview)
         next_time = int(next_close.timestamp())

@@ -96,7 +96,13 @@ class BlockTests(unittest.TestCase):
         self.assertFalse(any(slot.startswith("h") for slot in after_append))
         recent = "d" + str(blocks.bucket(key, blocks.RECENT_PARTS))
         tail = json.loads(blocks.extract(after_append[recent], "r:" + key))
-        self.assertEqual((tail["base"], tail["rows"]), (1, [list(extra)]))
+        self.assertEqual((tail["base"], tail["segments"]), (1, ["20261"]))
+        group = after_append["q20261-" + recent[1:]]
+        self.assertEqual(json.loads(blocks.extract(after_append[recent], "@parts")),
+                         {"20261": blocks.digest(group)})
+        self.assertEqual(json.loads(gzip.decompress(blocks.extract(group, key))), list(extra))
+        snapshot.version += 1
+        self.assertEqual(build(), after_append)
 
         old = ("2026-01-02", 8, 10, 7, 9.25, 75)
         rows[key].insert(0, old)
@@ -130,6 +136,7 @@ class PublisherTests(unittest.TestCase):
         self.state = dict(revision="old", active={"h0": self.sha}, info=self.info.copy(),
                           inventory=[dict(slot="h0", digest=self.sha, stamp="first")])
         self.sender = Mock()
+        self.sender.state.return_value = self.state
         self.sender.publish.return_value = "updated"
 
     def test_only_a_plain_https_origin_is_accepted(self):
@@ -145,6 +152,22 @@ class PublisherTests(unittest.TestCase):
         self.sender.block.assert_not_called()
         self.sender.publish.assert_not_called()
         self.assertEqual((result["revision"], result["bytes"], result["blocks"]), ("old", 0, 0))
+
+    def test_quarters_not_referenced_by_new_catalog_are_retired_only_on_rebuild(self):
+        old = "q20261-2"
+        self.state["active"][old] = self.sha
+        self.state["inventory"].append(dict(slot=old, digest=self.sha, stamp=""))
+        self.assertEqual(once.upload(self.sender, self.state, self.info, [])["revision"], "old")
+        jobs = [("q20262-2", self.content, "")]
+        self.sender.block.return_value = self.sha
+        once.upload(self.sender, self.state, self.info, jobs, rebuild_quarters=True)
+        self.assertEqual(self.sender.publish.call_args.args[2], {"h0": self.sha, "q20262-2": self.sha})
+
+    def test_unchanged_batch_does_not_acknowledge_a_racing_publisher(self):
+        self.sender.state.return_value = dict(self.state, revision="new")
+        with self.assertRaisesRegex(ValueError, "远端版本"):
+            once.upload(self.sender, self.state, self.info, [])
+        self.sender.publish.assert_not_called()
 
     def test_volatile_timestamps_do_not_republish_but_new_verdict_does(self):
         self.state["info"].update(update=dict(checked=1, added=10, requests=3,
@@ -343,8 +366,9 @@ class OneShotTests(unittest.TestCase):
         market.assert_called_once()
         env["DREAM_SOURCE_SHA"] = "b"*40
         once.publish_once(sender, now=self.now)
-        self.assertEqual(market.call_count, 2)
-        self.assertEqual(market.call_args.args[2], blocks.history_keys(self.snap))
+        # A UI-only commit publishes its new provenance without a price scan.
+        market.assert_called_once()
+        self.assertEqual(once.prior_keys(sender.state.return_value), blocks.history_keys(self.snap))
         self.assertEqual(sender.publish.call_args.args[1]["source"], "b"*40)
         sender.block.assert_called_once()
 

@@ -176,6 +176,7 @@ class FutureUpdate(unittest.TestCase):
                 feed.listings=lambda:("2026-12-28",changed)
                 worker=DailyUpdater(snap,lambda:None,directory=original,feeds=lambda *_:feed)
                 worker.run(utc("2026-12-28T21:30"))
+                self.assertEqual(master.directory(path,"2026-12-24",exact=True),("",{}))
                 self.assertEqual(worker.status()["identityHolds"],["s:AAPL"])
                 newer=terminal.Snapshot(path)
                 self.assertTrue(newer.items["s:AAPL"]["identityIssue"])

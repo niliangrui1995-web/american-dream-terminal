@@ -1,6 +1,7 @@
 """Durable post-close checkpoints and a read-only comparison of independent daily bars."""
 from datetime import timedelta
 import json
+from math import ulp
 
 import duckdb
 
@@ -76,11 +77,16 @@ def local_day(owner, db, day):
     return rows
 
 
+def price_conflict(price, other):
+    """Exactly a cent or 0.5% (whichever is greater) is still within tolerance."""
+    return abs(price - other) > max(.01, .005 * price) + ulp(price) + ulp(other)
+
+
 def difference(bar, ref):
     reasons = []
     for label, a, b in zip(("开盘价", "最高价", "最低价", "收盘价"), bar[:4],
                            (ref.open, ref.high, ref.low, ref.close), strict=True):
-        if abs(a - b) > max(.01, .005 * a):
+        if price_conflict(a, b):
             reasons.append(label)
     if abs(bar[4] - ref.volume) > max(100, .03 * bar[4]):
         reasons.append("成交量")
@@ -112,7 +118,7 @@ def compare(owner, db, day, refs):
             if key in secondary:
                 price, volume = secondary[key]
                 compared += 1
-                if abs(price - bar[3]) > max(.01, .005 * bar[3]):
+                if price_conflict(bar[3], price):
                     issue = "Nasdaq 与本地收盘价不符"
                 elif abs(volume - bar[4]) > max(100, .03 * bar[4]):
                     issue = "Nasdaq 与本地成交量不符"

@@ -1,0 +1,177 @@
+const assert = require('node:assert/strict');
+const {readFileSync} = require('node:fs');
+const {join} = require('node:path');
+const {test} = require('node:test');
+const vm = require('node:vm');
+
+function fixture(n=1){
+  const parts = new Map(), documentListeners = {}, windowListeners={};
+  class Node {
+    constructor(id) {
+      this.id=id;this.value='';this.checked=['onlySingle','screenOnlySingle'].includes(id);
+      this.hidden=true;this.dataset={};this.children=[];this.options=[];this.parentElement={};
+      this.classes=new Set();this.listeners={};this.style={};
+      this.classList={contains:k=>this.classes.has(k),add:k=>this.classes.add(k),
+        remove:k=>this.classes.delete(k),toggle:(k,want)=>want?this.classes.add(k):this.classes.delete(k)};
+    }
+    setAttribute(name,value){this[name]=value}
+    removeAttribute(name){delete this[name]}
+    hasAttribute(name){return Object.hasOwn(this,name)}
+    contains(){return false}
+    addEventListener(name,cb){this.listeners[name]=cb}
+    getContext(){return {clearRect(){}}}
+    querySelectorAll(){return []}
+    querySelector(q){return q==='[data-dismiss]'||q==='button'||q==='b'?el(this.id+q):null}
+    replaceChildren(...a){this.children=a}
+    add(a){this.children.push(a)}
+    showModal(){this.open=true}
+    close(){this.open=false;this.listeners.close?.()}
+    click(){if(!this.disabled)this.onclick?.()}
+    closest(q){return this.id==='screenTicker'&&q==='.screenTicker'?this:null}
+    matches(q){return q.includes(':not(#screenFind)')&&this.id.startsWith('screenCap')}
+    focus(){doc.activeElement=this;this.listeners.focus?.()}
+    blur(){doc.activeElement=null}
+    scrollIntoView(){}
+  }
+  function el(id){if(!parts.has(id))parts.set(id,new Node(id));return parts.get(id)}
+  for(const group of ['pass','path:MRGC','path:SXHCG','both']){
+    const button=el('group'+group);button.dataset.group=group;el('pickGroups').children.push(button);
+  }
+  const doc={getElementById:el,documentElement:el('html'),body:el('body'),hidden:false,
+    addEventListener:(name,fn)=>documentListeners[name]=fn,querySelectorAll:()=>[],
+    querySelector:q=>q==='dialog[open]'?null:el(q)};
+  const errors=[], log=[], state={version:1, status:true, count:n, failBars:false, forReview:false, generation:1};
+  const day='2026-11-27', first='2026-11-25';
+  const name=i=>'QA'+String(i).padStart(3,'0');
+  const all=Array.from({length:n},(_,i)=>name(i));
+  const stock=symbol=>({id:'s:'+symbol, symbol,name:symbol+' Common Stock',category:'equity_candidate',
+      securityId:'ID'+symbol,first,last:day,close:12,count:2,
+      identityIssue:state.forReview?'待核实':''});
+  const row=(symbol,i)=>({symbol,last:day,first,bars:2,tradedBars:2,volume:100,close:12,rps120:100-i/10,
+    securityId:state.wrongIssue?'retired':stock(symbol).securityId,issues:[],notes:[],marketCap:1e10+i*1e8,
+    status:'pass',hits:i%2?['MRGC']:['MRGC','SXHCG'],values:[1,Number(!(i%2)),1]});
+  function reply(url){
+    log.push(url);
+    const {version}=state;
+    const id=decodeURIComponent(url.split('?id=')[1]||'');
+    const symbol=id.slice(2),securityId='ID'+symbol;
+    const basis={version,revision:'events',identityRevision:'issuer',through:day};
+    const signature='sig'+state.generation, generated=state.generation;
+    switch(url.split('?')[0]){
+      case '/api/instruments':return {version,asof:day,identityRevision:'issuer',items:all.map(stock)};
+      case '/api/quotes':return {...basis,quotes:Object.fromEntries(all.map(s=>['s:'+s,[day,12,
+        state.forReview?null:10,state.forReview?null:10,state.forReview?'待核实':'']]))};
+      case '/api/market-caps':return {version,identityRevision:'issuer',day,caps:{},revision:'caps'};
+      case '/api/sparks':return {};
+      case '/api/bars':
+        if(state.failBars)throw Error('mock transient failure');
+        return {version,id,securityId,rows:[[first,10,10,10,10,100,'mock',false],[day,12,12,12,12,100,'mock',false]]};
+      case '/api/actions':
+        if(state.failActions)throw Error('mock unavailable action plan');
+        return {...basis,id,securityId,first,count:2,issues:[],events:[]};
+      case '/api/screen/status':return {version,day,generated,signature,ready:state.status,
+        reportVersion:state.reportVersion??version,running:false,stale:!!state.stale,cloud:{revision:state.revision}};
+      case '/api/screen':return {version,day,generated:state.moved?generated+1:generated,signature,rows:all.map(row),samples:{50:n,120:n,250:n},
+        covered:n,total:n,eventsThrough:day,meta:{title:'QA',rules:['MRGC','SXHCG',''].map(name=>({name,expr:'C>0'})),
+          branches:{MRGC:[],SXHCG:[]},percent:[],minMarketCap:1e10}};
+      default: throw Error(url)
+    }
+  }
+  const matchMedia=()=>({addEventListener(){},matches:false});
+  const env=vm.createContext({document:doc,window:{matchMedia,addEventListener:(name,cb)=>windowListeners[name]=cb,
+    dispatchEvent:ev=>windowListeners[ev.type]?.(ev),
+    companySearch:{load:()=>({}),labels:t=>[t.name]}}, matchMedia,CustomEvent:class{constructor(type){this.type=type}},
+    icon:()=>'',logo:()=>'',setupWatchlist:()=>()=>{}, ResizeObserver:class{observe(){}},
+    requestAnimationFrame:()=>1,setTimeout:()=>1,clearTimeout(){}, Option:class{},
+    location:{hash:'',protocol:'mock:'},localStorage:{},history:{replaceState(){}},
+    console:{error:e=>errors.push(String(e))},fetch:async url=>({ok:true,json:()=>reply(url),
+      headers:{get:()=>url==='/api/screen'&&state.nextRevision||state.revision}})});
+  const run=code=>vm.runInContext(code,env);
+  for(const name of ['chart.js','quotes.js','app.js','screen.js']){
+    const source=readFileSync(join(__dirname,'web',name),'utf8');
+    run(source.replace(/^boot\(\);\s*startExchangeClock\(\);\s*$/m,''));
+  }
+  const settle=()=>new Promise(resolve=>setImmediate(resolve));
+  async function ready(){await run('refreshCatalog(true)');await settle();assert.deepEqual(errors,[])}
+  function key(id,k,extra={}){
+    const ev={target:el(id),key:k,preventDefault(){this.defaultPrevented=true},...extra};
+    el('screenDlg').listeners.keydown(ev);return ev;
+  }
+  return {el,errors,log,run,state,ready,key,settle};
+}
+
+test('keyboard navigation follows the filtered screen across a page boundary; numeric inputs and IME keep control', async()=>{
+ const {el,run,key,ready,settle}=fixture(84);await ready();el('screenOpen').click();await settle();
+ assert.equal(el('screenPage').textContent,'1 / 2');
+ assert.equal(run('screenLists.get("pass").size'),84);assert.equal(run('screenLists.get("path:MRGC").size'),42);
+ for(let i=0;i<80;i++)key('screenFind','ArrowDown');
+ assert.equal(el('screenPage').textContent,'2 / 2');
+ assert.match(el('screenDetail').innerHTML,/QA080/);
+ key('screenFind','ArrowUp',{isComposing:true});key('screenCapMax','ArrowUp');key('screenFind','Enter',{repeat:true});
+ assert.ok(el('screenDlg').open);
+ key('screenFind','Enter');await settle();assert.equal(run('selected'),'s:QA080');
+ assert.equal(run('browseTarget(1)'),'s:QA081');
+ el('resumeScreen').click();await settle();
+ assert.match(el('screenDetail').innerHTML,/QA080/);
+ el('screenCapMax').value='102';el('screenCapMax').oninput();assert.equal(run('screenLists.get("pass").size'),3);
+ assert.equal(el('screenPage').textContent,'1 / 1');
+});
+
+test('a catalog revision keeps corporate actions available even when bar count is unchanged',async()=>{
+ const {el,run,state,ready,settle}=fixture();await ready();
+ assert.equal(run('cache.has(selected)'),true);state.version++;
+ await run('refreshCatalog()');await settle();
+ el('eventsOpen').click();
+ assert.match(el('actionBody').innerHTML,/公司行动截至 2026-11-27/);
+});
+
+test('identity holds suppress an unverified return also in the chart tooltip',async()=>{
+ const {el,run,state,ready}=fixture();state.forReview=true;await ready();
+ assert.equal(run('chart.item.pct'),null);
+ run('chart.describe({active:1,enabled:[5],hasVol:true,split:270,x:80,H:410,W:620,cursor:true,fmt:String})');
+ assert.doesNotMatch(el('hover').innerHTML,/20.00%/);
+});
+
+test('after a temporary bars error the reload button gets the correct symbol',async()=>{
+ const {el,run,state,ready,settle}=fixture(2);await ready();
+ state.failBars=true;await run('select("s:QA001")');assert.equal(el('notice').hidden,false);
+ state.failBars=false;el('notice').querySelector('button').click();await settle();
+ assert.equal(run('chart.item.id'),'s:QA001');assert.equal(el('notice').hidden,true);
+});
+
+test('the same stale identity stays quarantined on later polls without reloading the entire report',async()=>{
+ const {el,run,state,log,ready,settle}=fixture();state.wrongIssue=true;await ready();
+ for(let i=0;i<3;i++){
+   el('screenOpen').click();await settle();
+   assert.equal(el('screenSave').disabled,true);
+   assert.equal(run('screenLists.get("pass")?.size||0'),0);
+ }
+ assert.equal(log.filter(r=>r==='/api/screen').length,1);
+ state.wrongIssue=false;state.generation++;el('screenOpen').click();await settle();
+ assert.equal(el('screenSave').disabled,false);
+ state.stale=true;state.reportVersion=0;
+ for(let i=0;i<3;i++){el('screenOpen').click();await settle()}
+ assert.equal(el('screenSave').disabled,true);
+ assert.equal(log.filter(r=>r==='/api/screen').length,2);
+});
+
+test('a report read across a publication boundary cannot enable export',async()=>{
+ const {el,run,state,ready,settle}=fixture();state.revision='first';await ready();
+ state.generation++;state.nextRevision='second';
+ el('screenOpen').click();await settle();
+ assert.equal(el('screenSave').disabled,true);
+ assert.equal(run('screenLists.size'),0);
+ state.nextRevision=null;state.moved=true;el('screenOpen').click();await settle();
+ assert.equal(el('screenSave').disabled,true);
+ state.moved=false;el('screenOpen').click();await settle();
+ assert.equal(el('screenSave').disabled,false);
+});
+
+test('retrying a rejected action request keeps good bars and fetches the missing ledger again',async()=>{
+ const {el,run,state,ready,log,settle}=fixture(2);await ready();
+ state.failActions=true;await run('select("s:QA001")');assert.equal(el('notice').hidden,false);
+ state.failActions=false;el('notice').querySelector('button').click();await settle();
+ assert.equal(run('chart.item.id'),'s:QA001');assert.equal(el('notice').hidden,true);
+ assert.equal(log.filter(s=>s.startsWith('/api/actions')&&s.endsWith('QA001')).length,2);
+ assert.equal(log.filter(s=>s.startsWith('/api/bars')&&s.endsWith('QA001')).length,1);
+});

@@ -13,8 +13,9 @@ const getElementById = (id) => {
 };
 const {Chart,groupSessions,periodKey,adjustedDaily,onlyClose,average} = vm.runInNewContext(
   code + '\n({Chart:DailyChart,groupSessions,periodKey,adjustedDaily,onlyClose,average});', {
-  document: { getElementById, querySelectorAll: () => [] },
-  window: { asof: '2026-02-01' }, icon: ()=>'',
+  document: { getElementById, querySelectorAll: () => [], createElement:getElementById },
+  window: { asof:'2026-02-01', devicePixelRatio:1.25 }, icon: ()=>'',
+  getComputedStyle: element => element.style,
 });
 function sample(count, isIndex = false) {
   const series = Array.from({length:count}, (_, i) => [
@@ -188,4 +189,142 @@ test('a new trading day updates an open period exactly once, then starts a new p
     assert.equal(chart.rows[1][5],n===4?400:450);
     assert.equal(chart.rows.at(-1)[0],stock[n-1][0]);
   }
+});
+
+// Record real draw calls without a browser or a native graphics dependency.
+function plot(width=1000,height=410,isIndex=false){
+  parts.clear();
+  const chart=sample(90,isIndex);
+  Object.assign(chart.prefs,{ma:[5,10,20],volume:true,grid:true,extremes:true});
+  const box={width,height,left:0,top:0};
+  const palette={'--up':'#ff625f','--down':'#2bc39d'};
+  const events={},text=[],rects=[],chips=[];
+  chart.canvas={
+    getBoundingClientRect:()=>box,style:{getPropertyValue:key=>palette[key]},
+    addEventListener:(name,fn)=>events[name]=fn,setPointerCapture(){}
+  };
+  chart.ctx={
+    setTransform(){},setLineDash(){},beginPath(){},moveTo(){},lineTo(){},stroke(){},
+    fill(){},arc(){},rect(){},clip(){},save(){},restore(){},clearRect(){},
+    measureText:s=>({width:s.length*7}),
+    fillText(s,x,y){text.push({s,x,y})},
+    fillRect(x,y,w,h){rects.push({x,y,w,h,color:this.fillStyle})},
+    roundRect(x,y,w,h){chips.push({x,y,w,h,color:this.fillStyle})}
+  };
+  chart.contacts=new Map();
+  chart.bind();
+  function paint(){
+    text.length=rects.length=chips.length=0;
+    chart.draw();
+    return chart.lastLayout;
+  }
+  return {chart,box,palette,events,text,rects,chips,paint};
+}
+
+test('fractional display scaling keeps candles and volume pixel-aligned in either palette',()=>{
+  const {chart,palette,rects,chips,paint}=plot();
+  getElementById('maLegend').offsetHeight=42;
+  const {top,split,d}=paint();
+  assert.ok(top>=48);
+  const [v,wick,body]=rects.slice(1,4);
+  assert.ok(v.y>split&&wick.y>=top&&body.y>=top);
+  assert.equal(v.x,body.x);
+  assert.equal(v.w,body.w);
+  for(const bar of [v,wick,body]){
+    assert.equal(bar.color,palette['--up']);
+    for(const px of [bar.x,bar.y,bar.w,bar.h])assert.ok(Math.abs(px*d-Math.round(px*d))<1e-8);
+  }
+  [palette['--up'],palette['--down']]=[palette['--down'],palette['--up']];
+  paint();
+  assert.equal(rects[1].color,palette['--up']);
+  assert.equal(chips[0].color,palette['--up']);
+  // A flat candle below the preceding close must not get a rising price tag.
+  chart.rows.at(-1)[4]=10;
+  paint();
+  assert.equal(rects.at(-1).color,palette['--down']);
+  assert.equal(chips[0].color,palette['--down']);
+});
+
+test('crosshair labels clear overlapping ticks, the last close and the edge of the time axis',()=>{
+  const {chart,box,chips,text,paint}=plot(850,410);
+  chart.conflictWarning='日线价量冲突 · 待核查';
+  chart.actionWarning='复权数据未就绪';
+  chart.pointer={index:89,y:null};
+  const {right,vTop}=paint();
+  const [date,price]=chips;
+  assert.equal(chips.length,2);
+  assert.ok(date.x+date.w<=right&&price.x>=right);
+  const overlapping=text.filter(t=>t.x>=right&&Math.abs(t.y-price.y-10.5)<18);
+  assert.deepEqual(overlapping.map(t=>t.s),['12.00']);
+  assert.deepEqual(text.filter(t=>t.y>box.height-24&&t.x>=date.x-10).map(t=>t.s),[chart.rows.at(-1)[0]]);
+  assert.match(getElementById('flags').title,/价量冲突.*复权数据未就绪/);
+  chart.pointer={x:chart.geom.left,y:vTop};
+  paint();
+  assert.equal(text.at(-1).s,'9,000');
+  assert.match(getElementById('hover').innerHTML,/20日均量/);
+  chart.install(chart.item,[]);
+  assert.equal(getElementById('hover').hidden,true);
+  assert.equal(getElementById('flags').title,'');
+});
+
+test('drag, zoom and keyboard navigation stay on the selected session across resizes',()=>{
+  const {chart,box,events,paint,text}=plot();
+  paint();
+  const {step,left}=chart.geom,origin=chart.start;
+  const p={pointerId:1,button:0,clientX:left+step*5.5,clientY:140};
+  events.pointerdown(p);
+  events.pointermove({...p,clientX:p.clientX+step*3});
+  events.pointerup(p);
+  assert.equal(chart.start,origin-3);
+  assert.equal(chart.pointer,null);
+  const n=chart.n;
+  events.wheel({...p,deltaX:0,deltaY:-25,preventDefault(){}});
+  paint();
+  assert.ok(chart.n<n);
+  const active=chart.hit(p.clientX);
+  events.keydown({key:'ArrowRight',preventDefault(){}});
+  box.width=1360;
+  paint();
+  assert.equal(text.at(-2).s,chart.rows[active+1][0]);
+  events.keydown({key:'ArrowLeft',preventDefault(){}});
+  paint();
+  assert.equal(text.at(-2).s,chart.rows[active][0]);
+  events.keydown({key:'ArrowDown',preventDefault(){assert.fail('reserved for the watchlist')}});
+  events.dblclick();
+  assert.equal(chart.start,origin);
+  assert.equal(chart.n,n);
+});
+
+test('index chart keeps the close-only warning and omits every volume overlay',()=>{
+  const {chart,rects,paint}=plot(840,392,true);
+  chart.rows.at(-1)[6]='official_eod';
+  chart.pointer={index:89,y:null};
+  const {split,H}=paint();
+  assert.match(getElementById('flags').title,/仅收盘/);
+  assert.match(getElementById('hover').innerHTML,/仅收盘点位/);
+  assert.doesNotMatch(getElementById('hover').innerHTML,/成交量|均量/);
+  assert.equal(split,H-28);
+  assert.equal(rects.length,1+2*(chart.n-1));
+});
+
+test('PNG keeps the selected adjustment, conflict warning and the native chart pixels',()=>{
+  const {chart}=plot();
+  chart.item.symbol='TEST';
+  chart.pointer={index:89,y:null};
+  chart.conflictWarning='日线价量冲突 · 待核查';
+  getElementById('basis').selectedOptions=[{textContent:'前复权'}];
+  for(const id of ['maLegend','volLegend'])getElementById(id).children=[];
+  const labels=[],images=[];
+  const ctx={
+    fillRect(){},scale(){},fillText(s){labels.push(s)},
+    drawImage(...args){images.push(args)}
+  };
+  const copy=getElementById('canvas');
+  copy.getContext=()=>ctx;
+  copy.toBlob=fn=>fn(null);
+  chart.save();
+  assert.equal(getElementById('hover').hidden,true);
+  assert.match(labels.join(' '),/TEST.*12\.00 USD.*前复权.*价量冲突/);
+  assert.deepEqual(images,[[chart.canvas,0,copy.height-chart.canvas.height]]);
+  assert.equal(copy.width,chart.canvas.width);
 });

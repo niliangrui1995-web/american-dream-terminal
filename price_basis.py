@@ -185,7 +185,7 @@ class QuoteBasis:
                             snapshot.baseline["s"])
         return rows, plan
 
-    def ledger(self, snapshot, key):
+    def ledger(self, snapshot, key, *, rows=None):
         with self.lock:
             book = self._current()
             item = snapshot.items[key]
@@ -194,7 +194,7 @@ class QuoteBasis:
                           identityRevision=str(snapshot.issue_stamp))
             if not book:
                 return dict(**fields, events=[], issues=[[item["last"], self.error or "缺少公司行动"]])
-            rows, plan = self._plan(snapshot, key)
+            rows, plan = self._plan(snapshot, key, rows)
             result = plan.response()
             if item.get("identityIssue"):
                 result["issues"].append([item["last"], item["identityIssue"]])

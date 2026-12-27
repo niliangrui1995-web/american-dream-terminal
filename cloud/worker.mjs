@@ -23,6 +23,9 @@ const resources = new Set([
 const slots = ["site", "api", ...Array.from({length: 256}, (_, i) => "h"+i),
   ...Array.from({length: 16}, (_, i) => "d"+i)];
 const allow = new Set(slots);
+const periodPattern = /^20\d\d[1-4]$/;
+const quarterSlot = /^q20\d\d[1-4]-(?:[0-9]|1[0-5])$/;
+const allowedSlot = slot => allow.has(slot) || quarterSlot.test(slot);
 const manifestKey = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const headers = {
   "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
@@ -41,15 +44,52 @@ function bucket(s, count) {
 function error(code) {
   return new Response(null,{status:code,headers});
 }
-function json(value, status=200) {
-  return Response.json(value,{status,headers});
+function json(value, status=200, revision) {
+  return Response.json(value,{status,headers:revision?{...headers,"X-Dream-Revision":revision}:headers});
 }
 function identifySlot(slot, key) {
   if (slot==="site") return resources.has(key);
   if (slot==="api") return Object.values(paths).includes(key);
   if (slot.startsWith("h")) return idPattern.test(key)&&"h"+bucket(key,256)===slot;
+  if (slot.startsWith("q")) return idPattern.test(key)&&bucket(key,16)===Number(slot.slice(7));
+  if (key==="@parts") return true;
   const ticker=key.slice(2);
   return /^(r:[si]:|a:s:)/.test(key)&&idPattern.test(ticker)&&"d"+bucket(ticker,16)===slot;
+}
+// Bind each directory to the exact quarter blobs it references. Older manifests
+// still carry the global generation in their per-ticker records.
+function directoryStamp(fields,bytes,offset) {
+  function read(name) {
+    const [start,size]=fields[name];
+    return JSON.parse(dec.decode(new Uint8Array(bytes,offset+start,size)));
+  }
+  const linked=Object.hasOwn(fields,"@parts"), used=new Set();
+  let generation;
+  for (const name of Object.keys(fields)) {
+    if (name.startsWith("a:")&&!fields["r:"+name.slice(2)]) throw Error("actions");
+    if (!name.startsWith("r:")) continue;
+    const data=read(name), id=name.slice(2);
+    if (data.id!==id||!Number.isSafeInteger(data.base)||data.base<0) throw Error("symbol");
+    if (!linked) {
+      if (!Number.isSafeInteger(data.version)||!Array.isArray(data.rows)||
+          (generation!==undefined&&generation!==data.version)) throw Error("version");
+      generation=data.version;
+      continue;
+    }
+    if (!Array.isArray(data.segments)||(!data.base&&!data.segments.length)||
+        "rows" in data||"version" in data||(id.startsWith("s:")&&!fields["a:"+id])) throw Error("series");
+    let prev="";
+    for (const q of data.segments) {
+      if (typeof q!=="string"||!periodPattern.test(q)||q<=prev) throw Error("period");
+      used.add(q);
+      prev=q;
+    }
+  }
+  if (!linked) return "v1:"+generation;
+  const parts=read("@parts");
+  if (!parts||typeof parts!=="object"||Array.isArray(parts)||Object.keys(parts).length!==used.size||
+      [...used].some(q=>!hashPattern.test(parts[q]))) throw Error("links");
+  return JSON.stringify(parts);
 }
 function split(slot, bytes) {
   if (bytes.byteLength<6||bytes.byteLength>MAX_BLOCK) throw Error("block");
@@ -66,7 +106,8 @@ function split(slot, bytes) {
   if (length+n+4!==bytes.byteLength) throw Error("size");
   if (slot==="site" && [...resources].some(name=>!fields[name])) throw Error("site");
   if (slot==="api" && Object.values(paths).some(name=>!fields[name])) throw Error("api");
-  return {header,offset:n+4,keys:Object.keys(fields).filter(k=>!k.startsWith("a:")).length};
+  const stamp=slot[0]==="d"?directoryStamp(fields,bytes,n+4):"";
+  return {header,offset:n+4,stamp,keys:Object.keys(fields).filter(k=>!k.startsWith("a:")&&k!=="@parts").length};
 }
 
 function validInfo(info) {
@@ -76,6 +117,10 @@ function validInfo(info) {
     info.update?.version===info.version&&info.screen?.version===info.version&&
     info.update.identityRevision===info.identity&&info.update.basisRevision===info.basis&&
     info.screen.ready&&!info.screen.stale&&Number.isSafeInteger(info.screen.generated)&&
+    (info.layout===undefined||(info.layout===2&&info.screen.day===info.asof&&info.update.day===info.asof&&
+      info.screen.reportVersion===info.version&&typeof info.screen.preliminary==="boolean"&&
+      (info.screen.preliminary||info.screen.step===4&&info.hasCaps===true)&&
+      /^\d{4}-\d\d-\d\d$/.test(info.ledgerThrough)&&info.ledgerThrough>=info.asof))&&
     !info.update.running&&!info.screen.running;
 }
 
@@ -127,7 +172,7 @@ export class TerminalStore extends DurableObject {
       size:this.db.databaseSize};
   }
   store(slot, sum, stamp, bytes) {
-    if (!allow.has(slot)||!hashPattern.test(sum)||(slot[0]==="h"?!hashPattern.test(stamp):stamp!==""))
+    if (!allowedSlot(slot)||!hashPattern.test(sum)||(slot[0]==="h"?!hashPattern.test(stamp):stamp!==""))
       return 400;
     let parts;
     try { parts=split(slot, bytes); } catch { return 422; }
@@ -136,7 +181,7 @@ export class TerminalStore extends DurableObject {
     this.ctx.storage.transactionSync(()=>{
       this.db.exec("DELETE FROM blocks WHERE slot=? AND digest<>?",slot,current);
       this.db.exec("INSERT INTO blocks VALUES(?,?,?,?,?,?)",
-        slot,sum,stamp,parts.keys,parts.header,bytes.slice(parts.offset));
+        slot,sum,parts.stamp||stamp,parts.keys,parts.header,bytes.slice(parts.offset));
     });
     return 200;
   }
@@ -144,16 +189,33 @@ export class TerminalStore extends DurableObject {
     const {previous,revision,active,info}=payload;
     const old=this.#value("snapshot");
     if (old && old.revision===revision) return 200;
-    if (!validInfo(info)||!active||!manifestKey.test(revision)||Object.keys(active).length!==slots.length)
+    if (!validInfo(info)||!active||!manifestKey.test(revision)||
+        Object.keys(active).some(k=>!allowedSlot(k)||!hashPattern.test(active[k])))
       return 422;
     if (previous!==(old?.revision||"")) return 409;
     if (old && info.asof===old.info.asof && old.info.hasCaps && !info.hasCaps) return 409;
+    if (old && old.info.layout===2 && info.layout!==2) return 409;
+    if (old && info.asof===old.info.asof && old.info.screen.preliminary===false &&
+        info.screen.preliminary!==false) return 409;
     if (old&&(info.asof<old.info.asof||info.version<old.info.version||
         info.screen.generated<old.info.screen.generated)) return 409;
-    const inventory=this.db.exec("SELECT slot,digest,entries FROM blocks").toArray();
+    const inventory=this.db.exec("SELECT slot,digest,entries,stamp FROM blocks").toArray();
     const found=inventory.filter(row=>active[row.slot]===row.digest);
-    if (found.length!==slots.length||slots.some(key=>!hashPattern.test(active[key]))||
+    if (found.length!==Object.keys(active).length||slots.some(key=>!hashPattern.test(active[key]))||
         found.reduce((n,row)=>n+(row.slot[0]==="d"?row.entries:0),0)!==info.count) return 422;
+    let linked=0;
+    for (const row of found) if (row.slot[0]==="d") {
+      if (info.layout!==2) {
+        if (row.stamp!=="v1:"+info.version) return 422;
+        continue;
+      }
+      if (!row.stamp.startsWith("{")) return 422;
+      for (const [period,sum] of Object.entries(JSON.parse(row.stamp))) {
+        if (active["q"+period+"-"+row.slot.slice(1)]!==sum) return 422;
+        linked++;
+      }
+    }
+    if (found.length!==slots.length+linked) return 422;
     this.ctx.storage.transactionSync(()=>{
       this.#write("snapshot",{revision,info,active,saved:Date.now()});
       for (const row of inventory) {
@@ -165,6 +227,7 @@ export class TerminalStore extends DurableObject {
   }
   #part(m,slot,key) {
     const sum=m.active[slot];
+    if (!sum) return null;
     const row=this.db.exec("SELECT idx FROM blocks WHERE slot=? AND digest=?",slot,sum).toArray()[0];
     if (!row) return null;
     const index=JSON.parse(row.idx);
@@ -180,39 +243,58 @@ export class TerminalStore extends DurableObject {
       const cloud={saved:m.saved,revision:m.revision,source:m.info.source||""};
       const screen={...m.info.screen,cloud,running:false,retryIn:null};
       const update={...m.info.update,cloud,screening:screen,queued:false,running:false};
-      return {value:route==="/api/screen/status"?screen:update};
+      return {value:route==="/api/screen/status"?screen:update,revision:m.revision};
     }
     if (route==="/api/bars") {
       const fields=this.#part(m,"d"+bucket(key,16),"r:"+key);
       if (!fields) return {code:404};
       const meta=JSON.parse(dec.decode(fields));
+      const segments=[];
+      if (m.info.layout===2) {
+        meta.version=m.info.version;
+        for (const period of meta.segments) {
+          const slice=this.#part(m,"q"+period+"-"+bucket(key,16),key);
+          if (!slice) return {code:503};
+          segments.push(slice);
+        }
+      }
       if (meta.id!==key||meta.version!==m.info.version) return {code:503};
       const base=meta.base ? this.#part(m,"h"+bucket(key,256),key) : null;
       if (meta.base&&!base) return {code:503};
-      return {meta,base};
+      return {meta,base,segments,revision:m.revision};
     }
     let bytes;
-    if (route==="/api/actions") bytes=this.#part(m,"d"+bucket(key,16),"a:"+key);
+    if (route==="/api/actions") {
+      bytes=this.#part(m,"d"+bucket(key,16),"a:"+key);
+      if (m.info.layout===2 && bytes) {
+        return {ledger:bytes,revision:m.revision,fields:{version:m.info.version,revision:m.info.basis,
+          identityRevision:m.info.identity,through:m.info.ledgerThrough}};
+      }
+    }
     else if (Object.hasOwn(paths,route)) bytes=this.#part(m,"api",paths[route]);
     else bytes=this.#part(m,"site",key);
-    return bytes?{bytes}:{code:404};
+    return bytes?{bytes,revision:m.revision}:{code:404};
   }
 }
 
-async function serveBars({meta,base}) {
+function inflate(blob) {
+  return new Response(new Blob([blob]).stream().pipeThrough(new DecompressionStream("gzip")));
+}
+async function serveBars({meta,base,segments,revision}) {
   const {id,securityId,version,rows}=meta;
   const prefix=JSON.stringify({id,securityId,version}).slice(0,-1)+',"rows":[';
   const result=[prefix];
-  if (base) {
-    const input=new Blob([base]).stream().pipeThrough(new DecompressionStream("gzip"));
-    result.push(await new Response(input).arrayBuffer());
+  if (base) result.push(await inflate(base).arrayBuffer());
+  for (const segment of segments) {
+    if (result.length>1) result.push(",");
+    result.push(await inflate(segment).arrayBuffer());
   }
-  if (rows.length) {
+  if (rows?.length) {
     if (base) result.push(",");
     result.push(JSON.stringify(rows).slice(1,-1));
   }
   result.push("]}");
-  return new Response(new Blob(result),{headers:{...headers,"Content-Type":types.json}});
+  return new Response(new Blob(result),{headers:{...headers,"Content-Type":types.json,"X-Dream-Revision":revision}});
 }
 
 async function bridge(request, env, path, stub) {
@@ -227,7 +309,7 @@ async function bridge(request, env, path, stub) {
   if (path==="/bridge/state") return json(await stub.state());
   if (path==="/bridge/block") {
     const slot=request.headers.get("X-Block"), expected=request.headers.get("X-Digest");
-    if (!allow.has(slot)) return error(403);
+    if (!allowedSlot(slot)) return error(403);
     const data=await request.arrayBuffer();
     if (!hashPattern.test(expected)||await digest(data)!==expected) return error(422);
     const code=await stub.store(slot,expected,request.headers.get("X-History")||"",data);
@@ -276,22 +358,27 @@ async function handle(request,env) {
   const reply=await stub.read(path,key);
   if (reply.code) return error(reply.code);
   if (reply.meta) return serveBars(reply);
+  if (reply.ledger) {
+    const local=await inflate(reply.ledger).json();
+    if (local.id!==key) return error(503);
+    return json({...local,...reply.fields},200,reply.revision);
+  }
   if (reply.value) {
     if (reply.value.cloud) reply.value.cloud.signedIn=signedIn;
     if (reply.value.screening?.cloud) reply.value.screening.cloud.signedIn=signedIn;
-    return json(reply.value);
+    return json(reply.value,200,reply.revision);
   }
   if (key==="index.html" && signedIn && arriving(request)) {
     // The very first paint must match the last sign-in frame, even on a slow connection.
-    const stream = new Blob([reply.bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
-    const html = await new Response(stream).text();
+    const html = await inflate(reply.bytes).text();
     const next = new Headers(headers);
     next.set("Content-Type",types.html);
     consumeEntry(next);
     return new Response(html.replace("<html data-published ", '<html data-published data-arriving="true" '),
       {headers:next});
   }
-  return new Response(reply.bytes,{headers:{...headers,"Content-Type":type,"Content-Encoding":"gzip"},
+  return new Response(reply.bytes,{headers:{...headers,"Content-Type":type,"Content-Encoding":"gzip",
+      "X-Dream-Revision":reply.revision},
     encodeBody:"manual"});
 }
 

@@ -61,6 +61,8 @@ def _issuer(name):
 def _same_listing(local, remote):
     if not remote or NON_STOCK.search(remote) or NON_STOCK.search(local):
         return False
+    if bool(screen_data.US_DEPOSITARY.search(local)) != bool(screen_data.US_DEPOSITARY.search(remote)):
+        return False
     a, b = CLASS.search(local), CLASS.search(remote)
     if a and b and a[0].casefold() != b[0].casefold():
         return False
@@ -270,8 +272,32 @@ def _cache_read(snapshot, day):
     if (isinstance(data, dict) and isinstance(data.get("entries"), dict) and data["entries"]
             and _session_matches(data, day)
             and data.get("version") == snapshot.version and data.get("files") == _stamp(snapshot)
-            and data.get("identityRevision") == str(snapshot.issue_stamp)):
+            and data.get("identityRevision") == str(snapshot.issue_stamp)
+            and all(_entry_valid(k, v) for k, v in data["entries"].items())):
         return data
+
+
+def _entry_valid(key, entry):
+    if not key.startswith("s:") or not isinstance(entry, list) or len(entry) != 3:
+        return False
+    sid, close, amount = entry
+    return (isinstance(sid, str) and bool(sid.strip())
+            and type(close) in (float, int) and 0 < close <= MAX_USD
+            and type(amount) is int and 0 < amount <= MAX_USD)
+
+
+def revision(snapshot):
+    """Only notify a running terminal when the visible cap/volume inputs change."""
+    day = _day(snapshot)
+    baseline = getattr(snapshot, "baseline", {}).get("s")
+    def digest(key):
+        try:
+            return store.file_hash(cache_path(snapshot, key)) if key else None
+        except FileNotFoundError:
+            return None
+    state = (day, snapshot.version, str(snapshot.issue_stamp), _current(snapshot, day),
+             _stamp(snapshot), digest(day), digest(baseline) if day != baseline else None)
+    return hashlib.sha256(json.dumps(state).encode()).hexdigest()[:24]
 
 
 def _stored_batch(folder, day):
@@ -379,7 +405,16 @@ def _refresh(snapshot, day):
         if cached:
             return len(cached["entries"])
         payload = _stored_batch(folder, day)
-        result = _validate(snapshot, day, payload) if payload is not None else _fetch_validated(snapshot, day, folder)
+        result = None
+        if payload is not None:
+            try:
+                result = _validate(snapshot, day, payload)
+            except ValueError:
+                # Late bars can enlarge the quorum. The normal time and retry
+                # limits still apply, and historical/offline runs never fetch.
+                LOG.info("%s 已存市值批次未通过新行情复核，检查是否允许重新取数", day)
+        if result is None:
+            result = _fetch_validated(snapshot, day, folder)
         if result and _current(snapshot, day):
             screen_data.save_json(cache_path(snapshot, day), result)
             return len(result["entries"])
@@ -400,31 +435,30 @@ def refresh(snapshot, *, progress=None):
         return None
 
 
-def screen_caps(snapshot, day, *, live=False):
+def screen_batch(snapshot, day, *, live=False):
     """Use only the verified batch matching the screen's session, data and issue IDs."""
     if not day or day != _day(snapshot) or getattr(snapshot, "directory_day", "") not in ("", day):
-        return {}
+        return {}, None
     try:
         if live and not _current(snapshot, day):
-            return {}
+            return {}, None
         cache = _cache_read(snapshot, day)
         if not cache:
-            return {}
+            return {}, None
         valid = {}
         for key, (sid, close, amount) in cache["entries"].items():
             item = snapshot.items.get(key)
             if (item and item["id"] == key and _eligible(item, day) and item["securityId"] == sid
-                    and item["close"] == close and type(amount) is int and 0 < amount <= MAX_USD):
+                    and item["close"] == close):
                 valid[key] = amount
-        return valid
+        return valid, cache.get("asOf") if valid else None
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         LOG.warning("本地市值缓存不可用", exc_info=True)
-        return {}
+        return {}, None
 
 
-def source_date(snapshot, day):
-    """A missing provider date must never be presented as a reported date."""
-    return (_cache_read(snapshot, day) or {}).get("asOf")
+def screen_caps(snapshot, day):
+    return screen_batch(snapshot, day)[0]
 
 
 def base_volumes(snapshot):
@@ -457,10 +491,11 @@ def base_volumes(snapshot):
 def catalog(snapshot):
     """The live quote page additionally requires the latest closed session."""
     day = _day(snapshot)
+    caps, asof = screen_batch(snapshot, day, live=True)
     result = dict(day=day, version=snapshot.version, identityRevision=str(snapshot.issue_stamp),
-                  source="Nasdaq", caps=screen_caps(snapshot, day, live=True))
-    if result["caps"]:
-        result["asOf"] = source_date(snapshot, day)
+                  source="Nasdaq", caps=caps)
+    if caps:
+        result["asOf"] = asof
     volumes = base_volumes(snapshot)
     if volumes:
         result.update(volumeDay=snapshot.baseline["s"], volumes=volumes)

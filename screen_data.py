@@ -13,6 +13,7 @@ import time
 
 from daily_sources import ET, Unavailable, qq_code
 from daily_store import ROOT
+from market_sessions import session_close
 
 HOME = ROOT / "data" / "screening"
 FEED = "https://huggingface.co/datasets/defeatbeta/yahoo-finance-data/resolve/main/"
@@ -85,12 +86,7 @@ def stocks(snapshot, root=HOME):
 
 @lru_cache(maxsize=16)
 def market_close(day):
-    from daily_update import sessions
-    day = date.fromisoformat(day).isoformat()
-    end = dict(sessions(day, int(day[:4]))).get(day)
-    if end is None:
-        raise ValueError(day + " 非美股交易日")
-    return end.astimezone(ET).strftime("%Y-%m-%d %H:%M:%S")
+    return session_close(day).astimezone(ET).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def parse_closing_quotes(body, day, wanted):

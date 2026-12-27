@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import collections
-import copy
-import functools
 import gzip
 import hashlib
 import heapq
@@ -87,18 +85,11 @@ def extract(blob, name):
     return blob[start:start + length]
 
 
-@functools.lru_cache(maxsize=8)
-def _fingerprint(path, size, mtime):
-    with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
-
-
 def history_keys(snapshot):
     # New listings without a Parquet history don't invalidate old history blocks.
     stamps = {}
     for prefix, (path, _) in snapshot.files.items():
-        st = path.stat()
-        stamps[prefix] = _fingerprint(path, st.st_size, st.st_mtime_ns)
+        stamps[prefix] = store.file_hash(path)
     spans = [[] for _ in range(HISTORY_PARTS)]
     for key, item in sorted(snapshot.original.items()):
         spans[bucket(key, HISTORY_PARTS)].append([key, item["first"], item["last"], item["count"]])
@@ -155,46 +146,56 @@ def histories(snapshot):
         raise ValueError("缺少证券或指数的日线")
 
 
-def action_ledger(snapshot, pricing, key, rows):
-    # The regular ledger expects Snapshot.bars(). Supply the same JSON contract
-    # from this scan so it cannot reopen the full Parquet file per ticker.
-    view = copy.copy(snapshot)
-
-    def lookup(ticker):
-        if ticker != key:
-            raise ValueError("公司行动与当前证券不匹配")
-        return terminal.encode({"rows": rows}), None
-
-    view.bars = lookup
-    return pricing.ledger(view, key)
-
-
 def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None):
     """Only rebuild history buckets whose sources or identity boundaries changed."""
     if marks is None:
         marks = history_keys(snapshot)
     baseline = {i: {} for i, mark in enumerate(marks) if i >= len(old_keys) or old_keys[i] != mark}
     recent = collections.defaultdict(dict)
+    quarters = collections.defaultdict(dict)
     for key, old, extra in histories(snapshot):
         index = bucket(key, HISTORY_PARTS)
         if old and index in baseline:
             # The edge prepends these unrounded JSON rows when serving /api/bars.
             baseline[index][key] = pack(terminal.encode(old)[1:-1])
-        dest = recent[bucket(key, RECENT_PARTS)]
-        header = dict(id=key, version=snapshot.version, securityId=snapshot.items[key].get("securityId"))
-        dest["r:" + key] = terminal.encode(dict(header, base=len(old), rows=extra))
+        partition = bucket(key, RECENT_PARTS)
+        dest = recent[partition]
+        segments = []
+        for period, group in itertools.groupby(extra, key=_quarter):
+            segments.append(period)
+            quarters[period, partition][key] = pack(terminal.encode(list(group))[1:-1])
+        header = dict(id=key, securityId=snapshot.items[key].get("securityId"),
+                      base=len(old), segments=segments)
+        dest["r:" + key] = terminal.encode(header)
         ledger = None
         if key.startswith("s:"):
-            ledger = action_ledger(snapshot, pricing, key, old + extra)
-            dest["a:" + key] = pack(terminal.encode(ledger))
+            ledger = pricing.ledger(snapshot, key, rows=old + extra)
+            # The global version belongs to the atomic manifest. A correction
+            # to one symbol must not invalidate all other action blocks.
+            local = {k: v for k, v in ledger.items()
+                     if k not in ("version", "revision", "identityRevision", "through")}
+            dest["a:" + key] = pack(terminal.encode(local))
         if check:
             check(key, old, extra, ledger)
     if len(recent) != RECENT_PARTS:
         raise ValueError("缺少必要的行情分块")
     for index, values in baseline.items():
         yield f"h{index}", frame(values), marks[index]
+    # A completed period is immutable until its data or identity boundary
+    # changes. Bind the exact content of each referenced block to its directory.
+    links = collections.defaultdict(dict)
+    for period, index in sorted(quarters):
+        body = frame(quarters.pop((period, index)))
+        links[index][period] = digest(body)
+        yield f"q{period}-{index}", body, ""
     for index, values in recent.items():
+        values["@parts"] = terminal.encode(links[index])
         yield f"d{index}", frame(values), ""
+
+
+def _quarter(row):
+    day = row[0]
+    return day[:4] + str((int(day[5:7]) - 1) // 3 + 1)
 
 
 def site_block(directory=terminal.WEB):

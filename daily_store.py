@@ -2,17 +2,33 @@
 
 from contextlib import contextmanager, closing
 from dataclasses import dataclass
-from datetime import date
+from functools import lru_cache
+import hashlib
 from math import isfinite
 from pathlib import Path
 import os
 import sqlite3
 from listing_history import valid_identity
+from market_sessions import session_close
 import security_master as identities
 
 ROOT = Path(__file__).resolve().parent
 UPDATES = ROOT / "data" / "updates"
 DB = UPDATES / "daily.sqlite3"
+
+
+@lru_cache(maxsize=48)
+def _file_hash(path, identity):
+    # identity is the cache key, never part of the digest sent across machines.
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def file_hash(path):
+    """Cache immutable base files and feeds replaced atomically by the importer."""
+    info = path.stat()
+    return _file_hash(path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS bars(
@@ -109,8 +125,7 @@ def connect(path=DB, *, write=False):
 
 def append(db, target, candidates, missing, *, book=None):
     """Accept only planned keys, for exactly this session. Commit before marking success."""
-    if target != date.fromisoformat(target).isoformat():
-        raise ValueError("交易日格式错误")
+    session_close(target)
     if book is None:
         location = db.execute("PRAGMA database_list").fetchone()[2]
         book = identities.directory(Path(location))[1] if location else {}

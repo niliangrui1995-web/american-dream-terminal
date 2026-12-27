@@ -186,7 +186,20 @@ def moving(a, span, fn):
     if fn == "MA" and not n:
         raise RuleError("MA 周期须为正")
     window = pd.DataFrame(a.T).rolling(n or a.shape[1], min_periods=n if fn == "MA" else 1)
-    return getattr(window, {"MA": "mean", "HHV": "max", "LLV": "min"}[fn])().to_numpy().T
+    result = getattr(window, {"MA": "mean", "HHV": "max", "LLV": "min"}[fn])().to_numpy().T
+    if fn == "MA" and 1 < n <= a.shape[1]:
+        # Removing a very large, expired value can swamp the rolling sum.
+        # Recompute just the affected series using independent windows.
+        scale = np.abs(a)
+        peak = np.fmax.reduce(scale, axis=1, initial=0.)
+        floor = np.fmin.reduce(scale, axis=1, where=scale > 0, initial=np.inf)
+        affected = np.flatnonzero(peak > 1e6 * floor)
+        if affected.size:
+            result = result.copy()
+        for row in affected:
+            spans = np.lib.stride_tricks.sliding_window_view(a[row], n)
+            result[row, n-1:] = spans.mean(axis=1)
+    return result
 
 
 def extreme_bars(a, span, high):
@@ -281,9 +294,46 @@ def evaluate(rules, inputs, external, *, cumulative=None):
     values = dict(inputs)
     cache = {}
     drawdowns = {}
+    cumulative_at = {}
 
     def series(v):
-        return np.broadcast_to(v, shape)
+        # Even constants and external values have no bars before listing.
+        # Keep the period argument itself scalar for fixed-window functions.
+        return np.where(mask, np.nan, np.broadcast_to(v, shape))
+
+    def trace_count(node, op, args, result):
+        """Trace only bars that consume a COUNT from the start of history."""
+        if cumulative is None:
+            return
+        deps = [cumulative_at.get(arg) for arg in args]
+        if op != "COUNT" and all(d is None for d in deps):
+            return
+        a = deps[0]
+        if op == "IF":
+            condition = compute(args[0])
+            used = np.where(condition != 0, deps[1] if deps[1] is not None else False,
+                            deps[2] if deps[2] is not None else False)
+            if a is not None:
+                used |= a
+        elif op == "REF":
+            used = reference(a, compute(args[1])) == 1 if a is not None else np.zeros(shape, bool)
+            if deps[1] is not None:
+                used |= deps[1]
+        elif op in ("MA", "HHV", "LLV", "COUNT", "EVERY", "HHVBARS", "LLVBARS", *DRAW_DOWN):
+            span = compute(args[-1])
+            used = np.zeros(shape, bool)
+            if op == "COUNT":
+                used |= np.asarray(span) <= 0
+            for flags in deps[:-1]:
+                if flags is not None:
+                    used |= count_series(flags, span, False) > 0
+            if deps[-1] is not None:
+                used |= deps[-1]
+        else:
+            used = np.logical_or.reduce([d for d in deps if d is not None])
+        used = used & ~mask & np.isfinite(result)
+        if used.any():
+            cumulative_at[node] = used
 
     def compute(node):
         if isinstance(node, float):
@@ -312,16 +362,11 @@ def evaluate(rules, inputs, external, *, cumulative=None):
             elif op in DRAW_DOWN:
                 key = tuple(args)
                 if key not in drawdowns:
-                    drawdowns[key] = rolling_drawdown(np.where(mask, np.nan, series(a)),
-                                                     np.where(mask, np.nan, series(b)), compute(args[2]))
+                    drawdowns[key] = rolling_drawdown(series(a), series(b), compute(args[2]))
                 v = drawdowns[key][DRAW_DOWN.index(op)]
             elif op in ("MA", "HHV", "LLV"):
                 v = moving(series(a), b, op)
             elif op in ("COUNT", "EVERY"):
-                if op == "COUNT" and cumulative is not None:
-                    # Variable COUNT(...,0) reaches the earliest available bar.
-                    # Let callers validate that history even for a short strategy.
-                    cumulative[:] |= series(b)[:, -1] <= 0
                 v = count_series(series(a), b, op == "EVERY")
             elif op in ("HHVBARS", "LLVBARS"):
                 v = extreme_bars(series(a), b, op == "HHVBARS")
@@ -329,6 +374,7 @@ def evaluate(rules, inputs, external, *, cumulative=None):
                 raise RuleError(f"不支持 {op}")
         if np.ndim(v) != 0 and op not in ("EXTDATA_USER",):
             v = np.where(mask, np.nan, v)
+        trace_count(node, op, args, v)
         cache[node] = v
         return v
 
@@ -339,5 +385,8 @@ def evaluate(rules, inputs, external, *, cumulative=None):
             if not rule.name:
                 v = truth(v)
             values[rule.name] = v
-            latest[rule.name] = series(v)[:, -1].copy()
+            if rule.tree in cumulative_at:
+                used = cumulative_at[rule.name] = cumulative_at[rule.tree]
+                cumulative[:] |= used[:, -1]
+            latest[rule.name] = np.where(mask[:, -1], np.nan, np.broadcast_to(v, shape)[:, -1])
     return latest

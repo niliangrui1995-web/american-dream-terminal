@@ -113,6 +113,18 @@ async function signIn(app,transition=false) {
   return auth.split(";")[0];
 }
 
+test("login and terminal share the exit curve and honor reduced motion",()=>{
+  const login=readFileSync(new URL("./login.html",import.meta.url),"utf8");
+  const terminal=readFileSync(new URL("../web/index.html",import.meta.url),"utf8");
+  const curve=login.match(/<svg class="seal"[^>]+>[\s\S]*?<path[^>]* d="([^"]+)"/)?.[1];
+  assert.ok(curve&&terminal.includes('d="'+curve+'"'));
+  assert.match(terminal,/prefers-reduced-motion: no-preference/);
+  assert.match(login,/prefers-reduced-motion: reduce/);
+  assert.match(login,/window\.dreamDeparture\s*=/);
+  assert.match(login,/aria-label="重播动画"/);
+  assert.match(login,/aria-label="暂停动画"/);
+});
+
 test("only a successful Google exchange animates, a failed animation never blocks navigation",async t=>{
   const {get}=setup(t);
   const html=await (await get("/login")).text();
@@ -300,9 +312,58 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal(status.cloud.signedIn,true);
   assert.equal(status.cloud.revision,change.revision);
   const quote=await read("/api/quotes");
+  assert.equal(quote.headers.get("X-Dream-Revision"),change.revision);
   assert.deepEqual(JSON.parse(gunzipSync(await quote.arrayBuffer())),{file:"quotes"});
   assert.equal((await read("/api/bars?id=s:SPCX&id=s:FOO")).status,400);
   assert.equal((await read("/api/actions?id=i:SPX")).status,400);
   assert.equal((await read("/api/bars?id=s:MISSING")).status,404);
   assert.equal((await get("/api/quotes")).status,401);
+
+  const previous=change.revision, revision=crypto.randomUUID(), asof="2026-07-01";
+  const updated={...info,version:8,asof,layout:2,ledgerThrough:asof,
+    update:{...info.update,day:asof,version:8},
+    screen:{...info.screen,day:asof,version:8,generated:2,reportVersion:8,preliminary:false,step:4}};
+  const migration={previous,revision,info:updated};
+  // Merely changing a manifest must not relabel old data as a new issue or session.
+  assert.equal((await publish({...migration,info:{...updated,layout:undefined}})).status,422);
+  assert.equal((await publish(migration)).status,422);
+  const today=[asof,82,87,75,87,115], target="s:SPCX", part=bucket(target,16);
+  for (let i=0;i<16;i++) {
+    const group={}, links={};
+    for (const id of tickers.filter(k=>bucket(k,16)===i)) {
+      const securityId="current-"+id;
+      group["r:"+id]=Buffer.from(JSON.stringify({id,securityId,base:1,
+        segments:id===target?["20262","20263"]:[]}));
+      group["a:"+id]=gzipSync(JSON.stringify({id,securityId,events:[],issues:[]}));
+    }
+    if (i===part) {
+      for (const [q,price] of [["20262",last],["20263",today]]) {
+        const slot="q"+q+"-"+part;
+        await upload(slot,{[target]:gzipSync(JSON.stringify(price))});
+        links[q]=active[slot];
+      }
+    }
+    group["@parts"]=Buffer.from(JSON.stringify(links));
+    await upload("d"+i,group);
+  }
+  const missing={...active};
+  delete missing["q20262-"+part];
+  assert.equal((await publish({...migration,active:missing})).status,422);
+  assert.equal((await publish({...migration,info:{...updated,screen:{...updated.screen,step:3}}})).status,422);
+  assert.equal((await publish({...migration,info:{...updated,screen:{...updated.screen,reportVersion:7}}})).status,422);
+  assert.deepEqual((await (await read("/api/bars?id=s:SPCX")).json()).rows,[row,last]);
+  assert.equal((await publish(migration)).status,200);
+  const bars=await read("/api/bars?id=s:SPCX");
+  assert.equal(bars.headers.get("X-Dream-Revision"),revision);
+  assert.deepEqual(await bars.json(),{id:target,securityId:"current-"+target,version:8,rows:[row,last,today]});
+  const ledger=await read("/api/actions?id=s:SPCX");
+  assert.equal(ledger.headers.get("X-Dream-Revision"),revision);
+  assert.deepEqual(await ledger.json(),{id:target,securityId:"current-"+target,version:8,through:asof,
+    revision:info.basis,identityRevision:info.identity,events:[],issues:[]});
+  assert.equal((await publish({previous:revision,revision:crypto.randomUUID(),info:{
+    ...updated,screen:{...updated.screen,preliminary:true,step:3}}})).status,409);
+  // Even a valid staged blob cannot replace the one pinned by this directory.
+  await upload("q20262-"+part,{[target]:gzipSync(JSON.stringify(today))});
+  assert.equal((await publish({previous:revision,revision:crypto.randomUUID(),info:updated})).status,422);
+  assert.deepEqual((await (await read("/api/bars?id=s:SPCX")).json()).rows,[row,last,today]);
 });

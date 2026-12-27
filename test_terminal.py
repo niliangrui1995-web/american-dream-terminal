@@ -62,7 +62,7 @@ class TerminalTests(unittest.TestCase):
                 patch("terminal.market_cap.refresh") as fetch:
             raw, headers = self.request("/api/market-caps", headers={"Accept-Encoding":"gzip"})
             self.assertEqual(headers["Content-Encoding"], "gzip")
-            self.assertEqual(json.loads(raw), dict(sample, revision=0))
+            self.assertEqual(json.loads(raw), dict(sample, revision=terminal.market_cap.revision(self.server.snapshot)))
             self.request("/api/market-caps?id=i%3ASPX", 400)
             local.assert_called_once_with(self.server.snapshot)
             fetch.assert_not_called()

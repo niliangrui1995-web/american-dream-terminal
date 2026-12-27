@@ -119,12 +119,10 @@ def parse_quotes(data, close, mapping):
             continue
         try:
             stamp = datetime.strptime(fields[30], "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
-            if stamp.date().isoformat() != day:
+            if stamp.date().isoformat() != day or stamp < close or float(fields[6]) != float(fields[36]):
                 continue
             if float(fields[6]) == 0 and float(fields[5]) == float(fields[33]) == float(fields[34]) == 0:
                 empty.add(key)
-                continue
-            if stamp < close or float(fields[6]) != float(fields[36]):
                 continue
         except (ValueError, OverflowError):
             continue

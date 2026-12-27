@@ -1,10 +1,13 @@
 """Non-blocking bridge between the post-close update and the local screen."""
 from datetime import datetime
 import logging
+import sqlite3
 import threading
 import time
 
 import daily_store as store
+import point_in_time as history
+import screen_publication
 from daily_sources import ET, Paused
 from screen_data import HOME, market_close, read_json
 from screener import INPUT, execute, fingerprint, quote_gaps, stock_day
@@ -55,17 +58,27 @@ class ScreenService:
         if self.running:
             return
         try:
-            if not path.is_file():
+            if screen_publication.journal(self.root).is_file() or not path.is_file():
                 if self.published:
                     self.result = self.published = None
                 return
-            stamp = path.stat().st_mtime_ns
+            def tag(file):
+                info = file.stat()
+                return (info.st_mtime_ns, info.st_size, info.st_ino)
+
+            db = history.path(self.root)
+            stamp = (tag(path), tag(db) if db.is_file() else None)
             if stamp != self.published:
                 result = read_json(path)
                 if not isinstance(result, dict) or not {"day","signature","generated","rows"} <= result.keys():
                     raise ValueError("选股快照无效")
+                if result.get("resultDigest") != screen_publication.result_digest(result):
+                    raise ValueError("选股快照缺少校验或结果内容不匹配")
+                if not result.get("preliminary") and (not screen_publication.verified(result)
+                        or not history.archived(self.root, result)):
+                    raise ValueError("请重新计算未完成终核的旧版快照")
                 self.result, self.published = result, stamp
-        except (ValueError, OSError):
+        except (ValueError, OSError, KeyError, TypeError, AttributeError, sqlite3.Error):
             self.result = self.published = None
 
     def _signature(self, snapshot):
@@ -86,6 +99,7 @@ class ScreenService:
                         latest=latest, expectedDay=expected_day or latest, waiting=waiting,
                         retryIn=max(0, int(self.retry_at-time.monotonic())) if self.retry_at else None,
                         signature=result["signature"] if result else None, version=snapshot.version,
+                        reportVersion=result.get("version") if result else None,
                         generated=result["generated"] if result else None,
                         stale=waiting or not result or result["signature"] != self._signature(snapshot))
 

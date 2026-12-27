@@ -6,6 +6,7 @@ import json
 from math import floor
 
 import duckdb
+import numpy as np
 
 import close_review
 import market_cap
@@ -25,6 +26,7 @@ def check(flag, message):
 def rank_by_sort(changes):
     # Count strictly lower and exactly equal returns. This does not use the
     # DataFrame ranking function, nor the calculation's historical rank cache.
+    changes = dict(zip(changes, np.round(list(changes.values()), 12)))
     sorted_values = sorted(changes.values())
     if len(sorted_values) < 2:
         return {}
@@ -43,8 +45,8 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     day = report["day"]
     check(report["meta"].get("minMarketCap") == MIN_MARKET_CAP_USD, "最低市值条件不一致")
     check(report["meta"].get("excludeUSDepositary") is True, "未执行美国存托股排除规则")
-    check(report["meta"].get("capAsOf") == market_cap.source_date(snapshot, day), "市值日期依据不一致")
-    caps = market_cap.screen_caps(snapshot, day)
+    caps, asof = market_cap.screen_batch(snapshot, day)
+    check(report["meta"].get("capAsOf") == asof, "市值日期依据不一致")
     if output is None:
         output = root / "preview" if report.get("preliminary") else root
     review = close_review.current(snapshot, day)
@@ -82,8 +84,10 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         eligible = (not bad and ts[-1] == day and volumes[-1] > 0 and not item.get("identityIssue")
                     and ref.get("securityId", sid_of(item)) == sid_of(item))
         if r["status"] == "pass":
+            floor = max([plan.usable_from, *(d for d, _ in plan.issues)])
+            traded = int((volumes[bisect_left(ts, floor):] > 0).sum())
             check(ts[-1] == day and volumes[-1] > 0 and not bad and not r["issues"] and
-                  r["values"][-1] == 1 and len(ts) >= report["meta"]["history"],
+                  r["values"][-1] == 1 and traded == r["tradedBars"] and traded >= report["meta"]["history"],
                   f"{sym} 不满足入选前提")
             check(eligible, f"{sym} 行情与证券身份不一致")
             if report["meta"].get("requireAll"):

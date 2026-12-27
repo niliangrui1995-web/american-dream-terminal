@@ -186,6 +186,26 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(result["history"]["priorDays"], 0)
         self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["selected"], 2)
 
+    def test_zero_volume_is_not_a_traded_session_for_minimum_history(self):
+        self.strategy.write_text("C>0;", encoding="utf-8")
+        save_json(self.root / "strategy.json", dict(history=280, requireAll=False))
+        row = self.run_case()["rows"][1]
+        self.assertEqual((row["bars"], row["tradedBars"], row["status"]), (280, 279, "review"))
+        self.assertIn("有效成交历史不足 280 根", row["issues"])
+        save_json(self.root / "strategy.json", dict(history=279, requireAll=False))
+        self.assertEqual(self.run_case()["rows"][1]["status"], "pass")
+
+    def test_rule_fingerprint_matches_contents_not_checkout_time(self):
+        import os
+        sign = lambda: screener.fingerprint(self.snapshot, self.root, self.src)
+        before = sign()
+        stamp = self.strategy.stat().st_mtime_ns
+        os.utime(self.strategy, ns=(stamp, stamp + 10**10))
+        self.assertEqual(sign(), before)
+        self.strategy.write_bytes(self.strategy.read_bytes().replace(b">=80", b">=90"))
+        os.utime(self.strategy, ns=(stamp, stamp))
+        self.assertNotEqual(sign(), before)
+
     def test_next_close_saves_prices_while_waiting_for_actions_then_reuses_them(self):
         self.strategy.write_text("通过:=VOL>0; 通过;", encoding="utf-8")
         save_json(self.root / "strategy.json", dict(history=279, requireAll=True))
@@ -243,17 +263,32 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(out["rows"][1]["status"], "review")
         self.assertIsNone(out["rows"][3]["rps250"])
         self.assertEqual(json.loads((self.root / "latest.json").read_bytes()), out)
+        self.assertTrue(out["preliminary"])
+        self.assertIn("等待开盘前终核", out["waitingFor"])
+        self.assertFalse((self.root / "point_in_time.sqlite3").exists())
+        self.assertFalse((self.root / "selected.csv").exists())
+        preview = self.root / "preview"
         self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["checked"], 12)
-        with (self.root / "selected.csv").open(encoding="utf-8-sig") as f:
+        with (preview / "selected.csv").open(encoding="utf-8-sig") as f:
             self.assertEqual([r["代码"] for r in csv.DictReader(f)], ["ZZXC"])
-        with (self.root / "review.csv").open(encoding="utf-8-sig") as f:
+        with (preview / "review.csv").open(encoding="utf-8-sig") as f:
             self.assertEqual([r["代码"] for r in csv.DictReader(f)], ["ZZXB", "ZZXD"])
         with duckdb.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM read_parquet(?)", [
-                str(self.root / "rps.parquet")]).fetchone()[0], 1070)
+                str(preview / "rps.parquet")]).fetchone()[0], 1070)
         old = out["signature"]
         self.strategy.write_text("C<0;", encoding="utf-8")
         self.assertNotEqual(old, screener.fingerprint(self.snapshot, self.root, self.src))
+
+    def test_valid_json_with_changed_screen_values_is_not_served(self):
+        out = self.run_case()
+        service = ScreenService(self.root)
+        self.addCleanup(service.close)
+        self.assertTrue(service.state(self.snapshot)["ready"])
+        out["rows"][2]["marketCap"] += 1
+        save_json(self.root / "latest.json", out)
+        self.assertFalse(service.state(self.snapshot)["ready"])
+        self.assertIsNone(service.result)
 
     def test_different_close_stays_out_of_rank_and_selection(self):
         self.quotes["ZZXC"]["price"] *= .1

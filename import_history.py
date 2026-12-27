@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from daily_store import DB, ROOT, writer_lock
 from daily_update import sessions
 import point_in_time as history
+from screen_data import stocks
 import security_master as ids
 
 HEADINGS = ["security_id", "symbol", "name", "close", "volume",
@@ -64,8 +65,12 @@ def load(root, source, manifest, *, dbfile=DB):
     records = csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline=""))
     if records.fieldnames != HEADINGS:
         raise ValueError("证券清单列名或列序不符")
-    known = {r.sid:r for r in ids.directory(dbfile)[1].values()}
     same_day = ids.directory(dbfile,key,exact=True)[1]
+    known = {} if same_day else {r.sid:r for r in ids.directory(dbfile)[1].values()}
+    if same_day:
+        listed = {k: dict(id=k, symbol=k[2:], name=r.name, category=r.category)
+                  for k, r in same_day.items() if not r.status}
+        expected = stocks(SimpleNamespace(items=listed), root)
     observed = {}
     samples = {n:{} for n in history.PERIODS}
     pool, quotes, result = {}, {}, []
@@ -75,14 +80,15 @@ def load(root, source, manifest, *, dbfile=DB):
                 or not re.fullmatch(r"[A-Z0-9][A-Z0-9.$-]{0,19}", sym)):
             raise ValueError(f"第 {nr} 行证券缺失或重复")
         ticker = "s:"+sym
-        if sid in known:
-            issue = known[sid]
-            if issue.ticker != ticker or key < issue.start or ids.clean(issue.name) != ids.clean(name):
+        issue = same_day.get(ticker) if same_day else known.get(sid)
+        if same_day and sym not in expected:
+            raise ValueError(f"{sym} 不在当日已确认普通股票池中")
+        if issue:
+            if (issue.sid != sid or issue.ticker != ticker or key < issue.start
+                    or ids.clean(issue.name) != ids.clean(name)):
                 raise ValueError(f"{sym} 证券身份或生效日与档案不符")
         elif not re.fullmatch(r"EXT-[A-Za-z0-9._-]{2,80}", sid):
             raise ValueError("未关联的历史证券须使用独立外部标识 EXT-…")
-        if ticker in same_day and (same_day[ticker].sid != sid or same_day[ticker].status):
-            raise ValueError(f"{sym} 与当日交易所身份记录冲突")
         observed[sid] = sym
         c, v = number(row["close"]), number(row["volume"],integer=True,allow_zero=True)
         if bool(c) != bool(v):
@@ -90,10 +96,13 @@ def load(root, source, manifest, *, dbfile=DB):
         for n in history.PERIODS:
             base = number(row[f"close_{n}"])
             if base:
+                if issue and spec["dates"][str(n)] < issue.start:
+                    raise ValueError(f"{sym} 的 {n} 日比较价格早于本次证券生效日")
                 if not c:
                     raise ValueError("无当日成交却有跨期比较值")
                 samples[n][sym] = c/base
-        pool[sym] = dict(id=ticker,securityId=sid,name=name,category="equity_candidate")
+        pool[sym] = dict(id=ticker,securityId=sid,name=name,
+                         category=issue.category if issue else "equity_candidate")
         quotes[sym] = dict(asof=key,securityId=sid,time=spec["available_at"],
                            source=spec["source_url"])
         result.append(dict(symbol=sym, securityId=sid, last=key, volume=v or 0, close=float(c) if c else None,
@@ -104,8 +113,8 @@ def load(root, source, manifest, *, dbfile=DB):
         prior = history.replay(root, key, known_at=int(datetime.now(timezone.utc).timestamp()))
         if prior and observed != {r["sid"]:r["symbol"] for r in prior["rows"]}:
             raise ValueError("导入股票池与同日已验证股票池不一致")
-        if any("s:" + s not in same_day for s in pool):
-            raise ValueError("导入清单包含当日交易所目录外的代码")
+        if pool.keys() != expected.keys():
+            raise ValueError("导入清单与当日交易所已确认普通股票池不一致")
     scores = {n:ranks(values) for n,values in samples.items()}
     for r in result:
         for n in history.PERIODS:

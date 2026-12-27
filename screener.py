@@ -18,19 +18,20 @@ from corporate_actions import Actions, ledger_files
 import close_review
 import market_cap
 import point_in_time as history
+import screen_publication
 import security_master as identities
 from price_basis import checked_plan
 import daily_store as store
 from daily_sources import Feeds, Paused, Unavailable
-from daily_update import sessions
-from screen_data import HOME, atomic, market_close, read_json, save_json, stocks, sync_closing_quotes, sync_events
+from market_sessions import sessions
+from screen_data import HOME, atomic, market_close, read_json, stocks, sync_closing_quotes, sync_events
 from tdx_engine import compile_rules, evaluate, RuleError
 
 LOG = logging.getLogger("screener")
 INPUT = store.ROOT / "data" / "美股日线.parquet"
 PERIODS = {1: 120, 2: 250, 3: 50}
 DEMO = "强度:=EXTDATA_USER(3,0)/10; 趋势:=C>MA(C,30); 趋势 AND 强度>=90;"
-SCHEMA = 6
+SCHEMA = 7
 MIN_MARKET_CAP_USD = 10_000_000_000
 RECHECK_QUOTES = {"两源收盘价不符", "两源成交量不符"}
 
@@ -82,16 +83,20 @@ def check_cutoff(snapshot):
 def fingerprint(snapshot, root=HOME, source=INPUT):
     day = stock_day(snapshot)
     files = [source, root / "strategy.tdx", root / "strategy.json", root / "closing_quotes" / (day + ".json"),
-             Path(__file__), Path(__file__).with_name("tdx_engine.py"), Path(__file__).with_name("listing_history.py"),
-             Path(__file__).with_name("corporate_actions.py"), Path(__file__).with_name("screen_data.py"),
-             root / "sources" / "funds.csv", *ledger_files(root)]
-    files += [market_cap.cache_path(snapshot, day), Path(market_cap.__file__)]
+             root / "sources" / "funds.csv", *ledger_files(root), market_cap.cache_path(snapshot, day)]
     base_day = getattr(snapshot, "baseline", {}).get("s")
     if base_day and base_day != day:
         files.append(market_cap.cache_path(snapshot, base_day))
-    files += [Path(__file__).with_name(n) for n in ("security_master.py", "price_basis.py", "point_in_time.py")]
-    data = [(f.name, f.stat().st_mtime_ns, f.stat().st_size) for f in files if f.is_file()]
+    files += [Path(__file__).with_name(n + ".py") for n in (
+        "screener", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
+        "security_master", "price_basis", "point_in_time", "close_review", "verify_screen", "universe",
+        "market_sessions", "screen_publication")]
+    # A Git checkout resets mtimes even on a UI-only release. Read editable
+    # rules afresh, including equal-length edits that preserve their timestamps.
+    data = [(f.name, store.file_hash(f) if f.suffix == ".parquet" else hashlib.sha256(f.read_bytes()).hexdigest())
+            for f in files if f.is_file()]
     key = (SCHEMA, MIN_MARKET_CAP_USD, day, snapshot.version, getattr(snapshot, "issue_stamp", 0),
+           getattr(snapshot, "directory_day", ""),
            history.signature(root, day), close_review.inputs(close_review.current(snapshot, day)), data)
     return hashlib.sha256(str(key).encode()).hexdigest()
 
@@ -179,7 +184,8 @@ def strength(matrix, breaks, period):
         upto = min(len(matrix), end + 100)
         change = matrix[end:upto] / matrix[end-period:upto-period] - 1
         change[breaks[end:upto] != breaks[end-period:upto-period]] = np.nan
-        output[end:upto] = percentiles(change)
+        # Keep economically identical returns tied despite binary division noise.
+        output[end:upto] = percentiles(np.round(change, 12))
     return output
 
 
@@ -217,7 +223,7 @@ def quality(record, price, vol, day):
         if when.date().isoformat() != day or stamp < market_close(day):
             return ""
     if (type(record.get("price")) not in (float, int) or not np.isfinite(record["price"])
-            or record["price"] <= 0 or abs(record["price"] - price) > max(.01, .005 * price)):
+            or record["price"] <= 0 or close_review.price_conflict(price, record["price"])):
         return "两源收盘价不符"
     if (type(record.get("volume")) not in (int, float) or not np.isfinite(record["volume"])
             or record["volume"] < 0 or abs(record["volume"] - vol) > max(100, .03 * vol)):
@@ -225,7 +231,7 @@ def quality(record, price, vol, day):
     return ""
 
 
-def prepare(snapshot, pool, quotes, actions, meta, source, progress, conflicts=None):
+def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None):
     x = market_rows(snapshot, pool, source)
     syms = list(pool)
     cuts = validate_rows(x, len(syms))
@@ -291,8 +297,9 @@ def prepare(snapshot, pool, quotes, actions, meta, source, progress, conflicts=N
             reasons.append(bad)
         if discrepancy:
             reasons.append(discrepancy)
-        if hi - lo < meta["history"]:
-            reasons.append(f"历史不足 {meta['history']} 根")
+        traded = int(np.count_nonzero(v[usable:] > 0))
+        if traded < meta["history"]:
+            reasons.append(f"有效成交历史不足 {meta['history']} 根")
         recent = min(hi - lo, max(meta["history"], 279))
         missing = int(times[-1] - times[-recent] + 1 - recent)
         if missing:
@@ -312,7 +319,7 @@ def prepare(snapshot, pool, quotes, actions, meta, source, progress, conflicts=N
                    shareSteps=[[e[4], e[5]] for e in plan.events if e[3] == "split"],
                    historyRisk=bool(usable or plan.issues or plan.warnings or
                                     times[-1] - times[0] + 1 != len(days) or np.any(v <= 0)),
-                   tradedBars=int(np.count_nonzero(v[usable:] > 0)),
+                   tradedBars=traded,
                    close=float(c[-1]), volume=float(v[-1]),
                    issues=list(dict.fromkeys(reasons)), notes=notes[-3:])
         rows.append(row)
@@ -386,24 +393,24 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     signature = fingerprint(snapshot, root, source)
     day = stock_day(snapshot)
     review = close_review.current(snapshot, day)
-    pending = history.unrepresented(snapshot, root) if review else []
-    missing = history.check_membership(snapshot, day, pool, preview=bool(review), pending=pending)
+    pending = history.unrepresented(snapshot, root)
+    missing = history.check_membership(snapshot, day, pool, preview=True, pending=pending)
     pending_actions = review.get("step") == 4 and actions.info.get("finalCheck") != day
     waiting = []
-    if review:
-        if missing:
-            waiting.append(f"{missing} 只股票待补日线")
-        if review["step"] >= 3 and review.get("market") not in ("ready", "installed"):
-            waiting.append("等待全市场日文件")
-        if review["step"] < 4:
-            waiting.append("等待开盘前终核")
-        elif pending_actions:
-            waiting.append("等待复权清单终核")
+    if getattr(snapshot, "directory_day", "") != day:
+        waiting.append("等待当日证券目录")
+    if missing:
+        waiting.append(f"{missing} 只股票待补日线")
+    if review.get("step", 0) >= 3 and review.get("market") not in ("ready", "installed"):
+        waiting.append("等待全市场日文件")
+    if review.get("step") != 4:
+        waiting.append("等待开盘前终核")
+    elif pending_actions:
+        waiting.append("等待复权清单终核")
     rules, meta = strategy(root)
     meta["excludeUSDepositary"] = True
-    meta["capAsOf"] = market_cap.source_date(snapshot, day)
     x, t, cuts, dates, prices, gaps, rows, ledger = prepare(
-        snapshot, pool, quotes, actions, meta, source, progress, review.get("conflicts"))
+        snapshot, pool, quotes, actions, meta, source, review.get("conflicts"))
     day = dates[-1]
     count = len(rows)
     covered = sum(r["last"] == day and r["volume"] > 0 for r in rows)
@@ -434,7 +441,7 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
                 row["issues"].append("规则中存在缺失指标")
                 row["status"] = "review"
     meta["minMarketCap"] = MIN_MARKET_CAP_USD
-    caps = market_cap.screen_caps(snapshot, day)
+    caps, meta["capAsOf"] = market_cap.screen_batch(snapshot, day)
     if not caps:
         waiting.append("等待当日市值核验")
     preview = bool(waiting)
@@ -444,8 +451,7 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     if signature != fingerprint(snapshot, root, source):
         raise ValueError("计算期间输入文件发生变化，请重新选股")
     # Never let an interim cross-section overwrite confirmed historical inputs or exports.
-    verify_final = not preview and review.get("step") == 4
-    output = root / "preview" if preview else root / "pending_final" if verify_final else root
+    output = root / ("preview" if preview else "pending_final")
     output.mkdir(parents=True, exist_ok=True)
     write_rps(output, list(pool), dates, t, x, ranks)
     branch_indices = {key: next(i for i, rule in enumerate(rules) if rule.name == key)
@@ -468,27 +474,23 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     history.check_membership(snapshot, day, pool, preview=preview, pending=pending)
     if signature != fingerprint(snapshot, root, source):
         raise ValueError("发布前输入文件发生变化，请重新选股")
-    if preview:
-        payload["history"] = {**previous, "membershipVerified": False, "pendingListings": pending}
+    payload["history"] = {**previous, "membershipVerified": False, "pendingListings": pending}
     exports(output, payload, ledger)
-    if verify_final:
+    if preview:
+        screen_publication.save_report(root, payload)
+    else:
         # Verify by independently sorting the adjusted returns before publishing.
         from verify_screen import verify
         progress("开盘前终核 · 复查全市场 RPS、复权及入选名单")
         del x, t, cuts, ranks
-        verify(snapshot, root=root, source=source, report=payload, output=output)
+        payload["audit"] = verify(snapshot, root=root, source=source, report=payload, output=output)
         check_cutoff(snapshot)
         history.check_membership(snapshot, day, pool, pending=pending)
         if stop.is_set():
             raise Paused()
-    if not preview:
-        payload["history"] = {**previous, **history.publish(root, snapshot, pool, quotes, payload)}
-    if verify_final:
-        for filename in ("rps.parquet", "screen.csv", "review.csv", "selected.csv",
-                         "price_review.csv", "audit/results.json"):
-            (root / filename).parent.mkdir(parents=True, exist_ok=True)
-            (output / filename).replace(root / filename)
-    save_json(root / "latest.json", payload)
+        if signature != fingerprint(snapshot, root, source):
+            raise ValueError("终核期间输入发生变化，保留上一版")
+        screen_publication.install(root, snapshot, pool, quotes, payload)
     return payload
 
 
@@ -525,6 +527,7 @@ def exports(root, payload, ledger):
 def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batches=(),
             progress=print, stop=None):
     root.mkdir(parents=True, exist_ok=True)
+    screen_publication.recover(root)
     stop = stop or threading.Event()
     pool = dict(sorted(stocks(snapshot, root).items()))
     day = stock_day(snapshot)

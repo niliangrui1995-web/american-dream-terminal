@@ -239,7 +239,6 @@ class LocalServer(ThreadingHTTPServer):
         self.snapshot = snapshot
         self.pricing = QuoteBasis((getattr(snapshot, "data_dir", None) or DATA) / "screening")
         self.updater = None
-        self.cap_revision = 0
         self.screen = ScreenService(self.pricing.root)
         self.web = web.resolve()
         super().__init__((HOST, port), Handler)
@@ -284,7 +283,7 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/market-caps":
             if query:
                 return self.problem(400, "市值不接受查询参数")
-            revision = self.server.cap_revision
+            revision = market_cap.revision(data)
             payload = encode(dict(market_cap.catalog(data), revision=revision))
             return self.respond(payload, compressed(payload))
         if route == "/api/quotes":
@@ -317,7 +316,7 @@ class Handler(BaseHTTPRequestHandler):
             state = self.server.screen.state(data, update.get("day"))
             return self.respond(encode(dict(update, version=data.version, screening=state,
                                     identityRevision=str(data.issue_stamp),
-                                    capRevision=self.server.cap_revision,
+                                    capRevision=market_cap.revision(data),
                                     basisRevision=basis_version(self.server.pricing.root))))
         if route == "/api/instruments":
             return self.respond(*data.catalog)
@@ -463,8 +462,7 @@ def main(*, desktop=False):
         def post_close(batches):
             current = server.snapshot
             # Publish the matching cap batch before the screen takes its input fingerprint.
-            if market_cap.refresh(current) is not None:
-                server.cap_revision += 1
+            market_cap.refresh(current)
             # Do not recalculate yesterday against today's directory if quotes are delayed.
             if server.updater.status()["day"] == stock_day(current):
                 server.screen.request(current, batches=batches)
