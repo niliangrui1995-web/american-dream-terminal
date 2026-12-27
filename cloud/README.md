@@ -1,0 +1,42 @@
+# 美国梦云端版
+
+浏览器打开 Cloudflare 上的个人终端。登录通过后可以搜索股票和指数、切换 K 线、查看成交量和公司行动、按市值筛选结果。选股名单以发布时的核验状态为准。「云端日线」展示上次发布时间，悬停时间可查看对应的 Git 提交，点「退出登录」会撤销当前浏览器的会话。自选股和图表偏好仍保存在当前浏览器里。
+
+## 运行一次更新
+
+在存有完整项目的 Linux 工作目录中运行下列命令，用自己的终端域名替换示例地址。
+
+```sh
+.venv/bin/python cloud_release.py --url https://terminal.example.com
+```
+
+加 `--offline` 会跳过外部行情下载，仍会检查 GitHub、在需要时用已有数据选股并向 Cloudflare 发布。脚本完成后退出，不创建定时任务。网页的刷新按钮只重新读取最近发布的快照。若需要在不同收盘检查阶段执行，外部环境需要在对应的时间分别调用入口。
+
+- GitHub 的 `main` 保存代码。发布器核对提交、快进关系、归档和 Python 依赖，在挂载私有行情库之前先对新版本运行测试。网络临时故障时只能复用已验证的版本。源代码验证失败或依赖变化时排查原因，保留上一份网页。
+- Linux 工作区保存 Python 3.12 虚拟环境 `.venv/`、完整的 `data/`、`publish.key`、可选的 `company-names.local.json`、引导入口 `cloud_release.py` 和本地版本缓存。全新环境还要根据仓库的 `requirements.txt` 安装依赖，准备经过核验的原始行情库。在根目录更新引导入口前核对目标提交和文件摘要。
+- Cloudflare Worker 读取同一个 SQLite Durable Object 中的已发布数据。网页、行情摘要、256 个历史分块和 16 个增量分块各自校验。上传中途失败时，浏览器继续看到上一份完整快照。重跑会按摘要复用已经存在的内容。网页快照不包含完整原始行情库、核验日志和历史运行状态，恢复时需要保留工作区副本。
+- GitHub 和网页均不保存发布密钥。发布进程有权替换行情和网页资源，须将其视为可信代码，限制主分支写权限。修改边缘端程序或登录页时还要单独更新 Worker。常规行情发布没有修改 Worker 或登录白名单的权限。
+
+## 配置边缘服务
+
+使用自己的 HTTPS 域名。按 [Cloudflare 的 Worker 部署格式](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) 上传 `worker.mjs`、`access.mjs`、`google.mjs` 三个 ES 模块和一个文本模块 `login.html`。入口为 `worker.mjs`，使用兼容日期 `2026-12-27`。绑定 `STATE` 至导出的 `TerminalStore`。首次创建用 SQLite 迁移 `new_sqlite_classes: ["TerminalStore"]`，升级时保留原命名空间和同一个工作区标识。
+
+| 绑定 | 配置 |
+| --- | --- |
+| `HOST` | 精确主机名，不含协议、端口、路径。 |
+| `WORKSPACE` | 在该命名空间内稳定且唯一的私有工作区名称。换名会指向新的空实例。 |
+| `GOOGLE_CLIENT_ID` | Google Identity Services 网页客户端 ID，把对应 HTTPS 来源填入 [Google 的授权来源设置](https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid)。 |
+| `GOOGLE_SUB_HASH`、`GOOGLE_EMAIL_HASH` | 以 Secret 绑定保存唯一账号的 Google subject 和已验证的小写邮箱各自的 SHA-256 小写十六进制摘要。两项必须同时匹配。不得用首次来访者自动登记。 |
+| `PUBLISH_HASH` | 以 Secret 绑定保存受信任发布端生成的随机密钥摘要。在独立工作区用 `python cloud_once.py --init-key` 生成。密钥文件仅保留在受信任的发布端。 |
+
+登录页使用 [Google 官方按钮和 ID 令牌](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)。服务端校验签名、签发者、客户端、时效、一次性随机值和身份，成功后只存会话摘要。会话最长七天。关闭不需要的公开预览地址。更换 Google 客户端或账号白名单后，旧会话不能继续登录。切勿将身份或密钥写入代码、网页或仓库。
+
+## 验收
+
+在仓库根目录用 Node.js 24 测试登录、权限、会话、分块和原子发布。
+
+```sh
+node --test cloud/google.test.mjs cloud/worker.test.mjs
+```
+
+上线后用未登录的浏览器检查首页只显示登录页，直接请求 `/api/screen` 和 `/api/bars?id=s:SPCX` 应返回 401。再用指定账号登录，核对行情日期、上市首日和初选或正式标记。退出后再检查接口已拒绝访问。实际容量受 [免费方案限额](https://developers.cloudflare.com/durable-objects/platform/pricing/) 约束。

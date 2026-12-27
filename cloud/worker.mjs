@@ -1,0 +1,290 @@
+import { DurableObject } from "cloudflare:workers";
+import { SESSION_SECONDS, digest, matchesHash, sessionId, loginPage, signIn, signOut } from "./access.mjs";
+
+const MAX_BLOCK = 4 * 1024 * 1024;
+const enc = new TextEncoder(), dec = new TextDecoder("utf-8", { fatal: true });
+const hashPattern = /^[a-f0-9]{64}$/;
+const idPattern = /^[si]:[A-Z0-9.$_^-]{1,25}$/;
+const paths = {
+  "/api/health": "health", "/api/instruments": "instruments", "/api/quotes": "quotes",
+  "/api/market-caps": "market-caps", "/api/screen": "screen", "/api/sparks": "sparks",
+};
+const types = {
+  html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8",
+  css: "text/css; charset=utf-8", json: "application/json; charset=utf-8",
+  ico: "image/x-icon", svg: "image/svg+xml",
+};
+const resources = new Set([
+  "app.css", "app.js", "chart.js", "company-names.local.json", "dream.ico",
+  "dream.svg", "icons.js", "index.html", "names.js", "quotes.js",
+  "screen.css", "screen.js", "watchlist.js",
+]);
+const slots = ["site", "api", ...Array.from({length: 256}, (_, i) => "h"+i),
+  ...Array.from({length: 16}, (_, i) => "d"+i)];
+const allow = new Set(slots);
+const manifestKey = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const headers = {
+  "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
+  "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+  "X-Robots-Tag": "noindex, nofollow, noarchive",
+  "Strict-Transport-Security": "max-age=31536000",
+};
+
+function bucket(s, count) {
+  let n=0;
+  for (const c of s) n=(n*31+c.charCodeAt(0))%count;
+  return n;
+}
+function error(code) {
+  return new Response(null,{status:code,headers});
+}
+function json(value, status=200) {
+  return Response.json(value,{status,headers});
+}
+function identifySlot(slot, key) {
+  if (slot==="site") return resources.has(key);
+  if (slot==="api") return Object.values(paths).includes(key);
+  if (slot.startsWith("h")) return idPattern.test(key)&&"h"+bucket(key,256)===slot;
+  const ticker=key.slice(2);
+  return /^(r:[si]:|a:s:)/.test(key)&&idPattern.test(ticker)&&"d"+bucket(ticker,16)===slot;
+}
+function split(slot, bytes) {
+  if (bytes.byteLength<6||bytes.byteLength>MAX_BLOCK) throw Error("block");
+  const n=new DataView(bytes).getUint32(0);
+  if (n>131072||n+4>bytes.byteLength) throw Error("index");
+  const header=dec.decode(new Uint8Array(bytes,4,n)), fields=JSON.parse(header);
+  if (!fields||Array.isArray(fields)||typeof fields!=="object") throw Error("header");
+  let length=0;
+  for (const [key,value] of Object.entries(fields)) {
+    if (!identifySlot(slot,key)||!Array.isArray(value)||value.length!==2||
+      value[0]!==length||!Number.isInteger(value[1])||value[1]<1) throw Error("field");
+    length+=value[1];
+  }
+  if (length+n+4!==bytes.byteLength) throw Error("size");
+  if (slot==="site" && [...resources].some(name=>!fields[name])) throw Error("site");
+  if (slot==="api" && Object.values(paths).some(name=>!fields[name])) throw Error("api");
+  return {header,offset:n+4,keys:Object.keys(fields).filter(k=>!k.startsWith("a:")).length};
+}
+
+function validInfo(info) {
+  return info&&Number.isSafeInteger(info.count)&&info.count>0&&
+    Number.isSafeInteger(info.version)&&info.version>=0&&/^\d{4}-\d\d-\d\d$/.test(info.asof)&&
+    typeof info.identity==="string"&&typeof info.basis==="string"&&
+    info.update?.version===info.version&&info.screen?.version===info.version&&
+    info.update.identityRevision===info.identity&&info.update.basisRevision===info.basis&&
+    info.screen.ready&&!info.screen.stale&&Number.isSafeInteger(info.screen.generated)&&
+    !info.update.running&&!info.screen.running;
+}
+
+// One SQLite object per private terminal. All related rows and the active pointer
+// are switched in one transaction. No external calls inside that transaction.
+export class TerminalStore extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx,env);
+    this.db=ctx.storage.sql;
+    ctx.blockConcurrencyWhile(async()=>{
+      this.db.exec("CREATE TABLE IF NOT EXISTS google_sessions (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
+      this.db.exec("CREATE TABLE IF NOT EXISTS used_challenges (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
+      this.db.exec("CREATE TABLE IF NOT EXISTS control (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+      this.db.exec("CREATE TABLE IF NOT EXISTS blocks (slot TEXT NOT NULL, digest TEXT NOT NULL, stamp TEXT NOT NULL, entries INTEGER NOT NULL, idx TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY(slot,digest))");
+    });
+  }
+  #value(key) {
+    const row=this.db.exec("SELECT v FROM control WHERE k=?",key).toArray()[0];
+    return row ? JSON.parse(row.v) : null;
+  }
+  #write(key,value) {
+    this.db.exec("INSERT INTO control(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",key,JSON.stringify(value));
+  }
+  openSession(nonce, session) {
+    if (!hashPattern.test(session) || !hashPattern.test(nonce)) return false;
+    const now = Math.floor(Date.now() / 1000);
+    return this.ctx.storage.transactionSync(() => {
+      this.db.exec("DELETE FROM used_challenges WHERE expires<=?", now);
+      if (this.db.exec("SELECT 1 FROM used_challenges WHERE digest=?", nonce).toArray().length) return false;
+      // A Google ID token is valid for at most one hour. Never store it.
+      this.db.exec("INSERT INTO used_challenges VALUES (?,?)", nonce, now+3601);
+      this.db.exec("DELETE FROM google_sessions WHERE expires<=?", now);
+      this.db.exec("INSERT INTO google_sessions VALUES (?,?)", session, now+SESSION_SECONDS);
+      return true;
+    });
+  }
+  signedIn(session) {
+    if (!hashPattern.test(session)) return false;
+    return this.db.exec("SELECT 1 FROM google_sessions WHERE digest=? AND expires>?",
+      session, Math.floor(Date.now()/1000)).toArray().length===1;
+  }
+  closeSession(session) {
+    if (hashPattern.test(session)) this.db.exec("DELETE FROM google_sessions WHERE digest=?", session);
+  }
+  state() {
+    const m=this.#value("snapshot");
+    const inventory=this.db.exec("SELECT slot,digest,stamp,length(body) as bytes FROM blocks").toArray();
+    return {revision:m?.revision||"",info:m?.info||null,active:m?.active||{},inventory,
+      size:this.db.databaseSize};
+  }
+  store(slot, sum, stamp, bytes) {
+    if (!allow.has(slot)||!hashPattern.test(sum)||(slot[0]==="h"?!hashPattern.test(stamp):stamp!==""))
+      return 400;
+    let parts;
+    try { parts=split(slot, bytes); } catch { return 422; }
+    const current=this.#value("snapshot")?.active[slot]||"";
+    if (current===sum) return 200;
+    this.ctx.storage.transactionSync(()=>{
+      this.db.exec("DELETE FROM blocks WHERE slot=? AND digest<>?",slot,current);
+      this.db.exec("INSERT INTO blocks VALUES(?,?,?,?,?,?)",
+        slot,sum,stamp,parts.keys,parts.header,bytes.slice(parts.offset));
+    });
+    return 200;
+  }
+  publish(payload) {
+    const {previous,revision,active,info}=payload;
+    const old=this.#value("snapshot");
+    if (old && old.revision===revision) return 200;
+    if (!validInfo(info)||!active||!manifestKey.test(revision)||Object.keys(active).length!==slots.length)
+      return 422;
+    if (previous!==(old?.revision||"")) return 409;
+    if (old&&(info.asof<old.info.asof||info.version<old.info.version||
+        info.screen.generated<old.info.screen.generated)) return 409;
+    const inventory=this.db.exec("SELECT slot,digest,entries FROM blocks").toArray();
+    const found=inventory.filter(row=>active[row.slot]===row.digest);
+    if (found.length!==slots.length||slots.some(key=>!hashPattern.test(active[key]))||
+        found.reduce((n,row)=>n+(row.slot[0]==="d"?row.entries:0),0)!==info.count) return 422;
+    this.ctx.storage.transactionSync(()=>{
+      this.#write("snapshot",{revision,info,active,saved:Date.now()});
+      for (const row of inventory) {
+        if (active[row.slot]!==row.digest)
+          this.db.exec("DELETE FROM blocks WHERE slot=? AND digest=?",row.slot,row.digest);
+      }
+    });
+    return 200;
+  }
+  #part(m,slot,key) {
+    const sum=m.active[slot];
+    const row=this.db.exec("SELECT idx FROM blocks WHERE slot=? AND digest=?",slot,sum).toArray()[0];
+    if (!row) return null;
+    const index=JSON.parse(row.idx);
+    if (!Object.hasOwn(index,key)) return null;
+    const [offset,length]=index[key];
+    return this.db.exec("SELECT substr(body,?,?) AS part FROM blocks WHERE slot=? AND digest=?",
+      offset+1,length,slot,sum).one().part;
+  }
+  read(route, key) {
+    const m=this.#value("snapshot");
+    if (!m) return {code:503};
+    if (route==="/api/update/status"||route==="/api/screen/status") {
+      const cloud={saved:m.saved,revision:m.revision,source:m.info.source||""};
+      const screen={...m.info.screen,cloud,running:false,retryIn:null};
+      const update={...m.info.update,cloud,screening:screen,queued:false,running:false};
+      return {value:route==="/api/screen/status"?screen:update};
+    }
+    if (route==="/api/bars") {
+      const fields=this.#part(m,"d"+bucket(key,16),"r:"+key);
+      if (!fields) return {code:404};
+      const meta=JSON.parse(dec.decode(fields));
+      if (meta.id!==key||meta.version!==m.info.version) return {code:503};
+      const base=meta.base ? this.#part(m,"h"+bucket(key,256),key) : null;
+      if (meta.base&&!base) return {code:503};
+      return {meta,base};
+    }
+    let bytes;
+    if (route==="/api/actions") bytes=this.#part(m,"d"+bucket(key,16),"a:"+key);
+    else if (Object.hasOwn(paths,route)) bytes=this.#part(m,"api",paths[route]);
+    else bytes=this.#part(m,"site",key);
+    return bytes?{bytes}:{code:404};
+  }
+}
+
+async function serveBars({meta,base}) {
+  const {id,securityId,version,rows}=meta;
+  const prefix=JSON.stringify({id,securityId,version}).slice(0,-1)+',"rows":[';
+  const result=[prefix];
+  if (base) {
+    const input=new Blob([base]).stream().pipeThrough(new DecompressionStream("gzip"));
+    result.push(await new Response(input).arrayBuffer());
+  }
+  if (rows.length) {
+    if (base) result.push(",");
+    result.push(JSON.stringify(rows).slice(1,-1));
+  }
+  result.push("]}");
+  return new Response(new Blob(result),{headers:{...headers,"Content-Type":types.json}});
+}
+
+async function bridge(request, env, path, stub) {
+  if (request.method!=="POST"||request.headers.get("Origin")||
+      request.headers.get("Content-Encoding")) return error(403);
+  const auth=/^Bearer ([a-zA-Z0-9_-]{43})$/.exec(request.headers.get("Authorization")||"");
+  if (!auth) return error(401);
+  const sig=await digest(enc.encode(auth[1]));
+  if (!matchesHash(sig, env.PUBLISH_HASH)) return error(401);
+  const length=request.headers.get("Content-Length");
+  if (!length||!/^\d+$/.test(length)||Number(length)>MAX_BLOCK) return error(413);
+  if (path==="/bridge/state") return json(await stub.state());
+  if (path==="/bridge/block") {
+    const slot=request.headers.get("X-Block"), expected=request.headers.get("X-Digest");
+    if (!allow.has(slot)) return error(403);
+    const data=await request.arrayBuffer();
+    if (!hashPattern.test(expected)||await digest(data)!==expected) return error(422);
+    const code=await stub.store(slot,expected,request.headers.get("X-History")||"",data);
+    return code===200?json({digest:expected}):error(code);
+  }
+  if (Number(length)>160000) return error(413);
+  let msg;
+  try { msg=await request.json(); } catch { return error(400); }
+  if (!msg||typeof msg!=="object"||Array.isArray(msg)) return error(400);
+  if (path==="/bridge/publish") {
+    const code=await stub.publish(msg);
+    return code===200?json({revision:msg.revision}):error(code);
+  }
+  return error(404);
+}
+
+async function handle(request,env) {
+  const url=new URL(request.url), path=url.pathname;
+  if (url.protocol!=="https:" || url.host!==env.HOST || !env.WORKSPACE) return error(404);
+  const stub=env.STATE.getByName(env.WORKSPACE);
+  if (path.startsWith("/bridge/")) return bridge(request,env,path,stub);
+  if (path==="/auth/google" || path==="/logout") {
+    if (request.method!=="POST" || url.search) return error(405);
+    return path==="/auth/google" ? signIn(request, env, stub, headers) : signOut(request, env, stub, headers);
+  }
+  if (request.method!=="GET") return error(405);
+  if (path==="/login" && !url.search) return loginPage(env, headers);
+  const session=await sessionId(request,env);
+  const signedIn=Boolean(session && await stub.signedIn(session));
+  if (!signedIn) {
+    if ((path==="/" || path==="/index.html") && !url.search) return loginPage(env, headers);
+    return error(401);
+  }
+  let key=path==="/"?"index.html":path.slice(1), type=types.json;
+  if (path==="/api/bars"||path==="/api/actions") {
+    key=url.searchParams.get("id");
+    if (url.searchParams.size!==1||!idPattern.test(key)||(path.endsWith("actions")&&key[0]!=="s"))
+      return error(400);
+  } else if (path==="/api/sparks") {
+    if (url.searchParams.size!==1||url.searchParams.get("ids")!=="i:SPX,i:IXIC,i:DJI,i:NDX,i:VIX")
+      return error(400);
+  } else if (url.search) return error(400);
+  else if (resources.has(key)) type=types[key.split(".").pop()];
+  else if (!Object.hasOwn(paths,path)&&path!=="/api/update/status"&&path!=="/api/screen/status")
+    return error(404);
+  const reply=await stub.read(path,key);
+  if (reply.code) return error(reply.code);
+  if (reply.meta) return serveBars(reply);
+  if (reply.value) {
+    if (reply.value.cloud) reply.value.cloud.signedIn=signedIn;
+    if (reply.value.screening?.cloud) reply.value.screening.cloud.signedIn=signedIn;
+    return json(reply.value);
+  }
+  return new Response(reply.bytes,{headers:{...headers,"Content-Type":type,"Content-Encoding":"gzip"},
+    encodeBody:"manual"});
+}
+
+export default {
+  async fetch(request,env) {
+    try { return await handle(request,env); } catch { return error(503); }
+  },
+};

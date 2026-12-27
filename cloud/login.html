@@ -1,0 +1,645 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>登录美国梦 · 个人美股终端</title>
+  <style>
+    :root {
+      --ink: #1b1b19;
+      --mute: #61615b;
+      --red: #ec3a18;
+      --gutter: clamp(32px, 4.25vw, 100px);
+      --bound: clamp(24px, 5.4vh, 72px);
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+      color: var(--ink);
+      background: #f2f1ed;
+    }
+    * { box-sizing: border-box; }
+    body, h1, p { margin: 0; }
+    body {
+      background:
+        radial-gradient(ellipse at 38% 6%, #fffefa 0, #f7f6f2 43%, transparent 80%),
+        linear-gradient(#efeee9 0%, #f3f2ee 68%, #eae9e4 87%, #f1f0eb);
+    }
+    ::selection { background: #ffcbb9; color: #241b17; }
+    .page {
+      position: relative;
+      min-height: 100vh;
+      min-height: 100svh;
+      display: grid;
+      grid-template-columns: 62% 38%;
+      align-items: center;
+    }
+    .masthead {
+      z-index: 1;
+      position: absolute;
+      inset: var(--bound) var(--gutter) auto;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .signature, .clock, .motion, .category {
+      display: flex;
+      align-items: center;
+    }
+    .signature {
+      gap: 11px;
+      font: 600 clamp(18px, 1.42vw, 24px)/1 Arial, sans-serif;
+      letter-spacing: -.047em;
+    }
+    .signature svg { width: 1.85em; height: 1.55em; }
+    .clock {
+      gap: 11px;
+      color: var(--mute);
+      font-size: 13px;
+      letter-spacing: .085em;
+    }
+    .clock[hidden], .motion[hidden] { display: none; }
+    .clock time {
+      font: 500 15px/1.25 "SFMono-Regular", Consolas, monospace;
+      color: var(--ink);
+      letter-spacing: .015em;
+    }
+    .clock svg { width: 17px; height: 17px; color: var(--ink); }
+    .studio {
+      position: relative;
+      margin-left: 1.8vw;
+      height: 100vh;
+      height: 100svh;
+      min-height: 460px;
+      pointer-events: none;
+    }
+    .studio canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .studio #ground { top: auto; height: 44%; }
+    .access {
+      width: min(336px, 100%);
+      justify-self: center;
+      position: relative;
+      left: -4.15vw;
+      padding: 80px 0 90px;
+    }
+    .category {
+      gap: 12px;
+      font-size: 14px;
+      font-weight: 500;
+      letter-spacing: .22em;
+    }
+    .category::before {
+      content: "";
+      width: 25px;
+      height: 3px;
+      background: var(--red);
+    }
+    h1 {
+      width: clamp(202px, 16.35vw, 256px);
+      margin: clamp(23px, 3.3vh, 34px) 0 0 -.23em;
+    }
+    .title { display: block; width: 100%; height: auto; }
+    .instruction {
+      margin: 27px 0 0;
+      color: var(--mute);
+      font-size: 15px;
+      letter-spacing: .018em;
+      line-height: 1.75;
+    }
+    #google-login {
+      margin-top: clamp(27px, 4.7vh, 46px);
+      width: 336px;
+      max-width: 100%;
+      height: 44px;
+      display: flex;
+      align-items: center;
+    }
+    #login-status {
+      position: absolute;
+      width: 100%;
+      margin-top: 16px;
+      color: #81422e;
+      font-size: 14px;
+      line-height: 1.65;
+      overflow-wrap: anywhere;
+    }
+    .motion {
+      position: absolute;
+      left: var(--gutter);
+      bottom: calc(var(--bound) - 6px);
+      gap: 12px;
+      min-height: 44px;
+      padding: 0 8px 0 0;
+      color: var(--mute);
+      background: transparent;
+      border: 0;
+      font: inherit;
+      font-size: 13px;
+      letter-spacing: .08em;
+      cursor: pointer;
+    }
+    .motion svg {
+      width: 34px;
+      height: 34px;
+      border: 1px solid #1c1c1b42;
+      color: var(--ink);
+      border-radius: 50%;
+    }
+    .motion:hover, .motion:hover svg { color: var(--red); border-color: currentColor; }
+    .motion:focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; border-radius: 24px; }
+    .motion .play, .motion.still .pause { display: none; }
+    .motion.still .play { display: block; }
+    @media (max-width: 1100px) {
+      .page { grid-template-columns: 56% 44%; }
+      .access { left: 0; }
+      .studio { margin-left: 0; }
+    }
+    @media (max-width: 870px) {
+      :root { --gutter: 24px; --bound: 22px; }
+      .page {
+        justify-items: center;
+        grid-template-columns: 1fr;
+        grid-template-rows: minmax(245px, 1fr) auto;
+        padding: 65px 20px 80px;
+      }
+      .clock { display: none; }
+      .studio {
+        min-height: 0;
+        width: min(100%, 580px);
+        height: min(45vh, 490px);
+        height: min(45svh, 490px);
+      }
+      .access { text-align: center; padding: 0; }
+      .category { justify-content: center; font-size: 12px; }
+      .category::before { width: 18px; height: 2px; }
+      .category::after { content: ""; width: 18px; height: 2px; background: var(--red); }
+      h1 { width: 171px; margin: 15px auto 0; }
+      .instruction { font-size: 14px; margin-top: 14px; }
+      #google-login { margin: 22px auto 0; justify-content: center; }
+      .motion { z-index: 2; left: auto; bottom: auto; top: 14px; right: 21px; padding: 0; }
+      .motion span { position: absolute; width: 1px; height: 1px; overflow: hidden; }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="masthead">
+      <div class="signature" lang="en">
+        <svg viewBox="0 0 42 35" fill="currentColor" aria-hidden="true">
+          <path fill="#ec3a18" d="M0 33 15 2H21L6 33ZM9 33 24 2H30L15 33Z"/>
+          <path d="M26 17 29 10 41 33H34ZM21 27 24 20 31 33H24Z"/>
+        </svg>
+        American Dream
+      </div>
+      <div class="clock" hidden>
+        <svg viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.35" fill="none" aria-hidden="true">
+          <circle cx="10" cy="10" r="9"/>
+          <path id="hour" d="M10 10V5.6"/>
+          <path id="minute" d="M10 10V3.2"/>
+        </svg>
+        纽约时间 <time></time>
+      </div>
+    </header>
+    <div class="studio" aria-hidden="true">
+      <canvas id="ground" width="400" height="96"></canvas>
+      <canvas id="sculpture"></canvas>
+    </div>
+    <section class="access" aria-labelledby="brand">
+      <p class="category">个人美股终端</p>
+      <h1 id="brand" aria-label="美国梦">
+        <svg class="title" viewBox="0 0 326 100" fill="currentColor" aria-hidden="true">
+          <path d="M26 4Q42 6 42 13C42 19 35 21 33 16Q31 10 25 6ZM62 3L74 7L60 20H55Z
+                   M12 20H76L82 14L90 21V23.5H12ZM18 33H71L77 27L85 34V36.5H18ZM45 22H55V48H45Z
+                   M5 46H81L87 40L95 47V49.5H5ZM8 62H78L84 56L92 63V65.7H8Z
+                   M45 52H56Q55 87 6 96L5 93Q43 80 45 52ZM53 64Q66 82 96 85L89 95Q61 88 50 64Z"/>
+          <path transform="translate(113)" d="M9.5 5L19 9V93L9.5 95ZM16 9H79L84 4L94 11L90 14V93L80 95V12.7H16ZM17 85H83V89H17Z
+                   M25 25H63L68 20L75 26V28.5H25ZM28 45H61L66 40L73 46V48.5H28Z
+                   M45 27H54V69H45ZM23 68H65L70 63L77 69V71.5H23Z
+                   M59 52Q72 53 70 59C69 63 64 63 63 59Q62 56 58 54Z"/>
+          <path transform="translate(226)" d="M24 5H33V48L24 50ZM6 17H38L43 12L49 18V20.5H6Z
+                   M24 20H32Q24 38 5 48L3 46Q18 34 24 20ZM32 24Q48 27 46 34C45 39 40 39 38 35Q36 30 31 26Z
+                   M65 5H74V47L65 49ZM51 17H83L88 12L95 18V20.5H51Z
+                   M65 20H73Q65 37 45 46L43 44Q58 32 65 20ZM74 20Q82 32 98 36L92 45Q77 37 71 20Z
+                   M39 48L50 52Q36 69 9 77L8 74Q29 63 39 48ZM39 57H72L78 52L88 60L83 62Q65 92 12 97L11 94Q55 84 71 61H39Z
+                   M34 68Q51 69 49 75C48 80 43 79 41 76Q39 72 33 70Z"/>
+        </svg>
+      </h1>
+      <p class="instruction">请使用已授权的 Google 账号登录</p>
+      <div id="google-login"></div>
+      <p id="login-status" role="status" aria-live="polite"></p>
+    </section>
+    <button class="motion" type="button" hidden>
+      <svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
+        <path class="pause" d="M12 11H14.6V21H12ZM17.4 11H20V21H17.4Z"/>
+        <path class="play" d="M12.5 10 22 16 12.5 22Z"/>
+      </svg>
+      <span>暂停动画</span>
+    </button>
+  </main>
+  <script>
+  (() => {
+    'use strict';
+    const { sin, cos, PI, min, max, abs, sqrt, pow } = Math;
+    const TAU = 2 * PI;
+    const count = 136;
+    const contour = [];
+    const scale = (a, t) => [a[0] * t, a[1] * t, a[2] * t];
+    const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const unit = a => scale(a, 1 / sqrt(dot(a, a)));
+    const cross = (a, b) => [
+      a[1] * b[2] - a[2] * b[1],
+      a[2] * b[0] - a[0] * b[2],
+      a[0] * b[1] - a[1] * b[0]
+    ];
+
+    // One rounded rectangular lamella. Each corner has its own exposure sample.
+    for (let corner = 0; corner < 4; corner++) {
+      for (let step = 0; step <= 4; step++) {
+        const arc = (corner + step / 4) * PI / 2;
+        contour.push([corner, cos(arc), sin(arc)]);
+      }
+    }
+    const data = new Float32Array(count * contour.length * 5 * 3 * 6);
+    const footprints = new Float32Array(count * 3);
+    const light = unit([-.62, .95, .28]);
+    const halfway = unit(add(light, [0, 0, 1]));
+    const fill = unit([.91, .4, .21]);
+
+    function rotation(x, y, z) {
+      const sx = sin(x), cx = cos(x), sy = sin(y), cy = cos(y), sz = sin(z), cz = cos(z);
+      return (a, b, c) => {
+        const d = c * cx + b * sx, e = b * cx - c * sx, f = a * cy + d * sy;
+        return [f * cz - e * sz, f * sz + e * cz, d * cy - a * sy];
+      };
+    }
+
+    // A broad key light above the ring, with soft occlusion from its opposite arc.
+    function exposure(p, j, centers) {
+      let block = 0, ambient = 0;
+      for (let i = 0; i < count; i += 4) {
+        const gap = abs(i - j);
+        const weight = min(1, max(0, (min(gap, count - gap) - 13) / 12));
+        if (!weight) continue;
+        const q = centers[i], x = q[0] - p[0], y = q[1] - p[1], z = q[2] - p[2];
+        const dist = x*x + y*y + z*z;
+        const along = x * light[0] + y * light[1] + z * light[2];
+        if (along > 0) {
+          const r = dist - along*along;
+          block += weight / (1 + 3*r + 10*r*r);
+        }
+        ambient += weight / (.1 + dist*dist);
+      }
+      return .12 + .88 / (1 + .34 * block + .026 * ambient);
+    }
+
+    function shade(n, p, exposure, rim, vermilion) {
+      const diffuse = .44 + .29 * dot(n, light) + .042 * n[1] + .043 * dot(n, fill)
+                    + .022 * (p[1] + p[2]) + (rim ? .05 : 0);
+      const glow = .68 * pow(max(0, dot(n, halfway)), 28) + .15 * pow(1 - abs(n[2]), 3);
+      const v = sqrt(max(.001, exposure * diffuse)), s = glow * exposure;
+      if (vermilion) return [min(255, 14 + v*316 + s*60), 6 + v*v*v*96 + s*146, 2 + v*v*41 + s*119];
+      const pearl = min(251, 8 + v*247 + s*116), cool = (1-v) * 7;
+      return [pearl + 2 - cool, pearl + 1 - .58*cool, pearl - 2 + .7*cool];
+    }
+
+    function model(time, mx, my) {
+      const phase = 1.04 + time * .34;
+      const turn = rotation(.725 + .07*cos(.7*phase) - my*.17,
+        -.29 + .13*sin(.53*phase - .52) + mx*.26, .4 + .06*sin(.83*phase - .8) - mx*.035);
+      const rx = 1.25, ry = 1.065, rise = .234;
+      const centers = [], tangent = [], normals = [];
+      const spacing = TAU / count;
+      for (let j = 0; j < count; j++) {
+        const a = spacing * j;
+        const wave = 2*a + 1.4 + phase*.3;
+        centers.push(turn(rx*cos(a), ry*sin(a), rise*sin(wave)));
+        tangent.push(turn(-rx*sin(a), ry*cos(a), 2*rise*cos(wave)));
+        normals.push(unit(turn(cos(a)/rx, sin(a)/ry, 0)));
+      }
+
+      let offset = 0, x0 = 4, x1 = -4, y0 = 4, y1 = -4;
+      function vertex(p, c) {
+        data[offset++] = p[0]; data[offset++] = p[1]; data[offset++] = p[2];
+        data[offset++] = c[0]; data[offset++] = c[1]; data[offset++] = c[2];
+      }
+      for (let j = 0; j < count; j++) {
+        const a = j * spacing, center = centers[j], direction = unit(tangent[j]), radial = normals[j];
+        const vermilion = cos(a + 1.26) > .64;
+        const twist = .12 + .5 * (a + phase) + .34 * sin(2*a + phase*.6) + .09 * mx;
+        const long = add(scale(radial, cos(twist)), scale(cross(radial, direction), sin(twist)));
+        const short = cross(long, direction);
+        const halfLength = .708 + .076 * sin(2*a + phase*.65), halfWidth = .225, radius = .075;
+        const side = direction[2] > 0 ? 1 : -1, normal = scale(direction, side);
+        const thickness = scale(tangent[j], spacing * .26 * side);
+        const point = (x, y, z) => add(add(center, scale(long, x)), add(scale(short, y), scale(thickness, z)));
+        const front = add(center, thickness);
+        const deep = shade(normal, front, .024, false, vermilion);
+        const edge = [];
+        let lowest = center, open, x, y;
+        for (const [corner, nx, ny] of contour) {
+          x = (corner === 0 || corner === 3 ? 1 : -1) * (halfLength - radius) + nx*radius;
+          y = (corner < 2 ? 1 : -1) * (halfWidth - radius) + ny*radius;
+          const face = point(x, y, 1), back = point(x, y, -1), inset = point(x*.76, y*.65, 1);
+          if (edge.length % 5 === 0) open = exposure(face, j, centers);
+          const n = add(scale(long, nx), scale(short, ny));
+          edge.push({
+            face, back, inset,
+            paint: shade(normal, face, open, false, vermilion),
+            dark: shade(normal, inset, open*.12, false, vermilion),
+            bevel: shade(n, face, open*1.2, true, vermilion),
+            lip: shade(n, back, open*.88, true, vermilion)
+          });
+          x0 = min(x0, face[0], back[0]); x1 = max(x1, face[0], back[0]);
+          y0 = min(y0, face[1], back[1]); y1 = max(y1, face[1], back[1]);
+          if (face[1] < lowest[1]) lowest = face;
+        }
+        footprints[3*j] = lowest[0]; footprints[3*j+1] = lowest[1];
+        footprints[3*j+2] = lowest[2];
+        for (let k = 0; k < edge.length; k++) {
+          const a = edge[k], b = edge[(k + 1) % edge.length];
+          vertex(front, deep); vertex(a.inset, a.dark); vertex(b.inset, b.dark);
+          vertex(a.face, a.paint); vertex(b.face, b.paint); vertex(b.inset, b.dark);
+          vertex(b.inset, b.dark); vertex(a.inset, a.dark); vertex(a.face, a.paint);
+          vertex(a.face, a.bevel); vertex(a.back, a.lip); vertex(b.back, b.lip);
+          vertex(b.back, b.lip); vertex(b.face, b.bevel); vertex(a.face, a.bevel);
+        }
+      }
+      return { x0, x1, y0, y1 };
+    }
+
+    // Both backends share the same live mesh, camera and lighting.
+    function gpu(canvas) {
+      const gl = canvas.getContext('webgl', {
+        alpha: true, antialias: true, depth: true, powerPreference: 'low-power'
+      });
+      if (!gl) return null;
+      const program = gl.createProgram();
+      function stage(type, source) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        gl.attachShader(program, shader);
+        gl.deleteShader(shader);
+      }
+      stage(gl.VERTEX_SHADER, `
+        attribute vec3 position;
+        attribute vec3 pigment;
+        uniform vec4 view;
+        varying mediump vec3 material;
+        void main() {
+          gl_Position = vec4((position.xy - view.xy) * view.zw, -position.z * .33, 1.);
+          material = pigment / 255.;
+        }`);
+      stage(gl.FRAGMENT_SHADER, `
+        precision mediump float;
+        varying mediump vec3 material;
+        void main() {
+          float grain = fract(52.982 * fract(dot(gl_FragCoord.xy, vec2(.06711, .00584))));
+          gl_FragColor = vec4(material + (grain - .5) * .012, 1.);
+        }`);
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+      gl.useProgram(program);
+      gl.enable(gl.DEPTH_TEST);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, data.byteLength, gl.DYNAMIC_DRAW);
+      const view = gl.getUniformLocation(program, 'view');
+      for (const [name, offset] of [['position', 0], ['pigment', 12]]) {
+        const slot = gl.getAttribLocation(program, name);
+        gl.enableVertexAttribArray(slot);
+        gl.vertexAttribPointer(slot, 3, gl.FLOAT, false, 24, offset);
+      }
+      return ({ x, y, sx, sy }) => {
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.uniform4f(view, x, y, sx*2, sy*2);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
+        gl.drawArrays(gl.TRIANGLES, 0, data.length / 6);
+      };
+    }
+
+    // Orthographic depth and barycentric color interpolation for devices without WebGL.
+    function software(canvas) {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      let image, depth;
+      return ({ x: cx, y: cy, sx, sy }) => {
+        const w = canvas.width, h = canvas.height;
+        if (!image || image.width !== w || image.height !== h) {
+          image = ctx.createImageData(w, h);
+          depth = new Float32Array(w * h);
+        }
+        depth.fill(-4);
+        const pixels = image.data;
+        pixels.fill(0);
+        for (let i = 0; i < data.length; i += 18) {
+          const ax = (.5 + (data[i]-cx)*sx)*w, ay = (.5 + (cy-data[i+1])*sy)*h;
+          const bx = (.5 + (data[i+6]-cx)*sx)*w, by = (.5 + (cy-data[i+7])*sy)*h;
+          const ex = (.5 + (data[i+12]-cx)*sx)*w, ey = (.5 + (cy-data[i+13])*sy)*h;
+          const u = bx-ax, v = by-ay, s = ex-ax, t = ey-ay, det = u*t-s*v;
+          if (abs(det) < 1e-6) continue;
+          const x0 = max(0, Math.ceil(min(ax,bx,ex))), x1 = min(w-1, Math.floor(max(ax,bx,ex)));
+          const y0 = max(0, Math.ceil(min(ay,by,ey))), y1 = min(h-1, Math.floor(max(ay,by,ey)));
+          const dx = t/det, dy = -s/det, fx = -v/det, fy = u/det;
+          // Limit each scanline to the intersection of its three edge half-planes.
+          // Many edge-on fins cover less than a pixel in a row of a very wide bounding box.
+          const gx = -dx-fx, eps = 1e-6;
+          for (let y = y0; y <= y1; y++) {
+            const b0 = (y-ay)*dy - ax*dx, c0 = (y-ay)*fy - ax*fx, a0 = 1-b0-c0;
+            let left = x0, right = x1;
+            if (dx > 0) left = max(left, (-eps-b0)/dx);
+            else if (dx < 0) right = min(right, (-eps-b0)/dx);
+            else if (b0 < -eps) continue;
+            if (fx > 0) left = max(left, (-eps-c0)/fx);
+            else if (fx < 0) right = min(right, (-eps-c0)/fx);
+            else if (c0 < -eps) continue;
+            if (gx > 0) left = max(left, (-eps-a0)/gx);
+            else if (gx < 0) right = min(right, (-eps-a0)/gx);
+            else if (a0 < -eps) continue;
+            for (let x = Math.ceil(left); x <= right; x++) {
+              const b = b0 + x*dx, c = c0 + x*fx, a = 1-b-c;
+              const z = data[i+2]*a + data[i+8]*b + data[i+14]*c, idx = y*w+x;
+              if (z <= depth[idx]) continue;
+              depth[idx] = z;
+              for (let k = 0; k < 3; k++) {
+                pixels[4*idx+k] = data[i+3+k]*a + data[i+9+k]*b + data[i+15+k]*c;
+              }
+              pixels[4*idx+3] = 255;
+            }
+          }
+        }
+        ctx.putImageData(image, 0, 0);
+      };
+    }
+
+    // Sum soft projected footprints in linear floating point. Compositing a stack of
+    // translucent canvas gradients would quantize every layer and leave visible rings.
+    const ground = document.getElementById('ground');
+    const floor = ground.getContext('2d');
+    const gw = ground.width, gh = ground.height;
+    const shadowImage = floor && floor.createImageData(gw, gh);
+    const opacity = new Float32Array(gw * gh);
+    const strip = new Float32Array(gw);
+    const grain = new Float32Array(gw * gh);
+    for (let i = 0; i < grain.length; i++) {
+      grain[i] = (52.982 * ((i % gw * .06711 + Math.floor(i/gw) * .00584) % 1)) % 1;
+    }
+
+    function shadow({ x, y, sx, sy }, bottom) {
+      if (!floor) return;
+      const baseline = .5 + (y-bottom)*sy + .047;
+      opacity.fill(0);
+      for (let i = 0; i < footprints.length; i += 3) {
+        const lift = footprints[i+1] - bottom;
+        const spread = lift / (1 + lift);
+        const cx = (.5 + ((footprints[i] - x)*.91 + .083 + spread*.32)*sx) * gw;
+        const cy = (baseline + footprints[i+2]*.008 - .56) * gh / .44;
+        const rx = (.277 + spread*.36) * sx * gw;
+        const ry = (.017 + spread*.022) * gh / .44;
+        const fade = .0092 / (1 + lift*4.9);
+        const left = max(0, Math.floor(cx-3.75*rx)), right = min(gw-1, Math.ceil(cx+3.75*rx));
+        const top = max(0, Math.floor(cy-3.75*ry)), end = min(gh-1, Math.ceil(cy+3.75*ry));
+        for (let col = left; col <= right; col++) {
+          const u = (col-cx) / rx;
+          strip[col] = fade * Math.exp(-.5*u*u);
+        }
+        for (let row = top; row <= end; row++) {
+          const v = (row-cy) / ry, weight = Math.exp(-.5*v*v), start = row * gw;
+          for (let col = left; col <= right; col++) opacity[start+col] += weight*strip[col];
+        }
+      }
+      const pixels = shadowImage.data;
+      const tail = gh - 8;
+      for (let row = tail; row < gh; row++) {
+        const fade = (gh - 1 - row) / 7;
+        const smooth = fade * fade * (3 - 2*fade);
+        for (let col = 0; col < gw; col++) opacity[row*gw + col] *= smooth;
+      }
+      for (let i = 0; i < opacity.length; i++) {
+        const j = 4*i;
+        pixels[j] = 49;
+        pixels[j+1] = 39;
+        pixels[j+2] = 30;
+        pixels[j+3] = Math.floor(255*opacity[i] + grain[i]);
+      }
+      floor.putImageData(shadowImage, 0, 0);
+    }
+
+    const studio = document.querySelector('.studio');
+    const motion = document.querySelector('.motion');
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)');
+    let canvas = document.getElementById('sculpture');
+    let paint, accelerated = false;
+    let running = !reduce.matches, raf = 0, previous = 0, elapsed = 0;
+    let mx = 0, my = 0, targetX = 0, targetY = 0;
+
+    function fit({ x0, x1, y0, y1 }) {
+      const width = studio.clientWidth, height = studio.clientHeight;
+      const limit = accelerated ? 1800000 : running ? 545000 : 1450000;
+      const ratio = min(2, max(1.35, window.devicePixelRatio || 1), sqrt(limit / (width*height)));
+      const pw = max(1, Math.round(width * ratio)), ph = max(1, Math.round(height * ratio));
+      if (pw !== canvas.width || ph !== canvas.height) {
+        canvas.width = pw;
+        canvas.height = ph;
+      }
+      // Compose around the changing silhouette without snapping between width and height limits.
+      const wide = width / height;
+      const expand = 1 + .065 * min(1, max(0, (wide - 1)*2));
+      const wx = max(3.46, x1-x0) * expand / (.877 * width);
+      const wy = max(2.61, y1-y0) / (.73 * height);
+      const span = .5 * (wx + wy + Math.hypot(wx-wy, .2 / height));
+      const sx = expand / (span * width), sy = 1 / (span * height);
+      return { x: (x0+x1)*.45, y: (y0+y1)*.45 - .025/sy, sx, sy };
+    }
+
+    function render() {
+      if (!paint || document.hidden || !studio.clientWidth || !studio.clientHeight) return;
+      const bounds = model(elapsed, mx, my);
+      const view = fit(bounds);
+      paint(view);
+      shadow(view, bounds.y0);
+    }
+    function animate(now) {
+      if (document.hidden || !running) return;
+      const delta = previous ? (now-previous) / 1000 : 0;
+      const interval = accelerated ? 1/30 : 1/12;
+      if (!previous || delta >= interval - .001) {
+        previous = now;
+        const dt = min(.14, delta);
+        elapsed += dt;
+        const ease = 1 - Math.exp(-dt*4.4);
+        mx += (targetX - mx) * ease;
+        my += (targetY - my) * ease;
+        render();
+      }
+      raf = requestAnimationFrame(animate);
+    }
+    function refresh() {
+      cancelAnimationFrame(raf);
+      previous = 0;
+      motion.hidden = !paint;
+      motion.classList.toggle('still', !running);
+      motion.querySelector('span').textContent = running ? '暂停动画' : '播放动画';
+      if (!paint || document.hidden) return;
+      render();
+      if (running) {
+        previous = performance.now();
+        raf = requestAnimationFrame(animate);
+      }
+    }
+    function useSoftware() {
+      const replacement = canvas.cloneNode(false);
+      canvas.replaceWith(replacement);
+      canvas = replacement;
+      accelerated = false;
+      paint = software(canvas);
+      refresh();
+    }
+    try { paint = gpu(canvas); } catch { paint = null; }
+    if (paint) {
+      accelerated = true;
+      canvas.addEventListener('webglcontextlost', useSoftware, { once: true });
+      refresh();
+    } else {
+      useSoftware();
+    }
+
+    window.addEventListener('pointermove', event => {
+      if (!running || event.pointerType === 'touch') return;
+      targetX = event.clientX * 2 / window.innerWidth - 1;
+      targetY = event.clientY * 2 / window.innerHeight - 1;
+    }, { passive: true });
+    document.documentElement.addEventListener('pointerleave', () => { targetX = targetY = 0; });
+    motion.addEventListener('click', () => {
+      running = !running;
+      refresh();
+    });
+    reduce.addEventListener('change', () => {
+      running = !reduce.matches;
+      refresh();
+    });
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('resize', () => { if (!running) render(); });
+
+    // Show local New York time with daylight saving handled by the browser.
+    const clock = document.querySelector('.clock');
+    const zone = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+    });
+    let nextMinute;
+    function tick() {
+      clearTimeout(nextMinute);
+      if (document.hidden) return;
+      const now = new Date(), value = zone.format(now);
+      const [h, m] = value.split(':').map(Number);
+      clock.querySelector('time').textContent = value;
+      document.getElementById('hour').setAttribute('transform', 'rotate(' + (h*30+m/2) + ' 10 10)');
+      document.getElementById('minute').setAttribute('transform', 'rotate(' + m*6 + ' 10 10)');
+      clock.hidden = false;
+      nextMinute = setTimeout(tick, 60020 - now.getTime() % 60000);
+    }
+    document.addEventListener('visibilitychange', tick);
+    tick();
+  })();
+  </script>
+</body>
+</html>

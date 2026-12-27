@@ -1,0 +1,242 @@
+// Node 22.15+ runs real SQLite and Web Crypto, with a tiny adapter for Workers RPC.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
+import { gzipSync, gunzipSync } from "node:zlib";
+import { Script } from "node:vm";
+
+const hooks = registerHooks({
+  resolve(name, ctx, next) {
+    if (name === "cloudflare:workers") return {url:name, shortCircuit:true};
+    return next(name, ctx);
+  },
+  load(url, ctx, next) {
+    if (url === "cloudflare:workers") return {
+      format:"module", shortCircuit:true,
+      source:"export class DurableObject { constructor(ctx, env) {this.ctx=ctx; this.env=env;} }"
+    };
+    if (url.endsWith("/login.html")) return {
+      format:"module", shortCircuit:true,
+      source:"export default " + JSON.stringify(readFileSync(new URL(url), "utf8"))
+    };
+    return next(url,ctx);
+  }
+});
+const { default: worker, TerminalStore } = await import("./worker.mjs");
+hooks.deregister();
+const sha = data => createHash("sha256").update(data).digest("hex");
+const encode = data => Buffer.from(JSON.stringify(data)).toString("base64url");
+const origin = "https://private.example";
+const publisher = randomBytes(32).toString("base64url");
+const {privateKey, publicKey} = generateKeyPairSync("rsa", {modulusLength:2048});
+const jwk = {...publicKey.export({format:"jwk"}), kid:"test", use:"sig", alg:"RS256"};
+
+function setup(t) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  t.mock.method(globalThis, "fetch", async url => {
+    assert.equal(url, "https://www.googleapis.com/oauth2/v3/certs");
+    return Response.json({keys:[jwk]}, {headers:{"Cache-Control":"public, max-age=30"}});
+  });
+  if (!crypto.subtle.timingSafeEqual) {
+    crypto.subtle.timingSafeEqual = timingSafeEqual;
+    t.after(() => {delete crypto.subtle.timingSafeEqual;});
+  }
+  const storage = {
+    sql:{exec(stmt,...args) {
+      const rows = db.prepare(stmt).all(...args.map(a => a instanceof ArrayBuffer ? new Uint8Array(a) : a));
+      return {toArray:()=>rows, one(){ assert.equal(rows.length,1);return rows[0]; }};
+    }},
+    transactionSync(fn) {
+      db.exec("BEGIN");
+      try { const r=fn();db.exec("COMMIT");return r; }
+      catch (error) {db.exec("ROLLBACK");throw error;}
+    }
+  };
+  const ctx={storage, blockConcurrencyWhile:fn=>fn()};
+  const store = new TerminalStore(ctx,{});
+  const env = {
+    STATE:{getByName:()=>store}, HOST:"private.example", WORKSPACE:"demo",
+    PUBLISH_HASH:sha(publisher), GOOGLE_CLIENT_ID:"test.apps.googleusercontent.com",
+    GOOGLE_SUB_HASH:sha("owner"), GOOGLE_EMAIL_HASH:sha("test@example.invalid")
+  };
+  const get = (p,headers={})=>worker.fetch(new Request(origin+p, {headers}),env);
+  const post = (p,body,headers={})=>worker.fetch(new Request(origin+p,{
+    method:"POST", body, headers:{"Content-Length":String(Buffer.byteLength(body)),...headers}
+  }),env);
+  const auth = (cookie,credential,fields={}) => post("/auth/google",JSON.stringify({credential}),{
+    origin,cookie,"Content-Type":"application/json","X-Atlas-Request":"google",...fields
+  });
+  const bridge = (path,body,fields={})=>post("/bridge/"+path,body,{Authorization:"Bearer "+publisher,...fields});
+  return {get,post,auth,bridge,store,db,env};
+}
+
+function issue(nonce,fields={}) {
+  const now=Math.floor(Date.now()/1000);
+  const body = encode({
+    iss:"https://accounts.google.com", aud:"test.apps.googleusercontent.com", nonce,
+    sub:"owner", email:"test@example.invalid", email_verified:true, iat:now, exp:now+3600,...fields
+  });
+  const data = encode({typ:"JWT",alg:"RS256",kid:"test"})+"."+body;
+  return data+"."+sign("RSA-SHA256", Buffer.from(data), privateKey).toString("base64url");
+}
+async function challenge(get) {
+  const page=await get("/login");
+  assert.equal(page.status,200);
+  const raw = page.headers.get("Set-Cookie");
+  assert.match(raw,/^__Host-dream-challenge=.{43}; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=900$/);
+  const html = await page.text();
+  assert.equal((html.match(/id="google-login"/g)||[]).length,1);
+  assert.equal((html.match(/id="login-status"/g)||[]).length,1);
+  const nonce = html.match(/data-challenge="([a-f0-9]{64})"/)[1];
+  const csp = page.headers.get("Content-Security-Policy");
+  for (const script of html.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/g)) {
+    const id=script[1].match(/nonce="([\w-]+)"/)[1];
+    assert.ok(csp.includes("'nonce-"+id+"'"));
+    new Script(script[2]);
+  }
+  assert.ok(!html.includes(raw.split(";")[0].split("=")[1]));
+  return {nonce,cookie:raw.split(";")[0],token:issue(nonce)};
+}
+async function signIn(app) {
+  const {cookie, token} = await challenge(app.get);
+  const res = await app.auth(cookie,token);
+  assert.equal(res.status,204);
+  const auth = res.headers.getSetCookie().find(v=>v.startsWith("__Host-dream-google="));
+  assert.match(auth,/; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=604800$/);
+  return auth.split(";")[0];
+}
+
+test("only the login page is public and publishing is independently authenticated", async t => {
+  const {get,post,bridge}=setup(t);
+  const landing=await get("/");
+  assert.equal(landing.status,200);
+  assert.equal(landing.headers.get("Cache-Control"), "no-store");
+  assert.match(await landing.text(), /accounts\.google\.com\/gsi\/client/);
+  for (const path of ["/api/screen", "/api/instruments", "/api/quotes","/api/bars?id=s:SPCX",
+    "/api/actions?id=s:SPCX","/api/market-caps","/api/update/status","/api/screen/status",
+    "/api/health","/api/sparks","/app.js","/company-names.local.json","/index.html?x"]) {
+    assert.equal((await get(path)).status,401,path);
+  }
+  assert.equal((await post("/login","")).status,405);
+  assert.equal((await post("/bridge/state","{}")).status,401);
+  assert.equal((await bridge("state","{}",{origin})).status,403);
+  assert.equal((await bridge("state","{}")).status,200);
+  assert.equal((await bridge("install","{}")).status,404);
+  assert.equal((await bridge("block","bad",{"X-Block":"site","X-Digest":sha("bad")})).status,422);
+  assert.equal((await get("/api/screen",{Authorization:"Bearer "+publisher})).status,401);
+});
+
+test("origin, physical browser challenge, verified Google account and one-time exchange are mandatory", async t=>{
+  const {get,auth,db}=setup(t);
+  const {cookie,token,nonce}=await challenge(get);
+  assert.equal((await auth("",token)).status,409);
+  assert.equal((await auth(cookie,token,{origin:"https://unrelated.example"})).status,403);
+  assert.equal((await auth(cookie,token,{"Sec-Fetch-Site":"cross-site"})).status,403);
+  assert.equal((await auth(cookie,token,{"X-Atlas-Request":""})).status,403);
+  assert.equal((await auth(cookie,token,{"Content-Type":"text/plain"})).status,415);
+  assert.equal((await auth(cookie,"x".repeat(20000))).status,413);
+  for (const bad of ["",issue(nonce,{sub:"other"}),issue(nonce,{email:"other@example.invalid"}),
+    issue(nonce,{email_verified:false}),issue("wrong")]) assert.equal((await auth(cookie,bad)).status,403);
+  const results=await Promise.all([auth(cookie,token),auth(cookie,token)]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[204,409]);
+  const rows=db.prepare("SELECT digest FROM google_sessions").all();
+  assert.equal(rows.length,1);
+  assert.match(rows[0].digest,/^[0-9a-f]{64}$/);
+});
+
+test("sessions are bound to the approved account and client", async t => {
+  const app=setup(t);
+  const cookie=await signIn(app);
+  for (const name of ["GOOGLE_CLIENT_ID", "GOOGLE_SUB_HASH", "GOOGLE_EMAIL_HASH"]) {
+    const expected=app.env[name];
+    app.env[name]=sha("changed");
+    assert.equal((await app.get("/api/health",{cookie})).status,401);
+    app.env[name]=expected;
+  }
+});
+
+test("logout revokes on the server and expired sessions cannot be reused", async t=>{
+  const app=setup(t), {get,post,db}=app;
+  const cookie=await signIn(app);
+  // A verified owner with no uploaded snapshot sees a temporary outage.
+  assert.equal((await get("/api/health",{cookie})).status,503);
+  assert.equal((await post("/logout","",{cookie})).status,403);
+  assert.equal((await post("/logout","",{cookie,origin,"X-Atlas-Request":"update"})).status,204);
+  assert.equal((await get("/api/health",{cookie})).status,401);
+  const next=await signIn(app);
+  assert.notEqual(next,cookie);
+  db.exec("UPDATE google_sessions SET expires=0");
+  assert.equal((await get("/api/health",{cookie:next})).status,401);
+});
+
+function frame(fields) {
+  const index={}, data=[];
+  let pos=0;
+  for (const [k,buf] of Object.entries(fields)) {
+    index[k]=[pos,buf.length];
+    pos+=buf.length;
+    data.push(buf);
+  }
+  const header=Buffer.from(JSON.stringify(index)), count=Buffer.alloc(4);
+  count.writeUInt32BE(header.length);
+  return Buffer.concat([count,header,...data]);
+}
+
+test("publication verifies complete slots and version, allows only signed-in reads and keeps history before new rows",async t=>{
+  const app=setup(t), {get,bridge}=app;
+  const active={};
+  const site="app.css app.js chart.js company-names.local.json dream.ico dream.svg icons.js index.html names.js quotes.js screen.css screen.js watchlist.js";
+  const api="health instruments quotes market-caps screen sparks";
+  const fixture=names=>Object.fromEntries(names.split(" ").map(n=>[n,gzipSync(JSON.stringify({file:n}))]));
+  async function upload(slot,fields) {
+    const blob=frame(fields), sum=sha(blob);
+    const r=await bridge("block",blob,{"X-Block":slot,"X-Digest":sum,"X-History":slot[0]==="h"?sum:""});
+    assert.equal(r.status,200,slot);
+    active[slot]=sum;
+  }
+  await upload("site",fixture(site));await upload("api",fixture(api));
+  const history=Array.from({length:256},()=>({})), recent=Array.from({length:16},()=>({}));
+  const bucket=(s,n)=>[...s].reduce((b,c)=>(b*31+c.charCodeAt(0))%n,0);
+  const row=["2026-06-12",80,90,78,85,99], last=["2026-06-15",85,86,77,81,98];
+  const tickers=["s:SPCX"];
+  for(let i=0;i<256;i++) {
+    let k=0;
+    while(k<100000 && bucket("s:T"+k,256)!==i) k++;
+    assert.ok(k<100000);
+    tickers.push("s:T"+k);
+  }
+  for(const id of tickers) {
+    history[bucket(id,256)][id]=gzipSync(JSON.stringify(row));
+    recent[bucket(id,16)]["r:"+id]=Buffer.from(JSON.stringify({
+      id,securityId:"current-"+id,version:7,base:1,rows:[last]
+    }));
+  }
+  for(const [i,group] of history.entries()) await upload("h"+i,group);
+  for(const [i,group] of recent.entries()) await upload("d"+i,group);
+  const info={count:tickers.length,version:7,asof:"2026-06-15",basis:"b",identity:"i",
+    update:{version:7,identityRevision:"i",basisRevision:"b"},screen:{version:7,ready:true,generated:1}};
+  const change={revision:crypto.randomUUID(),previous:"",info,active};
+  const publish=opts=>bridge("publish",JSON.stringify({...change,...opts}));
+  assert.equal((await publish({active:{...active,h0:sha("missing")}})).status,422);
+  assert.equal((await publish()).status,200);
+  assert.equal((await publish()).status,200);
+  assert.equal((await publish({revision:crypto.randomUUID()})).status,409);
+  const cookie=await signIn(app);
+  const read=path=>get(path,{cookie});
+  const data=await (await read("/api/bars?id=s%3ASPCX")).json();
+  assert.deepEqual(data.rows,[row,last]);
+  assert.equal(data.securityId,"current-s:SPCX");
+  const status=await (await read("/api/update/status")).json();
+  assert.equal(status.cloud.signedIn,true);
+  assert.equal(status.cloud.revision,change.revision);
+  const quote=await read("/api/quotes");
+  assert.deepEqual(JSON.parse(gunzipSync(await quote.arrayBuffer())),{file:"quotes"});
+  assert.equal((await read("/api/bars?id=s:SPCX&id=s:FOO")).status,400);
+  assert.equal((await read("/api/actions?id=i:SPX")).status,400);
+  assert.equal((await read("/api/bars?id=s:MISSING")).status,404);
+  assert.equal((await get("/api/quotes")).status,401);
+});

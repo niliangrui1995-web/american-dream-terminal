@@ -53,7 +53,11 @@
           <div id="retryRow" hidden><span>下次补查</span><b id="nextRetry"></b></div>
           <div><span>下次收盘更新</span><b id="nextClose"></b></div>
         </div>
-        <div class="syncHint">计划和检查时间均为本机时间。按美东交易日补缺，数据补齐后自动重新选股。</div>
+        <div class="syncHint" id="syncHint">计划和检查时间均为本机时间。按美东交易日补缺，数据补齐后自动重新选股。</div>
+        <div id="cloudPanel" hidden>
+          <span id="cloudSaved"></span>
+          <button hidden id="cloudLogout" type="button">退出登录</button>
+        </div>
         <button id="checkNow"><i data-icon="sync"></i><span>检查更新</span></button>
       </section>
       <button class="icon" id="settings" aria-label="显示设置" title="显示设置" data-icon="settings"></button>
@@ -121,7 +125,7 @@
         <div class="legend" id="maLegend"></div><div class="legend" id="volLegend"></div>
         <div id="hover" hidden></div>
         <div id="zoom"><button class="icon" data-zoom="-1" aria-label="缩小" data-icon="minus"></button><button class="icon" data-zoom="1" aria-label="放大" data-icon="plus"></button><button class="icon" data-zoom="0" data-icon="last" aria-label="回到最新K线" title="回到最新K线"></button></div>
-        <div id="notice">正在读取本地日线…</div>
+        <div id="notice">正在读取日线…</div>
       </section>
       <div id="chartFoot">
         <div id="dateWindow"></div>
@@ -142,7 +146,7 @@
   </dialog>
   <dialog id="screenDlg" class="research" aria-labelledby="screenTitle">
     <header class="researchTitle">
-      <div><h2 id="screenTitle">条件选股</h2><div id="screenSub">正在读取本地日线…</div></div>
+      <div><h2 id="screenTitle">条件选股</h2><div id="screenSub">正在读取日线…</div></div>
       <div class="screenActions">
         <button id="screenSave" disabled><i data-icon="download"></i>导出<span> CSV</span></button>
         <button id="screenRun"><i data-icon="sync"></i>重新选股</button>

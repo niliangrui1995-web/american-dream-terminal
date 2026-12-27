@@ -282,6 +282,7 @@
   }
   async function poll(catalogChanged=false){
     clearTimeout(timer);
+    if(publishedTerminal&&document.hidden)return;
     // Wait for market-ready before matching screened caps to the security directory.
     if(catalogVersion<0)return;
     const seq=++token;
@@ -290,6 +291,7 @@
       const state=await load('/api/screen/status');
       if(seq!==token)return;
       $('screenRun').disabled=state.running;
+      if(state.cloud)wait=dialog.open?30000:120000;
       if(state.running)wait=1800;
       const obsolete=state.stale||state.version!==catalogVersion;
       const retry=state.retryIn!=null&&!state.running?'约 '+Math.max(1,Math.ceil(state.retryIn/60))+
@@ -333,7 +335,7 @@
       fresh=false;screenLists.clear();$('screenSave').disabled=true;
       if(tab==='screen')drawList();
       $('screenRun').disabled=false;
-      notice('未连接到本地选股服务，请检查美国梦是否已启动。');
+      notice('未连上选股服务，请稍后重试。');
     }finally{if(seq===token)timer=setTimeout(poll,wait)}
   }
   $('screenOpen').onclick=()=>{
@@ -346,7 +348,7 @@
       const res=await fetch('/api/screen/run',{method:'POST',headers:{'X-Atlas-Request':'update'}});
       if(!res.ok)throw Error();
       poll();
-    }catch{$('screenRun').disabled=false;notice('未能发起选股，请检查本地终端。')}
+    }catch{$('screenRun').disabled=false;notice('未能发起选股，请稍后重试。')}
   };
   onlySingle.onchange=screenOnlySingle.onchange=e=>{
     onlySingle.checked=screenOnlySingle.checked=e.target.checked;
@@ -425,6 +427,7 @@
     updateUniverse();
     if(dialog.open&&report)filterList(false);
   });
+  if(publishedTerminal)document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()});
   window.addEventListener('market-ready',()=>poll(true));
   if(catalogVersion>=0)poll();
 })();

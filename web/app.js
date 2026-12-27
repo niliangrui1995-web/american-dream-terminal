@@ -54,6 +54,7 @@ function notify(str){
 }
 async function load(url){
   const r=await fetch(url);
+  if(r.status===401&&location.protocol==='https:')location.replace('/');
   if(!r.ok)throw Error('数据加载失败 '+r.status);
   return r.json();
 }
@@ -229,7 +230,7 @@ async function select(id,remember=true,refresh=false){
     $('volLabel').title=isIndex(t)?'指数数据无成交量':'';
     $('volLabel').classList.toggle('disabled',isIndex(t));
     if(!refresh)$('instruments').querySelector('.selected')?.scrollIntoView({block:'nearest'});
-  }catch(e){console.error(e);if(req===requestNo)errorNotice('未能读取 '+t.symbol+' 日线，请检查本地行情服务。',()=>select(id))}
+  }catch(e){console.error(e);if(req===requestNo)errorNotice('未能读取 '+t.symbol+' 日线，请稍后重试。',()=>select(id))}
 }
 function rank(t,q,raw){
   if(raw.startsWith('^')&&!isIndex(t))return 99;
@@ -520,7 +521,7 @@ function renderStages(u){
       localDateTime(at).slice(5)+'</time><small>'+state+'</small></li>';
   }).join('');
   $('syncVerdict').textContent=audit.market==='ready'?'市场日文件已核对 · 跨源比对 '+qty(audit.compared)+' 只':
-    audit.market==='waiting'?'全市场日文件暂未就绪，将自动补查':
+    audit.market==='waiting'?(u.cloud?'全市场日文件待下次核验':'全市场日文件暂未就绪，将自动补查'):
     audit.market==='installed'?'已复用本地历史日线':'';
   const fresh=s.ready&&!s.stale&&s.day===u.day;
   $('syncPicks').dataset.final=String(!!(fresh&&!s.preliminary&&!s.running));
@@ -529,6 +530,37 @@ function renderStages(u){
   drawGaps('syncConflicts','conflictTitle','conflictRows',audit.conflicts||[],'日线价量待核查');
   conflictDay=u.day;conflicts=new Set(audit.conflicts||[]);showConflict();
 }
+const publishedTerminal=document.documentElement.hasAttribute('data-published');
+let sessionChannel;
+if(publishedTerminal){
+  addEventListener('pageshow',event=>{if(event.persisted)location.reload()});
+  if('BroadcastChannel' in window){
+    sessionChannel=new BroadcastChannel('dream-session');
+    sessionChannel.onmessage=event=>{if(event.data==='signed-out')location.replace('/')};
+  }
+}
+function showCloudSync(cloud){
+  $('cloudPanel').hidden=false;
+  $('cloudSaved').textContent='上次发布 '+localDateTime(cloud.saved/1000);
+  $('cloudSaved').title=cloud.source?'GitHub 版本 '+cloud.source.slice(0,12):'';
+  $('cloudLogout').hidden=!cloud.signedIn;
+  $('updateMenu').querySelector('h3').textContent='云端日线';
+  $('updates').setAttribute('aria-label','查看云端日线更新');
+  $('updates').dataset.cloud='true';
+  $('nextClose').parentElement.hidden=true;
+  $('retryRow').hidden=true;
+  $('updateState').textContent='云端日线';
+  $('syncHint').textContent='显示已发布的行情和选股结果。计划时间为本机时间，市场日期按美东时间显示。';
+  $('checkNow').lastElementChild.textContent='刷新网页行情';
+}
+$('cloudLogout').onclick=async()=>{
+  try{
+    const r=await fetch('/logout',{method:'POST',headers:{'X-Atlas-Request':'update'}});
+    if(!r.ok&&r.status!==401)throw Error();
+    sessionChannel?.postMessage('signed-out');
+    location.replace('/');
+  }catch{notify('退出失败，请重试')}
+};
 function renderUpdate(u){
   const busy=u.running||u.queued, state=busy?'loading':u.phase;
   $('updates').dataset.phase=state;
@@ -546,6 +578,11 @@ function renderUpdate(u){
   drawGaps('syncEmpty','emptyTitle','emptyRows',u.emptySymbols,'无成交记录');
   $('checkNow').disabled=busy;
   $('checkNow').lastElementChild.textContent=busy?'正在检查…':'检查更新';
+  if(u.cloud){
+    showCloudSync(u.cloud);
+    userChecking=false;
+    return;
+  }
   if(!busy&&userChecking){
     userChecking=false;
     notify(u.added?'已新增 '+qty(u.added)+' 条日线':u.error?'部分数据源暂不可用，稍后自动重试':'已检查，没有新增日线');
@@ -554,11 +591,13 @@ function renderUpdate(u){
 async function pollUpdates(){
   const token=++syncRequest;
   clearTimeout(syncTimer);
+  if(publishedTerminal&&document.hidden)return;
   let delay=30000;
   try{
     const u=await load('/api/update/status');
     if(token!==syncRequest)return;
     renderUpdate(u);
+    if(u.cloud)delay=90000;
     if(u.running||u.queued||(u.screening?.running&&!$('updateMenu').hidden))delay=1800;
     else if(!$('updateMenu').hidden)delay=8000;
     if(catalogVersion>=0&&(u.version!==catalogVersion||(u.basisRevision&&u.basisRevision!==basisRevision)||
@@ -576,7 +615,7 @@ async function pollUpdates(){
   }catch{
     if(token!==syncRequest)return;
     $('updates').dataset.phase='error';$('updateState').textContent='服务离线';
-    $('syncNote').textContent='未连上本地服务，请重新打开美国梦。';
+    $('syncNote').textContent='未连上行情服务，请检查连接后重试。';
     $('checkNow').disabled=false;$('checkNow').lastElementChild.textContent='重新连接';
     userChecking=false;
   }finally{
@@ -584,11 +623,12 @@ async function pollUpdates(){
   }
 }
 $('checkNow').onclick=async()=>{
+  if($('updates').dataset.cloud==='true'){location.reload();return}
   $('checkNow').disabled=true;userChecking=true;
   try{
     const r=await fetch('/api/update/check',{method:'POST',headers:{'X-Atlas-Request':'update'}});
     if(!r.ok)throw Error();
-  }catch{userChecking=false;notify('检查失败，请确认本地服务正在运行')}
+  }catch{userChecking=false;notify('检查失败，请稍后重试')}
   pollUpdates();
 };
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollUpdates()});
@@ -596,6 +636,6 @@ async function boot(){
   query.disabled=true;updatePrefs();syncScale();
   try{
     await refreshCatalog(true);pollUpdates();
-  }catch(e){console.error(e);errorNotice('本地行情服务连接失败，请重新启动美股终端。',boot)}
+  }catch(e){console.error(e);errorNotice('行情服务连接失败，请稍后重试。',boot)}
 }
 boot();
