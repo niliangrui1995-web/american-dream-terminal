@@ -14,6 +14,7 @@ from pathlib import Path
 import duckdb
 
 import daily_store as store
+import intraday
 import terminal
 
 HISTORY_PARTS = 256
@@ -23,7 +24,7 @@ TAPE = ("i:SPX", "i:IXIC", "i:DJI", "i:NDX", "i:VIX")
 SITE = (
     "app.css", "app.js", "chart.js", "company-names.local.json", "dream.ico",
     "dream.svg", "icons.js", "index.html", "names.js", "quotes.js",
-    "screen.css", "screen.js", "watchlist.js",
+    "screen.css", "screen.js", "watchlist.js", "sessions.js", "intraday.js", "intraday.css",
 )
 
 
@@ -166,6 +167,8 @@ def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None):
             quarters[period, partition][key] = pack(terminal.encode(list(group))[1:-1])
         header = dict(id=key, securityId=snapshot.items[key].get("securityId"),
                       base=len(old), segments=segments)
+        if intraday.eligible(snapshot.items[key]):
+            header["intraday"] = True
         dest["r:" + key] = terminal.encode(header)
         ledger = None
         if key.startswith("s:"):

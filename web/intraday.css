@@ -1,0 +1,111 @@
+/* The regular close and the three intraday windows always keep separate labels. */
+:root{--hour-row:clamp(36px,4.7vh,46px);--dawn:#f2bf7d;--dusk:#a8abff;--noon:#85c9f6}
+#watchHours,#sessionStrip{display:flex;align-items:center;flex:none;height:var(--hour-row);border-bottom:1px solid var(--stroke);font-size:12px}
+#watchHours{gap:4px;padding:0 15px}
+#watchHours button,#minuteRanges button,#minuteTab{padding:0 10px;border-radius:4px;line-height:25px;color:var(--label)}
+#watchHours [aria-pressed=true],#minuteRanges [aria-pressed=true]{background:#303741;color:var(--main);font-weight:600}
+#watchHours button:hover,#minuteRanges button:hover,#minuteTab:hover{color:white;background:var(--raise)}
+#watchDate{margin-left:auto;color:var(--dim)}
+#sessionStrip{padding:0 10px 0 var(--gutter);background:#151a21;gap:clamp(10px,1.7vw,31px);container:band/inline-size}
+#sessionStrip button{display:flex;align-items:center;justify-content:center;height:100%;gap:7px;color:var(--label);font-variant-numeric:tabular-nums}
+#sessionStrip button[aria-pressed=true]{box-shadow:inset 0 -2px var(--accent);color:var(--main)}
+#sessionStrip button:hover{color:white}
+#sessionStrip button:hover>b{text-decoration:underline;text-underline-offset:4px}
+#sessionDay{font-weight:500}
+#sessionStrip b{font-size:14px;font-weight:600;color:var(--main)}
+#sessionStrip em{font-size:13px;font-style:normal;font-weight:600}
+#sessionStrip time{color:var(--muted);font-size:11.5px}
+#sessionStrip .sessionQuote svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.45;stroke-linecap:round;stroke-linejoin:round}
+.sessionQuote[data-phase=pre] svg{color:var(--dawn)}
+.sessionQuote[data-phase=regular] svg{color:var(--noon)}
+.sessionQuote[data-phase=post] svg{color:var(--dusk)}
+#sessionStrip .sessionQuote[aria-pressed=true][data-phase=pre]{box-shadow:inset 0 -2px var(--dawn)}
+#sessionStrip .sessionQuote[aria-pressed=true][data-phase=regular]{box-shadow:inset 0 -2px var(--noon)}
+#sessionStrip .sessionQuote[aria-pressed=true][data-phase=post]{box-shadow:inset 0 -2px var(--dusk)}
+#sessionStrip #minuteRefresh{margin-left:auto;font-size:12px;gap:7px;color:var(--muted);padding:0 5px;min-width:26px}
+#sessionStrip #minuteRefresh:hover{color:white}
+#minuteRefresh i{display:flex}
+#minuteRefresh i svg{width:15px;height:15px}
+#minuteRefresh[data-error=true] span{color:var(--warm)}
+@media(prefers-reduced-motion:no-preference){#minuteRefresh[aria-busy=true] i{animation:spin 1.4s linear infinite}}
+#minuteTab{font-size:13px;font-weight:600;line-height:26px;margin-right:-7px}
+#minuteTab[aria-pressed=true]{background:#edece7;color:#171a1f}
+#minuteTools,#minuteRanges,#minuteTools label{display:flex;align-items:center;gap:3px}
+#minuteTools{flex:1;justify-content:space-between;gap:12px}
+#minuteTools label{position:relative}
+#minuteDate{appearance:none;border:0;background:none;cursor:pointer;font-size:13px;line-height:28px;color:var(--label);padding:0 22px 0 6px;border-radius:4px}
+#minuteDate:hover{color:white;background:var(--raise)}
+#minuteDate option{color:var(--main);background:var(--menu)}
+#minuteTools i{display:flex;position:absolute;right:4px;pointer-events:none;color:var(--label)}
+#minuteTools svg{width:14px;height:14px}
+.minute-mode :is(#ranges,#shortRange,#dateWindow,#flags,#chartPanel),
+.minute-mode .actions>:not(#expand){display:none!important}
+.minute-mode #cycles button.on{background:transparent;color:var(--label);font-weight:500}
+.minute-mode #cycles button:hover{background:var(--raise);color:white}
+#minutePanel{position:relative;min-height:0;flex:1;isolation:isolate;overflow:hidden;user-select:none}
+#minuteReadout{display:flex;align-items:center;gap:13px;position:absolute;inset:0 14px auto var(--gutter);height:43px;font-size:13px;color:var(--label);white-space:nowrap;pointer-events:none;z-index:1}
+#minuteReadout b{font-weight:600}
+#minuteReadout .dot{display:inline-block;vertical-align:1px;margin-right:7px;width:7px;height:7px;border-radius:50%}
+#minuteReadout .basis{font-size:12px;color:var(--dim)}
+#minutePlot{width:100%;height:100%;touch-action:pan-y;cursor:crosshair;display:block}
+#minuteFoot{font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+#minuteHint{position:absolute;inset:0;display:grid;place-items:center;align-content:center;gap:15px;color:var(--label);font-size:14px;padding:18px;text-align:center;line-height:1.7}
+#minuteHint button{color:var(--accent);padding:5px 14px;border:1px solid var(--edge);border-radius:5px}
+#minuteHint button:hover{background:var(--raise)}
+#quote .timeValue small{color:var(--muted);font-weight:400;font-size:12px;line-height:1.4;display:block}
+#quote .timeValue span{display:flex;flex-direction:column;gap:1px}
+@container band (max-width:1060px){
+ #sessionStrip button{gap:5px}
+ #sessionStrip time{font-size:11px}
+}
+@container band (max-width:905px){#minuteRefresh span{display:none}}
+@container band (max-width:840px){
+ #sessionStrip time{display:none}
+}
+@container band (max-width:690px){
+ #sessionStrip .sessionQuote svg{display:none}
+ #sessionStrip b,#sessionStrip em{font-size:12px}
+ #sessionStrip button{gap:4px}
+}
+@container band (max-width:545px){
+ #sessionStrip #sessionDay{display:none}
+ #sessionStrip .sessionQuote{flex:1;display:grid;grid-template-columns:max-content max-content;gap:2px 6px;height:auto;align-content:center;align-self:stretch;line-height:16px}
+ #sessionStrip .sessionQuote span{font-size:11px}
+ #sessionStrip .sessionQuote em{grid-column:1/-1;text-align:center}
+ #sessionStrip #minuteRefresh{min-width:23px;padding:0}
+}
+@container chart-tools (max-width:980px){
+ #minuteTab:not([hidden])~#ranges{display:none}
+ #minuteTab:not([hidden])~#shortRange{display:flex}
+}
+@container chart-tools (max-width:720px){
+ #minuteTab,#minuteRanges button{padding-inline:6px}
+ #minuteTab{margin-right:-4px}
+ #minuteTools{gap:4px}
+}
+@container chart-tools (max-width:640px){
+ #minuteTools #minuteRanges{display:none}
+ #minuteTab{font-size:12px}
+ #minuteTools{justify-content:flex-end}
+ #minuteTab:not([hidden])~.actions #eventsOpen{display:none}
+}
+@media(max-width:760px){
+ #sessionStrip{gap:9px;padding:0 10px}
+ #minuteReadout{gap:9px;font-size:12px}
+ #minuteReadout .basis{display:none}
+}
+@media(max-width:660px){
+ #sessionStrip{height:46px;gap:3px}
+ #minuteTab{margin-right:0}
+ .minute-mode #minuteTools{justify-content:flex-start}
+ .minute-mode #minuteTools #minuteRanges{display:flex}
+ .minute-mode #minuteTools{order:4;flex-basis:100%;justify-content:space-between}
+ #minuteTools #minuteRanges button,#minuteDate{font-size:12px}
+ .minute-mode #chartFoot{display:flex}
+}
+@media(max-width:410px){
+ #minuteReadout{gap:6px;font-size:11px}
+ #sessionStrip b,#sessionStrip em{font-size:11.5px}
+ #minuteDate{padding-left:2px}
+ #minuteTools #minuteRanges button{padding:0 4px}
+}

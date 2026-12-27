@@ -103,6 +103,7 @@ function fixture(n=1){
 test('keyboard navigation follows the filtered screen across a page boundary; numeric inputs and IME keep control', async()=>{
  const {el,run,key,ready,settle}=fixture(84);await ready();el('screenOpen').click();await settle();
  assert.equal(el('screenPage').textContent,'1 / 2');
+ assert.match(el('screenDetail').innerHTML,/成交量.*0\.01万/);
  assert.equal(run('screenLists.get("pass").size'),84);assert.equal(run('screenLists.get("path:MRGC").size'),42);
  for(let i=0;i<80;i++)key('screenFind','ArrowDown');
  assert.equal(el('screenPage').textContent,'2 / 2');

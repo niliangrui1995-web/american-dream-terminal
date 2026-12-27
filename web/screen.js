@@ -256,7 +256,7 @@
         (row.tradedBars!=null&&row.tradedBars!==row.bars?' · '+qty(row.tradedBars)+' 个成交日参与计算':'')+'</div>'+
       (issues.length?'<div class="screenWarnings">'+issues.map(esc).join('<br>')+'</div>':'')+
       reviewGuide(row,meta)+
-      '<div class="screenMetrics">'+metric('收盘价',price(row.close))+metric('成交股数',qty(row.volume))+
+      '<div class="screenMetrics">'+metric('收盘价',price(row.close))+metric('成交量',volume(row.volume))+
         metric('市值 · 亿美元',capText(cap),capTip(cap))+
         metric('RPS 50',num(row.rps50))+metric('RPS 120',num(row.rps120))+
         metric('RPS 250',num(row.rps250))+'</div>'+
@@ -274,6 +274,7 @@
         const label=$('screenGroups').querySelector('[aria-pressed=true]')?.firstChild.textContent.trim();
         screenSequence={label:'选股 · '+(label||'结果'),ids:rows.map(chartItem).filter(Boolean).map(item=>item.id)};
       }
+      minutes?.leave();
       chart.changeCycle('day');syncScale();rememberScale();
       if(priceMode!=='forward'){priceMode='forward';put('priceMode',priceMode)}
       select(t.id,true,false,true);
@@ -452,7 +453,7 @@
   };
   $('screenSave').onclick=()=>{
     if(!fresh||!rows.length)return;
-    const head=['美东日期','代码','证券 ID','公司名','收盘价','市值（亿美元）','市值（美元）','RPS50','RPS120','RPS250','成交量','状态','路径','待核查',
+    const head=['美东日期','代码','证券 ID','公司名','收盘价','市值（亿美元）','市值（美元）','RPS50','RPS120','RPS250','成交量（万股）','状态','路径','待核查',
       '最低市值（美元）',...report.meta.rules.map(r=>pathName(r.name)||'技术公式输出'),'市值日期依据'];
     const field=v=>{
       let s=String(v??'');
@@ -460,7 +461,7 @@
       return '"'+s.replaceAll('"','""')+'"';
     };
     const lines=[head,...rows.map(r=>[report.day,r.symbol,r.securityId,sec(r.symbol)?.name,r.close,view.capInYi(amount(r)),amount(r),r.rps50,r.rps120,r.rps250,
-      r.volume,names[r.status],pathLabels(r).join(' + '),r.issues.join(' / '),report.meta.minMarketCap,...r.values,
+      volumeInWan(r.volume),names[r.status],pathLabels(r).join(' + '),r.issues.join(' / '),report.meta.minMarketCap,...r.values,
       amount(r)?(report.meta.capAsOf?'Nasdaq 标注':'收盘价量匹配'):''])];
     const url=URL.createObjectURL(new Blob(['\ufeff',lines.map(line=>line.map(field).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
     const a=document.createElement('a');

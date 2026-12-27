@@ -6,6 +6,14 @@
 
 也可部署[个人云端版](cloud/README.md)。网页通过唯一授权的 Google 账号登录，读取最近一次发布的行情和选股结果。云端更新程序按次运行，不依赖本机终端常驻。访问 `/login` 可随时重看牛熊动画，暂停、重播或直接登录。已登录时打开首页只播放短转场，按键或点击即可跳过。系统开启减少动态效果时默认显示静止画面。
 
+## 盘前、盘中和盘后
+
+有明确证券身份的受支持股票可以切换到「分时」，按美东时间查看全天或分时段的分钟报价。日期菜单列出最近五个交易日内的有效日期。当天优先查询 Nasdaq 图表，分类股和历史日期使用 Yahoo Finance，当前日行情不足时也会尝试备用来源。每张图只使用一个来源的分钟序列，缺口留空，收盘价单独标注。实际覆盖和延迟取决于来源。
+
+分时按需读取当前股票。自选列表切到盘前或盘后时，也会读取可见行。常规交易日为美东 04:00–09:30、09:30–16:00、16:00–20:00，提前收盘日依交易日历在 13:00 和 17:00 切分。盘前和盘中相对前收计算，盘后相对当日收盘计算。对应基准不明时隐藏涨跌幅。报价未复权，未接入隔夜、指数分时或分钟成交量。数据仅短暂缓存，不合并到日线、选股或复权计算。
+
+图表、20 周期均量、选股详情和网页选股 CSV 统一使用万股。原始日线、计算和数据接口仍以股为单位。
+
 ## 快速启动
 
 使用 Python 3.12。在 Windows PowerShell 中进入项目目录，首次安装执行以下命令。
@@ -93,7 +101,7 @@ Nasdaq 未标明市值日期时，核对采集时间是否在对应收盘可用�
 
 ```powershell
 .\.venv\Scripts\python.exe -B -X utf8 -m unittest -v
-node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_terminal_ui_qa.cjs
+node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_sessions.cjs test_terminal_ui_qa.cjs
 ```
 
 更新与选股测试使用临时数据库和模拟行情。依赖已有基础行情的接口测试在缺少本地文件时跳过。Node.js 只用于前端测试。
@@ -101,6 +109,7 @@ node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs tes
 | 文件 | 用途 |
 | --- | --- |
 | `terminal.py`、`web/` | 本机 HTTP 服务、搜索和图表 |
+| `intraday.py`、`web/sessions.js`、`web/intraday.js` | 分时来源、开收盘日历、时段校验和交互 |
 | `daily_update.py` | 收盘调度、补查、限流与状态 |
 | `close_review.py` | 分阶段进度、日文件复用和价量差异核验 |
 | `daily_sources.py` | 按日期和代码获取并校验行情 |

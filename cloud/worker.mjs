@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { minutes, validMinuteQuery } from "./intraday.mjs";
 import { SESSION_SECONDS, digest, matchesHash, sessionId, loginPage, signIn, signOut,
   arriving, consumeEntry } from "./access.mjs";
 
@@ -18,7 +19,7 @@ const types = {
 const resources = new Set([
   "app.css", "app.js", "chart.js", "company-names.local.json", "dream.ico",
   "dream.svg", "icons.js", "index.html", "names.js", "quotes.js",
-  "screen.css", "screen.js", "watchlist.js",
+  "screen.css", "screen.js", "watchlist.js", "sessions.js", "intraday.js", "intraday.css",
 ]);
 const slots = ["site", "api", ...Array.from({length: 256}, (_, i) => "h"+i),
   ...Array.from({length: 16}, (_, i) => "d"+i)];
@@ -245,10 +246,14 @@ export class TerminalStore extends DurableObject {
       const update={...m.info.update,cloud,screening:screen,queued:false,running:false};
       return {value:route==="/api/screen/status"?screen:update,revision:m.revision};
     }
-    if (route==="/api/bars") {
+    if (route==="/api/bars" || route==="/api/intraday") {
       const fields=this.#part(m,"d"+bucket(key,16),"r:"+key);
       if (!fields) return {code:404};
       const meta=JSON.parse(dec.decode(fields));
+      if (route==="/api/intraday") {
+        if (meta.id!==key || !meta.securityId || meta.intraday!==true) return {code:404};
+        return {id:key,securityId:meta.securityId,version:m.info.version,revision:m.revision};
+      }
       const segments=[];
       if (m.info.layout===2) {
         meta.version=m.info.version;
@@ -344,6 +349,14 @@ async function handle(request,env) {
     return error(401);
   }
   let key=path==="/"?"index.html":path.slice(1), type=types.json;
+  if (path==="/api/intraday") {
+    const id=url.searchParams.get("id"), feed=url.searchParams.get("feed");
+    if (url.searchParams.size!==2||!validMinuteQuery(id,feed)) return error(400);
+    const identity=await stub.read(path,id);
+    if (identity.code) return error(identity.code);
+    const result=await minutes(identity,feed);
+    return result.code?error(result.code):json(result.value,200,result.revision);
+  }
   if (path==="/api/bars"||path==="/api/actions") {
     key=url.searchParams.get("id");
     if (url.searchParams.size!==1||!idPattern.test(key)||(path.endsWith("actions")&&key[0]!=="s"))

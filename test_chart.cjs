@@ -11,8 +11,8 @@ const getElementById = (id) => {
   if (!parts.has(id)) parts.set(id, { style:{}, classList:{ toggle() {} } });
   return parts.get(id);
 };
-const {Chart,groupSessions,periodKey,adjustedDaily,onlyClose,average} = vm.runInNewContext(
-  code + '\n({Chart:DailyChart,groupSessions,periodKey,adjustedDaily,onlyClose,average});', {
+const {Chart,groupSessions,periodKey,adjustedDaily,onlyClose,average,volume,volumeInWan} = vm.runInNewContext(
+  code + '\n({Chart:DailyChart,groupSessions,periodKey,adjustedDaily,onlyClose,average,volume,volumeInWan});', {
   document: { getElementById, querySelectorAll: () => [], createElement:getElementById },
   window: { asof:'2026-02-01', devicePixelRatio:1.25 }, icon: ()=>'',
   getComputedStyle: element => element.style,
@@ -31,6 +31,13 @@ function sample(count, isIndex = false) {
   return chart;
 }
 
+test('成交量和导出数值统一用万股，低量保持精度，缺数不当成零', () => {
+  for(const [shares,display] of [[null,'—'],[NaN,'—'],[0,'0万'],[1,'0.0001万'],[.1,'0.00001万'],
+      [9999,'0.9999万'],[10000,'1.00万'],[100000000,'10,000.00万'],[14500000000,'1,450,000.00万']])
+    assert.equal(volume(shares),display);
+  assert.equal(volumeInWan(123456789),12345.6789);
+  assert.equal(volumeInWan(null),null);
+});
 test('volume uses the current bar and 19 prior bars even when zoomed', () => {
   const chart = sample(40);
   assert.equal(chart.volMA.length,40);
@@ -58,9 +65,10 @@ test('one volume legend, a matching hover value and no fabricated short average'
   const describe = active => chart.describe({active,enabled:[5,10],hasVol:true,
     split:300, x:140, H:450, W:360, cursor:true, fmt:String});
   describe(19);
-  assert.match(getElementById('volLegend').innerHTML,/MA20.*1,050/);
+  assert.match(getElementById('volLegend').innerHTML,/MA20.*0\.105万/);
   assert.doesNotMatch(getElementById('volLegend').innerHTML,/MA5|MA10/);
-  assert.match(getElementById('hover').innerHTML,/20日均量.*1,050/);
+  assert.match(getElementById('hover').innerHTML,/20日均量.*0\.105万/);
+  assert.match(getElementById('hover').innerHTML,/成交量.*0\.2万/);
   describe(18);
   assert.match(getElementById('volLegend').innerHTML,/MA20.*—/);
   assert.equal(sample(40, true).volMA.length,0);
@@ -260,7 +268,7 @@ test('crosshair labels clear overlapping ticks, the last close and the edge of t
   assert.match(getElementById('flags').title,/价量冲突.*复权数据未就绪/);
   chart.pointer={x:chart.geom.left,y:vTop};
   paint();
-  assert.equal(text.at(-1).s,'9,000');
+  assert.equal(text.at(-1).s,'0.9万');
   assert.match(getElementById('hover').innerHTML,/20日均量/);
   chart.install(chart.item,[]);
   assert.equal(getElementById('hover').hidden,true);

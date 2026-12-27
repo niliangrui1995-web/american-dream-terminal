@@ -20,7 +20,9 @@
 
 ## 配置边缘服务
 
-使用自己的 HTTPS 域名。按 [Cloudflare 的 Worker 部署格式](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) 上传 `worker.mjs`、`access.mjs`、`google.mjs` 三个 ES 模块和一个文本模块 `login.html`。入口为 `worker.mjs`，使用兼容日期 `2026-12-27`。绑定 `STATE` 至导出的 `TerminalStore`。首次创建用 SQLite 迁移 `new_sqlite_classes: ["TerminalStore"]`，升级时保留原命名空间和同一个工作区标识。
+使用自己的 HTTPS 域名。按 [Cloudflare 的 Worker 部署格式](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) 上传 `worker.mjs`、`access.mjs`、`google.mjs`、`intraday.mjs` 四个 ES 模块和一个文本模块 `login.html`。入口为 `worker.mjs`，使用兼容日期 `2026-12-27`。绑定 `STATE` 至导出的 `TerminalStore`。首次创建用 SQLite 迁移 `new_sqlite_classes: ["TerminalStore"]`，升级时保留原命名空间和同一个工作区标识。
+
+先部署 Worker，再发布含分时页面和证券目录的新快照。只有已登录的用户能访问 `/api/intraday`。Worker 核对已发布的证券身份后，按需向固定的 Nasdaq 或 Yahoo Finance 行情接口请求股票代码。只传递行情参数，不转发浏览器凭据。分时响应按发布版本和证券短暂缓存在内存中，不写入持久行情库。浏览器按快照内的美东交易日历分段。源站可能限制请求或延迟报价，分时不可用时仍能查阅已发布的 K 线和选股。
 
 | 绑定 | 配置 |
 | --- | --- |
@@ -37,7 +39,7 @@
 在仓库根目录用 Node.js 24 测试登录、权限、会话、分块和原子发布。
 
 ```sh
-node --test cloud/google.test.mjs cloud/worker.test.mjs
+node --test cloud/google.test.mjs cloud/worker.test.mjs cloud/intraday.test.mjs
 ```
 
 上线后用未登录的浏览器检查首页只显示登录页，直接请求 `/api/screen` 和 `/api/bars?id=s:SPCX` 应返回 401。再用指定账号登录，核对行情日期、上市首日和初选或正式标记。退出后再检查接口已拒绝访问。实际容量受 [免费方案限额](https://developers.cloudflare.com/durable-objects/platform/pricing/) 约束。

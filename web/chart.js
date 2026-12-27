@@ -103,8 +103,13 @@ const signed=(x,d=2)=>x==null?'—':(x>0?'+':'')+price(x,d);
 const trend=x=>x>0?'up':x<0?'down':'flat';
 const change=(c,p)=>p?(c-p)/Math.abs(p)*100:null;
 const percent=v=>v==null?'—':signed(v)+'%';
+const volumeInWan=x=>Number.isFinite(x)&&x>=0?x/10000:null;
+const smallVolume=new Intl.NumberFormat('en-US',{maximumFractionDigits:6});
 function volume(x){
-  return x==null?'—':x>=1e8?price(x/1e8,2)+'亿':x>=1e4?price(x/1e4,2)+'万':price(x,0);
+  const v=volumeInWan(x);
+  if(v==null)return '—';
+  if(v>0&&v<.000001)return '＜0.000001万';
+  return (v<1?smallVolume.format(v):price(v,2))+'万';
 }
 function average(rows,col,n){
   return rows.map((r,i)=>{
@@ -358,7 +363,7 @@ class DailyChart{
     const last=rows[end],lastColor=barDirection(rows,end)>=0?up:down;
     ctx.font=face(true);
     const samples=[fmt(highest),fmt(lowest),fmt(last[4])];
-    if(hasVol)samples.push(volume(vMax),volume(Math.min(vMax,99999900)));
+    if(hasVol)samples.push(volume(vMax),volume(Math.min(vMax,9999)));
     const gutter=Math.min(Math.floor(W*.44),Math.max(small?57:72,...samples.map(s=>Math.ceil(ctx.measureText(s).width)+16)));
     const right=W-gutter,span=right-left;
     const step=span/(n<8?n:n+Math.max(.65,n*.027));
@@ -407,7 +412,7 @@ class DailyChart{
     if(hasVol&&vMax>0){
       const vStep=niceStep(vMax/Math.max(1.8,(vBase-vTop)/33));
       for(let q=vStep;q<=vMax*1.00001;q+=vStep){
-        const str=q>=1e8?+(q/1e8).toFixed(2)+'亿':q>=1e4?+(q/1e4).toFixed(2)+'万':String(+q.toPrecision(3));
+        const str=volume(q);
         tick(str,vy(q));
       }
     }
@@ -552,7 +557,7 @@ class DailyChart{
       tip.innerHTML='<header>'+cycleTitle(r,this.cycle)+(dates?' · '+r[9]+' 个交易日':'')+dates+'</header>'+
         ['开盘','最高','最低','收盘'].map((k,i)=>pair(k,i<3&&onlyClose(r)?'—':fmt(r[i+1]),prev==null?'':trend(r[i+1]-prev))).join('')+
         pair('涨跌幅',percent(pct),trend(pct))+
-        (this.index?'':pair('成交量',price(r[5],0)))+
+        (this.index?'':pair('成交量',volume(r[5])))+
         (hasVol?pair('20'+unit+'均量',volume(this.volMA[active])):'')+
         (warning?'<small>'+warning+'</small>':'');
       const margin=W<550?8:16;

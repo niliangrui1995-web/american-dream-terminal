@@ -84,6 +84,25 @@ class TerminalTests(unittest.TestCase):
             if item["count"] == 1:
                 self.assertIsNone(item["prev"])
 
+    def test_intraday_api_is_separate_from_daily_bars(self):
+        query = "/api/intraday?id=s:AAPL&feed=nasdaq"
+        before = self.request("/api/bars?id=s:AAPL")[0]
+        sample = dict(symbol="AAPL", rows=[[1, "9:30 AM ET", 9.8]])
+        with patch("intraday.fetch_chart", return_value=sample) as fetch:
+            for path in (query + "&feed=yahoo", query + "&other=1", "/api/intraday?id=s:AAPL",
+                         "/api/intraday?id=s:AAPL&feed=anything"):
+                self.request(path, 400)
+            self.request("/api/intraday?id=i:SPX&feed=yahoo", 404)
+            self.request("/api/intraday?id=s:UNLISTED&feed=yahoo", 404)
+            fetch.assert_not_called()
+            body, headers = self.request(query)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertEqual(json.loads(body)["series"], sample)
+            self.assertEqual(json.loads(body)["securityId"], self.catalog["s:AAPL"]["securityId"])
+            self.assertEqual(self.request(query)[0], body)
+            fetch.assert_called_once_with("s:AAPL", "nasdaq")
+        self.assertEqual(self.request("/api/bars?id=s:AAPL")[0], before)
+
     def check_id(self, key):
         payload, _ = self.request(
             "/api/bars?" + urlencode({"id": key}), headers={"Accept-Encoding": "gzip"}

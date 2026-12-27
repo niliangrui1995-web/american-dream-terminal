@@ -1,0 +1,451 @@
+'use strict';
+// On-demand view only. Candles, watchlist order, technical indicators and
+// screening inputs never receive minute values.
+window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,closeMenus,chart})=>{
+  const model=window.marketSessions;
+  const {clock,labels,phases}=model;
+  const colors={pre:'#f2bf7d',regular:'#85c9f6',post:'#a8abff'};
+  const strip=$('sessionStrip'), panel=$('minutePanel'), tab=$('minuteTab'), picker=$('minuteDate');
+  const plot=$('minutePlot'), refresh=$('minuteRefresh'), watchBox=$('watchHours');
+  const now=()=>Math.floor(Date.now()/1000);
+  const timePrice=v=>v==null?'—':price(v,Math.abs(v)<.01?6:Math.abs(v)<1?4:2);
+  const timePct=v=>v&&Math.abs(v)<.005?(Math.abs(v)<.00005?(v<0?'微跌':'微涨'):signed(v,4)+'%'):percent(v);
+  const detailPrice=v=>v==null?'—':price(v,v>=1?4:6).replace(/(\.\d\d)0+$/,'$1').replace(/(\.\d{3,}?)0+$/,'$1');
+  const cursorTime=p=>clock(p.m);
+  const supported=t=>model.usable(t)&&!!latest;
+  let generation=0,version,revision,dates=[],latest,item,raw,active=false,phase='all',historyDay='';
+  let watchMode='daily',showWatch=false,watchTimer,renderTimer,tickTimer,loadTimer;
+  let offset=null,frame=0,selectedPoint=null;
+  const records=new Map(),pending=new Set(),archive=new Map();
+  const day=()=>historyDay&&active?dates.find(s=>s.day===historyDay):latest;
+  const key=(t,d)=>t.securityId+'|'+t.id+'|'+d.day;
+  const entry=(t,d)=>t&&d?records.get(key(t,d)):null;
+  function put(map,k,value,limit){
+    map.delete(k);map.set(k,value);
+    while(map.size>limit)map.delete(map.keys().next().value);
+  }
+  function scope(){return phase==='all'?phases:[phase]}
+  function updateClock(){
+    const prior=latest;
+    latest=model.latest(dates,now());
+    if(prior?.day!==latest?.day){
+      archive.clear();historyDay='';selectedPoint=null;
+      updateDates();
+      if(showWatch)redrawList();
+    }
+  }
+  function updateDates(){
+    const available=dates.filter(d=>latest&&d.day<=latest.day&&
+      (!item||d.day>=item.first&&d.day>=(item.issueStart||''))).slice(-5).reverse();
+    picker.replaceChildren(...available.map((d,i)=>new Option(d.day+(i?'':' · 最近'),d.day)));
+    if(!available.some(d=>d.day===historyDay))historyDay='';
+    picker.value=(historyDay||latest?.day||'');
+  }
+  async function request(t,d,feed,seq,force){
+    let reply;
+    if(feed==='recent'&&!force){
+      const cached=archive.get(t.id);
+      if(cached?.received>=d.end+1800)reply=cached;
+    }
+    if(!reply){
+      reply=await load('/api/intraday?id='+encodeURIComponent(t.id)+'&feed='+feed);
+      if(seq!==generation||reply.feed!==feed||revision&&reply.cloudRevision!==revision)
+        throw Error('行情批次已更新，请刷新');
+    }
+    const result=model.decode(reply,t,d,version,item?.id===t.id?raw:null);
+    if(feed==='recent'&&seq===generation)put(archive,t.id,reply,5);
+    return result;
+  }
+  async function fetchDay(t,d,seq,force){
+    if(d!==latest)return request(t,d,'recent',seq,force);
+    const feeds=t.symbol.includes('.')?['yahoo']:['nasdaq','yahoo'];
+    // A delayed venue may not have started an extended session yet. Select a
+    // single complete series for this day. Never splice points from two feeds.
+    let best,error;
+    const current=model.activity(d,now());
+    const focus=current||(now()>=d.end?'post':null);
+    for(const feed of feeds){
+      if(seq!==generation)return;
+      try{
+        const result=await request(t,d,feed,seq,force);
+        if(!best||!best.count||result.summaries[focus]?.last&&!best.summaries[focus]?.last||
+           result.summaries[focus]?.last&&!best.base.close&&result.base.close)best=result;
+        if(result.count&&(!focus||result.summaries[focus]?.last)&&
+           (focus!=='post'||result.base.close))break;
+      }catch(e){error=e}
+    }
+    // During the overnight rollover a one-day response may already have dropped
+    // the previous trading day. Look for that exact date in the five-day feed.
+    if(!best?.count&&now()>=d.end+1800&&seq===generation){
+      try{return await request(t,d,'recent',seq,force)}catch(e){error=e}
+    }
+    if(!best)throw error||Error('未取得分时');
+    return best;
+  }
+  function nextLoad(s,failed,data){
+    const n=now();
+    if(failed)return n+(n>s.end+1800?600:90);
+    if(n>s.end+1800)return data?.count&&data.received>=s.end+1800?Infinity:n+300;
+    return n+60;
+  }
+  async function ensure(t,d,force=false){
+    if(!supported(t)||!d||document.hidden)return;
+    const k=key(t,d),old=records.get(k);
+    if(pending.has(k)||!force&&old?.until>now())return;
+    const seq=generation;
+    pending.add(k);
+    if(item===t&&day()===d)render();
+    let data,failed=false;
+    try{data=await fetchDay(t,d,seq,force)}
+    catch{failed=true}
+    if(seq!==generation)return;
+    pending.delete(k);
+    if(!data?.count&&old?.data?.count){failed=true;data=old.data}
+    if(old?.data?.count&&data?.count){
+      const last=a=>Math.max(...phases.map(p=>a.summaries[p].last?.ts||0));
+      if(last(data)<last(old.data)){failed=true;data=old.data}
+    }
+    put(records,k,{data,failed,checked:now(),until:nextLoad(d,failed,data)},96);
+    if(t===item&&day()===d)render();
+    if(showWatch&&watchMode!=='daily'&&d===latest){
+      clearTimeout(renderTimer);
+      renderTimer=setTimeout(()=>{
+        if(!document.querySelector('.watchMoving'))redrawList();
+      },140);
+      scheduleWatch();
+    }
+  }
+  function scheduleWatch(){
+    clearTimeout(watchTimer);
+    if(showWatch&&watchMode!=='daily')watchTimer=setTimeout(loadVisible,135);
+  }
+  function loadVisible(){
+    if(document.hidden||!latest||!showWatch||watchMode==='daily'||watchBox.hidden)return;
+    const box=$('instruments').getBoundingClientRect();
+    if(box.width<=0||box.right<=0||box.height<=0)return;
+    // Only request visible rows, with bounded fan-out and no refresh loops for
+    // a segment which has already finished.
+    for(const row of $('instruments').querySelectorAll('.listRow')){
+      if(pending.size>=3)break;
+      const rect=row.getBoundingClientRect();
+      if(rect.bottom<=box.top||rect.top>=box.bottom)continue;
+      const t=lookup(row.dataset.id);
+      if(!supported(t))continue;
+      const saved=entry(t,latest),bounds=latest.spans[watchMode];
+      const minute=(now()-latest.midnight)/60;
+      if(minute<bounds[0]||minute>=bounds[1]+20&&saved?.checked>=latest.midnight+(bounds[1]+20)*60&&!saved.failed)continue;
+      ensure(t,latest);
+    }
+  }
+  function list(visible){
+    showWatch=visible&&!!latest;
+    watchBox.hidden=!showWatch;
+    const mode=showWatch?watchMode:'daily';
+    for(const b of watchBox.querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.watch===mode));
+    $('watchDate').textContent=mode==='daily'?'':latest.day.slice(5)+' 美东';
+    const priceColumn=document.querySelector('.listHead [data-key=close]');
+    const pctColumn=document.querySelector('.listHead [data-key=pct]');
+    priceColumn.textContent=mode==='daily'?'收盘价':labels[mode]+'价';
+    pctColumn.textContent=mode==='daily'?'日涨跌幅':'涨跌幅';
+    if(mode!=='daily'){
+      pctColumn.title=mode==='pre'?'盘前相对前收盘价':'盘后相对当日收盘价';
+      scheduleWatch();
+    }else pctColumn.title='常规交易时段的日涨跌幅';
+  }
+  function watch(t){
+    if(!showWatch||watchMode==='daily')return null;
+    const saved=entry(t,latest),sum=saved?.data?.summaries[watchMode],p=sum?.last;
+    const notYet=now()<latest.midnight+latest.spans[watchMode][0]*60;
+    const stamp=p?cursorTime(p):!supported(t)?'不适用':notYet?'未开始':
+      saved?.failed?'暂不可用':saved?'暂无报价':'…';
+    const note=(saved?.failed&&p?'上次 ':'')+stamp;
+    return {close:p?.value??null,pct:sum?.pct??null,name:note+' · '+t.short,
+      title:[t.name,latest.day+' 美东 '+note+' '+labels[watchMode],p&&detailPrice(p.value),
+        saved?.data?.source,'报价可能延迟'].filter(Boolean).join(' · ')};
+  }
+  watchBox.addEventListener('click',event=>{
+    const next=event.target.closest('button')?.dataset.watch;
+    if(!next||next===watchMode)return;
+    watchMode=next;changeSort();redrawList();
+  });
+  $('instruments').addEventListener('scroll',scheduleWatch,{passive:true});
+  new ResizeObserver(scheduleWatch).observe($('instruments'));
+  function tick(){
+    clearTimeout(tickTimer);
+    if(document.hidden)return;
+    updateClock();
+    if(supported(item))ensure(item,day());
+    if(showWatch)scheduleWatch();
+    const current=now(),next=dates.find(d=>d.start>current);
+    const delay=latest&&current<=latest.end+1800?30:Math.min(1800,Math.max(1,(next?.start||current+1800)-current));
+    tickTimer=setTimeout(tick,(delay+.2)*1000);
+  }
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden){clearTimeout(tickTimer);clearTimeout(loadTimer)}
+    else {tick();render()}
+  });
+  function reset(hours,v,r){
+    generation++;records.clear();archive.clear();pending.clear();clearTimeout(loadTimer);
+    version=v;revision=r;latest=null;historyDay='';item=null;raw=null;
+    try{dates=model.calendar(hours)}catch{dates=[]}
+    latest=model.latest(dates,now());tick();
+  }
+  function clearPlot(){
+    selectedPoint=null;offset=null;
+    $('minuteReadout').replaceChildren();
+    plot.getContext('2d')?.clearRect(0,0,plot.width,plot.height);
+  }
+  function loading(t){
+    clearTimeout(loadTimer);
+    if(t.id!==item?.id){historyDay='';selectedPoint=null}
+    clearPlot();
+    $('minuteFoot').textContent=$('minuteHint').textContent='';
+    $('minuteHint').hidden=true;
+    document.title=t.symbol+' · 美国梦';
+    item=null;raw=null;strip.hidden=true;tab.hidden=true;
+    if(!supported(t))active=false;
+    toggle(false);
+  }
+  function install(t,rows){
+    if(!supported(t))return;
+    item=t;raw=rows;
+    updateDates();strip.hidden=false;tab.hidden=false;
+    toggle(active);render();
+    const d=day();
+    loadTimer=setTimeout(()=>{if(item===t&&day()===d)ensure(t,d)},110);
+  }
+  function toggle(on){
+    $('main').classList.toggle('minute-mode',on);
+    tab.setAttribute('aria-pressed',String(on));
+    panel.hidden=$('minuteTools').hidden=$('minuteFoot').hidden=!on;
+    for(const button of $('cycles').children)button.setAttribute('aria-pressed',String(!on&&button.classList.contains('on')));
+  }
+  function enter(which){
+    if(!item||!['all',...phases].includes(which))return;
+    closeMenus();active=true;phase=which;selectedPoint=null;
+    toggle(true);render();ensure(item,day());
+  }
+  function leave(){
+    if(!active)return;
+    active=false;clearPlot();historyDay='';updateDates();toggle(false);
+    render();redrawQuote();chart.paintSoon();ensure(item,latest);
+  }
+  for(const el of [strip,$('minuteRanges')]){
+    el.addEventListener('click',e=>{
+      const b=e.target.closest('button[data-phase]');
+      if(b)enter(b.dataset.phase);
+    });
+  }
+  tab.onclick=()=>enter('all');
+  picker.onchange=()=>{
+    historyDay=picker.value===latest.day?'':picker.value;selectedPoint=null;
+    render();ensure(item,day());
+  };
+  refresh.onclick=()=>{if(item)ensure(item,day(),true)};
+
+  const values=record=>record?.data?scope().flatMap(p=>record.data.points[p]):[];
+  const empty=(d,name)=>{
+    const [start,end]=d.spans[name];
+    if(now()<d.midnight+start*60)return labels[name]+'尚未开始';
+    return clock(start)+' – '+clock(end)+' 美东时段暂无可核实报价';
+  };
+  function header(t){
+    if(!active||!item||item.id!==t.id)return null;
+    const saved=entry(item,day()),d=saved?.data,points=values(saved),p=points.at(-1);
+    if(!p)return '<div class="value"><span>'+day().day+' · '+(labels[phase]||'全天')+'分时</span></div>';
+    const ref=d.summaries[p.phase].ref,ret=change(p.value,ref),kind=trend(ret);
+    const val=points.map(p=>p.value);
+    const measure=(label,n)=>'<div class="metric"><small>'+label+'</small><b>'+timePrice(n)+'</b></div>';
+    return '<div class="value timeValue '+kind+'"><strong>'+timePrice(p.value)+'</strong><span>'+
+      '<small>'+(p.official?'收盘':labels[p.phase])+' '+cursorTime(p)+'</small>'+timePct(ret)+'</span></div>'+
+      '<div class="stats">'+measure('首个报价',val[0])+measure('分时最高',Math.max(...val))+
+      measure('分时最低',Math.min(...val))+measure('前收',d.base.previous)+measure('收盘',d.base.close)+'</div>';
+  }
+  function render(){
+    if(!item||!latest)return;
+    const d=day(),saved=entry(item,d),data=saved?.data;
+    const busy=pending.has(key(item,d)),date=d.day.slice(5).replace('-','/');
+    $('sessionDay').textContent=date+' 美东';
+    for(const b of document.querySelectorAll('#sessionStrip [data-phase],#minuteRanges [data-phase]')){
+      b.setAttribute('aria-pressed',String(active&&phase===b.dataset.phase));
+    }
+    for(const button of strip.querySelectorAll('.sessionQuote')){
+      const name=button.dataset.phase;
+      const sum=data?.summaries[name],p=sum?.last;
+      const due=now()>=d.midnight+d.spans[name][0]*60;
+      const desc=p?clock(p.m):!due?'未开始':busy?'读取中':'无报价';
+      button.querySelector('span').textContent=p?.official?'收盘':labels[name];
+      button.querySelector('b').textContent=p?timePrice(p.value):!due?'未开始':busy?'…':'—';
+      const pct=button.querySelector('em');
+      pct.textContent=p?timePct(sum.pct):'';pct.className=trend(sum?.pct);
+      button.querySelector('time').textContent=p?desc:'';
+      button.title=d.day+' '+labels[name]+' · 美东 '+desc+(p?' · '+detailPrice(p.value)+' 美元'+
+        (sum.ref?' · 相对'+(name==='post'?'收盘':'前收')+' '+detailPrice(sum.ref):' · 比较基准待核对'):'')+' · 点击看分时';
+    }
+    const warning=saved?.failed?(data?'更新失败 · 保留上次':'获取失败'):data?.base.conflict?'前收待核':'';
+    const source=data?.source||'';
+    const stamp=data?.points&&phases.flatMap(p=>data.points[p]).at(-1);
+    const note=[d.day+' 美东',source,'1 分钟 · 未复权','报价可能延迟',warning,
+      stamp&&('末点 '+clock(stamp.m)), '盘前较前收，盘后较当日收盘','不合并隔夜和收盘整点原始记录'].filter(Boolean).join(' · ');
+    refresh.title=note+' · 点击刷新';
+    refresh.dataset.error=String(!!warning);
+    refresh.setAttribute('aria-busy',String(busy));
+    refresh.querySelector('span').textContent=warning||(source?source+' · 可能延迟':busy?'读取中':'分时');
+    if(!active)return;
+    redrawQuote();
+    const foot=$('minuteFoot');
+    foot.textContent=[d.day+' 美东',source,'1 分钟 · 未复权',warning||'报价可能延迟'].filter(Boolean).join(' · ');
+    foot.title=note;
+    const points=values(saved);
+    const hint=$('minuteHint');
+    hint.hidden=points.length>0;
+    if(!hint.hidden){
+      hint.textContent=busy||!saved?'正在读取分钟报价…':saved.failed?'分时来源暂不可用，日 K 数据不受影响':
+        phase==='all'?'该交易日暂无可核实的分钟报价':empty(d,phase);
+      if(!busy&&saved&&saved.failed){
+        const retry=document.createElement('button');retry.textContent='刷新分时';retry.onclick=refresh.onclick;hint.append(retry);
+      }
+    }
+    selectedPoint=null;draw();
+  }
+  function paint(){
+    if(active&&!frame)frame=requestAnimationFrame(()=>{frame=0;if(active)draw()});
+  }
+  new ResizeObserver(paint).observe(plot);
+  function draw(){
+    const {width:w,height:h}=plot.getBoundingClientRect();
+    if(!item||w<140||h<90)return;
+    const record=entry(item,day()),points=values(record);
+    const g=plot.getContext('2d');
+    const ratio=Math.min(3,window.devicePixelRatio||1);
+    if(plot.width!==Math.round(w*ratio)||plot.height!==Math.round(h*ratio)){
+      plot.width=Math.round(w*ratio);plot.height=Math.round(h*ratio);
+    }
+    g.setTransform(ratio,0,0,ratio,0,0);g.clearRect(0,0,w,h);
+    $('minuteReadout').replaceChildren();
+    if(!points.length){offset=null;return}
+    const data=record.data,session=data.s,spans=session.spans;
+    const [from,to]=spans[phase];
+    const compact=w<600,showLabels=phase==='all'&&h>=230;
+    const top=showLabels?66:46,base=h-32,left=compact?12:22;
+    const figures=points.map(p=>p.value),high=Math.max(...figures),low=Math.min(...figures);
+    const step=niceStep((high-low||high*.005)/Math.max(2,Math.min(8,Math.floor((base-top)/55))));
+    const topPrice=Math.ceil(high/step+.3)*step;
+    const botPrice=Math.floor(low/step-.3)*step;
+    const f=chartFormatter(topPrice-botPrice,Math.max(2,(base-top)/55));
+    const font=(bold=false,size=compact?11:12)=>(bold?'600 ':'')+size+'px "Segoe UI",Arial,"Microsoft YaHei",sans-serif';
+    g.font=font(true);
+    const gutter=Math.min(w*.34,Math.max(compact?60:74,Math.ceil(g.measureText(f(high)).width)+20));
+    const right=w-gutter,span=right-left;
+    const x=m=>left+(m-from)/(to-from)*span;
+    const y=v=>top+(topPrice-v)/(topPrice-botPrice)*(base-top);
+    const last=points.at(-1),hover=selectedPoint!=null&&!!points[selectedPoint];
+    const p=hover?points[selectedPoint]:last,xp=x(p.m),yp=y(p.value);
+    offset={left,right,from,to,points};
+    const info=data.summaries[p.phase],pct=change(p.value,info.ref);
+    const guide=p.phase==='post'?'收盘':'前收';
+    $('minuteReadout').innerHTML='<b style="color:'+colors[p.phase]+'"><i class="dot" style="background:currentColor"></i>'+
+      (p.official?'收盘':labels[p.phase])+'</b><span>'+cursorTime(p)+' ET</span><b>'+detailPrice(p.value)+'</b>'+
+      '<b class="'+trend(pct)+'">'+timePct(pct)+'</b>'+
+      '<span class="basis">'+(info.ref?'较'+guide+' '+detailPrice(info.ref):guide+'待核对')+
+      (p.isolated?' · 源报价短暂回到前收，单独标点':'')+'</span>';
+    function line(a,b,u,v,color,dash=[]){
+      g.beginPath();g.lineWidth=1;g.strokeStyle=color;g.setLineDash(dash);
+      g.moveTo(a,b);g.lineTo(u,v);g.stroke();g.setLineDash([]);
+    }
+    function label(s,a,b,color='#9ba7b6',align='center',bold=false,limit=w){
+      g.font=font(bold);g.textAlign=align;g.textBaseline='middle';g.fillStyle=color;g.fillText(s,a,b,limit);
+    }
+    function chip(text,a,b,width,bg,fg){
+      g.fillStyle=bg;g.beginPath();g.roundRect(a,b-11,width,22,3);g.fill();
+      label(text,a+width/2,b,fg,'center',true,width-6);
+    }
+    const cursorY=Math.min(base-10,Math.max(top+10,yp));
+    const cursorX=Math.min(right-26,Math.max(left+26,xp));
+    for(const name of scope()){
+      const [a,b]=spans[name];
+      if(name!=='regular'){
+        const wash=g.createLinearGradient(0,top,0,base);
+        wash.addColorStop(0,colors[name]+'0b');wash.addColorStop(1,colors[name]+'05');
+        g.fillStyle=wash;g.fillRect(x(a),top,x(b)-x(a),base-top);
+      }
+      if(showLabels&&x(b)-x(a)>76)label(labels[name],(x(a)+x(b))/2,top-13,colors[name]+'e3');
+    }
+    for(let v=botPrice,k=0;v<=topPrice+step*.001&&k<20;v=botPrice+(++k)*step){
+      const yy=Math.round(y(v))+.5;
+      line(left,yy,right,yy,'#242a33');
+      if(Math.abs(yy-cursorY)>19)label(f(v),right+10,yy,'#97a3b1','left',false,gutter-13);
+    }
+    const marks=phase==='all'?[from,570,spans.regular[1],to]:[from,to];
+    const gap=compact?60:76;
+    for(let m=from+60;m<to;m+=60){
+      if(marks.every(n=>Math.abs(x(n)-x(m))>=gap))marks.push(m);
+    }
+    for(const m of marks){
+      const a=x(m);
+      if(phase==='all'&&(m===570||m===spans.regular[1]))line(a,top,a,base,'#606f80',[4,4]);
+      else line(a,top,a,base,'#242a33');
+      const at=m===from?left:m===to?right:a;
+      if(!hover||Math.abs(at-cursorX)>(m===from||m===to?68:50))
+        label(clock(m),at,base+16,'#9ba7b6',m===from?'left':m===to?'right':'center');
+    }
+    for(const name of scope()){
+      const group=data.points[name],color=colors[name],ref=data.summaries[name].ref;
+      const [a,b]=spans[name];
+      if(ref&&ref<topPrice&&ref>botPrice){
+        line(x(a),y(ref),x(b),y(ref),'#a3aebc7a',[5,4]);
+      }
+      if(!group.length)continue;
+      const fill=g.createLinearGradient(0,top,0,base);
+      fill.addColorStop(0,color+'38');fill.addColorStop(1,color+'02');
+      for(let i=0;i<group.length;){
+        const first=i;
+        while(i+1<group.length&&!group[i].isolated&&!group[i+1].isolated&&group[i+1].m-group[i].m===1)i++;
+        if(i===first){
+          g.beginPath();g.arc(x(group[i].m),y(group[i].value),1.85,0,2*Math.PI);
+          if(group[i].isolated){g.strokeStyle=color;g.lineWidth=1;g.stroke()}
+          else {g.fillStyle=color;g.fill()}
+        }else{
+          g.beginPath();g.moveTo(x(group[first].m),y(group[first].value));
+          for(let k=first+1;k<=i;k++)g.lineTo(x(group[k].m),y(group[k].value));
+          g.lineJoin='round';g.lineCap='round';g.lineWidth=1.7;g.strokeStyle=color;g.stroke();
+          g.lineTo(x(group[i].m),base);g.lineTo(x(group[first].m),base);
+          g.closePath();g.fillStyle=fill;g.fill();
+        }
+        i++;
+      }
+    }
+    if(hover){
+      line(xp,top,xp,base,'#9ba7b6',[4,4]);line(left,yp,right,yp,'#9ba7b6',[4,4]);
+      chip(clock(p.m),cursorX-26,base+15,52,'#38475a','#fff');
+    }else line(xp,yp,right,yp,colors[p.phase]+'b4',[4,3]);
+    chip(f(p.value),right+2,cursorY,gutter-5,colors[p.phase],'#101318');
+    for(const [r,c] of [[7,colors[p.phase]+'3f'],[3.5,colors[p.phase]]]){
+      g.beginPath();g.arc(xp,yp,r,0,2*Math.PI);g.fillStyle=c;g.fill();
+    }
+  }
+  function pointAt(e){
+    if(!active||!offset)return;
+    const {left,right,from,to,points}=offset;
+    const x=e.clientX-plot.getBoundingClientRect().left;
+    const m=from+(x-left)/(right-left)*(to-from);
+    const pos=model.nearest(points,m);
+    selectedPoint=pos>=0&&Math.abs(points[pos].m-m)<Math.max(2,(to-from)*10/(right-left))?pos:null;
+    paint();
+  }
+  plot.addEventListener('pointermove',pointAt);
+  plot.addEventListener('pointerdown',pointAt);
+  plot.addEventListener('pointerleave',()=>{selectedPoint=null;paint()});
+  plot.addEventListener('keydown',e=>{
+    if(!active||!offset||e.altKey||e.ctrlKey||e.metaKey)return;
+    const end=offset.points.length-1;
+    if(e.key==='Home')selectedPoint=0;
+    else if(e.key==='End')selectedPoint=end;
+    else if(e.key==='ArrowLeft')selectedPoint=Math.max(0,(selectedPoint??end)-1);
+    else if(e.key==='ArrowRight')selectedPoint=Math.min(end,(selectedPoint??end)+1);
+    else if(e.key==='Escape')selectedPoint=null;
+    else return;
+    e.preventDefault();paint();
+  });
+  return {reset,loading,install,leave,list,watch,header,paint,scheduleWatch,timePct};
+};

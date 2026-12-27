@@ -37,7 +37,13 @@ const jwk = {...publicKey.export({format:"jwk"}), kid:"test", use:"sig", alg:"RS
 function setup(t) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  t.mock.method(globalThis, "fetch", async url => {
+  const charts=[];
+  t.mock.method(globalThis, "fetch", async (url,options) => {
+    if (url==="https://api.nasdaq.com/api/quote/SPCX/chart?assetclass=stocks") {
+      charts.push({url,options});
+      return Response.json({data:{symbol:"SPCX",previousClose:"$81.00",
+        chart:[{x:1782882000000,z:{dateTime:"5:00 AM ET"},y:82}]}});
+    }
     assert.equal(url, "https://www.googleapis.com/oauth2/v3/certs");
     return Response.json({keys:[jwk]}, {headers:{"Cache-Control":"public, max-age=30"}});
   });
@@ -71,7 +77,7 @@ function setup(t) {
     origin,cookie,"Content-Type":"application/json","X-Atlas-Request":"google",...fields
   });
   const bridge = (path,body,fields={})=>post("/bridge/"+path,body,{Authorization:"Bearer "+publisher,...fields});
-  return {get,post,auth,bridge,store,db,env};
+  return {get,post,auth,bridge,store,db,env,charts};
 }
 
 function issue(nonce,fields={}) {
@@ -257,7 +263,7 @@ function frame(fields) {
 test("publication verifies complete slots and version, allows only signed-in reads and keeps history before new rows",async t=>{
   const app=setup(t), {get,bridge}=app;
   const active={};
-  const site="app.css app.js chart.js company-names.local.json dream.ico dream.svg icons.js index.html names.js quotes.js screen.css screen.js watchlist.js";
+  const site="app.css app.js chart.js company-names.local.json dream.ico dream.svg icons.js index.html names.js quotes.js screen.css screen.js watchlist.js sessions.js intraday.js intraday.css";
   const api="health instruments quotes market-caps screen sparks";
   const fixture=names=>Object.fromEntries(names.split(" ").map(n=>[n,gzipSync(JSON.stringify({file:n}))]));
   async function upload(slot,fields) {
@@ -318,6 +324,15 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal((await read("/api/actions?id=i:SPX")).status,400);
   assert.equal((await read("/api/bars?id=s:MISSING")).status,404);
   assert.equal((await get("/api/quotes")).status,401);
+  const quotePath="/api/intraday?id=s:SPCX&feed=nasdaq";
+  assert.equal((await get(quotePath)).status,401);
+  assert.equal((await read(quotePath)).status,404); // older directory has no intraday flag
+  for(const query of ["id=i:SPX&feed=yahoo","id=s:SPCX&feed=any","id=s:SPCX&id=s:AAPL&feed=recent",
+                      "id=s:AAPL%2fMSFT&feed=nasdaq","id=s:AAPL&feed=nasdaq&days=7"]){
+    assert.equal((await read("/api/intraday?"+query)).status,400);
+  }
+  assert.equal((await read("/api/intraday?id=s:NONEXIST&feed=yahoo")).status,404);
+  assert.equal(app.charts.length,0);
 
   const previous=change.revision, revision=crypto.randomUUID(), asof="2026-07-01";
   const updated={...info,version:8,asof,layout:2,ledgerThrough:asof,
@@ -332,7 +347,7 @@ test("publication verifies complete slots and version, allows only signed-in rea
     const group={}, links={};
     for (const id of tickers.filter(k=>bucket(k,16)===i)) {
       const securityId="current-"+id;
-      group["r:"+id]=Buffer.from(JSON.stringify({id,securityId,base:1,
+      group["r:"+id]=Buffer.from(JSON.stringify({id,securityId,base:1,intraday:id===target,
         segments:id===target?["20262","20263"]:[]}));
       group["a:"+id]=gzipSync(JSON.stringify({id,securityId,events:[],issues:[]}));
     }
@@ -353,6 +368,19 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal((await publish({...migration,info:{...updated,screen:{...updated.screen,reportVersion:7}}})).status,422);
   assert.deepEqual((await (await read("/api/bars?id=s:SPCX")).json()).rows,[row,last]);
   assert.equal((await publish(migration)).status,200);
+  const minute=await read(quotePath);
+  assert.equal(minute.headers.get("X-Dream-Revision"),revision);
+  const answer=await minute.json();
+  assert.equal(answer.id,target);
+  assert.equal(answer.securityId,"current-"+target);
+  assert.equal(answer.version,8);
+  assert.equal(answer.series.rows[0][2],82);
+  assert.equal((await read(quotePath)).status,200);
+  assert.equal(app.charts.length,1);
+  assert.deepEqual(Object.keys(app.charts[0].options.headers).sort(),["Accept","User-Agent"]);
+  assert.equal(app.charts[0].options.redirect,"error");
+  assert.equal((await get(quotePath)).status,401);
+  assert.equal((await read("/api/intraday?id="+tickers[1]+"&feed=nasdaq")).status,404);
   const bars=await read("/api/bars?id=s:SPCX");
   assert.equal(bars.headers.get("X-Dream-Revision"),revision);
   assert.deepEqual(await bars.json(),{id:target,securityId:"current-"+target,version:8,rows:[row,last,today]});
