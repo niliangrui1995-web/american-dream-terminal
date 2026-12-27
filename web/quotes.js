@@ -82,10 +82,25 @@ window.quoteView = (() => {
     // Dollar values are tied to the original traded close, independent of chart adjustments.
     if (!batch || !t?.id?.startsWith('s:') || t.identityIssue || !t.securityId ||
         batch.version !== version || batch.identityRevision !== identity || batch.source !== 'Nasdaq' ||
-        batch.day !== day || day !== t.last || t.quoteDay !== day ||
+        batch.day !== day || (batch.asOf != null && batch.asOf !== day) || day !== t.last || t.quoteDay !== day ||
         (securityId && securityId !== t.securityId)) return null;
     const value = batch.caps?.[t.id];
     return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  function verifiedVolume(t, rows, batch, version, identity) {
+    const entry = batch?.volumes?.[t.id];
+    if (!Array.isArray(entry) || !t.id.startsWith('s:') || t.identityIssue || !t.securityId ||
+        batch.source !== 'Nasdaq' || batch.version !== version || batch.identityRevision !== identity ||
+        entry[0] !== t.securityId) return rows;
+    const [,close,raw,exact] = entry;
+    const i = rows.findIndex(r => r[0] === batch.volumeDay);
+    if (i < 0 || rows[i][6] !== 'ayush' || rows[i][4] !== close || rows[i][5] !== raw ||
+        !Number.isSafeInteger(raw) || raw <= 0 || raw % 100 || !Number.isSafeInteger(exact) ||
+        exact <= 0 || Math.abs(raw-exact) > 50) return rows;
+    const copy = rows.slice();
+    copy[i] = rows[i].slice();
+    copy[i][5] = exact;
+    return copy;
   }
   function capText(value) {
     if (!Number.isSafeInteger(value) || value <= 0) return '—';
@@ -97,9 +112,10 @@ window.quoteView = (() => {
     }
     return value.toLocaleString('en-US');
   }
-  function capTitle(value, day) {
+  function capTitle(value, day, asOf) {
     return value == null ? '暂无可核实的当日市值' :
-      day + ' 美东收盘 · Nasdaq 市值 ' + value.toLocaleString('en-US') +
+      day + (asOf === day ? ' 美东收盘 · Nasdaq 标注日期' : ' 美东收盘 · 来源未标日期，按收盘价量匹配') +
+      ' · Nasdaq 市值 ' + value.toLocaleString('en-US') +
       ' 美元 · 多股类或存托凭证按来源口径展示，请勿跨代码相加';
   }
   // Convert 亿美元 to whole dollars by shifting decimal digits. Comparing a
@@ -136,6 +152,6 @@ window.quoteView = (() => {
       return item && (!identities[id] || !item.securityId || identities[id] === item.securityId);
     });
   }
-  return {apply, title, subtitle, verify, series, compare, sameIssue, marketCap, capText, capTitle,
+  return {apply, title, subtitle, verify, series, compare, sameIssue, marketCap, verifiedVolume, capText, capTitle,
     capRange, inCapRange, capInYi};
 })();

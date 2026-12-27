@@ -66,7 +66,7 @@ class MarketCapTests(unittest.TestCase):
         self.assertFalse(market._folder(self.snap).exists())
         self.assertEqual(market.refresh(self.snap), 1)
         self.assertEqual(market.catalog(self.snap), dict(day=DAY, version=0, identityRevision="0",
-                                                        source="Nasdaq", caps={"s:ABC": 45679}))
+                                                        source="Nasdaq", asOf=DAY, caps={"s:ABC": 45679}))
         market.refresh(self.snap)
         self.request.assert_called_once_with()
 
@@ -92,6 +92,37 @@ class MarketCapTests(unittest.TestCase):
         self.assertEqual(self.caps(), {})
         market.refresh(self.snap)
         self.request.assert_called_once()
+
+    def test_undated_cache_requires_window_and_evidence_even_on_reuse(self):
+        self.request.return_value = feed(quote(), asof=None)
+        with patch.object(market, "MIN_UNDATED_MATCHES", 1):
+            self.assertEqual(market.refresh(self.snap), 1)
+            self.assertIsNone(market.catalog(self.snap)["asOf"])
+            path = market.cache_path(self.snap, DAY)
+            original = json.loads(path.read_bytes())
+            for change in [dict(asOf="2026-12-23"), dict(captured="2026-12-24T11:00:00-05:00"),
+                           dict(captured="2026-12-27T10:00:00"), dict(checked=2)]:
+                path.write_text(json.dumps(dict(original, **change)), encoding="utf-8")
+                self.assertFalse(self.caps())
+            self.assertEqual(market.refresh(self.snap), 1)
+            self.assertEqual(self.caps(), {"s:ABC": 45679})
+            self.request.assert_called_once()
+
+    def test_only_rounded_baseline_shares_with_same_id_and_no_conflict(self):
+        self.snap.baseline = {"s": DAY}
+        self.snap.items["s:ABC"]["first"] = DAY
+        for raw, actual, source, expected in [(2500, 2450, "ayush", True), (2500, 2551, "ayush", False),
+                                              (2501, 2525, "ayush", False), (2500, 2512, "other", False)]:
+            with patch.object(market, "_daily", return_value={"s:ABC": (10.25, raw, source)}):
+                batch = market._validate(self.snap, DAY, feed(quote(volume=actual)))
+                self.assertEqual(bool(batch["volumes"]), expected)
+                if expected:
+                    market.screen_data.save_json(market.cache_path(self.snap, DAY), batch)
+        self.assertEqual(market.base_volumes(self.snap)["s:ABC"], ["s:ABC-issue", 10.25, 2500, 2450])
+        with patch("close_review.current", return_value={"conflicts": {"s:ABC": "日文件与本地成交量不符"}}):
+            self.assertFalse(market.base_volumes(self.snap))
+        self.snap.items["s:ABC"]["securityId"] = "new"
+        self.assertFalse(market.base_volumes(self.snap))
 
     def test_explicit_asof_must_match_in_eastern_time(self):
         self.assertEqual(market._asof("2026-12-25T02:00:00+00:00"), DAY)

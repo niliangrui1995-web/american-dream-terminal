@@ -29,6 +29,23 @@ test('市值仅匹配同日、同证券和同版行情，独立于价格复权',
   assert.equal(cap(t,batch,t.last,'former'),null);
   assert.equal(cap(t,null),null);
   assert.equal(cap(t,batch,'2025-04-03'),null);
+  assert.equal(cap(t,{...batch,asOf:'2025-04-01'}),null);
+  assert.match(view.capTitle(123,t.last,null),/未标日期/);
+});
+
+test('仅在对应的历史日线恢复逐股成交量，保留原始记录和后续日线',()=>{
+  const t=item(),bars=[['2025-04-01',6,6,6,6,2500,'ayush'],...rows.slice(1)];
+  const batch={version:4,identityRevision:'v',source:'Nasdaq',volumeDay:t.first,
+    volumes:{'s:X':['issue-A',6,2500,2535]}};
+  const fix=(data=batch)=>view.verifiedVolume(t,bars,data,4,'v');
+  const next=fix();
+  assert.equal(next[0][5],2535);
+  assert.equal(bars[0][5],2500);
+  assert.equal(next[1],bars[1]);
+  for(const patch of [{version:3},{identityRevision:'old'},{volumeDay:t.last},
+    {volumes:{'s:X':['other',6,2500,2535]}},{volumes:{'s:X':['issue-A',6,2500,2551]}}]){
+    assert.equal(fix({...batch,...patch}),bars);
+  }
 });
 
 test('美元市值按万、亿与万亿显示，精确金额和日期可核对',()=>{

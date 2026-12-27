@@ -18,6 +18,11 @@ HOME = ROOT / "data" / "screening"
 FEED = "https://huggingface.co/datasets/defeatbeta/yahoo-finance-data/resolve/main/"
 EVENT_FILES = ("stock_split_events", "stock_dividend_events")
 EVENT_LOCK = threading.RLock()
+# Match the issue description, never the ticker or the issuer's country.
+# A hyphenated company name such as ADS-TEC is not a depositary share.
+US_DEPOSITARY = re.compile(
+    r"\bAmerican\s+deposit[oa]ry\b|\bA\.?D\.?[RS]s?\b(?!-)", re.I
+)
 OTHER = re.compile(
     r"\bfunds?\b|\bclosed[- ]end\b|\b(?:corporate|equity|tangible equity) units?\b|"
     r"\b(?:STRATS|CorTS|ZONES|synthetic fixed.income|backed tr certs|PPlus Tr|"
@@ -56,7 +61,8 @@ def read_json(path, default=None):
     return json.loads(path.read_bytes()) if path.is_file() else default
 
 
-def stocks(snapshot, root=HOME):
+def stock_listings(snapshot, root=HOME):
+    """Listings eligible for quote checks, including US depositary securities."""
     # A verified fund filing is bound to this particular security name.
     # A new issuer reusing its symbol must not inherit an old exclusion.
     path = root / "sources" / "funds.csv"
@@ -69,6 +75,12 @@ def stocks(snapshot, root=HOME):
             and t.get("identityIssue") != ABSENT
             and t["category"] in ("equity_candidate", "other") and not OTHER.search(t["name"])
             and (t["symbol"], t["name"]) not in excluded}
+
+
+def stocks(snapshot, root=HOME):
+    """Exclude ADS/ADR before calculating returns, ranks and pending listings."""
+    return {symbol: item for symbol, item in stock_listings(snapshot, root).items()
+            if not US_DEPOSITARY.search(item["name"])}
 
 
 @lru_cache(maxsize=16)

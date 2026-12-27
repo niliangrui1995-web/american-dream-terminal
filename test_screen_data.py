@@ -98,6 +98,18 @@ class ClosingQuoteTests(unittest.TestCase):
             self.assertEqual(sync_closing_quotes(root, DAY, ["ZZ"], feed, str), got)
             self.assertFalse(sync_closing_quotes(root, "2025-06-06", ["ZZ"], None, str))
 
+    def test_exclude_depositary_securities_by_issue_name_not_symbol_or_country(self):
+        names = {"GMAB": "Genmab A/S - American Depositary Shares",
+                 "ONC": "BeOne Medicines - American Depository Receipts",
+                 "PSNY": "Issuer - Class A ADS", "API": "Issuer - ADSs, each representing one share",
+                 "BUD": "Issuer Sponsored ADR (Belgium)", "XY": "Bank A.D.R.s",
+                 "ADSE": "ADS-TEC ENERGY PLC - Ordinary Shares", "ADS": "Issuer Common Stock",
+                 "ACN": "Accenture plc Class A Ordinary Shares (Ireland)"}
+        with tempfile.TemporaryDirectory() as name:
+            snapshot = SimpleNamespace(items={k: dict(id="s:"+k, symbol=k, name=n, category="equity_candidate")
+                                             for k, n in names.items()})
+            self.assertEqual(set(stocks(snapshot, Path(name))), {"ADSE", "ADS", "ACN"})
+
     def test_reject_intraday_snapshot_and_recognize_early_close(self):
         early = "2025-07-03"
         for day, stamp, ok in [(DAY, "13:01:00", False), (early, "12:59:59", False),

@@ -169,29 +169,32 @@ def _eligible(item, day):
 def _daily(snapshot, day):
     """Use the same base and SQLite sequence cutoff as the quote API."""
     with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
-        rows = db.execute("""SELECT 's:' || symbol, close, volume FROM read_parquet(?)
-                             WHERE date_et=?::DATE""", [str(snapshot.files["s"][0]), day]).fetchall()
+        path = str(snapshot.files["s"][0])
+        source = "source" if "source" in db.read_parquet(path).columns else "NULL"
+        rows = db.execute(f"""SELECT 's:' || symbol, close, volume, {source} FROM read_parquet(?)
+                              WHERE date_et=?::DATE""", [path, day]).fetchall()
     if snapshot.version and Path(snapshot.dbfile).is_file():
         with store.connect(snapshot.dbfile) as db:
-            rows.extend(db.execute("""SELECT ticker,close,volume FROM bars
+            rows.extend(db.execute("""SELECT ticker,close,volume,NULL FROM bars
                 WHERE day=? AND ticker LIKE 's:%' AND seq<=?""", (day, snapshot.version)))
     unique = {}
-    for key, close, volume in rows:
-        unique[key] = None if key in unique else (close, volume)
+    for key, close, volume, source in rows:
+        unique[key] = None if key in unique else (close, volume, source)
     return unique
 
 
-def _validate(snapshot, day, payload):
+def _validate(snapshot, day, payload, *, captured=None):
     asof, quotes = _feed(payload, day)
     daily = _daily(snapshot, day)
     counts, skipped, values = Counter(), {}, {}
-    for symbol, item in screen_data.stocks(snapshot, _root(snapshot)).items():
+    volumes = {}
+    for symbol, item in screen_data.stock_listings(snapshot, _root(snapshot)).items():
         key = item["id"]
         bar = daily.get(key)
         quote = quotes.get(symbol)
         if not _eligible(item, day):
             skipped[key] = "inactive_or_ineligible"
-        elif (not bar or not all(v is not None and math.isfinite(v) and v > 0 for v in bar)
+        elif (not bar or not all(v is not None and math.isfinite(v) and v > 0 for v in bar[:2])
               or item["close"] != bar[0]):
             skipped[key] = "missing_or_invalid_session"
         elif quote is None:
@@ -208,6 +211,11 @@ def _validate(snapshot, day, payload):
                 skipped[key] = "volume"
             else:
                 counts["matched"] += 1
+                # The historical feed rounds share counts to hundreds. Only
+                # restore precision on that feed and within the rounding bin.
+                if (bar[2] == "ayush" and bar[1] % 100 == 0
+                        and 0 < abs(int(volume) - bar[1]) <= 50):
+                    volumes[key] = [item["securityId"], bar[0], int(bar[1]), int(volume)]
                 cap = _amount(quote["marketCap"])
                 amount = int(cap.to_integral_value(rounding=ROUND_HALF_UP)) if cap else 0
                 if not amount:
@@ -218,9 +226,16 @@ def _validate(snapshot, day, payload):
     comparable = len(skipped) + len(values) - counts["inactive_or_ineligible"] - counts["missing_or_invalid_session"]
     if not values or (not asof and counts["matched"] < max(comparable * .9, MIN_UNDATED_MATCHES)):
         raise ValueError("Nasdaq 同日价量匹配不足，保留原有市值缓存")
+    digest = hashlib.sha256(payload).hexdigest()
+    if not asof and captured is None:
+        # Revalidating a stored response after late bars must use its original
+        # acquisition time, never the current wall clock.
+        batch = screen_data.read_json(_folder(snapshot) / "source.json", {})
+        if batch.get("day") == day and batch.get("sha256") == digest:
+            captured = batch["captured"]
     return dict(day=day, version=snapshot.version, identityRevision=str(snapshot.issue_stamp),
                 files=_stamp(snapshot), source="Nasdaq", asOf=asof, sourceURL=URL,
-                sourceSHA256=hashlib.sha256(payload).hexdigest(), counts=dict(counts),
+                sourceSHA256=digest, counts=dict(counts), captured=captured, volumes=volumes,
                 checked=comparable, skipped=skipped, entries=values)
 
 
@@ -232,13 +247,28 @@ def _download():
     return response.content
 
 
+def _session_matches(data, day):
+    """An inferred date needs the same acquisition window and quorum on reuse."""
+    if data.get("day") != day or data.get("source") != "Nasdaq":
+        return False
+    if data.get("asOf") is not None:
+        return data["asOf"] == day
+    try:
+        stamp = datetime.fromisoformat(data["captured"])
+        matched = data["counts"]["matched"]
+        return (stamp.tzinfo is not None and _fetch_window(stamp, day)
+                and max(MIN_UNDATED_MATCHES, data["checked"] * .9) <= matched <= data["checked"])
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return False
+
+
 def _cache_read(snapshot, day):
     try:
         data = screen_data.read_json(cache_path(snapshot, day))
     except (ValueError, OSError):
         return None
     if (isinstance(data, dict) and isinstance(data.get("entries"), dict) and data["entries"]
-            and data.get("day") == day and data.get("source") == "Nasdaq"
+            and _session_matches(data, day)
             and data.get("version") == snapshot.version and data.get("files") == _stamp(snapshot)
             and data.get("identityRevision") == str(snapshot.issue_stamp)):
         return data
@@ -252,7 +282,8 @@ def _stored_batch(folder, day):
         payload = batch["payload"].encode("utf-8")
         if hashlib.sha256(payload).hexdigest() != batch["sha256"]:
             return None
-        if not _fetch_window(datetime.fromisoformat(batch["captured"]), day):
+        stamp = datetime.fromisoformat(batch["captured"])
+        if stamp.tzinfo is None or not _fetch_window(stamp, day):
             return None
         # Older caches did not mark a batch verified. Only reuse one if a
         # validated publication exists for the very same response.
@@ -311,7 +342,7 @@ def _fetch_validated(snapshot, day, folder):
         captured = _now()
         if not _fetch_window(captured, day):
             raise ValueError("Nasdaq 市值请求跨越可用收盘时段")
-        result = _validate(snapshot, day, payload)
+        result = _validate(snapshot, day, payload, captured=captured.isoformat())
         if not _current(snapshot, day):
             raise ValueError("证券目录或交易日已变更")
         screen_data.save_json(folder / "source.json", dict(
@@ -391,8 +422,46 @@ def screen_caps(snapshot, day, *, live=False):
         return {}
 
 
+def source_date(snapshot, day):
+    """A missing provider date must never be presented as a reported date."""
+    return (_cache_read(snapshot, day) or {}).get("asOf")
+
+
+def base_volumes(snapshot):
+    """Keep the baseline correction when new sessions arrive. Never edit raw bars."""
+    day = getattr(snapshot, "baseline", {}).get("s")
+    if not day:
+        return {}
+    try:
+        # The base file remains fixed while the incremental sequence advances.
+        data = screen_data.read_json(cache_path(snapshot, day), {})
+        if (not _session_matches(data, day) or not data.get("volumes")
+                or data["files"][0] != _stamp(snapshot)[0]):
+            return {}
+        conflicts = close_review.current(snapshot, day).get("conflicts", {})
+        result = {}
+        for key, entry in data["volumes"].items():
+            sid, _, original, exact = entry
+            item = snapshot.items.get(key)
+            if (item and key not in conflicts and sid and item.get("securityId") == sid
+                    and not item.get("identityIssue") and item["first"] <= day <= item["last"]
+                    and type(original) is int and original > 0 and original % 100 == 0
+                    and type(exact) is int and 0 < exact <= MAX_USD and 0 < abs(original - exact) <= 50):
+                result[key] = entry
+        return result
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+        LOG.warning("成交量校验记录不可用，保留源行情", exc_info=True)
+        return {}
+
+
 def catalog(snapshot):
     """The live quote page additionally requires the latest closed session."""
     day = _day(snapshot)
-    return dict(day=day, version=snapshot.version, identityRevision=str(snapshot.issue_stamp),
-                source="Nasdaq", caps=screen_caps(snapshot, day, live=True))
+    result = dict(day=day, version=snapshot.version, identityRevision=str(snapshot.issue_stamp),
+                  source="Nasdaq", caps=screen_caps(snapshot, day, live=True))
+    if result["caps"]:
+        result["asOf"] = source_date(snapshot, day)
+    volumes = base_volumes(snapshot)
+    if volumes:
+        result.update(volumeDay=snapshot.baseline["s"], volumes=volumes)
+    return result

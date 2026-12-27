@@ -115,11 +115,38 @@ class OfflineTests(unittest.TestCase):
     def save_caps(self, day, amount=10_000_000_000):
         entries = {k: [item["securityId"], item["close"], amount] for k, item in self.items.items()}
         save_json(market_cap.cache_path(self.snapshot, day), dict(
-            day=day, version=self.snapshot.version, source="Nasdaq", identityRevision="0",
+            day=day, asOf=day, version=self.snapshot.version, source="Nasdaq", identityRevision="0",
             files=market_cap._stamp(self.snapshot), entries=entries))
 
     def run_case(self):
         return screener.execute(self.snapshot, root=self.root, source=self.src, online=False, progress=str)
+
+    def test_us_depositary_exclusion_changes_the_rank_denominator_and_exports(self):
+        baseline = self.run_case()
+        self.assertEqual(baseline["rows"][2]["status"], "pass")
+        self.items["s:ZZXC"]["name"] = "Issuer - American Depositary Shares"
+        result = self.run_case()
+        self.assertNotIn("ZZXC", [r["symbol"] for r in result["rows"]])
+        self.assertTrue(result["meta"]["excludeUSDepositary"])
+        self.assertEqual(result["samples"], {n: count - 1 for n, count in baseline["samples"].items()})
+        self.assertEqual(result["rows"][1]["rps250"], 100.)
+        self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["symbols"], 3)
+        self.assertIn("s:ZZXC", market_cap.screen_caps(self.snapshot, self.day))
+
+    def test_nasdaq_precision_applies_to_volume_rule_not_raw_storage(self):
+        key = "s:ZZXA"
+        item = self.items[key]
+        path = market_cap.cache_path(self.snapshot, self.day)
+        data = json.loads(path.read_bytes())
+        data["volumes"] = {key: [item["securityId"], item["close"], 4000, 4023]}
+        save_json(path, data)
+        self.strategy.write_text("强度:=VOL; 通过:=强度=4023; 通过;", encoding="utf-8")
+        row = self.run_case()["rows"][0]
+        self.assertEqual((row["volume"], row["status"]), (4023, "pass"))
+        self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["selected"], 1)
+        data["volumes"][key][1] += 1
+        save_json(path, data)
+        self.assertEqual(self.run_case()["rows"][0]["volume"], 4000)
 
     def test_cap_floor_is_inclusive_preserves_rps_and_invalidates_results(self):
         original = self.run_case()

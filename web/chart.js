@@ -458,6 +458,7 @@ class DailyChart{
     $('dateWindow').innerHTML=icon('calendar',14)+firstDate(this.rows[this.start])+' — '+end+'<span>·　'+this.n+' 根'+unit+'K</span>';
     const msg=[];
     if(this.index&&this.rows.slice(this.start,this.start+this.n).some(onlyClose))msg.push('含仅收盘点位');
+    if(!this.index&&this.conflictWarning)msg.push(this.conflictWarning);
     if(!this.index&&this.actionWarning)msg.push(this.actionWarning);
     if(this.rows.at(-1)[0]<window.asof)msg.push('末日 '+this.rows.at(-1)[0]);
     if(this.omitted)msg.push('已略过 '+this.omitted+' 条零成交记录');

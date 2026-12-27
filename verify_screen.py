@@ -42,6 +42,8 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     check(report and report["signature"] == fingerprint(snapshot, root, source), "结果缺失或已经过期")
     day = report["day"]
     check(report["meta"].get("minMarketCap") == MIN_MARKET_CAP_USD, "最低市值条件不一致")
+    check(report["meta"].get("excludeUSDepositary") is True, "未执行美国存托股排除规则")
+    check(report["meta"].get("capAsOf") == market_cap.source_date(snapshot, day), "市值日期依据不一致")
     caps = market_cap.screen_caps(snapshot, day)
     if output is None:
         output = root / "preview" if report.get("preliminary") else root
@@ -130,9 +132,13 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     csv_rows = read_table(output / "selected.csv")
     check(len(selected) == len(csv_rows) and {r["代码"] for r in csv_rows} == selected,
           "入选 CSV 与终端名单不一致")
-    check(all(r["市值（美元）"] == str(caps.get("s:" + r["代码"])) and
+    check(all(r["美东日期"] == day == r["末日"] and
+              r["证券 ID"] == rows[r["代码"]]["securityId"] and
+              float(r["成交股数"]) == rows[r["代码"]]["volume"] and
+              r["市值日期依据"] == ("Nasdaq 标注" if report["meta"]["capAsOf"] else "收盘价量匹配") and
+              r["市值（美元）"] == str(caps.get("s:" + r["代码"])) and
               r["最低市值（美元）"] == str(MIN_MARKET_CAP_USD) for r in csv_rows),
-          "入选 CSV 市值与当日快照不一致")
+          "入选 CSV 日期、证券身份、成交量或市值与当日快照不一致")
     check(report["signature"] == fingerprint(snapshot, root, source), "校验时行情或公式发生变化")
     details = dict(day=day, symbols=len(rows), ranked=samples, checked=len(rows)*len(returns),
                    selected=len(selected), rules=len(report["meta"]["rules"]), signature=report["signature"])

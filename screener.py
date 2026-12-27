@@ -30,7 +30,7 @@ LOG = logging.getLogger("screener")
 INPUT = store.ROOT / "data" / "美股日线.parquet"
 PERIODS = {1: 120, 2: 250, 3: 50}
 DEMO = "强度:=EXTDATA_USER(3,0)/10; 趋势:=C>MA(C,30); 趋势 AND 强度>=90;"
-SCHEMA = 5
+SCHEMA = 6
 MIN_MARKET_CAP_USD = 10_000_000_000
 RECHECK_QUOTES = {"两源收盘价不符", "两源成交量不符"}
 
@@ -86,6 +86,9 @@ def fingerprint(snapshot, root=HOME, source=INPUT):
              Path(__file__).with_name("corporate_actions.py"), Path(__file__).with_name("screen_data.py"),
              root / "sources" / "funds.csv", *ledger_files(root)]
     files += [market_cap.cache_path(snapshot, day), Path(market_cap.__file__)]
+    base_day = getattr(snapshot, "baseline", {}).get("s")
+    if base_day and base_day != day:
+        files.append(market_cap.cache_path(snapshot, base_day))
     files += [Path(__file__).with_name(n) for n in ("security_master.py", "price_basis.py", "point_in_time.py")]
     data = [(f.name, f.stat().st_mtime_ns, f.stat().st_size) for f in files if f.is_file()]
     key = (SCHEMA, MIN_MARKET_CAP_USD, day, snapshot.version, getattr(snapshot, "issue_stamp", 0),
@@ -122,6 +125,15 @@ def market_rows(snapshot, pool, source=INPUT):
         """, [str(source)]).fetchnumpy()
     if not len(found["d"]):
         raise ValueError("没有可用的股票日线")
+    # Overlay the same verified share counts as the chart before calculating
+    # volume indicators. Match the actual base bar, not the latest row by slot.
+    corrections = market_cap.base_volumes(snapshot)
+    if corrections:
+        keys = [v["id"] for v in pool.values()]
+        for pos in np.flatnonzero(found["d"] == np.datetime64(snapshot.baseline["s"], "D").astype(int)):
+            entry = corrections.get(keys[found["slot"][pos]])
+            if entry and entry[1] == found["c"][pos] and entry[2] == found["v"][pos]:
+                found["v"][pos] = entry[3]
     return found
 
 
@@ -388,6 +400,8 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
         elif pending_actions:
             waiting.append("等待复权清单终核")
     rules, meta = strategy(root)
+    meta["excludeUSDepositary"] = True
+    meta["capAsOf"] = market_cap.source_date(snapshot, day)
     x, t, cuts, dates, prices, gaps, rows, ledger = prepare(
         snapshot, pool, quotes, actions, meta, source, progress, review.get("conflicts"))
     day = dates[-1]
@@ -491,6 +505,7 @@ def exports(root, payload, ledger):
               "RPS50", "RPS120", "RPS250", "首根日线", "末日", "日线数", "参与计算的成交日", "待核查", "历史提示"]
     header.extend(["证券 ID", "市值（美元）", "最低市值（美元）"])
     header.extend(x["name"] or "技术公式输出" for x in payload["meta"]["rules"])
+    header.append("市值日期依据")
 
     def fields(r):
         return [payload["day"], r["symbol"],
@@ -498,7 +513,8 @@ def exports(root, payload, ledger):
                 " + ".join(r["hits"]), r["close"], r["volume"],
                 r["rps50"], r["rps120"], r["rps250"], r["first"], r["last"], r["bars"],
                 r["tradedBars"], " / ".join(r["issues"]), " / ".join(r["notes"]), r["securityId"],
-                r["marketCap"], payload["meta"]["minMarketCap"], *r["values"]]
+                r["marketCap"], payload["meta"]["minMarketCap"], *r["values"],
+                ("Nasdaq 标注" if payload["meta"]["capAsOf"] else "收盘价量匹配") if r["marketCap"] else ""]
 
     csvfile("screen.csv", header, map(fields, rows))
     csvfile("selected.csv", header, (fields(r) for r in rows if r["status"] == "pass"))
@@ -547,7 +563,8 @@ def main():
             raise SystemExit("选股任务已在运行")
         payload = execute(Snapshot(), online=not args.offline, retry=args.refresh,
                           progress=lambda s: print(s, flush=True))
-        print(payload["day"], payload["counts"], payload["samples"], HOME / "selected.csv")
+        output = HOME / "preview" if payload["preliminary"] else HOME
+        print(payload["day"], payload["counts"], payload["samples"], output / "selected.csv")
 
 
 if __name__ == "__main__":
