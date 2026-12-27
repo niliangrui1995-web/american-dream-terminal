@@ -1,0 +1,346 @@
+"""Validated Nasdaq screener market caps in USD for the latest closed US stock session.
+
+The published amount is the vendor's for this exact listing. Do not combine
+classes or apply ADR conversion factors. A missing match has no fallback value.
+"""
+from collections import Counter
+from datetime import datetime, time
+from decimal import Decimal, ROUND_HALF_UP
+import hashlib
+import json
+import logging
+import math
+from pathlib import Path
+import re
+import threading
+import unicodedata
+
+import duckdb
+import requests
+
+import daily_store as store
+from daily_sources import ET
+from daily_update import calendar
+import screen_data
+import security_master
+
+
+URL = "https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=25&offset=0&download=true"
+LOG = logging.getLogger("market_cap")
+_LOCK = threading.Lock()
+MIN_UNDATED_MATCHES = 1000
+MAX_ATTEMPTS = 3
+RETRY_SECONDS = 30 * 60
+MAX_USD = 2**53 - 1
+NON_STOCK = re.compile(
+    r"\b(?:warrants?|wts?|adw|units?|rights?(?!\s+to\s+receive)|preferred|preference|"
+    r"debentures?|notes?|bonds?|etfs?|etns?|funds?|closed[- ]end|subscription receipts?|"
+    r"exchange[- ]traded|structured products?|index[- ]linked)\b", re.I
+)
+CLASS = re.compile(r"\b(?:class|series)\s+(?:[A-Z](?:-?\d+)?|\d+)\b", re.I)
+DESCRIPTION = re.compile(
+    r"\s+(?:(?:common |ordinary |capital |registered |subordinate |voting |new common |"
+    r"common subordinate voting |subordinate voting |non-voting |american ordinary |ord\.? )"
+    r"(?:stock|shares?|shs?)|american deposit[oa]ry|adss?|adrs?|par value)\b", re.I
+)
+NUMBER = re.compile(r"\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+FIELDS = ("symbol", "name", "lastsale", "volume", "marketCap")
+
+
+def _issuer(name):
+    value = " ".join(unicodedata.normalize("NFKC", name).casefold().split())
+    value = DESCRIPTION.split(CLASS.split(value, 1)[0], 1)[0]
+    value = re.sub(r"\((?:de|ny|tx|va|nv|the|canada|bermuda)\)", "", value)
+    value = re.sub(r"\b(?:the|and)\b|&", "", value)
+    value = re.sub(r"\bcorporation\b", "corp", value)
+    value = re.sub(r"\blimited\b", "ltd", value)
+    return re.sub(r"\W+", "", value)
+
+
+def _same_listing(local, remote):
+    if not remote or NON_STOCK.search(remote) or NON_STOCK.search(local):
+        return False
+    a, b = CLASS.search(local), CLASS.search(remote)
+    if a and b and a[0].casefold() != b[0].casefold():
+        return False
+    if " ".join(local.split()).casefold() == " ".join(remote.split()).casefold():
+        return True
+    name = _issuer(local)
+    return bool(name) and name == _issuer(remote)
+
+
+def _amount(value):
+    raw = str(value).strip()
+    if len(raw) > 36 or not NUMBER.fullmatch(raw):
+        return None
+    number = Decimal(raw.lstrip("$").replace(",", ""))
+    return number if 0 < number <= MAX_USD else None
+
+
+def _asof(value):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    value = str(value).strip()
+    if re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", value):
+        return datetime.strptime(value, "%m/%d/%Y").date().isoformat()
+    stamp = datetime.fromisoformat(value)
+    return (stamp.astimezone(ET) if stamp.tzinfo else stamp).date().isoformat()
+
+
+def _feed(payload, day):
+    result = json.loads(payload)
+    if result["status"]["rCode"] != 200:
+        raise ValueError("Nasdaq 市值批次状态异常")
+    data = result["data"]
+    asof = _asof(data.get("asOf"))
+    if asof and asof != day:
+        raise ValueError("Nasdaq 市值日期与收盘交易日不一致")
+    if not isinstance(data["rows"], list) or not 0 < len(data["rows"]) <= 50000:
+        raise ValueError("Nasdaq 市值列表为空或格式变化")
+    rows = {}
+    for row in data["rows"]:
+        code = row["symbol"]
+        if not isinstance(code, str) or not re.fullmatch(r"[A-Z0-9]+(?:[./-][A-Z0-9]+)?", code):
+            continue
+        symbol = code.replace("/", ".")
+        # Even identical duplicates can mask a share-class mapping collision.
+        rows[symbol] = None if symbol in rows else {k: row.get(k) for k in FIELDS}
+    return asof, rows
+
+
+def _day(snapshot):
+    return max((item["last"] for key, item in snapshot.items.items() if key.startswith("s:")), default="")
+
+
+def _folder(snapshot):
+    return Path(snapshot.dbfile).parent / "market_caps"
+
+
+def _root(snapshot):
+    return Path(snapshot.files["s"][0]).parent / "screening"
+
+
+def _now():
+    return datetime.now(ET)
+
+
+def _latest(moment):
+    return calendar(moment.astimezone(ET).date().isoformat(), moment)[1]
+
+
+def _fetch_window(moment, day):
+    """Do not mistake an intraday screener for the preceding session's close."""
+    local = moment.astimezone(ET)
+    _, latest, next_ready = calendar(local.date().isoformat(), moment)
+    in_session = (next_ready.astimezone(ET).date() == local.date() and local.time() >= time(9, 30))
+    return latest == day and not in_session
+
+
+def _current(snapshot, day):
+    return (bool(day) and _latest(_now()) == day
+            and getattr(snapshot, "asof", day) == day
+            and getattr(snapshot, "directory_day", "") in ("", day)
+            and snapshot.issue_stamp == security_master.stamp(snapshot.dbfile))
+
+
+def _stamp(snapshot):
+    def tag(path):
+        if not path.is_file():
+            return None
+        info = path.stat()
+        return [info.st_size, info.st_mtime_ns]
+
+    return [tag(Path(snapshot.files["s"][0])), tag(_root(snapshot) / "sources" / "funds.csv")]
+
+
+def _eligible(item, day):
+    return (item["id"] == "s:" + item["symbol"] and item["last"] == day
+            and item["category"] in ("equity_candidate", "other")
+            and "$" not in item["symbol"] and not item["symbol"].endswith((".U", ".W", ".R"))
+            and item.get("securityId") and not item.get("identityIssue")
+            and item.get("issueStart", "0001-01-01") <= day and not NON_STOCK.search(item["name"]))
+
+
+def _daily(snapshot, day):
+    """Use the same base and SQLite sequence cutoff as the quote API."""
+    with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
+        rows = db.execute("""SELECT 's:' || symbol, close, volume FROM read_parquet(?)
+                             WHERE date_et=?::DATE""", [str(snapshot.files["s"][0]), day]).fetchall()
+    if snapshot.version and Path(snapshot.dbfile).is_file():
+        with store.connect(snapshot.dbfile) as db:
+            rows.extend(db.execute("""SELECT ticker,close,volume FROM bars
+                WHERE day=? AND ticker LIKE 's:%' AND seq<=?""", (day, snapshot.version)))
+    unique = {}
+    for key, close, volume in rows:
+        unique[key] = None if key in unique else (close, volume)
+    return unique
+
+
+def _validate(snapshot, day, payload):
+    asof, quotes = _feed(payload, day)
+    daily = _daily(snapshot, day)
+    counts, skipped, values = Counter(), {}, {}
+    for symbol, item in screen_data.stocks(snapshot, _root(snapshot)).items():
+        key = item["id"]
+        bar = daily.get(key)
+        quote = quotes.get(symbol)
+        if not _eligible(item, day):
+            skipped[key] = "inactive_or_ineligible"
+        elif (not bar or not all(v is not None and math.isfinite(v) and v > 0 for v in bar)
+              or item["close"] != bar[0]):
+            skipped[key] = "missing_or_invalid_session"
+        elif quote is None:
+            skipped[key] = "duplicate" if symbol in quotes else "no_listing"
+        elif not isinstance(quote["name"], str) or not _same_listing(item["name"], quote["name"]):
+            skipped[key] = "identity"
+        else:
+            price, volume = _amount(quote["lastsale"]), _amount(quote["volume"])
+            if (not str(quote["lastsale"]).strip().startswith("$") or not price
+                    or abs(float(price) - bar[0]) > .0101):
+                skipped[key] = "price"
+            elif (not volume or volume != int(volume)
+                  or abs(int(volume) - bar[1]) > max(50, .03 * bar[1])):
+                skipped[key] = "volume"
+            else:
+                counts["matched"] += 1
+                cap = _amount(quote["marketCap"])
+                amount = int(cap.to_integral_value(rounding=ROUND_HALF_UP)) if cap else 0
+                if not amount:
+                    skipped[key] = "no_market_cap"
+                else:
+                    values[key] = [item["securityId"], item["close"], amount]
+    counts.update(skipped.values())
+    comparable = len(skipped) + len(values) - counts["inactive_or_ineligible"] - counts["missing_or_invalid_session"]
+    if not values or (not asof and counts["matched"] < max(comparable * .9, MIN_UNDATED_MATCHES)):
+        raise ValueError("Nasdaq 同日价量匹配不足，保留原有市值缓存")
+    return dict(day=day, version=snapshot.version, identityRevision=str(snapshot.issue_stamp),
+                files=_stamp(snapshot), source="Nasdaq", asOf=asof, sourceURL=URL,
+                sourceSHA256=hashlib.sha256(payload).hexdigest(), counts=dict(counts),
+                checked=comparable, skipped=skipped, entries=values)
+
+
+def _download():
+    response = requests.get(URL, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
+                            timeout=(5, 20), allow_redirects=False)
+    if response.status_code != 200 or len(response.content) > 25000000:
+        raise ValueError("Nasdaq 市值抓取失败")
+    return response.content
+
+
+def _cache_read(snapshot, day):
+    try:
+        data = screen_data.read_json(_folder(snapshot) / f"{day}.json")
+    except (ValueError, OSError):
+        return None
+    if (isinstance(data, dict) and isinstance(data.get("entries"), dict)
+            and data.get("day") == day and data.get("source") == "Nasdaq"
+            and data.get("version") == snapshot.version and data.get("files") == _stamp(snapshot)
+            and data.get("identityRevision") == str(snapshot.issue_stamp)):
+        return data
+
+
+def _stored_batch(folder, day):
+    try:
+        batch = screen_data.read_json(folder / "source.json", {})
+        if batch.get("day") != day:
+            return None
+        payload = batch["payload"].encode("utf-8")
+        if hashlib.sha256(payload).hexdigest() != batch["sha256"]:
+            return None
+        if not _fetch_window(datetime.fromisoformat(batch["captured"]), day):
+            return None
+        # Older caches did not mark a batch verified. Only reuse one if a
+        # validated publication exists for the very same response.
+        if not batch.get("verified"):
+            prior = screen_data.read_json(folder / f"{day}.json", {})
+            if prior.get("sourceSHA256") != batch["sha256"]:
+                return None
+        return payload
+    except (OSError, KeyError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def _fetch_validated(snapshot, day, folder):
+    """No timer or sleep. Retry only when the existing update loop calls us."""
+    now = _now()
+    if not _fetch_window(now, day):
+        return None
+    attempt = folder / "attempt.json"
+    previous = screen_data.read_json(attempt, {})
+    count = 0
+    if previous.get("day") == day:
+        count = previous.get("count", 1)
+        retry_at = previous.get("retryAfter", attempt.stat().st_mtime + RETRY_SECONDS)
+        if count >= MAX_ATTEMPTS or now.timestamp() < retry_at:
+            return None
+    record = dict(day=day, count=count + 1, retryAfter=now.timestamp() + RETRY_SECONDS)
+    screen_data.save_json(attempt, record)
+    try:
+        payload = _download()
+        captured = _now()
+        if not _fetch_window(captured, day):
+            raise ValueError("Nasdaq 市值请求跨越可用收盘时段")
+        result = _validate(snapshot, day, payload)
+        if not _current(snapshot, day):
+            raise ValueError("证券目录或交易日已变更")
+        screen_data.save_json(folder / "source.json", dict(
+            day=day, captured=captured.isoformat(), sha256=result["sourceSHA256"],
+            verified=True, payload=payload.decode("utf-8")))
+        return result
+    except Exception:
+        record["retryAfter"] = _now().timestamp() + RETRY_SECONDS
+        screen_data.save_json(attempt, record)
+        raise
+
+
+def _refresh(snapshot, day):
+    folder = _folder(snapshot)
+    with _LOCK, store.writer_lock(folder / "refresh") as locked:
+        if not locked or not _current(snapshot, day):
+            return
+        cached = _cache_read(snapshot, day)
+        if cached:
+            return len(cached["entries"])
+        payload = _stored_batch(folder, day)
+        result = _validate(snapshot, day, payload) if payload is not None else _fetch_validated(snapshot, day, folder)
+        if result and _current(snapshot, day):
+            screen_data.save_json(folder / f"{day}.json", result)
+            return len(result["entries"])
+
+
+def refresh(snapshot, *, progress=None):
+    """Run from the existing post-close worker. Market caps must not block quote updates."""
+    try:
+        day = _day(snapshot)
+        if progress:
+            progress("核对 Nasdaq 美元市值")
+        count = _refresh(snapshot, day)
+        if count is not None:
+            LOG.info("%s Nasdaq 市值已核对 %d 只", day, count)
+        return count
+    except Exception:
+        LOG.warning("市值核对未完成，保留已验证的本地缓存", exc_info=True)
+        return None
+
+
+def catalog(snapshot):
+    """Read local values only. Do not expose another day or another issue's record."""
+    day = _day(snapshot)
+    result = dict(day=day, version=snapshot.version, identityRevision=str(snapshot.issue_stamp),
+                  source="Nasdaq", caps={})
+    try:
+        if not _current(snapshot, day):
+            return result
+        cache = _cache_read(snapshot, day)
+        if not cache:
+            return result
+        valid = {}
+        for key, (sid, close, amount) in cache["entries"].items():
+            item = snapshot.items.get(key)
+            if (item and item["id"] == key and _eligible(item, day) and item["securityId"] == sid
+                    and item["close"] == close and type(amount) is int and 0 < amount <= MAX_USD):
+                valid[key] = amount
+        result["caps"] = valid
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        LOG.warning("本地市值缓存不可用", exc_info=True)
+    return result

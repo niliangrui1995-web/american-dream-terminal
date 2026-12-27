@@ -83,9 +83,8 @@
 .detailStatus{display:inline-block;margin:12px 0 6px;background:var(--raise)}
 .detailTime{font-size:12px;color:#99a6bb;line-height:19px}
 .screenWarnings{margin:12px 0 6px;padding:9px 12px;border-radius:6px}
-.reviewGuide,.capitalStamp{color:var(--muted,#a4b3ca);font-size:12px;line-height:1.65;margin-top:8px}
+.reviewGuide{color:var(--muted,#a4b3ca);font-size:12px;line-height:1.65;margin-top:8px}
 .reviewGuide b{color:var(--warm)}
-.capitalStamp{font-variant-numeric:tabular-nums}
 .screenMetrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 8px;padding:15px 0;border-bottom:1px solid var(--stroke)}
 .screenMetrics small,.screenMetrics strong{display:block}
 .screenMetrics small{font-size:12px;color:#9eacc1;line-height:20px}

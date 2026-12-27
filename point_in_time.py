@@ -1,9 +1,8 @@
-"""Immutable daily cross-sections. Missing float or ranks remain unknown.
+"""Immutable daily cross-sections. Missing rankings remain unknown.
 
 A completed observation is identified by (trading day, publication time,
 security ID). A later rerun is a new edition, never a revision in place.
 """
-from collections import defaultdict
 from contextlib import closing
 from datetime import date, datetime, time
 import hashlib
@@ -24,9 +23,11 @@ CREATE TABLE IF NOT EXISTS editions(
  size INTEGER NOT NULL, eligible INTEGER NOT NULL, digest TEXT NOT NULL,
  UNIQUE(day,signature,digest));
 CREATE INDEX IF NOT EXISTS edition_day ON editions(day,available);
+"""
+MEMBERS = """
 CREATE TABLE IF NOT EXISTS members(
  edition INTEGER NOT NULL REFERENCES editions(id), sid TEXT NOT NULL, symbol TEXT NOT NULL,
- name TEXT NOT NULL, status TEXT NOT NULL, shares INTEGER, volume REAL, close REAL,
+ name TEXT NOT NULL, status TEXT NOT NULL, volume REAL, close REAL,
  r50 INTEGER, r120 INTEGER, r250 INTEGER, stamp TEXT, source TEXT, reason TEXT,
  PRIMARY KEY(edition,sid), UNIQUE(edition,symbol)
 ) WITHOUT ROWID;
@@ -58,34 +59,6 @@ def signature(root, day):
 def sid_of(item):
     return item.get("securityId") or ids.issue_id(item["id"], item.get("name", ""),
         item.get("category", ""), item.get("exchange", ""), item.get("issueStart", "0001-01-01"))
-
-
-def guard_classes(day, pool, quotes):
-    """Check share units only. Different classes always retain their own prices and rankings."""
-    checked = quotes.copy()
-    totals = defaultdict(list)
-    for symbol, item in pool.items():
-        record = quotes.get(symbol)
-        if not record or record.get("asof") != day or record.get("note"):
-            continue
-        shares, total = record.get("shares"), record.get("total")
-        if (type(shares) is not int or type(total) is not int or
-                not 0 < shares <= total < 2**63):
-            checked[symbol] = dict(record, shares=None, note="流通股数或总股数单位无效")
-            continue
-        cik = item.get("issuerCik")
-        if (cik and not item.get("identityIssue") and
-                record.get("securityId", sid_of(item)) == sid_of(item)):
-            totals[cik, record.get("source"), total].append(symbol)
-    for (_, _, total), symbols in totals.items():
-        if len(symbols) > 1 and sum(quotes[s]["shares"] for s in symbols) > total:
-            # Only compare classes whose provider reports the very same total.
-            # When an independently disqualified class is already out, do not
-            # let it disqualify a different, otherwise consistent class.
-            for symbol in symbols:
-                checked[symbol] = dict(quotes[symbol], shares=None,
-                                       note="同一发行人多股类的流通股数合计超过共同总股数，待核实")
-    return checked
 
 
 def check_membership(snapshot, day, pool):
@@ -138,6 +111,42 @@ def pack_ranks(row):
     return out
 
 
+def checksum(records):
+    return hashlib.sha256(json.dumps(records, allow_nan=False, ensure_ascii=False).encode()).hexdigest()
+
+
+def initialize(db):
+    """Migrate legacy signals into observations, preserving dated prices and ranks.
+
+    Verify each old edition first. A damaged archive must cause a rollback,
+    never a new digest certifying the damaged observations.
+    """
+    db.executescript(SCHEMA + MEMBERS)
+    fields = tuple(r[1] for r in db.execute("PRAGMA table_info(members)"))
+    current = ("edition", "sid", "symbol", "name", "status", "volume", "close",
+               "r50", "r120", "r250", "stamp", "source", "reason")
+    if fields == current:
+        return
+    if len(fields) != 14 or fields[:5] + fields[6:] != current:
+        raise ValueError("无法识别历史行情的表结构")
+    db.execute("PRAGMA secure_delete=ON")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("ALTER TABLE members RENAME TO old_members")
+        db.execute(MEMBERS)
+        for index, size, digest in db.execute("SELECT id,size,digest FROM editions").fetchall():
+            records = db.execute("SELECT * FROM old_members WHERE edition=? ORDER BY symbol",
+                                 (index,)).fetchall()
+            if len(records) != size or checksum([r[1:] for r in records]) != digest:
+                raise ValueError("旧版历史快照内容与记录不一致")
+            new = [(*r[1:4], "observed", *r[6:11], None, None, "") for r in records]
+            traded = sum(bool(r[4] and r[4] > 0) for r in new)
+            db.executemany("INSERT INTO members VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           ((index, *r) for r in new))
+            db.execute("UPDATE editions SET eligible=?, digest=? WHERE id=?", (traded, checksum(new), index))
+        db.execute("DROP TABLE old_members")
+
+
 def publish(root, snapshot, pool, quotes, payload):
     """Persist the full universe including rejected and nontrading constituents."""
     day, available = payload["day"], payload["generated"]
@@ -154,29 +163,31 @@ def publish(root, snapshot, pool, quotes, payload):
         if r.get("securityId") != sid:
             raise ValueError("选股与档案的证券身份不一致")
         valid = (r["last"] == day and r["volume"] > 0 and not item.get("identityIssue")
-                 and item.get("issueStart", "") <= day and r["shares"] is not None)
-        if valid and (quote.get("asof") != day or quote.get("shares") != r["shares"] or
-                      quote.get("securityId", sid) != sid or not 0 < r["shares"] <= quote["total"]):
-            raise ValueError("流通股数的日期、股类或上限不符")
-        if valid and quote.get("source") == "tencent_us":
+                 and not r.get("identityIssue") and item.get("issueStart", "") <= day)
+        if quote and (quote.get("asof") != day or quote.get("securityId", sid) != sid):
+            if valid:
+                raise ValueError("对照行情日期或证券身份与当期档案冲突")
+            quote = {}
+        if quote.get("source") == "tencent_us":
             seen = datetime.strptime(quote.get("time", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=NY)
             if seen.date().isoformat() != day or seen.timestamp() > available:
-                raise ValueError("流通股数的采样日期或可用时间与当期档案冲突")
+                raise ValueError("收盘行情的采样日期或可用时间与当期档案冲突")
         if r["status"] == "pass" and (not valid or r["issues"]):
             raise ValueError("不可验证的证券不能发布入选记录")
         eligible += int(valid)
-        records.append((sid, s, item["name"], r["status"], int(r["shares"]) if valid else None,
+        records.append((sid, s, item["name"], r["status"],
                         float(r["volume"]) if r["last"] == day else None,
                         float(r["close"]) if r["last"] == day and r["close"] is not None else None,
-                        *pack_ranks(r), quote.get("time"), quote.get("source"), " / ".join(r["issues"])))
+                        *pack_ranks(r), quote.get("time"),
+                        quote.get("source"), " / ".join(r["issues"])))
     if len(records) != len(pool) or len({r[0] for r in records}) != len(pool):
         raise ValueError("股票池缺失或重复")
     records.sort(key=lambda r: r[1])
-    digest = hashlib.sha256(json.dumps(records, allow_nan=False, ensure_ascii=False).encode()).hexdigest()
+    digest = checksum(records)
     target = path(root)
     target.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(target, timeout=10)) as db:
-        db.executescript(SCHEMA)
+        initialize(db)
         with db:
             db.execute("BEGIN IMMEDIATE")
             cur = db.execute("""INSERT OR IGNORE INTO editions
@@ -185,13 +196,13 @@ def publish(root, snapshot, pool, quotes, payload):
                     payload["eventsThrough"], len(records), eligible, digest))
             if cur.rowcount:
                 index = cur.lastrowid
-                db.executemany("INSERT INTO members VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                db.executemany("INSERT INTO members VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                ((index, *r) for r in records))
             else:
                 index = db.execute("""SELECT id FROM editions WHERE day=? AND signature=? AND digest=?""",
                                    (day, payload["signature"], digest)).fetchone()[0]
         return dict(edition=index, directoryDay=getattr(snapshot, "directory_day", ""),
-                    datedFloat=eligible, membershipVerified=day == edition,
+                    traded=eligible, membershipVerified=day == edition,
                     pendingListings=pending, digest=digest)
 
 
@@ -212,38 +223,28 @@ def replay(root, day, *, known_at=None):
         if len(members) != edition["size"]:
             raise ValueError("历史快照缺少证券")
         raw = [tuple(r)[1:] for r in members]
-        digest = hashlib.sha256(json.dumps(raw, allow_nan=False, ensure_ascii=False).encode()).hexdigest()
+        digest = checksum(raw)
         if digest != edition["digest"]:
             raise ValueError("历史快照内容与记录不一致")
         rows = []
         for member in members:
+            if len(member) != 13:
+                raise ValueError("请先运行一次最新选股以升级历史档案")
             r = dict(member)
             for n in PERIODS:
                 v = r.pop("r"+str(n))
                 r["rps"+str(n)] = None if v is None else v / 10.
-            r["turnover"] = r["volume"] * 100 / r["shares"] if r["shares"] else None
             rows.append(r)
         return {**dict(edition), "rows": rows}
 
 
 def load_inputs(root, pool, rows, dates, t, cuts, x, ranks):
-    """Restore actual historical denominators and exact historical cross-sectional ranks.
-
-    Historical volumes in the current chart use today's share unit. Convert a
-    prior float by the actual split ratio, including when the price feed already
-    reflected that split. Never use adjusted prices to infer a share count.
-    """
+    """Use only historical ranks from the same security and comparable traded volume."""
     day = dates[-1]
     mapping = {sid_of(a): j for j, a in enumerate(pool.values())}
-    saved = 0
     days = 0
-    floating = np.full(len(t), np.nan)
-    for j, r in enumerate(rows):
-        if r["last"] == day and r["shares"] and r["volume"] > 0:
-            floating[cuts[j+1]-1] = r["shares"]
-    x["capital"] = floating
     if not path(root).is_file():
-        return dict(priorDays=0, priorFloats=0)
+        return dict(priorDays=0)
     positions = {d: i for i, d in enumerate(dates)}
     with closing(read(root)) as db:
         archived = [r[0] for r in db.execute("""SELECT DISTINCT day FROM editions
@@ -270,19 +271,15 @@ def load_inputs(root, pool, rows, dates, t, cuts, x, ranks):
                 continue
             splits = current.get("shareSteps", ())
             multiplier = math.prod(1./ratio for ex, ratio in splits if d < ex <= day)
-            # A later revision of the historical volume is not an excuse to
-            # divide by an unrelated share count. Only rounding is tolerated.
+            # Revisions beyond split rounding invalidate the old observation.
             if not r["volume"] or not math.isclose(r["volume"] * multiplier, x["v"][i],
                                                   abs_tol=1., rel_tol=1e-6):
                 continue
-            if r["shares"]:
-                floating[i] = r["shares"] * multiplier
-                saved += 1
             for n in PERIODS:
                 v = r["rps"+str(n)]
                 if v is not None:
                     ranks[n][when, j] = round(v*10)
-    return dict(priorDays=days, priorFloats=saved)
+    return dict(priorDays=days)
 
 
 def coverage(root):
@@ -298,7 +295,7 @@ def coverage(root):
 def main():
     import argparse
     from daily_store import ROOT
-    parser = argparse.ArgumentParser(description="回看各日已经留存的股票池、股本和排名")
+    parser = argparse.ArgumentParser(description="回看各日已经留存的股票池、日线和排名")
     parser.add_argument("--day", type=date.fromisoformat, help="美东交易日期 YYYY-MM-DD")
     parser.add_argument("--known-at", type=datetime.fromisoformat, help="决策时间，带时区的 ISO 8601")
     parser.add_argument("--symbol", help="只显示该代码在指定日期的记录")

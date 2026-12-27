@@ -1,10 +1,10 @@
-"""Dated US float and corporate-action inputs. Never impute float from total shares."""
+"""Dated closing quotes and corporate actions for the US market."""
 import csv
 from datetime import date, datetime
 import hashlib
 import json
 from functools import lru_cache
-from math import isclose, isfinite
+from math import isfinite
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
@@ -81,16 +81,14 @@ def market_close(day):
     return end.astimezone(ET).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def parse_capital(body, day, wanted):
-    """Validate symbol, date, currency, unit, float vs total and both implied market caps.
-
-    US quote fields 62 and 63 are share counts. The feed's field 38 can have
-    a different denominator. Do not use that rounded turnover value.
-    """
+def parse_closing_quotes(body, day, wanted):
+    """Keep just the closing trade and volume used for independent bar checks."""
+    close = market_close(day)
+    conflicted = set()
     result = {}
     for line in body.decode("gb18030", errors="replace").splitlines():
         x = line.split("~")
-        if len(x) < 64 or x[35] != "USD" or x[56] != "GP":
+        if len(x) < 57 or x[35] != "USD" or x[56] != "GP":
             continue
         label = x[0].partition('="')[0]
         code, _, suffix = x[2].rpartition(".")
@@ -99,37 +97,24 @@ def parse_capital(body, day, wanted):
             continue
         try:
             stamp = datetime.strptime(x[30], "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
-            if stamp.date().isoformat() != day:
+            if stamp.date().isoformat() != day or x[30] < close:
                 continue
             price, volume = float(x[3]), int(x[6])
             if not isfinite(price) or price <= 0 or volume < 0 or volume != int(x[36]):
                 continue
-            total, free = int(x[62] or 0), int(x[63] or 0)
-            total_cap, free_cap = float(x[45] or 0) * 1e8, float(x[44] or 0) * 1e8
         except (ValueError, OverflowError):
             continue
-        note = ""
-        if x[30] < market_close(day):
-            note = "股本快照早于当日收盘"
-        elif min(free, total) <= 0:
-            note = "缺流通股本"
-        elif free > total:
-            note = "流通股本超过总股本"
-        elif (not all(isfinite(v) and v > 0 for v in (total_cap, free_cap))
-              or not isclose(free_cap, free / total * total_cap, rel_tol=0.001, abs_tol=1200)
-              or not isclose(price, free_cap / free, rel_tol=0.003, abs_tol=0.006 + 600 / free)):
-            note = "市值与股本不符"
-        row = dict(asof=day, time=x[30], price=price, volume=volume, total=total or None,
-                   shares=free if not note else None, note=note, source="tencent_us")
+        row = dict(asof=day, time=x[30], price=price, volume=volume, source="tencent_us")
         symbol = wanted[code]
         if symbol in result and result[symbol] != row:
-            row.update(shares=None, note="股本来源重复且不一致")
+            conflicted.add(symbol)
         result[symbol] = row
-    return result
+    return {s: v for s, v in result.items() if s not in conflicted}
 
 
-def sync_capital(root, day, names, feeds, progress, batches=(), *, retry=False, recheck=()):
-    path = root / "capital" / (day + ".json")
+def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, recheck=()):
+    """Reuse closing prints. Only request symbols with actual cross-source conflicts."""
+    path = root / "closing_quotes" / (day + ".json")
     # Never resolve a vendor-code collision by whichever instrument came last.
     mapping, ambiguous = {}, set()
     for s in names:
@@ -163,26 +148,22 @@ def sync_capital(root, day, names, feeds, progress, batches=(), *, retry=False, 
         if qq_code("s:" + symbol) in ambiguous:
             records.pop(symbol, None)
     for body in batches:
-        merge(parse_capital(body, day, mapping))
+        merge(parse_closing_quotes(body, day, mapping))
     if batches:
         save_json(path, records)
-    todo = sorted(k for k, s in mapping.items() if s not in records or s in recheck or
-                  (isinstance(names, dict) and records[s].get("securityId")
-                   and names[s].get("securityId") != records[s]["securityId"]) or
-                  (records[s].get("time") and records[s]["time"] < market_close(day)) or
-                  (retry and not records[s].get("shares")))
+    todo = sorted(k for k, s in mapping.items() if s in recheck)
     if feeds:
         for start in range(0, len(todo), 75):
             request = todo[start:start + 75]
-            progress(f"补充流通股本 · {start + 1}–{start + len(request)} / {len(todo)}")
+            progress(f"复核收盘价量 · {start + 1}–{start + len(request)} / {len(todo)}")
             url = "https://qt.gtimg.cn/q=" + ",".join("us" + s for s in request)
             try:
-                raw, _ = feeds.get("腾讯股本", url, delay=0.55)
+                raw, _ = feeds.get("腾讯收盘复核", url, delay=0.55)
             except Unavailable:
-                if "腾讯股本" in feeds.blocked:
+                if "腾讯收盘复核" in feeds.blocked:
                     break
                 continue
-            incoming = parse_capital(raw, day, {k: mapping[k] for k in request})
+            incoming = parse_closing_quotes(raw, day, {k: mapping[k] for k in request})
             if incoming:
                 merge(incoming)
                 save_json(path, records)

@@ -15,28 +15,26 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from corporate_actions import Actions, ledger_files, read_table
+from corporate_actions import Actions, ledger_files
 import point_in_time as history
 import security_master as identities
 from price_basis import checked_plan
 import daily_store as store
 from daily_sources import Feeds, Paused, Unavailable
 from daily_update import sessions
-from screen_data import HOME, atomic, market_close, read_json, save_json, stocks, sync_capital, sync_events
+from screen_data import HOME, atomic, market_close, read_json, save_json, stocks, sync_closing_quotes, sync_events
 from tdx_engine import compile_rules, evaluate, RuleError
 
 LOG = logging.getLogger("screener")
 INPUT = store.ROOT / "data" / "美股日线.parquet"
 PERIODS = {1: 120, 2: 250, 3: 50}
 DEMO = "强度:=EXTDATA_USER(3,0)/10; 趋势:=C>MA(C,30); 趋势 AND 强度>=90;"
-SCHEMA = 3
-RECHECK_QUOTES = {"缺当日流通股本", "股本快照早于当日收盘", "股本快照与收盘价不符",
-                  "两源成交量不符", "股本时间戳无效", "股本时间戳与交易日不一致",
-                  "缺流通股本", "股本来源重复且不一致", "市值与股本不符"}
+SCHEMA = 4
+RECHECK_QUOTES = {"两源收盘价不符", "两源成交量不符"}
 
 
 def quote_gaps(result, day):
-    """Only retry missing or contradictory observations of today's active issues."""
+    """Only retry contradictory closing observations of today's active issues."""
     if not result or result.get("day") != day:
         return set()
     return {r["symbol"] for r in result.get("rows", ())
@@ -57,8 +55,7 @@ def strategy(root):
     meta = dict(title=layout.get("title", "本地策略" if source.exists() else "示例 · 价格与强度"),
                 branches=branches, percent=layout.get("percent", []),
                 rules=[dict(name=r.name, expr=r.source, label=labels.get(r.name, "")) for r in rules],
-                history=int(layout.get("history", 1)), requireAll=bool(layout.get("requireAll", False)),
-                requireLocalFloat=bool(layout.get("requireLocalFloat", False)))
+                history=int(layout.get("history", 1)), requireAll=bool(layout.get("requireAll", False)))
     if not 1 <= meta["history"] <= 10000:
         raise RuleError("最少日线数不正确")
     return rules, meta
@@ -82,11 +79,10 @@ def check_cutoff(snapshot):
 
 def fingerprint(snapshot, root=HOME, source=INPUT):
     day = stock_day(snapshot)
-    files = [source, root / "strategy.tdx", root / "strategy.json", root / "capital" / (day + ".json"),
+    files = [source, root / "strategy.tdx", root / "strategy.json", root / "closing_quotes" / (day + ".json"),
              Path(__file__), Path(__file__).with_name("tdx_engine.py"), Path(__file__).with_name("listing_history.py"),
              Path(__file__).with_name("corporate_actions.py"), Path(__file__).with_name("screen_data.py"),
-             root / "sources" / "funds.csv", root / "sources" / "float_review.csv",
-             root / "sources" / "adr_scope.csv", *ledger_files(root)]
+             root / "sources" / "funds.csv", *ledger_files(root)]
     files += [Path(__file__).with_name(n) for n in ("security_master.py", "price_basis.py", "point_in_time.py")]
     data = [(f.name, f.stat().st_mtime_ns, f.stat().st_size) for f in files if f.is_file()]
     key = (SCHEMA, day, snapshot.version, getattr(snapshot, "issue_stamp", 0),
@@ -194,33 +190,23 @@ def write_rps(root, names, dates, t, x, scores):
 
 
 def quality(record, price, vol, day):
+    """Only an independent print from the same close can invalidate a bar."""
     if not record or record.get("asof") != day:
-        return "缺当日流通股本"
-    if (type(record.get("price")) not in (float, int) or not np.isfinite(record["price"])
-            or record["price"] <= 0):
-        return "股本快照与收盘价不符"
-    if type(record.get("volume")) not in (int, float) or not np.isfinite(record["volume"]) or record["volume"] < 0:
-        return "两源成交量不符"
-    # A share-class issue must not hide a price or volume conflict. The
-    # latter also disqualifies the close as an endpoint for ranking.
-    if abs(record["price"] - price) > max(.01, .005 * price):
-        return "股本快照与收盘价不符"
-    if abs(record["volume"] - vol) > max(100, .03 * vol):
-        return "两源成交量不符"
+        return ""
     stamp = record.get("time")
     if stamp or record.get("source") == "tencent_us":
         try:
             when = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
         except (ValueError, TypeError):
-            return "股本时间戳无效"
-        if when.date().isoformat() != day:
-            return "股本时间戳与交易日不一致"
-        if stamp < market_close(day):
-            return "股本快照早于当日收盘"
-    if record.get("note"):
-        return record["note"]
-    if not record.get("shares") or not 0 < record["shares"] <= (record.get("total") or 0):
-        return "股本缺失或异常"
+            return ""
+        if when.date().isoformat() != day or stamp < market_close(day):
+            return ""
+    if (type(record.get("price")) not in (float, int) or not np.isfinite(record["price"])
+            or record["price"] <= 0 or abs(record["price"] - price) > max(.01, .005 * price)):
+        return "两源收盘价不符"
+    if (type(record.get("volume")) not in (int, float) or not np.isfinite(record["volume"])
+            or record["volume"] < 0 or abs(record["volume"] - vol) > max(100, .03 * vol)):
+        return "两源成交量不符"
     return ""
 
 
@@ -257,7 +243,7 @@ def prepare(snapshot, pool, quotes, actions, meta, source, progress):
         usable = int(np.searchsorted(days, floor)) if floor else 0
         if usable:
             if len(days) - usable < meta["history"]:
-                reasons.append("经核实的连续历史不足" if usable < len(days) else "证券或股本变更待核实")
+                reasons.append("经核实的连续历史不足" if usable < len(days) else "证券或公司行动待核实")
             # Use precisely the same continuous adjusted interval as the chart.
             # Earlier raw observations remain available for investigation.
             for field in ("o", "h", "l", "c", "v"):
@@ -278,18 +264,15 @@ def prepare(snapshot, pool, quotes, actions, meta, source, progress):
             reasons.append("缺当日日线")
         if v[-1] <= 0:
             reasons.append("无有效成交量")
-        ref = quotes.get(sym)
+        ref = quotes.get(sym) if days[-1] == day else None
         bad = quality(ref, c[-1], v[-1], day)
         identity_issue = item.get("identityIssue")
         if ref and ref.get("securityId", history.sid_of(item)) != history.sid_of(item):
-            identity_issue = "股本与当前证券身份不一致"
+            identity_issue = "收盘记录与当前证券身份不一致"
         if identity_issue:
             reasons.append(identity_issue)
         if bad:
             reasons.append(bad)
-            if ref and ref.get("note") and bad != ref["note"]:
-                reasons.append(ref["note"])
-        shares = None if bad or identity_issue or days[-1] != day or v[-1] <= 0 else ref["shares"]
         if hi - lo < meta["history"]:
             reasons.append(f"历史不足 {meta['history']} 根")
         recent = min(hi - lo, max(meta["history"], 279))
@@ -303,18 +286,16 @@ def prepare(snapshot, pool, quotes, actions, meta, source, progress):
             prices[times, j] = np.nan
         if usable:
             prices[times[:usable], j] = np.nan
-        if days[-1] == day and bad in ("股本快照与收盘价不符", "两源成交量不符"):
+        if bad:
             prices[times[-1], j] = np.nan
         row = dict(symbol=sym, first=days[0], last=days[-1], bars=int(hi-lo),
                    securityId=history.sid_of(item), identityIssue=identity_issue or "",
-                   continuityFrom=floor, capitalTime=(ref or {}).get("time") if shares else None,
-                   capitalSource=(ref or {}).get("source") if shares else None,
+                   continuityFrom=floor,
                    shareSteps=[[e[4], e[5]] for e in plan.events if e[3] == "split"],
                    historyRisk=bool(usable or plan.issues or plan.warnings or
                                     times[-1] - times[0] + 1 != len(days) or np.any(v <= 0)),
                    tradedBars=int(np.count_nonzero(v[usable:] > 0)),
-                   close=float(c[-1]), volume=float(v[-1]), shares=shares,
-                   turnover=float(v[-1]) / shares * 100 if shares and v[-1] > 0 and days[-1] == day else None,
+                   close=float(c[-1]), volume=float(v[-1]),
                    issues=list(dict.fromkeys(reasons)), notes=notes[-3:])
         rows.append(row)
     np.cumsum(gaps, axis=0, dtype=np.uint16, out=gaps)
@@ -348,7 +329,6 @@ def run_rules(rules, rows, x, t, cuts, ranks, progress, stop):
 
         inputs = {k: pack(x[k.lower()][part]) for k in "OHLC"}
         inputs["VOL"] = pack(x["v"][part])
-        inputs["CAPITAL"] = pack(x["capital"][part])
         ext = {}
         for channel, period in PERIODS.items():
             vals = ranks[period][t[part], slots]
@@ -374,8 +354,6 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     history.check_membership(snapshot, stock_day(snapshot), pool)
     signature = fingerprint(snapshot, root, source)
     rules, meta = strategy(root)
-    received = sum(bool(quotes.get(sym, {}).get("shares")) for sym in pool)
-    quotes = verified_capital(root, stock_day(snapshot), pool, quotes, meta)
     x, t, cuts, dates, prices, gaps, rows, ledger = prepare(
         snapshot, pool, quotes, actions, meta, source, progress)
     day = dates[-1]
@@ -418,13 +396,12 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
         row["hits"] = [key for key, i in branch_indices.items()
                        if row["values"][i] == 1 and row["status"] == "pass"]
     counts = Counter(r["status"] for r in rows)
-    if any(r["status"] == "pass" and (r["last"] != day or r["volume"] <= 0 or not r["shares"]
+    if any(r["status"] == "pass" and (r["last"] != day or r["volume"] <= 0
                                        or r["issues"] or r["values"][-1] != 1) for r in rows):
         raise ValueError("选股结果未通过完整性校验")
     payload = dict(day=day, version=snapshot.version, generated=int(time.time()), meta=meta,
                    counts=dict(counts), samples=samples, covered=covered, total=count,
-                   availableFloat=received, classChecked=sum(bool(quotes.get(sym, {}).get("shares")) for sym in pool),
-                   validFloat=sum(bool(r["shares"]) for r in rows), eventsThrough=actions.through,
+                   eventsThrough=actions.through,
                    signature=signature, rows=rows)
     check_cutoff(snapshot)
     history.check_membership(snapshot, day, pool)
@@ -445,7 +422,7 @@ def exports(root, payload, ledger):
         atomic(root / name, buf.getvalue().encode("utf-8-sig"))
 
     rows = payload["rows"]
-    header = ["美东日期", "代码", "结果", "路径", "收盘价", "成交股数", "流通股数", "换手率%",
+    header = ["美东日期", "代码", "结果", "路径", "收盘价", "成交股数",
               "RPS50", "RPS120", "RPS250", "首根日线", "末日", "日线数", "参与计算的成交日", "待核查", "历史提示"]
     header.append("证券 ID")
     header.extend(x["name"] or "最终输出" for x in payload["meta"]["rules"])
@@ -453,7 +430,7 @@ def exports(root, payload, ledger):
     def fields(r):
         return [payload["day"], r["symbol"],
                 {"pass": "入选", "fail": "未入选", "review": "待核查"}[r["status"]],
-                " + ".join(r["hits"]), r["close"], r["volume"], r["shares"], r["turnover"],
+                " + ".join(r["hits"]), r["close"], r["volume"],
                 r["rps50"], r["rps120"], r["rps250"], r["first"], r["last"], r["bars"],
                 r["tradedBars"], " / ".join(r["issues"]), " / ".join(r["notes"]), r["securityId"], *r["values"]]
 
@@ -461,27 +438,6 @@ def exports(root, payload, ledger):
     csvfile("selected.csv", header, (fields(r) for r in rows if r["status"] == "pass"))
     csvfile("review.csv", header, (fields(r) for r in rows if r["status"] == "review"))
     csvfile("price_review.csv", ["代码", "日期", "提示"], ledger)
-
-
-def verified_capital(root, day, pool, quotes, meta):
-    result = quotes.copy()
-    if meta["requireLocalFloat"]:
-        for adr in read_table(root / "sources" / "adr_scope.csv"):
-            symbol = adr["symbol"]
-            if (symbol in result and symbol in pool and adr["name"] == pool[symbol]["name"]
-                    and adr["scope"] in ("cross_listed", "unknown") and not result[symbol].get("note")):
-                result[symbol] = dict(result[symbol], shares=None, note="待核对在美流通 ADS 与全球股数口径")
-    for flag in read_table(root / "sources" / "float_review.csv"):
-        symbol = flag["symbol"]
-        name = flag.get("name")
-        # A continuing hold requires the exact security name. A legacy
-        # symbol-only observation is valid for that date only.
-        until = flag.get("until") or ("9999-12-31" if name else flag["day"])
-        if (symbol in quotes and symbol in pool and (not name or name == pool[symbol]["name"])
-                and flag["day"] <= day <= until
-                and flag["evidence"] and flag["reason"]):
-            result[symbol] = dict(quotes[symbol], shares=None, note=flag["reason"])
-    return history.guard_classes(day, pool, result)
 
 
 def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batches=(),
@@ -497,18 +453,16 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
             sync_events(root, day, feeds)
         except (Unavailable, KeyError, ValueError, TypeError):
             LOG.warning("未取得完整的公司行动文件")
-        # Persist the closing quotes even when the action manifest is delayed.
-        # Tomorrow's share counts cannot stand in for today's observation.
+        # Closing prints are optional corroboration. A delayed manifest must
+        # never cause a second download of the whole market.
         recheck = quote_gaps(read_json(root / "latest.json"), day) if retry else set()
-        quotes = sync_capital(root, day, pool, feeds, progress, batches, retry=retry, recheck=recheck)
+        quotes = sync_closing_quotes(root, day, pool, feeds, progress, batches, recheck=recheck)
         actions = Actions(root)
         if actions.through < day:
             raise ValueError("公司行动清单尚未覆盖 " + day + "，等待数据源发布")
     finally:
         if feeds:
             feeds.close()
-    if not quotes:
-        raise ValueError("缺少 " + day + " 当日的流通股本快照")
     progress(f"核对 {len(pool):,} 个代码的日线、日期和复权")
     return screening(snapshot, pool, quotes, actions, root, source, progress, stop)
 
@@ -517,7 +471,7 @@ def main():
     from terminal import Snapshot
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="只使用本地数据")
-    parser.add_argument("--refresh", action="store_true", help="重试缺失、异常的流通股数")
+    parser.add_argument("--refresh", action="store_true", help="重试收盘价或成交量有分歧的记录")
     args = parser.parse_args()
     with store.writer_lock(HOME / "screen.sqlite3") as acquired:
         if not acquired:

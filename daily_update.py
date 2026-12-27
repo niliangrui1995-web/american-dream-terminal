@@ -511,7 +511,7 @@ class DailyUpdater:
                     self.refresh(True)
                     self.report(db, latest, next_close, now, client.attempts)
             if self.after_close and latest:
-                self.after_close(tuple(getattr(client, "capital_batches", ())))
+                self.after_close(tuple(getattr(client, "closing_batches", ())))
             return True
         finally:
             if client:

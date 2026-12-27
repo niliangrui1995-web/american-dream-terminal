@@ -1,0 +1,267 @@
+"""Offline market-cap tests against a small, pinned US stock snapshot."""
+from datetime import datetime, timedelta
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import duckdb
+
+import daily_store as store
+import market_cap as market
+
+
+DAY = "2026-12-24"
+NOW = datetime(2026, 12, 27, 10, tzinfo=market.ET)  # Sunday after an early close and holiday.
+
+
+def quote(symbol="ABC", name="Alpha Inc. Common Stock", price="$10.25", volume="2500", cap="45,678.90"):
+    return dict(symbol=symbol, name=name, lastsale=price, volume=volume, marketCap=cap)
+
+
+def feed(*rows, asof=DAY):
+    return json.dumps(dict(status={"rCode": 200}, data={"asOf": asof, "rows": list(rows)})).encode()
+
+
+class MarketCapTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.file = self.root / "quotes.parquet"
+        self.snap = SimpleNamespace(
+            dbfile=self.root / "updates" / "daily.sqlite3", files={"s": (self.file, "zero_volume")},
+            items={}, version=0, issue_stamp=0, asof=DAY, directory_day=DAY,
+        )
+        clock = patch.object(market, "_now", return_value=NOW)
+        self.now = clock.start()
+        self.addCleanup(clock.stop)
+        provider = patch.object(market, "_download", return_value=feed(quote()))
+        self.request = provider.start()
+        self.addCleanup(provider.stop)
+        self.item("ABC", "Alpha Inc. - Common Stock")
+        self.bars([("ABC", DAY, 10.25, 2500)])
+
+    def item(self, symbol, name, category="equity_candidate", kind="s", **extra):
+        key = kind + ":" + symbol
+        self.snap.items[key] = dict(id=key, name=name, symbol=symbol, category=category,
+                                    last=DAY, close=10.25, securityId=key + "-issue", **extra)
+        return self.snap.items[key]
+
+    def bars(self, rows):
+        with duckdb.connect() as conn:
+            conn.execute("CREATE TABLE daily(symbol VARCHAR, date_et DATE, close DOUBLE, volume DOUBLE)")
+            conn.executemany("INSERT INTO daily VALUES (?, ?, ?, ?)", rows)
+            conn.execute("COPY daily TO ? (FORMAT PARQUET)", [str(self.file)])
+
+    def caps(self):
+        return market.catalog(self.snap)["caps"]
+
+    def test_signed_snapshot_and_read_only_catalog(self):
+        self.assertEqual(self.caps(), {})
+        self.request.assert_not_called()
+        self.assertFalse(market._folder(self.snap).exists())
+        self.assertEqual(market.refresh(self.snap), 1)
+        self.assertEqual(market.catalog(self.snap), dict(day=DAY, version=0, identityRevision="0",
+                                                        source="Nasdaq", caps={"s:ABC": 45679}))
+        market.refresh(self.snap)
+        self.request.assert_called_once_with()
+
+    def test_empty_date_requires_both_coverage_and_a_large_matching_batch(self):
+        raw = feed(quote(), asof=None)
+        with self.assertRaises(ValueError):
+            market._validate(self.snap, DAY, raw)
+        with patch.object(market, "MIN_UNDATED_MATCHES", 1):
+            self.assertEqual(market._validate(self.snap, DAY, raw)["counts"]["matched"], 1)
+            self.item("BB", "Another Inc. Common Stock")
+            self.bars([("ABC", DAY, 10.25, 2500), ("BB", DAY, 10.25, 2500)])
+            with self.assertRaises(ValueError):
+                market._validate(self.snap, DAY, raw)
+
+    def test_holiday_is_not_a_session_and_old_caps_expire_after_next_close(self):
+        market.refresh(self.snap)
+        self.assertEqual(market._latest(NOW), DAY)
+        self.assertEqual(market._latest(datetime(2026, 12, 24, 13, 29, tzinfo=market.ET)), "2026-12-23")
+        self.assertEqual(market._latest(datetime(2026, 12, 24, 13, 30, tzinfo=market.ET)), DAY)
+        self.now.return_value = datetime(2026, 12, 28, 16, 31, tzinfo=market.ET)
+        self.assertEqual(self.caps(), {})
+        self.snap.asof = "2026-12-28"
+        self.assertEqual(self.caps(), {})
+        market.refresh(self.snap)
+        self.request.assert_called_once()
+
+    def test_explicit_asof_must_match_in_eastern_time(self):
+        self.assertEqual(market._asof("2026-12-25T02:00:00+00:00"), DAY)
+        self.assertEqual(market._asof("12/24/2026"), DAY)
+        for asof in ("2026-12-25", "not a date", "2026-12-23", "2026-12-27"):
+            with self.subTest(asof=asof), self.assertRaises(ValueError):
+                market._validate(self.snap, DAY, feed(quote(), asof=asof))
+
+    def test_no_share_class_substitution_or_aggregation(self):
+        self.item("XY.A", "Example Corp Class A Common Stock")
+        self.item("XY.B", "Example Corp Class B Common Stock")
+        self.item("DEPO", "Acme Inc. - ADS, each representing two ordinary shares")
+        self.bars([(key[2:], DAY, 10.25, 2500) for key in self.snap.items])
+        self.request.return_value = feed(
+            quote("XY/A", "Example Corp Class A Common Stock", cap="21000"),
+            quote("XY/B", "Example Corp Class B Common Stock", cap="40000"),
+            quote("DEPO", "Acme Inc. American Depositary Shares", cap="$4,500"),
+            quote("ABC", "Unrelated Inc. Common Stock"),
+        )
+        market.refresh(self.snap)
+        self.assertEqual(self.caps(), {"s:XY.A": 21000, "s:XY.B": 40000, "s:DEPO": 4500})
+        self.assertFalse(market._same_listing("Acme Class A Common Stock", "Acme Class B Common Stock"))
+
+    def test_nonstocks_identity_conflicts_and_known_funds_are_rejected(self):
+        self.item("ETF", "Blue Harbor ETF")
+        self.item("W", "Harbor Warrants")
+        self.item("U", "Harbor Units", category="unit")
+        self.item("P", "Harbor Preferred Shares")
+        self.item("ADW", "Harbor Class C-1 ADS (ADW)")
+        self.item("IX", "Harbor Common Stock", kind="i", category="index")
+        self.item("BAD", "Harbor Common Stock", identityIssue="unresolved")
+        self.item("CEF", "Harbor Common Stock")
+        registry = self.root / "screening" / "sources" / "funds.csv"
+        registry.parent.mkdir(parents=True)
+        registry.write_text("symbol,name,evidence\nCEF,Harbor Common Stock,NPORT-P\n", encoding="utf-8")
+        self.bars([(key[2:], DAY, 10.25, 2500) for key in self.snap.items])
+        self.request.return_value = feed(*(quote(t["symbol"], t["name"]) for t in self.snap.items.values()))
+        market.refresh(self.snap)
+        self.assertEqual(self.caps(), {"s:ABC": 45679})
+
+    def test_invalid_or_conflicting_quotes_have_no_value(self):
+        for other in (
+            quote(price="$10.50"), quote(price="10.25"), quote(volume="2800"), quote(volume="0"),
+            quote(volume="2500.5"), quote(cap="0"), quote(cap="-10"), quote(cap=""), quote(cap=None),
+            quote(cap="1.2B"), quote(cap="NaN"), quote(cap="1e200"), quote(cap="10000000000000000"),
+            quote(name="Alpha Inc. Preferred Shares"), quote(name="Another issuer"),
+        ):
+            with self.subTest(row=other), self.assertRaises(ValueError):
+                market._validate(self.snap, DAY, feed(other))
+        with self.assertRaises(ValueError):
+            market._validate(self.snap, DAY, feed(quote(), quote(cap=50000)))
+
+    def test_reused_symbol_and_changed_identity_revision_are_not_read(self):
+        market.refresh(self.snap)
+        self.snap.items["s:ABC"]["securityId"] = "other"
+        self.assertEqual(self.caps(), {})
+        self.snap.items["s:ABC"]["securityId"] = "s:ABC-issue"
+        self.snap.issue_stamp = 10
+        self.assertEqual(self.caps(), {})
+        self.snap.issue_stamp = 0
+        self.snap.directory_day = "2026-12-23"
+        self.assertEqual(self.caps(), {})
+
+    def test_versioned_incremental_rows_are_revalidated_locally(self):
+        self.bars([("ABC", "2026-12-23", 10.25, 2500)])
+        self.item("SECOND", "Other Inc. Common Stock")
+        self.request.return_value = feed(quote(), quote("SECOND", "Other Inc. Common Stock", cap=200))
+        with store.connect(self.snap.dbfile, write=True) as db:
+            for symbol in ("ABC", "SECOND"):
+                bar = store.DailyBar("s:" + symbol, DAY, 10.25, 10.3, 10.1, 10.25, 2500, "test")
+                store.append(db, DAY, [bar], {bar.ticker})
+        self.snap.version = 1
+        market.refresh(self.snap)
+        self.assertEqual(self.caps(), {"s:ABC": 45679})
+        self.snap.version = 2
+        self.assertEqual(self.caps(), {})
+        market.refresh(self.snap)
+        self.assertEqual(self.caps(), {"s:ABC": 45679, "s:SECOND": 200})
+        self.request.assert_called_once()
+
+    def test_missing_invalid_or_duplicated_local_session(self):
+        for rows in ([("ABC", DAY, 10.25, 0)], [("ABC", DAY, 10.25, 2500)] * 2,
+                     [("ABC", "2026-12-23", 10.25, 2500)], [("ABC", DAY, 11, 2500)]):
+            self.bars(rows)
+            with self.assertRaises(ValueError):
+                market._validate(self.snap, DAY, feed(quote()))
+
+    def test_network_failure_does_not_remove_verified_prior_cache_or_retry(self):
+        market.refresh(self.snap)
+        file = market._folder(self.snap) / f"{DAY}.json"
+        previous = file.read_bytes()
+        self.now.return_value = datetime(2026, 12, 28, 17, 0, tzinfo=market.ET)
+        self.snap.asof = self.snap.directory_day = self.snap.items["s:ABC"]["last"] = "2026-12-28"
+        self.request.side_effect = TimeoutError("offline")
+        with self.assertLogs("market_cap", level="WARNING"):
+            self.assertIsNone(market.refresh(self.snap))
+        self.assertIsNone(market.refresh(self.snap))
+        self.assertEqual(self.request.call_count, 2)
+        self.assertEqual(file.read_bytes(), previous)
+        self.assertEqual(self.caps(), {})
+
+    def test_damaged_publication_can_be_rebuilt_from_same_day_local_source(self):
+        market.refresh(self.snap)
+        path = market._folder(self.snap) / f"{DAY}.json"
+        path.write_bytes(b"{")
+        self.assertEqual(self.caps(), {})
+        self.assertEqual(market.refresh(self.snap), 1)
+        self.assertEqual(self.caps(), {"s:ABC": 45679})
+        self.request.assert_called_once()
+
+    def test_regular_session_does_not_fetch_a_live_quote_for_prior_close(self):
+        for hour, minute in ((9, 30), (15, 45), (16, 20)):
+            self.now.return_value = datetime(2026, 12, 28, hour, minute, tzinfo=market.ET)
+            self.assertIsNone(market.refresh(self.snap))
+        self.request.assert_not_called()
+        self.now.return_value = NOW
+        self.assertEqual(market.refresh(self.snap), 1)
+        self.now.return_value = datetime(2026, 12, 28, 15, 40, tzinfo=market.ET)
+        self.assertEqual(self.caps(), {"s:ABC": 45679})
+        self.request.assert_called_once()
+
+    def test_request_crossing_the_open_does_not_cache_the_intraday_batch(self):
+        self.now.return_value = datetime(2026, 12, 28, 9, 29, 55, tzinfo=market.ET)
+
+        def crossing_open():
+            self.now.return_value += timedelta(seconds=6)
+            return feed(quote())
+
+        self.request.side_effect = crossing_open
+        with self.assertLogs("market_cap", level="WARNING"):
+            self.assertIsNone(market.refresh(self.snap))
+        self.assertFalse((market._folder(self.snap) / "source.json").exists())
+        self.assertEqual(self.caps(), {})
+
+    def test_unmatched_undated_payload_is_not_published_and_only_retries_after_30_minutes(self):
+        self.request.side_effect = [feed(quote(price="$11"), asof=None), feed(quote(), asof=None)]
+        with patch.object(market, "MIN_UNDATED_MATCHES", 1):
+            with self.assertLogs("market_cap", level="WARNING"):
+                self.assertIsNone(market.refresh(self.snap))
+            self.assertFalse((market._folder(self.snap) / "source.json").exists())
+            self.now.return_value += timedelta(minutes=29, seconds=59)
+            self.assertIsNone(market.refresh(self.snap))
+            self.request.assert_called_once()
+            self.now.return_value += timedelta(seconds=1)
+            self.assertEqual(market.refresh(self.snap), 1)
+            self.snap.version += 1
+            self.now.return_value += timedelta(hours=2)
+            self.assertEqual(market.refresh(self.snap), 1)
+            self.assertEqual(self.request.call_count, 2)
+            self.assertEqual(self.caps(), {"s:ABC": 45679})
+
+    def test_failed_requests_are_bounded_per_session(self):
+        self.request.side_effect = TimeoutError("offline")
+        with self.assertLogs("market_cap", level="WARNING"):
+            for _ in range(7):
+                self.assertIsNone(market.refresh(self.snap))
+                self.now.return_value += timedelta(minutes=40)
+        self.assertEqual(self.request.call_count, 3)
+        self.assertEqual(self.caps(), {})
+
+    def test_legacy_batch_without_successful_price_checks_does_not_prevent_recovery(self):
+        folder = market._folder(self.snap)
+        folder.mkdir(parents=True)
+        rejected = feed(quote(volume=10), asof=None)
+        (folder / "source.json").write_text(json.dumps(dict(day=DAY, captured=NOW.isoformat(),
+            sha256=hashlib.sha256(rejected).hexdigest(), payload=rejected.decode("utf-8"))))
+        self.assertEqual(market.refresh(self.snap), 1)
+        self.request.assert_called_once()
+        self.assertTrue(json.loads((folder / "source.json").read_bytes())["verified"])
+
+
+if __name__ == "__main__":
+    unittest.main()

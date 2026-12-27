@@ -16,7 +16,7 @@ from daily_update import sessions
 import point_in_time as history
 import security_master as ids
 
-HEADINGS = ["security_id", "symbol", "name", "close", "volume", "float_shares", "total_shares",
+HEADINGS = ["security_id", "symbol", "name", "close", "volume",
             "close_50", "close_120", "close_250"]
 
 
@@ -27,7 +27,7 @@ def number(field, *, integer=False, allow_zero=False):
         raise ValueError("字段不是有效的正数")
     value = int(field) if integer else Decimal(field)
     if value == 0 and not allow_zero:
-        raise ValueError("价格、股本和有效比较基准必须大于零")
+        raise ValueError("价格和有效比较基准必须大于零")
     return value
 
 
@@ -48,9 +48,9 @@ def load(root, source, manifest, *, dbfile=DB):
     spec = json.loads(manifest.read_bytes())
     digest = hashlib.sha256(data).hexdigest()
     if not (digest == spec["sha256"] and spec["universe"] == "us_equities_as_of"
-            and spec["price_basis"] == "forward_to_day" and spec["float_unit"] == "shares_as_traded"
+            and spec["price_basis"] == "forward_to_day"
             and re.fullmatch(r"https://[^\s?#]+", spec["source_url"])):
-        raise ValueError("历史文件、来源、股票池范围或单位与清单不符")
+        raise ValueError("历史文件、来源、股票池范围或价格口径与清单不符")
     day = date.fromisoformat(spec["date_et"])
     key = day.isoformat()
     stamp = datetime.fromisoformat(spec["available_at"])
@@ -85,9 +85,8 @@ def load(root, source, manifest, *, dbfile=DB):
             raise ValueError(f"{sym} 与当日交易所身份记录冲突")
         observed[sid] = sym
         c, v = number(row["close"]), number(row["volume"],integer=True,allow_zero=True)
-        shares, total = (number(row[col],integer=True) for col in ("float_shares","total_shares"))
-        if (shares and (not total or shares > total)) or bool(c) != bool(v):
-            raise ValueError(f"{sym} 股数、收盘价或成交量异常")
+        if bool(c) != bool(v):
+            raise ValueError(f"{sym} 收盘价或成交量异常")
         for n in history.PERIODS:
             base = number(row[f"close_{n}"])
             if base:
@@ -95,10 +94,10 @@ def load(root, source, manifest, *, dbfile=DB):
                     raise ValueError("无当日成交却有跨期比较值")
                 samples[n][sym] = c/base
         pool[sym] = dict(id=ticker,securityId=sid,name=name,category="equity_candidate")
-        quotes[sym] = dict(asof=key,securityId=sid,shares=shares,total=total,time=spec["available_at"],
+        quotes[sym] = dict(asof=key,securityId=sid,time=spec["available_at"],
                            source=spec["source_url"])
         result.append(dict(symbol=sym, securityId=sid, last=key, volume=v or 0, close=float(c) if c else None,
-                           shares=shares if v else None, status="observed", issues=[]))
+                           status="observed", issues=[]))
     if (not result or len(result) != spec["count"] or not all(len(x) > 1 for x in samples.values())):
         raise ValueError("历史截面条数不符或比较样本不足")
     if same_day:

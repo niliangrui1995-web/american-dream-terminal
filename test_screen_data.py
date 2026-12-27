@@ -11,7 +11,7 @@ import duckdb
 import numpy as np
 
 from corporate_actions import Actions, Factors
-from screen_data import EVENT_FILES, parse_capital, save_json, stocks, sync_capital, sync_events
+from screen_data import EVENT_FILES, parse_closing_quotes, save_json, stocks, sync_closing_quotes, sync_events
 from verify_actions import check_actions, events, implied_cash, write_csv
 
 
@@ -20,10 +20,9 @@ DAYS = ["2025-06-02", "2025-06-03", "2025-06-04", DAY]
 
 
 def feed_line(**overrides):
-    fields = [""] * 64
+    fields = [""] * 57
     data = {0: 'v_usZZ="200', 2: "ZZ.OQ", 3: "10", 6: "250000", 30: DAY + " 16:05:00",
-            35: "USD", 36: "250000", 38: "0.25", 44: "5", 45: "10", 56: "GP",
-            62: "100000000", 63: "50000000"}
+            35: "USD", 36: "250000", 56: "GP"}
     data.update({int(k): str(v) for k, v in overrides.items()})
     for k, v in data.items():
         fields[k] = v
@@ -47,7 +46,7 @@ def save_events(root, splits=(), cash=(), end=DAY):
     return folder
 
 
-class FloatTests(unittest.TestCase):
+class ClosingQuoteTests(unittest.TestCase):
     def test_busy_reader_during_publish(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -69,19 +68,16 @@ class FloatTests(unittest.TestCase):
             self.assertEqual(json.loads(target.read_bytes()), {"value": 2})
             self.assertEqual(list(root.iterdir()), [target])
 
-    def test_float_in_shares_and_cross_checks(self):
+    def test_only_closing_price_volume_and_provenance_are_cached(self):
         def one(raw):
-            return parse_capital(raw, DAY, {"ZZ": "ZZ"})
-        row = one(feed_line())["ZZ"]
-        self.assertEqual(row["shares"], 50000000)
-        self.assertEqual(row["volume"] / row["shares"] * 100, .5)
-        for key, value in ((63, ""), (63, 100000001), (44, 7), (45, "nan")):
-            self.assertIsNone(one(feed_line(**{str(key): value}))["ZZ"]["shares"])
+            return parse_closing_quotes(raw, DAY, {"ZZ": "ZZ"})
+        self.assertEqual(one(feed_line()), {"ZZ": dict(asof=DAY, time=DAY+" 16:05:00",
+                         price=10, volume=250000, source="tencent_us")})
         for key, value in ((0, 'v_usAA="x'), (2, "ZZ.HK"), (2, "YY.N"), (35, "CAD"),
                            (36, 1), (30, "2025-06-04 16:00:00"), (3, "nan"), (56, "ZS")):
             self.assertFalse(one(feed_line(**{str(key): value})))
-        conflicting = feed_line() + b"\n" + feed_line(**{"3": 20, "44": 10, "45": 20})
-        self.assertIsNone(one(conflicting)["ZZ"]["shares"])
+        conflicting = feed_line() + b"\n" + feed_line(**{"3": 20})
+        self.assertEqual(one(conflicting), {})
 
     def test_stock_pool_does_not_transfer_old_fund_exclusion(self):
         with tempfile.TemporaryDirectory() as name:
@@ -98,17 +94,17 @@ class FloatTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             feed = SimpleNamespace(get=lambda *a, **kw: self.fail("重复请求"))
-            got = sync_capital(root, DAY, ["ZZ"], feed, str, [feed_line()])
-            self.assertEqual(sync_capital(root, DAY, ["ZZ"], feed, str), got)
-            self.assertFalse(sync_capital(root, "2025-06-06", ["ZZ"], None, str))
+            got = sync_closing_quotes(root, DAY, ["ZZ"], feed, str, [feed_line()])
+            self.assertEqual(sync_closing_quotes(root, DAY, ["ZZ"], feed, str), got)
+            self.assertFalse(sync_closing_quotes(root, "2025-06-06", ["ZZ"], None, str))
 
     def test_reject_intraday_snapshot_and_recognize_early_close(self):
         early = "2025-07-03"
         for day, stamp, ok in [(DAY, "13:01:00", False), (early, "12:59:59", False),
                                (early, "13:00:00", True)]:
             quote = feed_line(**{"30": day + " " + stamp})
-            result = parse_capital(quote, day, {"ZZ": "ZZ"})["ZZ"]
-            self.assertEqual(bool(result["shares"]), ok)
+            result = parse_closing_quotes(quote, day, {"ZZ": "ZZ"})
+            self.assertEqual("ZZ" in result, ok)
 
     def test_recheck_only_the_inconsistent_symbol_and_ignore_delayed_preclose(self):
         with tempfile.TemporaryDirectory() as name:
@@ -119,9 +115,9 @@ class FloatTests(unittest.TestCase):
                 return feed_line(**{"30": DAY+" 16:25:00"}), {}
             feed = SimpleNamespace(get=fetch)
             closing = feed_line()+b"\n"+feed_line().replace(b"ZZ", b"YY")
-            sync_capital(root, DAY, ["ZZ", "YY"], feed, str, [closing])
+            sync_closing_quotes(root, DAY, ["ZZ", "YY"], feed, str, [closing])
             early = feed_line(**{"30": DAY+" 15:58:00"}).replace(b"ZZ", b"YY")
-            q = sync_capital(root, DAY, ["ZZ", "YY"], feed, str, [early], recheck={"ZZ"})
+            q = sync_closing_quotes(root, DAY, ["ZZ", "YY"], feed, str, [early], recheck={"ZZ"})
             self.assertEqual([q[s]["time"][-8:] for s in ("ZZ", "YY")], ["16:25:00", "16:05:00"])
             self.assertEqual(requests, ["https://qt.gtimg.cn/q=usZZ"])
 

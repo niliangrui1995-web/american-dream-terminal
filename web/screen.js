@@ -1,8 +1,8 @@
 'use strict';
 (() => {
   const dialog=$('screenDlg'), actionDialog=$('actionDlg'), esc=escapeHTML;
-  const columns=[['symbol','股票'],['close','收盘'],['rps50','RPS 50'],['rps120','RPS 120'],
-    ['rps250','RPS 250'],['turnover','换手率'],['hits','入选路径']];
+  const columns=[['symbol','股票'],['close','收盘'],['marketCap','市值 · 美元'],['rps50','RPS 50'],
+    ['rps120','RPS 120'],['rps250','RPS 250'],['hits','入选路径']];
   const names={pass:'入选',review:'待核查',fail:'未入选'};
   const pageSize=80;
   let report=null, key='rps120', order=-1, page=0, group='pass', current='', rows=[], timer, token=0;
@@ -11,7 +11,9 @@
   const pct=x=>x==null?'—':price(x,2)+'%';
   const notice=s=>{$('screenStatus').hidden=!s;$('screenStatus').textContent=s};
   const sec=s=>byId.get('s:'+s);
-  const pick=(r,k)=>k==='hits'?r.hits.join(' · ')||names[r.status]:r[k];
+  const amount=r=>r.last===report.day&&report.version===catalogVersion?
+    capValue(sec(r.symbol),report.day,r.securityId):null;
+  const pick=(r,k)=>k==='marketCap'?amount(r):k==='hits'?r.hits.join(' · ')||names[r.status]:r[k];
   const cmp=(a,b)=>{
     const x=pick(a,key),y=pick(b,key);
     if(x==null||y==null)return (x==null)-(y==null)||a.symbol.localeCompare(b.symbol);
@@ -23,10 +25,9 @@
   const reasons=[
     ['history','历史过短',/历史不足/],
     ['gaps','缺交易日或成交量',/缺当日日线|缺 .*交易日|无有效成交量|含零成交|累计 COUNT/],
-    ['float','流通股本',/股本|股类|ADS|流通|在外|存托|总量/],
     ['conflict','价量冲突',/收盘价不符|两源成交量不符/],
     ['identity','证券身份',/证券身份|发行人|股类或交易所|身份不一致/],
-    ['action','公司行动与行情',/^\d{4}-\d\d-\d\d |证券或股本变更|复权|经核实的连续/],
+    ['action','公司行动与行情',/^\d{4}-\d\d-\d\d |证券或公司行动|复权|经核实的连续/],
     ['missing','指标缺数',/规则中|规则所需/]
   ];
   const hasReason=(row,pattern)=>row.issues.some(text=>pattern.test(text));
@@ -36,16 +37,13 @@
     if(row.tradedBars!=null&&row.tradedBars<meta.history){
       tips.push('本策略需要 '+qty(meta.history)+' 个有效成交日，当前可用 '+qty(row.tradedBars)+' 个。');
     }
-    if(hasReason(row,/锁定|股类|在外|存托|ADS|跨市场|总股数/)){
-      tips.push('需核实本股类的流通股数。换手率暂留空，不用总股本代替。');
-    }
     if(hasReason(row,/身份|归属|复权|分拆|分派|除息|合股|并购|跨源分歧/)){
       tips.push('跨越存疑日期的涨幅暂不参与排名。核实后重新计算。');
     }
-    if(hasReason(row,/缺当日|收盘价不符|成交量不符|快照早于|股本时间戳|市值与股本/)){
-      tips.push('等待当日收盘数据补齐或更正，再核对价量与流通股数。');
+    if(hasReason(row,/缺当日|收盘价不符|成交量不符/)){
+      tips.push('等待当日收盘数据补齐或更正，再核对收盘价和成交量。');
     }
-    if(!tips.length)tips.push('更新后重新核对，计算窗口内的缺口不会用前收价或其他日期的股本填充。');
+    if(!tips.length)tips.push('更新后重新核对，计算窗口内的缺口不会用前收价填充。');
     return '<div class="reviewGuide"><b>暂不入选</b>　'+tips.map(esc).join(' ')+'</div>';
   }
   function refreshReasons(){
@@ -92,13 +90,14 @@
        (field!==key?'none':order===1?'ascending':'descending')+'"><button data-sort="'+field+'">'+title+
        (field===key?(order<0?' ↓':' ↑'):'')+'</button></th>').join('');
     $('screenList').innerHTML=part.map(r=>{
-      const t=sec(r.symbol), code=esc(r.symbol);
+      const t=sec(r.symbol), code=esc(r.symbol), cap=amount(r);
       const hits=r.hits.map(x=>'<span class="routeTag">'+esc(x)+'</span>').join('')||
         '<span class="condition '+r.status+'">'+names[r.status]+'</span>';
       return '<tr data-symbol="'+code+'"><td><button class="screenTicker" aria-label="查看 '+code+' 的选股依据"><strong>'+
         code+'</strong><small>'+esc(t?.short||t?.name||'')+'</small></button></td><td>'+price(r.close)+'</td>'+
+        '<td title="'+esc(view.capTitle(cap,report.day))+'">'+view.capText(cap)+'</td>'+
         [50,120,250].map(n=>'<td class="'+(r['rps'+n]>=95?'leading':'')+'">'+num(r['rps'+n])+'</td>').join('')+
-        '<td>'+pct(r.turnover)+'</td><td>'+hits+'</td></tr>';
+        '<td>'+hits+'</td></tr>';
     }).join('');
     $('screenScroll').scrollTop=0;
     const pages=Math.ceil(rows.length/pageSize);
@@ -126,7 +125,8 @@
     document.querySelectorAll('#screenList tr').forEach(e=>e.classList.toggle('on',e.dataset.symbol===current));
     const meta=report.meta,candidate=sec(current);
     const t=row.securityId&&candidate?.securityId&&candidate.securityId!==row.securityId?null:candidate;
-    const metric=(label,v)=>'<div><small>'+label+'</small><strong>'+v+'</strong></div>';
+    const cap=amount(row);
+    const metric=(label,v,title='')=>'<div title="'+esc(title)+'"><small>'+label+'</small><strong>'+v+'</strong></div>';
     const summary=Object.entries(meta.branches).map(([k,children])=>{
       return '<section class="pathGroup"><div class="pathHeader"><b>'+esc(k)+'</b>'+badge(val(row,k))+'</div>'+
         children.map(name=>{
@@ -147,10 +147,9 @@
         (row.tradedBars!=null&&row.tradedBars!==row.bars?' · '+qty(row.tradedBars)+' 个成交日参与计算':'')+'</div>'+
       (issues.length?'<div class="screenWarnings">'+issues.map(esc).join('<br>')+'</div>':'')+
       reviewGuide(row,meta)+
-      (row.capitalTime&&row.capitalSource==='tencent_us'?
-        '<div class="capitalStamp">流通股本 · 腾讯美股 · '+esc(row.capitalTime)+' 美东</div>':'')+
-      '<div class="screenMetrics">'+metric('成交股数',qty(row.volume))+metric('流通股数',row.shares?qty(row.shares):'—')+
-        metric('换手率',pct(row.turnover))+metric('RPS 50',num(row.rps50))+metric('RPS 120',num(row.rps120))+
+      '<div class="screenMetrics">'+metric('收盘价',price(row.close))+metric('成交股数',qty(row.volume))+
+        metric('市值 · 美元',view.capText(cap),view.capTitle(cap,report.day))+
+        metric('RPS 50',num(row.rps50))+metric('RPS 120',num(row.rps120))+
         metric('RPS 250',num(row.rps250))+'</div>'+
       '<div class="signalLegend"><span class="yes">● 通过</span><span class="no">● 未过</span><span class="na">● 缺数</span></div>'+
       summary+'<details class="ruleDetails"><summary>公式逐项值 · '+meta.rules.length+' 项</summary>'+ruleList+'</details>';
@@ -174,7 +173,7 @@
     if(!report)return;
     dictionary=new Map(report.meta.rules.map((r,i)=>[r.name,i]));
     $('screenSub').textContent=report.meta.title+'  /  '+report.day+' 美东 · 前复权';
-    $('screenInfo').textContent='有成交 '+qty(report.covered)+' / '+qty(report.total)+'　股本与行情吻合 '+qty(report.validFloat)+
+    $('screenInfo').textContent='有成交 '+qty(report.covered)+' / '+qty(report.total)+
       '　RPS 样本 50 日 '+qty(report.samples[50])+' · 120 日 '+qty(report.samples[120])+' · 250 日 '+qty(report.samples[250])+
       '　公司行动截至 '+report.eventsThrough+
       (report.history?'　归档股票池 '+(report.history.membershipVerified?'已核验':'待核验')+
@@ -193,7 +192,7 @@
       if(state.running)wait=1800;
       const obsolete=state.stale||state.version!==catalogVersion;
       const retry=state.retryIn!=null&&!state.running?'约 '+Math.max(1,Math.ceil(state.retryIn/60))+
-        (state.error?' 分钟后重试。':' 分钟后复查缺报与价量不符的股本快照。'):'';
+        (state.error?' 分钟后重试。':' 分钟后复查有分歧的收盘价量。'):'';
       notice([state.running?state.note:'',state.error,state.waiting?'等待 '+state.expectedDay+' 收盘日线。':'',
         obsolete&&state.ready?'上次结果已过期，请等待新一轮计算。':'',retry,
         !state.ready&&!state.running&&!state.error?'暂无计算结果，点击「重新选股」开始。':''].filter(Boolean).join('　'));
@@ -263,15 +262,15 @@
   };
   $('screenSave').onclick=()=>{
     if(!fresh||!rows.length)return;
-    const head=['美东日期','代码','证券 ID','公司名','收盘价','RPS50','RPS120','RPS250','成交量','流通股数','换手率%','状态','路径','待核查',
+    const head=['美东日期','代码','证券 ID','公司名','收盘价','市值（美元）','RPS50','RPS120','RPS250','成交量','状态','路径','待核查',
       ...report.meta.rules.map(r=>r.name||'最终输出')];
     const field=v=>{
       let s=String(v??'');
       if(typeof v==='string'&&/^[\s]*[=+@\x2d]/.test(s))s="'"+s;
       return '"'+s.replaceAll('"','""')+'"';
     };
-    const lines=[head,...rows.map(r=>[report.day,r.symbol,r.securityId,sec(r.symbol)?.name,r.close,r.rps50,r.rps120,r.rps250,
-      r.volume,r.shares,r.turnover,names[r.status],r.hits.join(' + '),r.issues.join(' / '),...r.values])];
+    const lines=[head,...rows.map(r=>[report.day,r.symbol,r.securityId,sec(r.symbol)?.name,r.close,amount(r),r.rps50,r.rps120,r.rps250,
+      r.volume,names[r.status],r.hits.join(' + '),r.issues.join(' / '),...r.values])];
     const url=URL.createObjectURL(new Blob(['\ufeff',lines.map(line=>line.map(field).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
     const a=document.createElement('a');
     a.href=url;a.download='美国梦选股-'+report.day+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);
@@ -306,6 +305,7 @@
     el.querySelector('[data-dismiss]').onclick=()=>el.close();
     el.addEventListener('click',e=>{if(e.target===el)el.close()});
   }
+  window.addEventListener('caps-ready',()=>{if(dialog.open&&report)filterList(false)});
   window.addEventListener('market-ready',poll);
   if(catalogVersion>=0)poll();
 })();

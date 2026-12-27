@@ -15,10 +15,9 @@ import numpy as np
 import daily_store as store
 from daily_update import sessions
 from screen_data import save_json
-from screen_service import ScreenService, capital_delay
+from screen_service import ScreenService, quote_delay
 import screener
 from test_screen_data import feed_line, save_events
-from verify_actions import write_csv
 from verify_screen import verify
 
 
@@ -27,16 +26,16 @@ class RankingTests(unittest.TestCase):
         day = "2025-07-03"
         report = dict(day=day, rows=[
             dict(symbol=s, last=day, volume=v, issues=[why]) for s,v,why in (
-                ("A", 12, "两源成交量不符"), ("B", 24, "股本快照早于当日收盘"),
-                ("C", 0, "缺当日流通股本"), ("D", 2400, "股类需复核"))])
+                ("A", 12, "两源成交量不符"), ("B", 24, "两源收盘价不符"),
+                ("C", 0, "两源成交量不符"), ("D", 2400, "股类需复核"))])
         self.assertEqual(screener.quote_gaps(report, day), {"A", "B"})
         self.assertFalse(screener.quote_gaps(report, "2025-07-07"))
         close = datetime.fromisoformat(day+"T13:00:00-04:00").timestamp()
-        self.assertEqual(capital_delay(report, 0, close-60), 0)
-        self.assertEqual(capital_delay(report, 0, close+1800), 1800)
-        self.assertEqual(capital_delay(report, 1, close+3600), 5400)
-        self.assertEqual(capital_delay(report, 2, close+7200), 0)
-        self.assertEqual(capital_delay(report, 0, close+86400), 0)
+        self.assertEqual(quote_delay(report, 0, close-60), 0)
+        self.assertEqual(quote_delay(report, 0, close+1800), 1800)
+        self.assertEqual(quote_delay(report, 1, close+3600), 5400)
+        self.assertEqual(quote_delay(report, 2, close+7200), 0)
+        self.assertEqual(quote_delay(report, 0, close+86400), 0)
 
     def test_midrank_ties_nulls_and_single_sample(self):
         values = np.asarray([[1, 3, 2, 3], [np.nan, 4, np.nan, np.nan], [1, 2, 3, 4], [9, 9, 9, np.nan]])
@@ -59,14 +58,14 @@ class RankingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             screener.calendar_index(np.asarray([np.datetime64("2025-07-04").astype(int)]), "2025-07-07")
 
-    def test_capital_does_not_replace_a_mismatched_market_observation(self):
-        ref = dict(asof="2025-06-05", price=10, volume=4300, total=50000, shares=20000)
+    def test_only_matching_date_cross_checks_market_observations(self):
+        ref = dict(asof="2025-06-05", price=10, volume=4300)
         self.assertEqual(screener.quality(ref, 10., 4300, ref["asof"]), "")
         self.assertTrue(screener.quality(ref, 10., 8000, ref["asof"]))
         self.assertTrue(screener.quality(ref, 11., 4300, ref["asof"]))
-        self.assertTrue(screener.quality(ref, 10., 4300, "2025-06-06"))
-        self.assertEqual(screener.quality(dict(ref, note="待核", shares=None),
-                                           11., 4300, ref["asof"]), "股本快照与收盘价不符")
+        self.assertFalse(screener.quality(ref, 1., 4300, "2025-06-06"))
+        self.assertFalse(screener.quality(None, 1., 4300, ref["asof"]))
+        self.assertFalse(screener.quality(dict(ref, time="2025-06-05 15:58:00"), 11., 4300, ref["asof"]))
 
 
 class OfflineTests(unittest.TestCase):
@@ -97,38 +96,30 @@ class OfflineTests(unittest.TestCase):
                 key = "s:" + symbol
                 self.items[key] = dict(id=key, category="equity_candidate", name=symbol, symbol=symbol,
                                        first=seq[0], last=self.day, close=close, count=len(seq))
-                self.quotes[symbol] = dict(asof=self.day, total=100000, shares=50000, price=close, volume=volume)
+                self.quotes[symbol] = dict(asof=self.day, price=close, volume=volume)
             db.executemany("INSERT INTO samples VALUES (?,?,?,?,?,?,?)", rows)
             db.execute("COPY samples TO ? (FORMAT PARQUET)", [str(self.src)])
         self.snapshot = SimpleNamespace(items=self.items, baseline={"s": self.day}, version=1, dbfile=self.db)
         save_events(self.root, cash=[("ZZXA", self.days[10], 2.)], end=self.day)
         self.strategy = self.root / "strategy.tdx"
-        self.strategy.write_text("强度:=EXTDATA_USER(2,0)/10; 通过:=强度>=80; 通过 AND VOL<CAPITAL;", encoding="utf-8")
+        self.strategy.write_text("强度:=EXTDATA_USER(2,0)/10; 通过:=强度>=80; 通过 AND VOL>0;", encoding="utf-8")
         save_json(self.root / "strategy.json", dict(history=279, requireAll=True, branches={"通过": ["强度"]}))
-        save_json(self.root / "capital" / (self.day + ".json"), self.quotes)
+        save_json(self.root / "closing_quotes" / (self.day + ".json"), self.quotes)
 
     def run_case(self):
         return screener.execute(self.snapshot, root=self.root, source=self.src, online=False, progress=str)
 
-    def test_turnover_uses_just_the_selected_day_and_exact_boundary(self):
-        self.strategy.write_text("换手:=VOL / CAPITAL * 100; 换手 < 25;", encoding="utf-8")
-        save_json(self.root / "strategy.json", dict(history=279, requireAll=True))
-        self.quotes["ZZXA"]["shares"] = 16000
-        self.quotes["ZZXC"]["shares"] = 16001
-        save_json(self.root / "capital" / (self.day + ".json"), self.quotes)
+    def test_price_only_strategy_needs_no_side_files(self):
+        (self.root/"closing_quotes"/(self.day+".json")).unlink()
+        self.strategy.write_text("通过:=C>MA(C,20); 通过;", encoding="utf-8")
+        save_json(self.root/"strategy.json", dict(history=279, requireAll=True))
         result = self.run_case()
-        rows = {r["symbol"]: r for r in result["rows"]}
-        self.assertEqual(result["history"]["priorFloats"], 0)
-        self.assertEqual(rows["ZZXA"]["values"], [25., 0.])
-        self.assertEqual(rows["ZZXC"]["status"], "pass")
-        del self.quotes["ZZXC"]
-        save_json(self.root / "capital" / (self.day + ".json"), self.quotes)
-        later = next(r for r in self.run_case()["rows"] if r["symbol"]=="ZZXC")
-        self.assertIsNone(later["turnover"])
-        self.assertEqual(later["status"], "review")
+        self.assertEqual(result["counts"], {"pass": 2, "review": 2})
+        self.assertEqual(result["history"]["priorDays"], 0)
+        self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["selected"], 2)
 
-    def test_next_close_saves_float_while_waiting_for_actions_then_reuses_it(self):
-        self.strategy.write_text("换手:=VOL/CAPITAL*100; 换手<15;", encoding="utf-8")
+    def test_next_close_saves_prices_while_waiting_for_actions_then_reuses_them(self):
+        self.strategy.write_text("通过:=VOL>0; 通过;", encoding="utf-8")
         save_json(self.root / "strategy.json", dict(history=279, requireAll=True))
         previous = self.run_case()
         following = next(d for d, _ in sessions(self.day, 2025) if d > self.day)
@@ -140,8 +131,8 @@ class OfflineTests(unittest.TestCase):
             bars.append(store.DailyBar(key, following, price, price+1, price-1, price, 4000, "test"))
             if sym == "ZZXA":
                 continue
-            batch.append(feed_line(**{"3": price, "6": 4000, "36": 4000, "44": price/2,
-                                      "45": price, "30": following+" 16:05:00"}).replace(b"ZZ", sym.encode()))
+            batch.append(feed_line(**{"3": price, "6": 4000, "36": 4000,
+                                      "30": following+" 16:05:00"}).replace(b"ZZ", sym.encode()))
         with store.connect(self.db, write=True) as db:
             store.append(db, following, bars, set(self.items))
             self.snapshot.version = db.execute("SELECT max(seq) FROM bars").fetchone()[0]
@@ -153,12 +144,12 @@ class OfflineTests(unittest.TestCase):
         save_events(self.root, splits=[("ZZXC", following, "2:1")], end=following)
         current = self.run_case()
         self.assertEqual(current["day"], following)
-        self.assertEqual(current["rows"][2]["shares"], 50000000)
-        self.assertAlmostEqual(current["rows"][2]["turnover"], .008)
+        evidence = json.loads((self.root/"closing_quotes"/(following+".json")).read_bytes())
+        self.assertEqual(set(evidence), {"ZZXB","ZZXC","ZZXD"})
+        self.assertEqual(evidence["ZZXC"]["price"], self.items["s:ZZXC"]["close"])
         self.assertEqual(current["rows"][2]["status"], "pass")
-        self.assertEqual(screener.quote_gaps(current, following), {"ZZXA"})
-        self.assertIsNone(current["rows"][0]["turnover"])
-        self.assertEqual(current["rows"][0]["status"], "review")
+        self.assertFalse(screener.quote_gaps(current, following))
+        self.assertEqual(current["rows"][0]["status"], "pass")
         self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["checked"], 12)
 
     def test_dynamic_count_reaches_beyond_minimum_history(self):
@@ -179,7 +170,6 @@ class OfflineTests(unittest.TestCase):
         out = self.run_case()
         self.assertEqual(out["counts"], {"pass": 1, "fail": 1, "review": 2})
         self.assertEqual(out["rows"][2]["hits"], ["通过"])
-        self.assertEqual(out["rows"][2]["turnover"], 8.)
         self.assertEqual(out["rows"][2]["rps250"], 100.)
         self.assertEqual(out["rows"][1]["status"], "review")
         self.assertIsNone(out["rows"][3]["rps250"])
@@ -196,32 +186,23 @@ class OfflineTests(unittest.TestCase):
         self.strategy.write_text("C<0;", encoding="utf-8")
         self.assertNotEqual(old, screener.fingerprint(self.snapshot, self.root, self.src))
 
-    def test_hard_block_does_not_overwrite_raw_quote(self):
-        write_csv(self.root / "sources/float_review.csv", "symbol day reason evidence",
-                  [["ZZXC", self.day, "股类不符", "issuer"]])
+    def test_different_close_stays_out_of_rank_and_selection(self):
+        self.quotes["ZZXC"]["price"] *= .1
+        save_json(self.root/"closing_quotes"/(self.day+".json"), self.quotes)
         out = self.run_case()
-        self.assertEqual(out["rows"][2]["issues"], ["股类不符"])
+        self.assertEqual(out["rows"][2]["issues"], ["两源收盘价不符"])
         self.assertEqual(out["rows"][2]["status"], "review")
+        self.assertIsNone(out["rows"][2]["rps50"])
         self.assertFalse(out["rows"][2]["hits"])
-        self.assertIsNone(out["rows"][2]["turnover"])
-        self.assertEqual(json.loads((self.root / "capital" / (self.day+".json")).read_bytes())["ZZXC"]["shares"], 50000)
+        self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["checked"], 12)
 
-    def test_hold_continues_only_for_matching_identity(self):
-        write_csv(self.root / "sources/float_review.csv", "symbol name day until reason evidence",
-                  [["ZZXA", "ZZXA", self.days[-2], "", "股类不符", "issuer"],
-                   ["ZZXB", "former", self.days[-2], "", "股类不符", "issuer"],
-                   ["ZZXC", "ZZXC", self.days[-2], self.days[-2], "待复核", "issuer"]])
-        out = self.run_case()
-        self.assertIn("股类不符", out["rows"][0]["issues"])
-        self.assertFalse(any("股类不符" in row["issues"] or "待复核" in row["issues"]
-                             for row in out["rows"][1:]))
-
-    def test_cross_listed_receipt_needs_same_class_float(self):
-        write_csv(self.root / "sources/adr_scope.csv", "symbol name scope", [["ZZXC", "ZZXC", "cross_listed"]])
-        local = screener.verified_capital(self.root, self.day, {"ZZXC": self.items["s:ZZXC"]}, self.quotes,
-                                         {"requireLocalFloat": True})
-        self.assertIsNone(local["ZZXC"]["shares"])
-        self.assertEqual(self.quotes["ZZXC"]["shares"], 50000)
+    def test_former_issue_quote_does_not_match_a_reused_code(self):
+        self.quotes["ZZXC"]["securityId"] = "former"
+        save_json(self.root/"closing_quotes"/(self.day+".json"), self.quotes)
+        row = self.run_case()["rows"][2]
+        self.assertIn("身份不一致", row["identityIssue"])
+        self.assertEqual(row["status"], "review")
+        self.assertIsNone(row["rps120"])
 
     def test_stale_inputs_and_insufficient_coverage(self):
         book = self.root / "sources/events.json"

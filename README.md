@@ -2,7 +2,7 @@
 
 # 美国梦 · 美股终端
 
-在本机搜索美股和指数，查看日、周、月、季、年 K 线、成交量和均线。股票支持前复权、后复权及源行情。收盘后自动检查缺失的日线，核对股本与公司行动，计算相对强度并执行本地选股公式。界面为中文，服务只监听 `127.0.0.1`。项目没有接入券商或下单接口。
+在本机搜索美股和指数，查看日、周、月、季、年 K 线、成交量和均线。股票支持前复权、后复权及源行情。收盘后自动检查缺失的日线，核对收盘价量和公司行动，显示股票市值，计算相对强度并执行本地选股公式。界面为中文，服务只监听 `127.0.0.1`。项目没有接入券商或下单接口。
 
 ## 快速启动
 
@@ -38,16 +38,18 @@ py -3.12 -m venv .venv
 
 顶部「选股」列出股票池、筛选结果和待核查项。点股票可查看公式每一步的实际数值，按路径或待核查原因过滤，跳到图表，或导出当前筛选范围。左侧「入选」只展示最新有效快照。数据或公式有变化时，旧结果会标记过期。
 
-1. 先准备足够的日线和收盘当日的股本记录。轻量初始化的几根日线无法算出长期均线和 RPS。
+1. 先准备足够的日线和对应的公司行动记录。轻量初始化的几根日线无法算出长期均线和 RPS。
 2. 把本地公式设为 UTF-8 的 `data/screening/strategy.tdx`，可选用 `strategy.json` 设定参数。未配置公式时使用内置示例，个人策略与核验数据均保存在仓库之外。详见[规则配置、数据与核验](使用说明.md)。
-3. 选择「重新选股」，或使用下面的命令。首次计算会联网取得公司行动和当前股本，可加 `--offline` 仅用缓存。`verify_screen.py` 独立排序复查三个 RPS、入选数据和导出名单。
+3. 选择「重新选股」，或使用下面的命令。首次计算会联网取得公司行动，可加 `--offline` 仅用缓存。`verify_screen.py` 独立排序复查三个 RPS、入选数据和导出名单。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -X utf8 screener.py
 .\.venv\Scripts\python.exe -B -X utf8 verify_screen.py
 ```
 
-换手率用当日成交股数除以当日对应股类的流通股数。只看当天换手率的规则，无需此前逐日股本。缺失、时间不符或两源价量冲突会进入待核查。流通股本来自数据商快照，可能有披露时滞。系统从实际采集日起保存股票池、股本与排名，回放时检查证券身份、日期和数据可用时间。仅凭今天的股票池无法还原过去已退市的股票。选股结果仅供复核研究。
+选股按美东交易日校验价格、成交量、公司行动和证券身份。历史不足或价量存在冲突时，结果进入待核查。系统从实际采集日起保存股票池与排名，回放时检查证券身份、日期和数据可用时间。历史退市股需要当日的股票池记录。选股结果仅供复核研究。
+
+个股行情栏、选股列表和个股依据显示 [Nasdaq 股票筛选器](https://www.nasdaq.com/market-activity/stocks/screener) 报告的美元市值。点击市值列可排序。悬停可看完整金额与日期，页面导出 CSV 使用整数美元。市值缺报或未通过身份、价量核对时显示「—」，不影响选股。
 
 ## 收盘后增量更新
 
@@ -57,8 +59,8 @@ py -3.12 -m venv .venv
 2. 全新交易日优先请求该日的市场文件。已有部分记录时只查询缺项。指数按交易日、文件尾部或文件版本检查。部分 Cboe 数据源只发布整份 CSV，服务器忽略分段请求时，新版本响应会包含旧行，程序仅提取缺失日期。
 3. 新日线写入 `data/updates/daily.sqlite3`。唯一约束、事务和跨进程锁防止重复插入。原始 Parquet 及历史 ZIP 保持不变。网页和 `read_daily.py` 合并读取两个数据层。
 4. 数据源延迟、无成交、停牌、已退市或格式异常可能导致缺行。系统不会用前一日收盘价编造行情。公开接口限速时，少量代码的核对可能延续到之后的交易日。
-5. 收盘更新带回的股本快照可直接复用。选股服务补查缺报及价量异常，等待公司行动清单覆盖选股日后再发布。终端处于运行状态时，缺少事件文件的检查间隔为 30 分钟。已过期的选股快照不会继续推送到「入选」列表。
-5. 日线任务结束后，选股后台复用当日行情响应，补查尚缺的股本。拆股、股息文件都通过校验且覆盖目标日后再计算。公司行动延迟时单独重试，最新日有成交的股票不足股票池的 85% 时暂停发布。
+5. 日线任务结束后，后台复用当日行情响应复核收盘价量。公司行动清单未覆盖选股日时，每隔 30 分钟重新检查。最新日有成交的股票不足股票池的 85% 时暂停发布。过期结果不会进入左侧「入选」列表。
+6. 市值独立更新。同日已验证批次可复用，快照写在 `data/updates/market_caps/`，图表复权或周期切换不会改变这一金额。
 
 股票目录来自 [Nasdaq Trader](https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqtraded.txt)，排除 ETF 与测试代码，包含普通股、优先股、权证等。指数范围由 `init_data.py` 中的 39 个代码定义。日线来源包括 [MarketParquet](https://marketparquet.com/docs)、[Cboe](https://www.cboe.com/tradable-products/vix/vix-historical-data)、[Market History](https://getmarkethistory.com/docs/quickstart)、[Benjamin Po 的指数数据](https://www.kaggle.com/datasets/benjaminpo/finance-dataset-indices)、腾讯和钜亨。不同来源的复权、价格精度和成交量口径可能不同。请自行核对公司行动、换码、交易日和来源的使用条件。
 
@@ -82,7 +84,8 @@ node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs
 | `desktop.pyw`、`tray_windows.py` | Windows 窗口和托盘入口 |
 | `read_daily.py` | 查询和导出单个证券的日线 |
 | `decade_stocks.py`、`decade_indices.py`、`decade_audit.py`、`install_decade.py` | 十年历史暂存、核对、备份和安装 |
-| `screen_data.py`、`corporate_actions.py`、`verify_actions.py` | 交易日股本、公司行动、复权因子和外部对照 |
+| `market_cap.py` | 独立核对证券、最新收盘与 Nasdaq 报告的美元市值 |
+| `screen_data.py`、`corporate_actions.py`、`verify_actions.py` | 当日价量、公司行动、复权因子和外部对照 |
 | `tdx_engine.py`、`screener.py`、`screen_service.py`、`verify_screen.py` | 公式解析、RPS、结果发布与离线复核 |
 
 操作细节见[终端使用说明](终端使用说明.md)。

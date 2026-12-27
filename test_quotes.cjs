@@ -10,6 +10,35 @@ const rows=[['2025-04-01',6.28,6.28,6.28,6.28,80],['2025-04-02',6.25,6.25,6.25,6
             ['2025-04-03',6.25,6.25,6.25,6.25,0]];
 const ledger={id:'s:X',securityId:'issue-A',events:[[1,1-.125/6.28,1,'cash','2025-04-02',.125]],revision:'b'};
 const pair=['2025-04-02',6.25,6.28,6.155,''];
+
+test('市值仅匹配同日、同证券和同版行情，独立于价格复权',()=>{
+  const t={...item(),last:'2025-04-02'};
+  const batch={day:t.last,version:1,identityRevision:'id',source:'Nasdaq',caps:{'s:X':123456789}};
+  const cap=(record=t,data=batch,day=t.last,sid=t.securityId)=>view.marketCap(record,data,1,'id',day,sid);
+  for(const mode of ['source','forward','backward']){
+    view.apply(t,pair,mode);
+    assert.equal(cap(),123456789);
+  }
+  for(const patch of [{day:'2025-04-01'},{version:2},{identityRevision:'other'},{source:'bad'},
+    {caps:{}},{caps:{'s:X':-1}},{caps:{'s:X':Number.MAX_SAFE_INTEGER+1}},{caps:{'s:X':Infinity}}]){
+    assert.equal(cap(t,{...batch,...patch}),null);
+  }
+  for(const patch of [{id:'i:X'},{identityIssue:'证券待核'},{last:'2025-04-03'},{quoteDay:null}]){
+    assert.equal(cap({...t,...patch}),null);
+  }
+  assert.equal(cap(t,batch,t.last,'former'),null);
+  assert.equal(cap(t,null),null);
+  assert.equal(cap(t,batch,'2025-04-03'),null);
+});
+
+test('美元市值按万、亿与万亿显示，精确金额和日期可核对',()=>{
+  for(const [dollars,expected] of [[null,'—'],[0,'—'],[1e4,'1.00万'],[1e8,'1.00亿'],
+    [123456789,'1.23亿'],[1e11,'1000亿'],[2.59e12,'2.59万亿']]){
+    assert.equal(view.capText(dollars),expected);
+  }
+  assert.match(view.capTitle(123456789,'2025-04-02'),/2025-04-02.*Nasdaq.*123,456,789 美元/);
+  assert.match(view.capTitle(null,'2025-04-02'),/暂无/);
+});
 function adjust(bars,book,mode) {
   if(scope.adjustedDaily)return scope.adjustedDaily(bars,book,mode);
   return bars.map((r,i)=>r.map((v,j)=>i===0&&j>0&&j<5&&mode!=='source'?v*book.events[0][1]:v));

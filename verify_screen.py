@@ -3,7 +3,7 @@ import argparse
 from bisect import bisect_left, bisect_right
 from collections import Counter
 import json
-from math import floor, isclose
+from math import floor
 
 import duckdb
 
@@ -12,7 +12,7 @@ from price_basis import checked_plan
 from point_in_time import sid_of
 from screen_data import HOME, read_json, save_json, stocks
 from screener import (INPUT, PERIODS, calendar_index, fingerprint, market_rows, quality,
-                      validate_rows, verified_capital)
+                      validate_rows)
 
 
 def check(flag, message):
@@ -42,8 +42,7 @@ def verify(snapshot, *, root=HOME, source=INPUT):
     rows = {r["symbol"]: r for r in report["rows"]}
     check(len(rows) == len(pool) == len(report["rows"]) and set(rows) == set(pool), "股票池不一致")
     check(Counter(r["status"] for r in rows.values()) == report["counts"], "状态计数不一致")
-    raw = read_json(root / "capital" / (day + ".json"))
-    quotes = verified_capital(root, day, pool, raw, report["meta"])
+    quotes = read_json(root / "closing_quotes" / (day + ".json"), {})
     book = Actions(root)
     x = market_rows(snapshot, pool, source)
     cuts = validate_rows(x, len(pool))
@@ -62,14 +61,15 @@ def verify(snapshot, *, root=HOME, source=INPUT):
         check(item["last"] == r["last"] == ts[-1] and r["first"] == ts[0] and
               item["count"] == r["bars"] == len(ts) and r["close"] == prices[-1] and
               r["volume"] == volumes[-1], f"{sym} 原始行情不一致")
-        bad = quality(quotes.get(sym), prices[-1], volumes[-1], day)
+        ref = quotes.get(sym, {})
+        bad = quality(ref, prices[-1], volumes[-1], day)
+        eligible = (not bad and ts[-1] == day and volumes[-1] > 0 and not item.get("identityIssue")
+                    and ref.get("securityId", sid_of(item)) == sid_of(item))
         if r["status"] == "pass":
             check(ts[-1] == day and volumes[-1] > 0 and not bad and not r["issues"] and
                   r["values"][-1] == 1 and len(ts) >= report["meta"]["history"],
                   f"{sym} 不满足入选前提")
-            check(r["shares"] == quotes[sym]["shares"] and
-                  isclose(r["turnover"], volumes[-1] * 100 / r["shares"], rel_tol=1e-12),
-                  f"{sym} 换手率分母或精度异常")
+            check(eligible, f"{sym} 行情与证券身份不一致")
             if report["meta"].get("requireAll"):
                 check(None not in r["values"], f"{sym} 入选指标有空值")
                 start = len(ts) - report["meta"]["history"]
@@ -80,7 +80,7 @@ def verify(snapshot, *, root=HOME, source=INPUT):
                       and plan.usable_from <= ts[start] and all(d < ts[start] for d, _ in plan.issues),
                       f"{sym} 入选窗口存在缺口、零成交或公司行动疑点")
             selected.add(sym)
-        if r.get("identityIssue") or ts[-1] != day or not volumes[-1] or bad in ("股本快照与收盘价不符", "两源成交量不符"):
+        if r.get("identityIssue") or ts[-1] != day or not volumes[-1] or bad:
             continue
         # Only the four endpoints and action steps between them are needed.
         # Reconstruct price multipliers independently, in reverse date order.

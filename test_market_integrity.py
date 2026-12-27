@@ -247,33 +247,44 @@ class VintageTests(unittest.TestCase):
         self.snapshot=SimpleNamespace(directory_day=self.day)
         self.pool={c:dict(id="s:"+c,name=c,category="equity_candidate",securityId="class-"+c)
                    for c in ("Y","X")}
-        self.quotes={c:dict(asof=self.day,shares=1000,total=2000,securityId="class-"+c)
+        self.quotes={c:dict(asof=self.day,securityId="class-"+c)
                      for c in self.pool}
         self.payload=dict(day=self.day,generated=self.timestamp,signature="one",eventsThrough=self.day,
-             rows=[dict(symbol=c,securityId="class-"+c,shares=1000,volume=100,close=10,
+             rows=[dict(symbol=c,securityId="class-"+c,volume=100,close=10,
                         last=self.day,rps50=45.6,rps120=99.,rps250=None,
                         status="fail",issues=[]) for c in self.pool])
 
     def record(self):
         return history.publish(self.root,self.snapshot,self.pool,self.quotes,self.payload)
 
-    def test_share_classes_never_deduplicated_and_only_suspect_floats_are_withheld(self):
-        pool={s:dict(v,issuerCik=123) for s,v in self.pool.items()}
-        self.assertEqual(history.guard_classes(self.day,pool,self.quotes),self.quotes)
-        self.quotes["X"]["shares"]=1500
-        reviewed=history.guard_classes(self.day,pool,self.quotes)
-        self.assertEqual(set(reviewed),{"X","Y"})
-        self.assertIsNone(reviewed["X"]["shares"])
-        self.assertIsNone(reviewed["Y"]["shares"])
-        self.assertEqual(self.quotes["X"]["shares"],1500)
-        self.quotes["X"].update(shares=None, note="C class above disclosed ceiling")
-        checked=history.guard_classes(self.day,pool,self.quotes)
-        self.assertIsNone(checked["X"]["shares"])
-        self.assertEqual(checked["Y"]["shares"],1000)
-        self.assertEqual(checked["Y"]["securityId"],"class-Y")
-        for invalid in (1000.5, True, float("nan"), -1, 2**63):
-            self.quotes["X"].update(shares=invalid,note="")
-            self.assertIsNone(history.guard_classes(self.day,pool,self.quotes)["X"]["shares"])
+    def test_two_securities_of_the_same_issuer_keep_both_ranks(self):
+        self.pool={s:dict(v,issuerCik=123) for s,v in self.pool.items()}
+        self.payload["rows"][0]["rps50"]=12.3
+        self.record()
+        rows=history.replay(self.root,self.day)["rows"]
+        self.assertEqual([(r["sid"],r["rps50"]) for r in rows],[("class-X",45.6),("class-Y",12.3)])
+
+    def test_legacy_schema_migrates_verified_ranks_only_and_refuses_corruption(self):
+        schema=history.MEMBERS.replace("volume REAL","obsolete INTEGER, volume REAL")
+        db=sqlite3.connect(history.path(self.root))
+        self.addCleanup(db.close)
+        db.executescript(history.SCHEMA+schema)
+        raw=("class-X","X","Example","pass",200,12.,4.,501,990,None,"old","old","old")
+        with db:
+            db.execute("INSERT INTO editions VALUES (1,?,?,?,?,?,?,?,?)",
+                       (self.day,self.timestamp,"old",self.day,self.day,1,1,"corrupt"))
+            db.execute("INSERT INTO members VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?)", raw)
+        with self.assertRaisesRegex(ValueError,"快照"):
+            history.initialize(db)
+        self.assertEqual(db.execute("SELECT obsolete FROM members").fetchone()[0],200)
+        with db:
+            db.execute("UPDATE editions SET digest=?", (history.checksum([raw]),))
+        history.initialize(db)
+        history.initialize(db)
+        row=history.replay(self.root,self.day)["rows"][0]
+        self.assertNotIn("obsolete",row)
+        self.assertEqual((row["volume"],row["rps50"],row["status"],row["reason"]),(12.,50.1,"observed",""))
+        self.assertIsNone(row["source"])
 
     def test_known_at_and_removal_do_not_rewrite_history(self):
         self.assertEqual(self.record(), self.record())
@@ -286,10 +297,10 @@ class VintageTests(unittest.TestCase):
         self.record()
         old=history.replay(self.root,self.day,known_at=self.timestamp)["rows"]
         self.assertEqual([r["symbol"] for r in old],["X","Y"])
-        self.assertEqual(old[0]["turnover"],10.)
+        self.assertEqual(old[0]["rps50"],45.6)
         self.assertEqual(len(history.replay(self.root,self.day)["rows"]),1)
 
-    def test_no_undated_directory_forward_fill_or_tomorrows_float(self):
+    def test_no_undated_directory_forward_fill_or_tomorrows_quote(self):
         self.snapshot.directory_day = "2025-04-02"
         self.assertFalse(self.record()["membershipVerified"])
         self.assertIsNone(history.replay(self.root,self.day))
@@ -303,32 +314,32 @@ class VintageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"可用时间"):
             self.record()
 
-    def test_split_makes_volume_and_denominator_comparable_across_dates(self):
+    def test_historical_rank_requires_same_identity_and_split_adjusted_volume(self):
         self.record()
         dates=np.array([self.day,"2025-04-02","2025-04-03"],dtype=object)
         x={"v":np.array([200., 200., 100.])}
         ranks={n:np.full((3,1),-1,dtype=np.int16) for n in history.PERIODS}
-        row=dict(last=dates[-1],shares=1500,volume=100,shareSteps=[["2025-04-02",.5]])
+        row=dict(last=dates[-1],volume=100,shareSteps=[["2025-04-02",.5]])
         def fill(item):
             return history.load_inputs(self.root,{"X":item},[row],dates,np.arange(3),[0,3],x,ranks)
-        self.assertEqual(fill(self.pool["X"])["priorFloats"],1)
-        self.assertEqual(x["capital"][0],2000.)
-        self.assertTrue(np.isnan(x["capital"][1]))
-        self.assertEqual(x["capital"][2],1500.)
+        self.assertEqual(fill(self.pool["X"])["priorDays"],1)
+        self.assertEqual(set(x),{"v"})
         self.assertEqual(ranks[50][0,0],456)
         self.assertEqual(ranks[120][0,0],990)
         self.assertEqual(ranks[250][0,0],-1)
-        self.assertEqual(fill(dict(self.pool["X"],securityId="different"))["priorFloats"],0)
-        self.assertTrue(np.isnan(x["capital"][0]))
+        ranks[50].fill(-1)
+        fill(dict(self.pool["X"],securityId="different"))
+        self.assertEqual(ranks[50][0,0],-1)
         x["v"][0]=50.
-        self.assertEqual(fill(self.pool["X"])["priorFloats"],0)
+        fill(self.pool["X"])
+        self.assertEqual(ranks[50][0,0],-1)
 
     def test_bad_archive_detected(self):
         self.record()
         db=sqlite3.connect(history.path(self.root))
         try:
             with db:
-                db.execute("UPDATE members SET shares=shares+1 WHERE symbol='X'")
+                db.execute("UPDATE members SET volume=volume+1 WHERE symbol='X'")
         finally:
             db.close()
         with self.assertRaisesRegex(ValueError,"快照内容"):
@@ -341,33 +352,33 @@ class VintageTests(unittest.TestCase):
         listed = self.root/"listed.csv"
         manifest = self.root/"manifest.json"
         raw = ",".join(HEADINGS)+"\n"+(
-            "EXT-former,T,Former Company,20,250,1000,1500,10,10,10\n"
-            "EXT-active,A,Active Company,20,250,1200,2000,11,10,9\n"
-            "EXT-halted,C,Halted Company,,0,,,,,\n")
+            "EXT-former,T,Former Company,20,250,10,10,10\n"
+            "EXT-active,A,Active Company,20,250,11,10,9\n"
+            "EXT-halted,C,Halted Company,,0,,,\n")
         listed.write_bytes(raw.encode())
         dates = [d for d,_ in sessions("2023-11-01",2025) if d <= self.day]
         spec=dict(sha256=hashlib.sha256(listed.read_bytes()).hexdigest(),count=3,
                   source_url="https://example.org/source",price_basis="forward_to_day",
                   date_et=self.day,available_at=self.day+"T17:00:00-04:00",universe="us_equities_as_of",
-                  float_unit="shares_as_traded", dates={str(n):dates[-n-1] for n in history.PERIODS})
+                  dates={str(n):dates[-n-1] for n in history.PERIODS})
         def run(**changes):
             manifest.write_text(json.dumps({**spec,**changes}),encoding="utf-8")
             return load(self.root,listed,manifest,dbfile=self.root/"local.db")
         for bad in [dict(dates={**spec["dates"],"50":self.day}),dict(count=2),
                     dict(sha256="wrong"),dict(available_at=self.day+"T09:30:00-04:00"),
-                    dict(float_unit="total_shares"), dict(universe="current_survivors")]:
+                    dict(price_basis="total_return"), dict(universe="current_survivors")]:
             with self.assertRaises(ValueError):
                 run(**bad)
-        self.assertEqual(run()["datedFloat"],2)
+        self.assertEqual(run()["traded"],2)
         self.assertEqual(run()["edition"],1)
         result = history.replay(self.root,self.day)
         rows = {r["symbol"]:r for r in result["rows"]}
         self.assertEqual(rows["T"]["rps50"],100.)
         self.assertEqual(rows["T"]["rps120"],50.)
         self.assertEqual(rows["T"]["rps250"],0.)
-        self.assertEqual(rows["T"]["turnover"],25.)
+        self.assertEqual(rows["T"]["volume"],250.)
         self.assertIsNone(rows["C"]["close"])
-        self.assertIsNone(rows["C"]["turnover"])
+        self.assertIsNone(rows["C"]["rps50"])
         bad = raw.replace("EXT-active,A","EXT-active,T")
         listed.write_bytes(bad.encode())
         with self.assertRaises(ValueError):

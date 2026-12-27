@@ -469,3 +469,30 @@ body.focusMode .top,body.focusMode #tape,body.focusMode aside{display:none}
   #updateMenu{right:0;width:min(347px,calc(100vw - 20px));max-height:calc(100dvh - 64px)}
 }
 @media(prefers-reduced-motion:reduce){#updates[data-phase=loading] i,#checkNow:disabled i{animation:none}}
+
+/* Keep the symbol and last price clear of six figures, even beside the watchlist. */
+.quote{container:quote / inline-size}
+@media(min-width:661px){
+ .quote{height:auto;min-height:clamp(86px,11.2vh,108px);align-content:center;flex-wrap:wrap;row-gap:4px;padding-block:6px}
+ .quote .identity{min-width:min-content}
+ .quote .assetName{min-width:min-content}
+ .quote .assetName small{width:fit-content;min-width:0}
+ .quote .stats{flex:none}
+ @container quote (max-width:1020px){
+  .longPrices .stats{display:grid;grid-template-columns:repeat(3,max-content);gap:4px 24px}
+  .longPrices .metric small,.longPrices .metric b{line-height:18px}
+ }
+ @container quote (max-width:795px){
+  .stats{display:grid;grid-template-columns:repeat(3,max-content);gap:4px 18px}
+  .metric small,.metric b{line-height:18px}
+  .longPrices .identity .logo{display:none}
+ }
+}
+@media(max-width:480px){
+ .longPrices .stats{display:grid;grid-template-columns:repeat(3,max-content);gap:6px 12px}
+}
+@media(max-width:360px){
+ .longPrices .identity .logo{display:none}
+ .longPrices .value strong{font-size:20px}
+ .longPrices .value{gap:6px}
+}

@@ -78,11 +78,35 @@ window.quoteView = (() => {
       t.pct = prev ? (last[4]-prev[4])/prev[4]*100 : null;
     }
   }
+  function marketCap(t, batch, version, identity, day, securityId) {
+    // Dollar values are tied to the original traded close, independent of chart adjustments.
+    if (!batch || !t?.id?.startsWith('s:') || t.identityIssue || !t.securityId ||
+        batch.version !== version || batch.identityRevision !== identity || batch.source !== 'Nasdaq' ||
+        batch.day !== day || day !== t.last || t.quoteDay !== day ||
+        (securityId && securityId !== t.securityId)) return null;
+    const value = batch.caps?.[t.id];
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  function capText(value) {
+    if (!Number.isSafeInteger(value) || value <= 0) return '—';
+    for (const [factor, unit] of [[1e12, '万亿'], [1e8, '亿'], [1e4, '万']]) {
+      if (value >= factor) {
+        const n = value / factor;
+        return n.toFixed(n >= 1000 ? 0 : n >= 100 ? 1 : 2) + unit;
+      }
+    }
+    return value.toLocaleString('en-US');
+  }
+  function capTitle(value, day) {
+    return value == null ? '暂无可核实的当日市值' :
+      day + ' 美东收盘 · Nasdaq 市值 ' + value.toLocaleString('en-US') +
+      ' 美元 · 多股类或存托凭证按来源口径展示，请勿跨代码相加';
+  }
   function sameIssue(ids, identities, lookup) {
     return ids.filter(id => {
       const item = lookup.get(id);
       return item && (!identities[id] || !item.securityId || identities[id] === item.securityId);
     });
   }
-  return {apply, title, subtitle, verify, series, compare, sameIssue};
+  return {apply, title, subtitle, verify, series, compare, sameIssue, marketCap, capText, capTitle};
 })();

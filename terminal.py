@@ -19,6 +19,7 @@ import webbrowser
 
 import duckdb
 import daily_store as store
+import market_cap
 from listing_history import install_boundaries
 from price_basis import QuoteBasis, version as basis_version
 import security_master as identities
@@ -238,6 +239,7 @@ class LocalServer(ThreadingHTTPServer):
         self.snapshot = snapshot
         self.pricing = QuoteBasis((getattr(snapshot, "data_dir", None) or DATA) / "screening")
         self.updater = None
+        self.cap_revision = 0
         self.screen = ScreenService(self.pricing.root)
         self.web = web.resolve()
         super().__init__((HOST, port), Handler)
@@ -279,6 +281,12 @@ class Handler(BaseHTTPRequestHandler):
         data = self.server.snapshot
         if route == "/api/health":
             return self.respond(data.health)
+        if route == "/api/market-caps":
+            if query:
+                return self.problem(400, "市值不接受查询参数")
+            revision = self.server.cap_revision
+            payload = encode(dict(market_cap.catalog(data), revision=revision))
+            return self.respond(payload, compressed(payload))
         if route == "/api/quotes":
             if query:
                 return self.problem(400, "报价不接受查询参数")
@@ -307,6 +315,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.problem(503, "自动更新未启用")
             return self.respond(encode(dict(self.server.updater.status(), version=data.version,
                                     identityRevision=str(data.issue_stamp),
+                                    capRevision=self.server.cap_revision,
                                     basisRevision=basis_version(self.server.pricing.root))))
         if route == "/api/instruments":
             return self.respond(*data.catalog)
@@ -447,7 +456,11 @@ def main(*, desktop=False):
                 server.screen.retry(server.snapshot, server.updater.status().get("day"))
 
         def post_close(batches):
-            server.screen.request(server.snapshot, batches=batches)
+            # Cap data is display-only. It must never delay the screening worker.
+            current = server.snapshot
+            server.screen.request(current, batches=batches)
+            if market_cap.refresh(current) is not None:
+                server.cap_revision += 1
 
         server.updater = DailyUpdater(snapshot, refresh, after_close=post_close)
         tray = None

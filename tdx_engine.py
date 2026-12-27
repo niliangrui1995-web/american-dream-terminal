@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-INPUTS = frozenset(("O", "H", "L", "C", "VOL", "CAPITAL"))
+INPUTS = frozenset(("O", "H", "L", "C", "VOL"))
 FUNCTIONS = {"IF": 3, **dict.fromkeys(
     "EXTDATA_USER REF MA HHV LLV HHVBARS LLVBARS EVERY COUNT".split(), 2
 )}

@@ -12,7 +12,10 @@ const prefs={...initialPrefs,...get('prefs',{})},chart=new DailyChart(prefs,get(
 delete prefs.red;
 const byId=new Map(),cache=new Map();
 const view=window.quoteView;
-let basisRevision='',identityRevision='';
+let basisRevision='',identityRevision='',capBatch=null;
+function capValue(item,day=item?.last,securityId){
+  return view.marketCap(item,capBatch,catalogVersion,identityRevision,day,securityId);
+}
 function quoteMode(){return typeof priceMode==='undefined'?'source':priceMode}
 function saveIssues(){
   const pinned=get('savedIssues',{});
@@ -115,6 +118,7 @@ function drawList(){
 }
 function drawQuote(t){
   const cycle=CYCLES[chart.cycle],r=chart.rows.at(-1);
+  $('quote').classList.toggle('longPrices',!!r&&r.slice(1,5).some(value=>value>=1000));
   if(!r){
     $('quote').innerHTML='<div class="identity">'+logo(t)+'<div class="assetName"><div class="miniTitle">'+
       escapeHTML(t.symbol)+starButton(t.id)+'</div><small>'+escapeHTML(t.short)+'</small></div></div>';
@@ -127,11 +131,13 @@ function drawQuote(t){
   const prefix=chart.cycle==='day'?'':cycle.unit;
   const metric=(label,value,color='',tip='')=>'<div class="metric" title="'+tip+'"><small>'+label+'</small><b class="'+color+'">'+value+'</b></div>';
   const cmp=n=>pc==null?'':trend(n-pc);
+  const amount=capValue(t);
+  const cap=isIndex(t)?'':metric('市值 · 美元',view.capText(amount),'',escapeHTML(view.capTitle(amount,t.last)));
   const name=escapeHTML(t.short),desc=escapeHTML(t.name);
   $('quote').innerHTML='<div class="identity" title="'+desc+'">'+logo(t)+'<div class="assetName"><div class="miniTitle">'+t.symbol+starButton(t.id)+'</div><small class="ellipsis">'+name+(t.exchange?' · '+t.exchange:' · 指数')+'</small></div></div>'+
     '<div class="value '+cl+'" title="'+barDates(r)+' · '+cycle.unit+'涨跌幅 · '+(isIndex(t)?'点':'USD')+'"><strong>'+price(c)+'</strong><span>'+priceDiff(c,pc)+'<br>'+percent(diff)+'</span></div>'+
     '<div class="stats">'+metric(prefix+'开盘',field(o),cmp(o))+metric(prefix+'最高',field(h),cmp(h))+metric(prefix+'最低',field(l),cmp(l))+metric(cycle.previous,price(pc),'','前一根'+cycle.unit+'K收盘价')+
-    metric(prefix+'成交量',volume(v),'',v==null?'指数不提供成交量':price(v,0)+' 股')+'</div>';
+    metric(prefix+'成交量',volume(v),'',v==null?'指数不提供成交量':price(v,0)+' 股')+cap+'</div>';
   $('quote').title='最新'+cycle.unit+'线 '+barDates(r)+(isIndex(t)?'':' · 美元');
   document.title=t.symbol+' '+t.short+' · 美国梦';
 }
@@ -401,8 +407,8 @@ $('defaults').onclick=()=>{Object.assign(prefs,initialPrefs);updatePrefs();close
 let catalogVersion=-1,loadNumber=0,syncTimer=0,syncRequest=0,userChecking=false;
 async function refreshCatalog(initial=false){
     const sequence=++loadNumber;
-    const [payload,directory,basis]=await Promise.all([load('/api/instruments'),window.companySearch.load(),
-      load('/api/quotes').catch(()=>null)]);
+    const [payload,directory,basis,marketCaps]=await Promise.all([load('/api/instruments'),window.companySearch.load(),
+      load('/api/quotes').catch(()=>null),load('/api/market-caps').catch(()=>null)]);
     if(sequence!==loadNumber)return;
     if(payload.identityRevision&&(!basis||basis.version!==payload.version||basis.identityRevision!==payload.identityRevision)){
       if(!initial) return;
@@ -411,7 +417,7 @@ async function refreshCatalog(initial=false){
     const changed=basisRevision!==basis?.revision||identityRevision!==payload.identityRevision;
     basisRevision=basis?.revision||'';identityRevision=payload.identityRevision||'';
     const old=byId.get(selected);
-    catalogVersion=payload.version;
+    catalogVersion=payload.version;capBatch=marketCaps;
     byId.clear();cache.clear();
     screened=[];
     window.asof=payload.asof;
@@ -445,7 +451,7 @@ async function refreshCatalog(initial=false){
     if(!$('dropdown').hidden)renderResults(false);
     if(initial||changed||old?.count!==byId.get(chosen).count||chart.item?.id!==chosen||!$('notice').hidden){
       await select(chosen,false,!initial);
-    }else chart.paintSoon();
+    }else{drawQuote(byId.get(chosen));chart.paintSoon()}
     window.dispatchEvent(new CustomEvent('market-ready'));
 }
 function localDateTime(epoch){
@@ -498,6 +504,16 @@ async function pollUpdates(){
     else if(!$('updateMenu').hidden)delay=8000;
     if(catalogVersion>=0&&(u.version!==catalogVersion||(u.basisRevision&&u.basisRevision!==basisRevision)||
         (u.identityRevision&&u.identityRevision!==identityRevision)))await refreshCatalog();
+    else if(catalogVersion>=0&&!u.running&&u.capRevision!=null&&
+        (capBatch?.revision!==u.capRevision||capBatch?.version!==catalogVersion||
+         capBatch?.identityRevision!==identityRevision)){
+      const next=await load('/api/market-caps').catch(()=>null);
+      if(token===syncRequest&&next&&next.version===catalogVersion&&next.identityRevision===identityRevision){
+        capBatch=next;
+        if(chart.item?.id===selected&&byId.has(selected))drawQuote(byId.get(selected));
+        window.dispatchEvent(new CustomEvent('caps-ready'));
+      }
+    }
   }catch{
     if(token!==syncRequest)return;
     $('updates').dataset.phase='error';$('updateState').textContent='服务离线';

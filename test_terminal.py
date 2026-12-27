@@ -54,6 +54,18 @@ class TerminalTests(unittest.TestCase):
         self.assertFalse(self.request("/", method="HEAD")[0])
         self.assertEqual(self.request("/mark.svg")[1]["Content-Type"], "image/svg+xml")
 
+    def test_market_cap_api_is_local_and_rejects_query_strings(self):
+        sample = dict(day="2025-01-02", version=12, identityRevision="issue", source="Nasdaq",
+                      caps={f"s:X{i}": 12345678900 + i for i in range(100)})
+        with patch("terminal.market_cap.catalog", return_value=sample) as local, \
+                patch("terminal.market_cap.refresh") as fetch:
+            raw, headers = self.request("/api/market-caps", headers={"Accept-Encoding":"gzip"})
+            self.assertEqual(headers["Content-Encoding"], "gzip")
+            self.assertEqual(json.loads(raw), dict(sample, revision=0))
+            self.request("/api/market-caps?id=i%3ASPX", 400)
+            local.assert_called_once_with(self.server.snapshot)
+            fetch.assert_not_called()
+
     def test_catalog(self):
         raw, headers = self.request("/api/instruments", headers={"Accept-Encoding": "br, gzip, deflate"})
         self.assertEqual(headers["Content-Encoding"], "gzip")

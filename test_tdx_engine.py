@@ -87,9 +87,8 @@ class FormulaTests(unittest.TestCase):
         np.testing.assert_equal(got["M"], [4, np.nan])
         np.testing.assert_equal(got[""], [1, np.nan])
 
-    def test_share_unit_and_boundary(self):
-        out = calculate(r"v:=VOL/CAPITAL\*100; v<10;", [[1], [2], [1]],
-                        VOL=[[100], [99], [2]], CAPITAL=[[1000], [1000], [np.nan]])
+    def test_volume_uses_traded_units_and_strict_boundary(self):
+        out = calculate(r"v:=VOL\*2; v<200;", [[1], [2], [1]], VOL=[[100], [99], [np.nan]])
         np.testing.assert_equal(out[""], [0, 1, np.nan])
 
 

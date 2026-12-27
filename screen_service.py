@@ -10,16 +10,16 @@ from screen_data import HOME, market_close, read_json
 from screener import INPUT, execute, fingerprint, quote_gaps, stock_day
 
 LOG = logging.getLogger("screen")
-CAPITAL_RETRIES = (1800, 5400)
+QUOTE_RETRIES = (1800, 5400)
 
 
-def capital_delay(result, attempts, now):
+def quote_delay(result, attempts, now):
     """A short, bounded grace period for feeds that lag the closing auction."""
     day = result["day"]
-    if attempts >= len(CAPITAL_RETRIES) or not quote_gaps(result, day):
+    if attempts >= len(QUOTE_RETRIES) or not quote_gaps(result, day):
         return 0
     close = datetime.fromisoformat(market_close(day)).replace(tzinfo=ET).timestamp()
-    delay = CAPITAL_RETRIES[attempts]
+    delay = QUOTE_RETRIES[attempts]
     return delay if close <= now and now + delay <= close + 6 * 3600 else 0
 
 
@@ -32,7 +32,7 @@ class ScreenService:
         self.retry_at = 0
         self.note = self.error = ""
         self.thread = self.pending = None
-        self.capital_day, self.capital_attempts = "", 0
+        self.quote_day, self.quote_attempts = "", 0
         self.result = self.published = None
         self._read_published()
 
@@ -115,11 +115,11 @@ class ScreenService:
             with self.lock:
                 self.result = result
                 self.note = "计算完成"
-                if self.capital_day != result["day"]:
-                    self.capital_day, self.capital_attempts = result["day"], 0
+                if self.quote_day != result["day"]:
+                    self.quote_day, self.quote_attempts = result["day"], 0
                 if force:
-                    self.capital_attempts += 1
-                delay = capital_delay(result, self.capital_attempts, time.time())
+                    self.quote_attempts += 1
+                delay = quote_delay(result, self.quote_attempts, time.time())
                 if delay:
                     self.retry_at = time.monotonic() + delay
             LOG.info("%s 选股核对完成，%s 个标的", result["day"], result["total"])
