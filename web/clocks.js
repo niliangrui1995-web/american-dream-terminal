@@ -98,15 +98,19 @@
   let device=deviceZone(),ip=zone(boot?.zone),adjusted=reconcile(ip,device);
   theme(reading(adjusted||ip||device,Date.now()));
 
-  const preference='atlas.clockLocation';
+  const suffix=!landing&&window.dreamProfile?.tag?'.'+window.dreamProfile.tag:'';
+  const preference='atlas.clockLocation'+suffix;
   let disabled=false;
-  if(!landing)try{disabled=localStorage.getItem(preference)==='off'}catch{}
+  if(!landing)try{
+    const stored=localStorage.getItem(preference);
+    disabled=stored==='off'||(stored==null&&window.dreamProfile?.legacyOwner&&localStorage.getItem('atlas.clockLocation')==='off');
+  }catch{}
   const locationAPI=landing?null:navigator.geolocation;
   const canWatch=typeof locationAPI?.watchPosition==='function'&&typeof locationAPI.clearWatch==='function';
   let load,canLocate=false;
   let geo=null,permission=null,locating=false,first=true;
   let seconds,periodic,controller,generation=0;
-  const promptKey='atlas.clockPermissionAsked';
+  const promptKey='atlas.clockPermissionAsked'+suffix;
   let asked=false,watch=null,locationToken=0,fix=0,permissionQuery=0,allowed=false,declined=false;
   let priorPermission=null;
   if(!landing)try{asked=sessionStorage.getItem(promptKey)==='1'}catch{}

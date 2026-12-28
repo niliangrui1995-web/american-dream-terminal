@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { minutes, validMinuteQuery } from "./intraday.mjs";
 import { valuations, validValuationQuery } from "./valuation.mjs";
 import { companyLogo } from "./logos.mjs";
+import {profileRequest} from "./profile.mjs";
 import { ENTRY_SECONDS, SESSION_SECONDS, digest, matchesHash, sessionId, loginPage,
   signIn, signOut } from "./access.mjs";
 
@@ -25,7 +26,7 @@ const baseResources = [
 ];
 // Sites published before the clocks or valuation panel remain readable.
 const clockResources = ["clocks.js", "zone-map.js", "timezones.json"];
-const resources = new Set([...baseResources, "valuation.js", ...clockResources]);
+const resources = new Set([...baseResources, "valuation.js", "profile.js", ...clockResources]);
 const slots = ["site", "api", ...Array.from({length: 256}, (_, i) => "h"+i),
   ...Array.from({length: 16}, (_, i) => "d"+i)];
 const allow = new Set(slots);
@@ -197,6 +198,7 @@ export class TerminalStore extends DurableObject {
     this.db=ctx.storage.sql;
     ctx.blockConcurrencyWhile(async()=>{
       this.db.exec("CREATE TABLE IF NOT EXISTS google_sessions (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
+      this.db.exec("CREATE TABLE IF NOT EXISTS profile_sessions (digest TEXT PRIMARY KEY, account TEXT NOT NULL, original INTEGER NOT NULL)");
       this.db.exec("CREATE TABLE IF NOT EXISTS terminal_entries (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL, animate INTEGER NOT NULL)");
       this.db.exec("CREATE TABLE IF NOT EXISTS used_challenges (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
       this.db.exec("CREATE TABLE IF NOT EXISTS control (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
@@ -210,8 +212,8 @@ export class TerminalStore extends DurableObject {
   #write(key,value) {
     this.db.exec("INSERT INTO control(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",key,JSON.stringify(value));
   }
-  openSession(nonce, session, animate) {
-    if (!hashPattern.test(session) || !hashPattern.test(nonce)) return false;
+  openSession(nonce, session, animate, account, original) {
+    if (!hashPattern.test(session) || !hashPattern.test(nonce) || !hashPattern.test(account)) return false;
     const now = Math.floor(Date.now() / 1000);
     return this.ctx.storage.transactionSync(() => {
       this.db.exec("DELETE FROM used_challenges WHERE expires<=?", now);
@@ -219,7 +221,12 @@ export class TerminalStore extends DurableObject {
       // A Google ID token is valid for at most one hour. Never store it.
       this.db.exec("INSERT INTO used_challenges VALUES (?,?)", nonce, now+3601);
       this.db.exec("DELETE FROM google_sessions WHERE expires<=?", now);
+      this.db.exec("DELETE FROM profile_sessions WHERE digest NOT IN (SELECT digest FROM google_sessions)");
       this.db.exec("INSERT INTO google_sessions VALUES (?,?)", session, now+SESSION_SECONDS);
+      this.db.exec("INSERT INTO profile_sessions VALUES (?,?,?)", session,account,original?1:0);
+      if (!this.#value("profile:"+account)) {
+        this.#write("profile:"+account,{tag:crypto.randomUUID(),revision:0,fields:{},seen:[]});
+      }
       this.db.exec("DELETE FROM terminal_entries WHERE expires<=?", now);
       this.db.exec("INSERT INTO terminal_entries VALUES (?,?,?)", session, now+ENTRY_SECONDS, animate ? 1 : 0);
       return true;
@@ -236,19 +243,51 @@ export class TerminalStore extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       // A session can load data, but never grant a second document, even when
       // two navigations arrive together or the browser restores its cookies.
-      const row=this.db.exec(`SELECT e.animate FROM terminal_entries e
+      const row=this.db.exec(`SELECT e.animate,p.account,p.original FROM terminal_entries e
         JOIN google_sessions s ON e.digest=s.digest
+        JOIN profile_sessions p ON p.digest=s.digest
         WHERE e.digest=? AND e.expires>? AND s.expires>?`,session,now,now).toArray()[0];
       if (!row) return null;
       this.db.exec("DELETE FROM terminal_entries WHERE digest=?", session);
-      return {animate:row.animate===1};
+      const {tag,revision,fields}=this.#value("profile:"+row.account);
+      return {animate:row.animate===1,profile:{tag,revision,fields,legacy:row.original===1}};
     });
   }
-  closeSession(session) {
-    if (!hashPattern.test(session)) return;
-    this.ctx.storage.transactionSync(() => {
+  syncProfile(session,tag,change,check) {
+    return this.ctx.storage.transactionSync(()=>{
+      const link=this.db.exec(`SELECT p.account FROM profile_sessions p
+        JOIN google_sessions s ON s.digest=p.digest
+        WHERE p.digest=? AND s.expires>?`,session,Math.floor(Date.now()/1000)).toArray()[0];
+      if(!link)return {code:401};
+      const key="profile:"+link.account, profile=this.#value(key);
+      // An older tab can now have the cookie of a different account. Never
+      // return the new account's data or accept the old document's changes.
+      if(profile.tag!==tag)return {code:412};
+      if(!change && check===String(profile.revision))return {code:204};
+      let code=200;
+      if(change && !profile.seen.includes(change.request)){
+        if(change.revision!==profile.revision)code=409;
+        else {
+          Object.assign(profile.fields,change.fields);
+          profile.revision++;
+          profile.seen=[change.request,...profile.seen.slice(0,63)];
+          this.#write(key,profile);
+        }
+      }
+      return {code,value:{tag,revision:profile.revision,fields:profile.fields}};
+    });
+  }
+  closeSession(session, tag) {
+    if (!hashPattern.test(session)) return false;
+    return this.ctx.storage.transactionSync(() => {
+      if(tag){
+        const link=this.db.exec("SELECT account FROM profile_sessions WHERE digest=?",session).toArray()[0];
+        if(link&&this.#value("profile:"+link.account)?.tag!==tag)return false;
+      }
       this.db.exec("DELETE FROM terminal_entries WHERE digest=?", session);
+      this.db.exec("DELETE FROM profile_sessions WHERE digest=?", session);
       this.db.exec("DELETE FROM google_sessions WHERE digest=?", session);
+      return true;
     });
   }
   state() {
@@ -425,6 +464,7 @@ async function handle(request,env) {
   if (url.protocol!=="https:" || url.host!==env.HOST || !env.WORKSPACE) return error(404);
   const stub=env.STATE.getByName(env.WORKSPACE);
   if (path.startsWith("/bridge/")) return bridge(request,env,path,stub);
+  if (path==="/api/profile") return profileRequest(request,env,stub,headers);
   if (path==="/auth/google" || path==="/logout") {
     if (request.method!=="POST" || url.search) return error(405);
     return path==="/auth/google" ? signIn(request, env, stub, headers) : signOut(request, env, stub, headers);
@@ -448,6 +488,11 @@ async function handle(request,env) {
     const reply=await stub.read("/", "index.html");
     if (reply.code) return error(reply.code);
     let html=await inflate(reply.bytes).text();
+    const placeholder='<meta name="dream-profile" content="">';
+    // An older snapshot only knows this browser's original, unscoped settings.
+    if(!entry.profile.legacy&&!html.includes(placeholder))return error(503);
+    html=html.replace(placeholder,
+      '<meta name="dream-profile" content="'+encodeURIComponent(JSON.stringify(entry.profile))+'">');
     const zone=networkZone(request.cf?.timezone);
     if (zone) html=html.replace('src="clocks.js" data-zone=""','src="clocks.js" data-zone="'+zone+'"');
     if (entry.animate) html=html.replace("<html data-published ", '<html data-published data-arriving="true" ');

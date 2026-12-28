@@ -12,7 +12,7 @@ function deferred(){
   return {promise,resolve};
 }
 function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=false,landing=false,bootZone='',
-                  ip='Asia/Jakarta',device='Europe/London',hidden=false,watch=false,asked=false}={}){
+                  ip='Asia/Jakarta',device='Europe/London',hidden=false,watch=false,asked=false,profile,settings}={}){
   const nodes=new Map(),timers=new Map(),listeners={};
   const state={now:Date.parse(initial),ip,device,zone:'Asia/Kathmandu'};
   let sequence=0;
@@ -36,7 +36,7 @@ function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=fal
     watchPosition(success,failure,settings){return positions.push({success,failure,settings})},
     clearWatch(id){cleared.push(id)}
   });
-  const window={...events,async dreamTimeZoneAt(...args){resolved.push(args);return state.zone},
+  const window={...events,dreamProfile:profile,async dreamTimeZoneAt(...args){resolved.push(args);return state.zone},
     dispatchEvent(event){assert.equal(event.type,'dreamthemechange');themes.push(root.dataset.theme)}};
   function DateTimeFormat(locale,options){
     return new Intl.DateTimeFormat(locale,options||{timeZone:state.device});
@@ -50,7 +50,7 @@ function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=fal
       return {ok:true,headers:{get(key){assert.equal(key,'X-Dream-Time-Zone');return state.ip}}};
     },
     Date:class extends Date{static now(){return state.now}},
-    localStorage:{getItem(){return off?'off':null},setItem(...pair){stored.push(pair)}},
+    localStorage:{getItem(key){return off?'off':settings?.[key]??null},setItem(...pair){stored.push(pair)}},
     sessionStorage:{getItem(){return asked?'1':null},setItem(){asked=true}},
     setTimeout(callback,delay){timers.set(++sequence,{callback,delay});return sequence},
     clearTimeout(id){timers.delete(id)}
@@ -333,6 +333,22 @@ test('only the in-browser lookup receives coordinates and opt-out survives IP ch
   await next.fire('storage',{key:'atlas.clockLocation',newValue:'off'});
   await next.positions[0].success(next.fix(coords));
   assert.equal(next.resolved.length,0);
+});
+
+test('location choices use the signed-in profile on this browser and keep the original opt-out',async()=>{
+  const settings={'atlas.clockLocation':'off','atlas.clockLocation.owner':'off'};
+  const owner=fixture({permission:'granted',profile:{tag:'owner',legacyOwner:true},settings});
+  const other=fixture({permission:'granted',profile:{tag:'other',legacyOwner:false},settings});
+  await owner.start();await other.start();
+  assert.equal(owner.positions.length,0);
+  assert.equal(other.positions.length,1);
+  await owner.fire('storage',{key:'atlas.clockLocation.other',newValue:'on'});
+  assert.equal(owner.positions.length,0);
+  await other.click('clockLocate');
+  assert.deepEqual(other.stored,[['atlas.clockLocation.other','off']]);
+  const migrated=fixture({permission:'granted',profile:{tag:'first',legacyOwner:true},settings});
+  await migrated.start();
+  assert.equal(migrated.positions.length,0);
 });
 
 test('existing permission allows relocation, loss of permission or unusable positions restore IP',async()=>{

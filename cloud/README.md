@@ -1,6 +1,6 @@
 # 美国梦云端版
 
-浏览器打开 Cloudflare 上的个人终端。登录通过后可以搜索股票和指数、切换 K 线、查看成交量和公司行动、按市值筛选结果。选股名单以发布时的核验状态为准。「云端日线」展示上次发布时间，悬停时间可查看对应的 Git 提交，点「退出登录」会撤销当前浏览器的会话。自选股和图表偏好仍保存在当前浏览器里。
+浏览器打开 Cloudflare 上的个人终端。登录通过后可以搜索股票和指数、切换 K 线、查看成交量和公司行动、按市值筛选结果。选股名单以发布时的核验状态为准。「云端日线」展示上次发布时间，悬停时间可查看对应的 Git 提交，点「退出登录」会撤销当前浏览器的会话。每个获准的 Google 账号有独立的自选和偏好。
 
 ## 运行一次更新
 
@@ -30,7 +30,15 @@
 
 ## 配置边缘服务
 
-使用自己的 HTTPS 域名。按 [Cloudflare 的 Worker 部署格式](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) 上传 `worker.mjs`、`access.mjs`、`google.mjs`、`quote-feed.mjs`、`intraday.mjs`、`valuation.mjs`、`logos.mjs` 七个 ES 模块和两个文本模块。将 `cloud/login.html` 上传为 `login.html`，将同一提交的 `web/clocks.js` 原文以 `text/plain` 上传为 `clocks.txt`。入口为 `worker.mjs`，使用兼容日期 `2026-12-27`。绑定 `STATE` 至导出的 `TerminalStore`。首次创建用 SQLite 迁移 `new_sqlite_classes: ["TerminalStore"]`，升级时保留原命名空间和同一个工作区标识。
+使用自己的 HTTPS 域名。按 [Cloudflare 的 Worker 部署格式](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) 上传 `worker.mjs`、`access.mjs`、`google.mjs`、`profile.mjs`、`quote-feed.mjs`、`intraday.mjs`、`valuation.mjs`、`logos.mjs` 八个 ES 模块。再从同一提交上传三个 `text/plain` 文本模块。
+
+| 仓库文件 | Worker 模块名 | 用途 |
+| --- | --- | --- |
+| `cloud/login.html` | `login.html` | 登录模板 |
+| `web/clocks.js` | `clocks.txt` | 时钟与日夜主题 |
+| `web/dream.svg` | `dream.svg` | 登录页和标签页内嵌的公牛标志 |
+
+入口为 `worker.mjs`，使用兼容日期 `2026-12-27`。绑定 `STATE` 至导出的 `TerminalStore`。首次创建用 SQLite 迁移 `new_sqlite_classes: ["TerminalStore"]`，升级时保留原命名空间和同一个工作区标识。
 
 先更新 Worker，再发布带图标引用的新快照。旧快照仍可访问。`/api/logo` 仅供已登录的浏览器按证券和版本读取。发布器将合资格的图标引用写入市值批次，原图不进入行情分块。Worker 仅请求预先核准的来源，验证摘要后返回图片。来源失效或审核未通过时，网页显示股票代码首字母。无需额外密钥。
 
@@ -43,12 +51,21 @@
 | `HOST` | 精确主机名，不含协议、端口、路径。 |
 | `WORKSPACE` | 在该命名空间内稳定且唯一的私有工作区名称。换名会指向新的空实例。 |
 | `GOOGLE_CLIENT_ID` | Google Identity Services 网页客户端 ID，把对应 HTTPS 来源填入 [Google 的授权来源设置](https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid)。 |
-| `GOOGLE_SUB_HASH`、`GOOGLE_EMAIL_HASH` | 以 Secret 绑定保存唯一账号的 Google subject 和已验证的小写邮箱各自的 SHA-256 小写十六进制摘要。两项必须同时匹配。不得用首次来访者自动登记。 |
+| `GOOGLE_SUB_HASH`、`GOOGLE_EMAIL_HASH` | 以 Secret 绑定保存原站主账号的 Google subject 和已验证的小写邮箱各自的 SHA-256 小写十六进制摘要。两项必须同时匹配。不得用首次来访者自动登记。 |
+| `GOOGLE_EXTRA_ACCOUNTS` | 可选 Secret，默认不设置。仅在站主明确授权并已发布支持账号资料的网页后配置。JSON 数组每项包含同一账号的 `subjectHash` 与 `emailHash`，摘要规则同上，最多 31 项。每个获准的账号都能查看本站行情和选股结果。 |
 | `PUBLISH_HASH` | 以 Secret 绑定保存受信任发布端生成的随机密钥摘要。在独立工作区用 `python cloud_once.py --init-key` 生成。密钥文件仅保留在受信任的发布端。 |
 
 登录页使用 [Google 官方按钮和 ID 令牌](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)。每次打开首页、`/login` 或 `/index.html` 都先登录。每个页面的验证信息相互独立。服务端校验签名、签发者、客户端、时效、一次性随机值和身份。验证成功后，`/market` 仅在 30 秒内允许当前会话打开一次行情页面。刷新整页、复制网址或恢复浏览器历史页都要重新登录。股票和指数代码留在网址片段中。
 
-服务器存储摘要和过期时间。浏览器使用仅限会话的 HttpOnly Cookie，已打开页面读取行情的会话最长七天。「刷新网页行情」直接核对发布版本。退出登录会撤销当前会话和未使用的进入权限。关闭不需要的公开预览地址。更换 Google 客户端或账号白名单后，旧会话不能继续登录。切勿将身份或密钥写入代码、网页或仓库。
+服务器存储会话摘要和过期时间。浏览器使用仅限会话的 HttpOnly Cookie，已打开页面读取行情的会话最长七天。「刷新网页行情」直接核对发布版本。退出登录会撤销当前会话和未使用的进入权限。关闭不需要的公开预览地址。更换 Google 客户端或账号白名单后，旧会话不能继续登录。切勿将身份或密钥写入代码、网页或仓库。
+
+## 账号资料
+
+Worker 用已验证的 [Google 用户标识 `sub`](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token) 派生账号键。原有 `STATE` 的 SQLite 存储为每个键保留一份资料，包含自选和手动顺序、最近 30 个标的、显示与均线偏好、K 线周期和各周期范围、复权方式、选股市值范围。证券代码连同证券身份保存，代码被其他发行人复用时隐藏旧记录。定位开关按设备和账号隔离，坐标不进入资料。退出或会话过期保留资料。行情与选股快照、发布接口及 Git 仓库均不含账号资料。
+
+每个已验证页面在首次进入时收到本账号的资料。后续 `/api/profile` 请求由当前会话决定账号，页面附带的随机标记仅用于核对。会话无效或换号时停止同步并退出旧页面。更改在 [SQLite 事务](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/) 内按版本提交，冲突时先取新版本再合并本页操作。服务端保留最近 64 个请求编号用于重试去重。刷新行情不会替换已保存的资料。
+
+首次使用新版时，仅原站主可从原浏览器补入云端缺失的字段，原浏览器保留旧记录。云端已有字段包含已清空的列表，均优先使用。同一浏览器的页面只广播随机标记和版本。页面回到前台、恢复联网或用户点同步状态时重新核对，前台约每 30 秒检查一次。离线修改留在当前页面，显示「已同步」后再关闭。
 
 Worker 把本次请求的有效 Cloudflare 时区名交给页面，在首屏绘制前结合设备时区选择主题。登录页通过带随机数的内联脚本使用同一份时钟代码。复查网络时只发无 Cookie 的 `HEAD /login`，响应无正文，仅在时区有效时带 `X-Dream-Time-Zone`，不会创建登录挑战。终端继续使用受保护的 `GET /api/timezone`。两者不缓存，不接受查询参数，不回传 IP、城市或坐标。修改 `web/clocks.js` 后先更新 Worker，再随网页快照同时提供 `clocks.js`、`zone-map.js` 和 `timezones.json`。
 

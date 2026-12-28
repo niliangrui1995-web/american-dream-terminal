@@ -1,5 +1,13 @@
-<svg viewBox="0 0 42 35" xmlns="http://www.w3.org/2000/svg" fill="#f4f3ef" id="day">
-  <style>#day:target{fill:#192632}#day:target path:first-of-type{fill:#d44324}</style>
-  <path fill="#f34a28" d="M0 33 15 2H21L6 33ZM9 33 24 2H30L15 33Z"/>
-  <path d="M26 17 29 10 41 33H34ZM21 27 24 20 31 33H24Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 54" fill="#192632" color="#dc4522">
+  <title>美国梦</title>
+  <style>
+    @media (prefers-color-scheme:dark) {
+      svg { fill:#f8f4ea; color:#ff5b32 }
+    }
+  </style>
+  <path fill="currentColor" d="M15 13A17.7 17.7 0 0 1 49 13Q32 17.2 15 13Z
+    M29 41V45A3 3 0 0 0 35 45V41H39V45A7 7 0 0 1 25 45V41Z"/>
+  <path fill-rule="evenodd" d="M0 1C8 23 56 23 64 1C63 14 59 20 50 23L47 32 43 36 43 42 39 44 37 38H27L25 44 21 42 21 36 17 32 14 23C5 20 1 14 0 1Z
+    M14 23 28 25 26.6 30.5ZM50 23 36 25 37.4 30.5Z
+    M2 23Q6 25 11 25L14 33Q6 32 2 23ZM62 23Q58 25 53 25L50 33Q58 32 62 23Z"/>
 </svg>

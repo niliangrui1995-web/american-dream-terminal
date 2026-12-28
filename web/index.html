@@ -7,6 +7,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#101318">
   <title>美国梦 · 美股终端</title>
+  <meta name="dream-profile" content="">
+  <script src="profile.js"></script>
   <script src="clocks.js" data-zone=""></script>
   <style>
     /* Match the last login frame even if the external styles fail to load. */
@@ -199,6 +201,7 @@
       <div id="instruments" role="group" aria-label="行情标的"></div>
       <div class="sideFoot">
         <span id="listCount"></span>
+        <button type="button" id="watchSync" hidden></button>
         <label id="pickSingle" title="强势股和趋势股均排除双强股" hidden><input type="checkbox" id="onlySingle" checked>仅单强</label>
         <button id="editList"></button>
       </div>

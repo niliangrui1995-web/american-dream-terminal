@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#101318">
   <title>登录美国梦 · 个人美股终端</title>
+  <link rel="icon" type="image/svg+xml" href="../web/dream.svg">
   <!-- world-clocks -->
   <script>
     // Avoid a flash of the login controls while the scene is being parsed.
@@ -23,6 +24,7 @@
   </script>
   <style>
     :root{
+      color-scheme:dark;
       --edge:clamp(28px,4.2vw,110px);
       --bound:clamp(23px,5vh,72px);
       --muted:#abb3be;
@@ -41,10 +43,9 @@
       height:100vh;height:100dvh;min-height:356px;
       overflow:hidden;
     }
-    .masthead,.signature,.clock,.category,.controls,.controls button{display:flex;align-items:center}
+    .masthead,.clock,.category,.controls,.controls button{display:flex;align-items:center}
     .masthead{position:absolute;inset:var(--bound) var(--edge) auto;justify-content:space-between;z-index:1}
-    .signature{width:34px}
-    .signature svg{width:34px}
+    .signature{width:36px;height:auto;aspect-ratio:64/54}
     .clock{gap:17px;line-height:18px;font-size:13px;white-space:nowrap}
     .clock>span{display:flex;align-items:baseline;gap:9px}
     .clock>span+span{padding-left:17px;border-left:1px solid color-mix(in srgb,currentColor 19%,transparent)}
@@ -127,7 +128,6 @@
       color:#192632;
       background:#f7f5f0;
     }
-    html[data-theme="light"] .signature path:first-child{fill:var(--vermilion)}
     html[data-theme="light"] .instruction{color:var(--muted)}
     html[data-theme="light"] #google-login{box-shadow:0 2px 3px #51332309,0 5px 15px #5133230e}
     html[data-theme="light"] #google-login:empty{background:#fffefa;box-shadow:inset 0 0 0 1px #cdd0d0}
@@ -150,7 +150,7 @@
     }
     @media(max-width:560px){
       :root{--bound:18px;--edge:16px}
-      .signature svg{width:26px}
+      .signature{width:26px}
       .clock{gap:7px}
       .clock time{font-size:13px}
       .clock>span+span{padding-left:7px}
@@ -172,12 +172,7 @@
 <body>
   <main class="page">
     <header class="masthead">
-      <div class="signature" aria-hidden="true">
-        <svg viewBox="0 0 42 35" fill="currentColor" aria-hidden="true">
-          <path fill="#f34a28" d="M0 33 15 2H21L6 33ZM9 33 24 2H30L15 33Z"/>
-          <path d="M26 17 29 10 41 33H34ZM21 27 24 20 31 33H24Z"/>
-        </svg>
-      </div>
+      <img class="signature" src="../web/dream.svg" width="36" height="30" alt="">
       <div class="clock" id="clockOpen" role="group" aria-label="各地时间" hidden>
         <svg viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.35" fill="none" aria-hidden="true">
           <circle cx="10" cy="10" r="9"/>

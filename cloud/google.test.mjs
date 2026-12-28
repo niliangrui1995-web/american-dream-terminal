@@ -54,8 +54,8 @@ async function harness(t, serve=() => answer()) {
 
 test("one account, both issuer forms, optional azp, normalized email and fixed JWKS URL", async t => {
   const { verify, calls } = await harness(t);
-  assert.equal(await verify(issue(), options), true);
-  assert.equal(await verify(issue({iss:"accounts.google.com",azp:undefined}), options), true);
+  assert.equal(await verify(issue(), options), options.subjectHash);
+  assert.equal(await verify(issue({iss:"accounts.google.com",azp:undefined}), options), options.subjectHash);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, "https://www.googleapis.com/oauth2/v3/certs");
   assert.equal(calls[0].init.redirect, "error");
@@ -113,8 +113,8 @@ test("incorrect signature, changed signed bytes and unrecognized key fail", asyn
 
 test("key rotation is supported and repeated arbitrary misses are bounded", async t => {
   const { verify, calls, time } = await harness(t, n => answer(n===1 ? [a.jwk] : [b.jwk]));
-  assert.equal(await verify(issue(), options), true);
-  assert.equal(await verify(issue({}, {}, b), options), true);
+  assert.equal(await verify(issue(), options), options.subjectHash);
+  assert.equal(await verify(issue({}, {}, b), options), options.subjectHash);
   assert.equal(await verify(issue(), options), false);
   assert.equal(await verify(issue({}, {kid:"another"}), options), false);
   assert.equal(calls.length, 2);
@@ -128,9 +128,9 @@ test("respect max-age and Age, never fall back to an expired key after HTTP fail
     answer([a.jwk], {"Cache-Control":"public, max-age=65, must-revalidate",Age:"60"}) :
     new Response(null,{status:503}));
   const token = issue();
-  assert.equal(await verify(token, options), true);
+  assert.equal(await verify(token, options), options.subjectHash);
   time.now += 4999;
-  assert.equal(await verify(token, options), true);
+  assert.equal(await verify(token, options), options.subjectHash);
   time.now += 1;
   assert.equal(await verify(token, options), false);
   assert.equal(calls.length, 2);
@@ -138,8 +138,8 @@ test("respect max-age and Age, never fall back to an expired key after HTTP fail
 
 test("a key set marked no-store is usable only for the current check", async t => {
   const { verify, calls } = await harness(t, () => answer([a.jwk], {"Cache-Control":"no-store, max-age=86400"}));
-  assert.equal(await verify(issue(), options), true);
-  assert.equal(await verify(issue(), options), true);
+  assert.equal(await verify(issue(), options), options.subjectHash);
+  assert.equal(await verify(issue(), options), options.subjectHash);
   assert.equal(calls.length, 2);
 });
 
@@ -173,7 +173,7 @@ test("public keys must have a JSON media type and respect the declared and strea
   const token = issue();
   for (let i=0; i<3; i++) assert.equal(await verify(token, options), false);
   assert.equal(cancelled, true);
-  assert.equal(await verify(token, options), true);
+  assert.equal(await verify(token, options), options.subjectHash);
   assert.equal(calls.length, cases.length);
 });
 

@@ -1,4 +1,4 @@
-// Google Identity Services, one web client and one pre-authorized account.
+// Google Identity Services, one web client and explicitly authorized accounts.
 // https://developers.google.com/identity/gsi/web/guides/verify-google-id-token
 // https://developers.google.com/identity/openid-connect/openid-connect
 const JWKS = "https://www.googleapis.com/oauth2/v3/certs";
@@ -109,8 +109,7 @@ function timesValid({ iat, exp, nbf }) {
     (nbf === undefined || (Number.isSafeInteger(nbf) && nbf <= now));
 }
 
-async function matches(value, expected) {
-  const actual = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(value)));
+function matches(actual, expected) {
   const target = Uint8Array.from(expected.match(/../g), part => parseInt(part, 16));
   if (crypto.subtle.timingSafeEqual) return crypto.subtle.timingSafeEqual(actual, target);
   // Node's Web Crypto implementation does not expose the Workers extension.
@@ -119,15 +118,17 @@ async function matches(value, expected) {
   return diff === 0;
 }
 
-// The caller supplies a server-issued challenge, checks CSRF and consumes the
-// nonce atomically before issuing its own session. Never take options from a JWT.
+// Return only the enrolled subject digest, never the email or raw claims.
+// Every subject and verified email must match the SAME server-side entry.
 export async function verifyGoogleIdToken(token, options) {
   try {
-    const { clientId, subjectHash, emailHash, nonce } = options;
+    const { clientId, subjectHash, emailHash, nonce, additional=[] } = options;
+    if (!Array.isArray(additional) || additional.length>31) return false;
+    const accounts=[{subjectHash,emailHash}, ...additional];
     if (typeof token !== "string" || token.length > 16384 ||
         typeof clientId !== "string" || !clientId.trim() ||
         typeof nonce !== "string" || !nonce.trim() ||
-        !validHash(subjectHash) || !validHash(emailHash)) return false;
+        accounts.some(entry=>!validHash(entry?.subjectHash)||!validHash(entry.emailHash))) return false;
     const parts = token.split(".");
     if (parts.length !== 3) return false;
     const [head, body, sig] = parts;
@@ -149,10 +150,14 @@ export async function verifyGoogleIdToken(token, options) {
     if (!key || !await crypto.subtle.verify(RSA.name, key, signature, enc.encode(head + "." + body))) {
       return false;
     }
-    const [subjectOk, emailOk] = await Promise.all([
-      matches(claims.sub, subjectHash), matches(claims.email.trim().toLowerCase(), emailHash)
-    ]);
-    return subjectOk && emailOk && timesValid(claims);
+    const hash=async value=>new Uint8Array(await crypto.subtle.digest("SHA-256",enc.encode(value)));
+    const [sub, email]=await Promise.all([hash(claims.sub),hash(claims.email.trim().toLowerCase())]);
+    let found=false;
+    for (const account of accounts) {
+      const sameSubject=matches(sub,account.subjectHash), sameEmail=matches(email,account.emailHash);
+      if (sameSubject && sameEmail) found=account.subjectHash.toLowerCase();
+    }
+    return timesValid(claims) && found;
   } catch {
     return false;
   }

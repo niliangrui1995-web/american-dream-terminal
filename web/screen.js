@@ -202,6 +202,7 @@
     capMin.focus();
   };
   dialog.addEventListener('close',()=>{if(range.error)restoreRange()});
+  window.addEventListener('profile-cap',restoreRange);
   restoreRange();
   function filterList(reset=true){
     if(reset)endScreenSequence();

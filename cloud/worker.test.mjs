@@ -11,7 +11,10 @@ import { Script } from "node:vm";
 const hooks = registerHooks({
   resolve(name, ctx, next) {
     if (name === "cloudflare:workers") return {url:name, shortCircuit:true};
-    if (name === "./clocks.txt") return {url:new URL(name,import.meta.url).href,shortCircuit:true};
+    if (name === "./clocks.txt" || name === "./dream.svg") {
+      const file=name === "./clocks.txt" ? "clocks.js" : "dream.svg";
+      return {url:new URL("../web/"+file,import.meta.url).href,shortCircuit:true};
+    }
     return next(name, ctx);
   },
   load(url, ctx, next) {
@@ -19,10 +22,9 @@ const hooks = registerHooks({
       format:"module", shortCircuit:true,
       source:"export class DurableObject { constructor(ctx, env) {this.ctx=ctx; this.env=env;} }"
     };
-    if (url.endsWith("/login.html") || url.endsWith("/clocks.txt")) return {
+    if (url.endsWith("/login.html") || url.endsWith("/web/clocks.js") || url.endsWith("/web/dream.svg")) return {
       format:"module", shortCircuit:true,
-      source:"export default " + JSON.stringify(readFileSync(
-        url.endsWith("/clocks.txt")?new URL("../web/clocks.js",url):new URL(url), "utf8"))
+      source:"export default " + JSON.stringify(readFileSync(new URL(url), "utf8"))
     };
     return next(url,ctx);
   }
@@ -309,6 +311,22 @@ test("login and terminal share the exit curve and honor reduced motion",()=>{
   assert.match(login,/aria-label="暂停动画"/);
 });
 
+test("the public masthead and tab share the terminal's mark without opening an asset route", async t=>{
+  const {get}=setup(t);
+  const page=await (await get("/login")).text();
+  const mark=readFileSync(new URL("../web/dream.svg",import.meta.url),"utf8");
+  const terminal=readFileSync(new URL("../web/index.html",import.meta.url),"utf8");
+  const inline="data:image/svg+xml,"+encodeURIComponent(mark);
+  assert.ok(page.includes('<img class="signature" src="'+inline+'"'));
+  assert.ok(page.includes('<link rel="icon" type="image/svg+xml" href="'+inline+'"'));
+  assert.doesNotMatch(page,/\.\.\/web\/dream\.svg/);
+  assert.match(terminal,/<img [^>]*src="dream\.svg"/);
+  assert.match(terminal,/<link rel="icon" [^>]*href="dream\.svg"/);
+  assert.match(mark,/prefers-color-scheme:\s*dark/);
+  assert.doesNotMatch(mark,/<(?:script|foreignObject|image|use)\b|\bhref\s*=|url\(/i);
+  for (const file of ["/dream.svg","/dream.ico"]) assert.equal((await get(file)).status,401);
+});
+
 test("Google sign-in stays on one line without a personal profile or iframe margin",async t=>{
   const {get}=setup(t);
   const html=await (await get("/")).text();
@@ -590,6 +608,322 @@ test("logout revokes on the server and expired sessions cannot be reused", async
   assert.equal((await get("/api/health",{cookie:next})).status,401);
 });
 
+const prefs={grid:true,tooltip:true,extremes:true,volume:true,upColor:"red",ma:[5,20],priceShare:82};
+const scales={cycle:"week",ranges:{day:6,week:36,month:60,quarter:60,year:120}};
+const secondary={sub:"other-321",email:"secondary@example.invalid"};
+const guestEntry={subjectHash:sha(secondary.sub),emailHash:sha(secondary.email)};
+const securities=new Map(["s:AAPL","s:NVDA","s:SPCX","s:BRK.B","i:SPX","s:XYZ"].map(id=>
+  [id,id[0]==="i"?{}:{securityId:"US-"+sha(id).slice(0,24)}]));
+const row=id=>[id,securities.get(id).securityId||""];
+const sortedDefaults=["s:AAPL","s:NVDA"];
+function setupProfiles(t){
+  const app=setup(t);
+  app.env.GOOGLE_EXTRA_ACCOUNTS=JSON.stringify([guestEntry]);
+  const web=readFileSync(new URL("../web/index.html",import.meta.url),"utf8");
+  const body=gzipSync(web.replace("<html ","<html data-published "));
+  t.mock.method(app.store,"read",()=>({bytes:body,revision:"site"}));
+  const code=readFileSync(new URL("../web/profile.js",import.meta.url),"utf8");
+  const cycles=Object.fromEntries(["day","week","month","quarter","year"].map(
+    (k,i)=>[k,{min:[1,3,6,12,36][i],span:[6,36,60,60,60][i]}]));
+  const build=new Script(code+"\ncreateAccountProfile").runInNewContext({CYCLES:cycles});
+  async function login(claims={}){
+    const challengeInfo=await challenge(app.get);
+    const r=await app.auth(challengeInfo.cookie,issue(challengeInfo.nonce,claims));
+    assert.equal(r.status,204);
+    const cookie=r.headers.getSetCookie().find(x=>x.startsWith("__Host-dream-google=")).split(";")[0];
+    const market=await app.get("/market",{cookie});
+    assert.equal(market.status,200);
+    const html=await market.text();
+    const seed=JSON.parse(decodeURIComponent(html.match(/<meta name="dream-profile" content="([^"]+)">/)[1]));
+    const headers={cookie,"X-Atlas-Request":"profile","X-Dream-Profile":seed.tag};
+    const get=(extra={})=>app.get("/api/profile",{...headers,...extra});
+    const post=(payload,extra={})=>app.post("/api/profile",JSON.stringify(payload),
+      {origin,"Content-Type":"application/json",...headers,...extra});
+    return {cookie,seed,headers,get,post,html};
+  }
+  async function client(claims={},storage={}){
+    const user=await login(claims);
+    const state={events:[],calls:[],changes:[],status:[],left:false,reads:[],timers:new Map(),source:user};
+    let n=0;
+    const account=build(user.seed,{
+      visible:()=>true,later(fn,ms){state.timers.set(++n,{fn,ms});return n},cancel:id=>state.timers.delete(id),
+      status:s=>state.status.push(s),leave:()=>state.left=true,id:()=>crypto.randomUUID(),
+      signal:(tag,version)=>state.events.push({tag,version}),
+      legacy:key=>{state.reads.push(key);return storage[key]},
+      async request(tag,revision,body){
+        if(state.offline)throw Error("offline");
+        const result=body?await state.source.post(JSON.parse(body),{"X-Dream-Profile":tag}):
+          await state.source.get({"X-Dream-Profile":tag,"X-Dream-Version":String(revision)});
+        state.calls.push(result.status);
+        if(body && state.loseReply){state.loseReply=false;throw Error("lost reply")}
+        return result;
+      }
+    });
+    const attach=map=>account.attach(map,sortedDefaults,prefs,v=>v,keys=>state.changes.push(...keys));
+    attach(securities);
+    return {...user,state,account,attach,watch:()=>Array.from(account.list("watch")),
+      recent:()=>Array.from(account.list("recent")),save:async()=>assert.equal(await account.sync(),true)};
+  }
+  return {app,login,client};
+}
+
+test("only enrolled pairs receive a profile, never a mixed or unverified identity",async t=>{
+  const {app,login}=setupProfiles(t);
+  for (const claims of [{email:secondary.email},{sub:secondary.sub},{...secondary,email_verified:false},
+                          {email:"unknown@example.invalid",sub:"unlisted"}]) {
+    const c=await challenge(app.get);
+    assert.equal((await app.auth(c.cookie,issue(c.nonce,claims))).status,403);
+  }
+  const other=await login(secondary), owner=await login();
+  assert.equal(other.seed.legacy,false);
+  assert.equal(owner.seed.legacy,true);
+  assert.notEqual(other.seed.tag,owner.seed.tag);
+  for(const x of [other,owner]){
+    assert.deepEqual(x.seed.fields,{});
+    for(const personal of [app.env.GOOGLE_EMAIL_HASH,app.env.GOOGLE_SUB_HASH,
+        secondary.email,guestEntry.subjectHash,guestEntry.emailHash])assert.ok(!x.html.includes(personal));
+  }
+  delete app.env.GOOGLE_EXTRA_ACCOUNTS;
+  assert.equal((await other.get()).status,401);
+  const c=await challenge(app.get);
+  assert.equal((await app.auth(c.cookie,issue(c.nonce,secondary))).status,403);
+  assert.equal((await login()).seed.tag,owner.seed.tag);
+});
+
+test("only the original owner can navigate an old snapshot with unscoped settings",async t=>{
+  const app=setup(t);
+  app.env.GOOGLE_EXTRA_ACCOUNTS=JSON.stringify([guestEntry]);
+  const page='<html data-published lang="zh-CN">Legacy terminal</html>';
+  t.mock.method(app.store,"read",()=>({bytes:gzipSync(page),revision:"old"}));
+  const c=await challenge(app.get);
+  const result=await app.auth(c.cookie,issue(c.nonce,secondary));
+  assert.equal(result.status,204);
+  const cookie=result.headers.getSetCookie().find(x=>x.startsWith("__Host-dream-google=")).split(";")[0];
+  assert.equal((await app.get("/market",{cookie})).status,503);
+  const owner=await signIn(app);
+  assert.equal(await (await app.get("/market",{cookie:owner})).text(),page);
+});
+
+test("profile records outlive sessions, stay per subject and never enter the market publication",async t=>{
+  const {app,login}=setupProfiles(t);
+  const a=await login(),b=await login(secondary),payload={
+    revision:0,request:crypto.randomUUID(),fields:{watch:[row("s:SPCX"),row("i:SPX")],
+      recent:[row("s:XYZ")],prefs,chartScale:scales,screenCapRange:["0","2.00000001"],priceMode:"forward"}
+  };
+  const res=await a.post(payload);
+  assert.equal(res.status,200);assert.equal(res.headers.get("Cache-Control"),"no-store");
+  assert.deepEqual((await res.json()).fields,payload.fields);
+  assert.deepEqual((await b.get()).status,200);
+  assert.deepEqual((await (await b.get()).json()).fields,{});
+  assert.equal((await b.post({...payload,fields:{watch:[],recent:[row("s:NVDA")]}})).status,200);
+  assert.equal((await b.get({"X-Dream-Profile":a.seed.tag})).status,412);
+  assert.equal((await b.post(payload,{"X-Dream-Profile":a.seed.tag})).status,412);
+  const out=await app.post("/logout","",{origin,cookie:b.cookie,"X-Atlas-Request":"update","X-Dream-Profile":a.seed.tag});
+  assert.equal(out.status,412);
+  assert.equal((await b.get()).status,200);
+  assert.equal((await app.post("/logout","",{origin,cookie:a.cookie,"X-Atlas-Request":"update"})).status,204);
+  assert.equal((await a.get()).status,401);
+  assert.equal((await a.post(payload)).status,401);
+  const back=await login();
+  assert.deepEqual(back.seed.fields,payload.fields);
+  assert.equal(back.seed.tag,a.seed.tag);
+  assert.equal((await back.get({"X-Dream-Version":"1"})).status,204);
+  assert.deepEqual((await login(secondary)).seed.fields,{watch:[],recent:[row("s:NVDA")]});
+  const snapshot=await (await app.bridge("state","{}")).text();
+  for(const token of [a.seed.tag,b.seed.tag,"SPCX","recent","profile","watch"])assert.ok(!snapshot.includes(token));
+  app.db.exec("UPDATE google_sessions SET expires=0");
+  assert.equal((await b.get()).status,401);
+  assert.equal((await back.post(payload)).status,401);
+  assert.deepEqual((await login()).seed.fields,payload.fields);
+  assert.equal(app.db.prepare("SELECT COUNT(*) AS n FROM profile_sessions").get().n,1);
+});
+
+test("profile updates accept only typed preferences, bounded batches and same-origin requests",async t=>{
+  const {app,login}=setupProfiles(t),user=await login();
+  const valid={request:crypto.randomUUID(),revision:0,fields:{watch:[row("s:BRK.B")]}};
+  for(const [h,code] of [[{cookie:""},401],[{origin:"https://other.example"},403],[{origin:""},403],
+      [{"X-Atlas-Request":"wrong"},403],[{"Sec-Fetch-Site":"cross-site"},403],[{"Content-Type":"text/plain"},415],
+      [{"Content-Encoding":"gzip"},403],[{"Content-Length":"10000000"},413],[{"Content-Length":"1"},400]]){
+    assert.equal((await user.post(valid,h)).status,code);
+  }
+  for(const fields of [{},{user:"not a field"},{watch:[row("s:SPCX"),row("s:SPCX")]},{watch:[["s:XYZ",""]]},
+      {watch:[["i:SPX","wrong"]]},{watch:[["unknown",""]]},{watch:"s:XYZ"},{recent:Array(31).fill(row("i:SPX"))},
+      {priceMode:"invalid"},{chartScale:{...scales,cycle:"other"}},{prefs:{...prefs,ma:[1]}},
+      {prefs:{...prefs,priceShare:94}},{screenCapRange:["200","10"]},{screenCapRange:[".",""]}]){
+    assert.equal((await user.post({...valid,fields})).status,422);
+  }
+  assert.equal((await user.post({...valid,account:"other"})).status,422);
+  assert.equal((await app.get("/api/profile")).status,401);
+  assert.equal((await app.get("/api/profile?t=1",user.headers)).status,400);
+  assert.equal((await user.get({"Sec-Fetch-Mode":"navigate"})).status,401);
+  assert.equal((await user.get({origin:"https://other.example"})).status,403);
+  assert.equal((await user.get({"X-Dream-Profile":""})).status,403);
+  assert.equal((await user.post(valid)).status,200);
+});
+
+test("only the original owner imports legacy data once, and a cleared watchlist remains empty",async t=>{
+  const {client,login}=setupProfiles(t);
+  const old={watch:["i:SPX","s:SPCX","i:SPX","gone"],recent:["s:NVDA","s:XYZ"],prefs:{...prefs,grid:false},
+    chartScale:scales,priceMode:"backward",screenCapRange:["200","500"]};
+  const a=await client({},old);
+  assert.deepEqual(a.watch(),["i:SPX","s:SPCX"]);
+  await a.save();
+  const b=await client(secondary,old);
+  assert.deepEqual(b.state.reads,[]);
+  assert.deepEqual(b.watch(),sortedDefaults);
+  assert.deepEqual(b.recent(),[]);
+  assert.equal(b.account.get("priceMode","forward"),"forward");
+  b.account.pin("s:XYZ",false);
+  b.account.put("priceMode","source");
+  b.account.put("screenCapRange",["","30"]);
+  b.account.visit("i:SPX");
+  await b.save();
+  const other=await login(secondary);
+  assert.deepEqual(other.seed.fields,{watch:["s:XYZ",...sortedDefaults].map(row),priceMode:"source",
+    screenCapRange:["","30"],recent:[row("i:SPX")]});
+  const cloud=await login();
+  assert.deepEqual(cloud.seed.fields,{...old,watch:["i:SPX","s:SPCX"].map(row),recent:old.recent.map(row)});
+  const laptop=await client({},{...old,watch:["s:AAPL"],priceMode:"source"});
+  assert.deepEqual(laptop.watch(),a.watch());
+  for(const id of laptop.watch())laptop.account.pin(id,true);
+  laptop.account.visit(null);
+  await laptop.save();
+  await a.save();
+  assert.deepEqual(a.watch(),[]);
+  assert.deepEqual(a.recent(),[]);
+  const again=await client({},old);
+  assert.deepEqual(again.watch(),[]);
+  assert.deepEqual(again.recent(),[]);
+  assert.equal(again.account.dirty(),false);
+  assert.deepEqual((await login(secondary)).seed.fields,other.seed.fields);
+});
+
+test("two devices retain concurrent pins, reordering, preferences and independent recent visits",async t=>{
+  const {client}=setupProfiles(t);
+  const a=await client(),b=await client();
+  a.account.pin("s:SPCX",false);
+  await a.save();
+  b.account.pin("i:SPX",false);
+  await b.save();
+  assert.ok(b.state.calls.includes(409));
+  await a.save();
+  assert.deepEqual(a.watch(),["i:SPX","s:SPCX",...sortedDefaults]);
+  a.account.pin("s:XYZ",false);
+  await a.save();
+  b.account.order(["s:NVDA","i:SPX","s:SPCX","s:AAPL"],"s:NVDA",true);
+  await b.save();
+  assert.deepEqual(b.watch(),["s:XYZ","s:NVDA","i:SPX","s:SPCX","s:AAPL"]);
+  await a.save();
+  a.account.pin("s:NVDA",true);
+  await a.save();
+  b.account.order(["s:NVDA","s:XYZ","i:SPX","s:SPCX","s:AAPL"],"s:NVDA",false);
+  await b.save();
+  assert.deepEqual(b.watch(),["s:XYZ","i:SPX","s:SPCX","s:AAPL"]);
+  a.account.put("prefs",{...prefs,upColor:"green"});
+  a.account.visit("s:XYZ");
+  await a.save();
+  b.account.put("prefs",{...prefs,volume:false});
+  b.account.visit("s:SPCX");
+  await b.save();
+  await a.save();
+  assert.equal(a.account.get("prefs").volume,false);
+  assert.equal(a.account.get("prefs").upColor,"green");
+  assert.deepEqual(a.recent(),["s:SPCX","s:XYZ"]);
+  assert.deepEqual(b.watch(),a.watch());
+  assert.ok(a.state.changes.includes("watch"));
+  assert.equal(b.state.events.at(-1).tag,b.seed.tag);
+  assert.deepEqual([...b.state.timers.values()].map(v=>v.ms),[30000]);
+});
+
+test("independent chart ranges and recent records converge across concurrent sessions",async t=>{
+  const {client,login}=setupProfiles(t);
+  const a=await client(),b=await client();
+  a.account.put("chartScale",{cycle:"day",ranges:{...scales.ranges,day:3}});
+  b.account.put("chartScale",{cycle:"week",ranges:{...scales.ranges,week:60}});
+  a.account.visit("s:AAPL");
+  b.account.visit("s:NVDA");
+  await Promise.all([a.save(),b.save()]);
+  await Promise.all([a.save(),b.save()]);
+  const final=(await login()).seed.fields;
+  assert.deepEqual(final.chartScale,{cycle:"week",ranges:{...scales.ranges,day:3,week:60}});
+  assert.deepEqual(a.recent(),b.recent());
+  assert.deepEqual(a.recent().sort(),sortedDefaults);
+  assert.equal(a.state.calls.includes(409)||b.state.calls.includes(409),true);
+  assert.equal(a.state.timers.size,1);
+  assert.equal(b.state.timers.size,1);
+});
+
+test("offline retry and a lost acknowledgement do not resurrect a later deletion",async t=>{
+  const {client}=setupProfiles(t);
+  const a=await client(),b=await client();
+  a.state.offline=true;
+  a.account.pin("s:XYZ",false);
+  assert.equal(await a.account.sync(),false);
+  assert.equal(a.account.status(),"pending");
+  assert.equal(a.account.dirty(),true);
+  b.account.pin("i:SPX",false);
+  await b.save();
+  a.state.offline=false;
+  await a.save();
+  assert.equal(a.account.status(),"saved");
+  assert.deepEqual(a.watch(),["s:XYZ","i:SPX",...sortedDefaults]);
+  a.state.loseReply=true;
+  a.account.pin("s:BRK.B",false);
+  assert.equal(await a.account.sync(),false);
+  await b.save();
+  assert.equal(b.watch()[0],"s:BRK.B");
+  b.account.pin("s:BRK.B",true);
+  await b.save();
+  await a.save();
+  assert.deepEqual(a.watch(),b.watch());
+  assert.ok(!a.watch().includes("s:BRK.B"));
+  assert.equal(a.account.dirty(),false);
+  assert.deepEqual((await client()).watch(),b.watch());
+});
+
+test("a different cookie or account notification retires the old page without leaking data",async t=>{
+  const {client,login}=setupProfiles(t);
+  const a=await client(),b=await client(secondary);
+  b.account.pin("s:BRK.B",false);
+  await b.save();
+  a.state.source=b;
+  a.account.pin("s:SPCX",false);
+  assert.equal(await a.account.sync(),false);
+  assert.ok(a.state.left);
+  assert.deepEqual(a.state.calls,[412]);
+  assert.equal(a.account.dirty(),false);
+  assert.ok(!a.watch().includes("s:BRK.B"));
+  const otherTab=await client();
+  otherTab.account.event(b.seed.tag,1);
+  assert.ok(otherTab.state.left);
+  assert.equal(otherTab.state.timers.size,0);
+  assert.deepEqual((await login(secondary)).seed.fields.watch,b.watch().map(row));
+  assert.deepEqual((await login()).seed.fields,{});
+});
+
+test("watchlists preserve issuer identity through ticker reuse or temporary symbol gaps",async t=>{
+  const {client,login}=setupProfiles(t);
+  const a=await client({},{watch:["s:SPCX","i:SPX","s:XYZ"],recent:["s:SPCX"],
+    savedIssues:{"s:SPCX":"US-"+"0".repeat(24)}});
+  assert.deepEqual(a.watch(),["i:SPX","s:XYZ"]);
+  assert.deepEqual(a.recent(),[]);
+  assert.deepEqual(Array.from(a.account.replaced()),["s:SPCX"]);
+  await a.save();
+  const reduced=new Map(securities);
+  reduced.delete("s:XYZ");
+  a.attach(reduced);
+  a.account.pin("s:AAPL",false);
+  await a.save();
+  assert.deepEqual(a.watch(),["s:AAPL","i:SPX"]);
+  a.attach(securities);
+  assert.deepEqual(a.watch(),["s:AAPL","i:SPX","s:XYZ"]);
+  const snapshot=(await login()).seed.fields;
+  assert.deepEqual(snapshot.watch[1],["s:SPCX","US-"+"0".repeat(24)]);
+  a.account.pin("s:SPCX",false);
+  await a.save();
+  assert.deepEqual((await login()).seed.fields.watch,a.watch().map(row));
+});
+
 function frame(fields) {
   const index={}, data=[];
   let pos=0;
@@ -673,6 +1007,7 @@ test("publication verifies complete slots and version, allows only signed-in rea
   const quiet=await signIn(app,false);
   assert.equal(await (await get("/market",{cookie:quiet})).text(),homepage);
   assert.equal((await read("/clocks.js")).status,404);
+  assert.equal((await read("/profile.js")).status,404);
   const data=await (await read("/api/bars?id=s%3ASPCX")).json();
   assert.deepEqual(data.rows,[row,last]);
   assert.equal(data.securityId,"current-s:SPCX");
@@ -758,11 +1093,11 @@ test("publication verifies complete slots and version, allows only signed-in rea
   const updatedSite={...fixture(site),"index.html":gzipSync(homepage),"valuation.js":gzipSync(valuationScript)};
   const partial=frame({...updatedSite,"clocks.js":gzipSync("incomplete")});
   assert.equal((await bridge("block",partial,{"X-Block":"site","X-Digest":sha(partial)})).status,422);
-  for(const name of ["clocks.js","zone-map.js","timezones.json"])
+  for(const name of ["clocks.js","zone-map.js","timezones.json","profile.js"])
     updatedSite[name]=gzipSync(readFileSync(new URL("../web/"+name,import.meta.url)));
   await upload("site",updatedSite);
   assert.equal((await publish(migration)).status,200);
-  for(const name of ["clocks.js","zone-map.js","timezones.json"]){
+  for(const name of ["clocks.js","zone-map.js","timezones.json","profile.js"]){
     const result=await read("/"+name);
     assert.equal(result.status,200);
     assert.ok(result.headers.get("Content-Type").startsWith(name.endsWith(".js")?"text/javascript":"application/json"));

@@ -27,10 +27,20 @@ const TICKERS=['i:SPX','i:IXIC','i:DJI','i:NDX','i:VIX'];
 const DEFAULTS=['AAPL','NVDA','TSLA','MSFT','AMZN','GOOGL','AMD','META','NFLX','AVGO','PLTR','INTC'].map(t=>'s:'+t);
 const PRIORITY=[...DEFAULTS,...TICKERS,'i:RUT','i:SOX','i:MID','i:RUA','i:RUI','i:SP600'];
 const initialPrefs={grid:true,tooltip:true,extremes:true,upColor:'red',ma:[5,10,20],volume:true,priceShare:DEFAULT_PRICE_SHARE};
+const account=window.dreamProfile;
+if(document.documentElement.hasAttribute('data-published')&&!account){
+  $('notice').textContent='账号资料加载失败，请刷新网页后重新登录。';
+  $('notice').hidden=false;
+  throw Error('账号资料未加载');
+}
 function get(key,fallback){
+  if(account)return account.get(key,fallback);
   try{return JSON.parse(localStorage['atlas.'+key])??fallback}catch{return fallback}
 }
-function put(key,value){try{localStorage['atlas.'+key]=JSON.stringify(value)}catch{}}
+function put(key,value){
+  if(account)return account.put(key,value);
+  try{localStorage['atlas.'+key]=JSON.stringify(value)}catch{}
+}
 const prefs={...initialPrefs,...get('prefs',{})},chart=new DailyChart(prefs,get('chartScale',{}));
 chart.saveLayout=()=>put('prefs',prefs);
 // Migrate only the legacy palette. Watchlists and indicator choices are preserved.
@@ -51,6 +61,7 @@ function companyMark(item){
 }
 function quoteMode(){return typeof priceMode==='undefined'?'source':priceMode}
 function saveIssues(){
+  if(account)return; // Cloud rows already include the original security ID.
   const pinned=get('savedIssues',{});
   for(const id of Object.keys(pinned))if(byId.has(id)&&!watch.includes(id)&&!recent.includes(id))delete pinned[id];
   for(const id of [...watch,...recent]){
@@ -71,7 +82,7 @@ function updateReturns(reset=false){
 const screenBadges=new Map(),screenLists=new Map();
 let pickGroup='pass',priceMode=get('priceMode','forward');
 if(!['source','forward','backward'].includes(priceMode))priceMode='forward';
-let tab='watch',watch=get('watch',DEFAULTS.slice()),recent=get('recent',[]),sortBy='',direction=1,editing=false;
+let tab='watch',watch=account?[]:get('watch',DEFAULTS.slice()),recent=account?[]:get('recent',[]),sortBy='',direction=1,editing=false;
 let selected='',requestNo=0,filter='all',found=[],focusRow=0,toastTimer;
 const query=$('query');
 let visibleIds=[],historyOrder=[],screenSequence=null;
@@ -107,9 +118,13 @@ const starButton=id=>{
 };
 function addOrRemove(id){
   const t=byId.get(id),remove=watch.includes(id);
-  if(remove)watch=watch.filter(k=>k!==id);else watch.unshift(id);
-  put('watch',watch);
-  saveIssues();
+  if(!t)return;
+  if(account)watch=account.pin(id,remove);
+  else {
+    if(remove)watch=watch.filter(k=>k!==id);else watch.unshift(id);
+    put('watch',watch);
+    saveIssues();
+  }
   notify(t.symbol+(remove?' 已移出自选':' 已加入自选'));
   drawList();if(chart.item?.id===id)drawQuote(t);
   if($('searchWrap').classList.contains('open'))renderResults(false);
@@ -132,11 +147,11 @@ const refreshWatchOrder=setupWatchlist($('instruments'),(ids,id,to)=>{
   const before=new Set(watch);
   if(tab!=='watch'||ids.length!==watch.length||ids.some(key=>!before.delete(key)))return false;
   const sorted=!!sortBy;
-  watch=ids;sortBy='';direction=1;
-  put('watch',watch);
+  watch=account?account.order(ids,id,sorted):ids;sortBy='';direction=1;
+  if(!account)put('watch',watch);
   drawList();
   const where=to===0?'已置顶':to===ids.length-1?'已置底':'已移至第 '+(to+1)+' 位';
-  const saved=JSON.stringify(get('watch',null))===JSON.stringify(watch);
+  const saved=!!account||JSON.stringify(get('watch',null))===JSON.stringify(watch);
   notify(byId.get(id).symbol+' '+where+(!saved?' · 仅本次有效':sorted?' · 已切换为手动排序':''));
   return true;
 });
@@ -240,6 +255,7 @@ function drawList(){
   }
   const pickLabel=$('screenOpen').dataset.preview==='true'?' 只初选':' 只入选';
   $('listCount').textContent=ids.length+(tab==='index'?' 个指数':tab==='screen'?pickLabel:' 个标的');
+  if(account)renderProfileStatus();
   $('editList').hidden=tab==='index'||!ids.length;
   $('editList').innerHTML=tab==='history'?'清空记录':editing?'完成':icon('edit',15)+'编辑自选';
   if(tab==='screen')$('editList').textContent=limited?'调整市值范围':'查看规则与结果';
@@ -341,7 +357,8 @@ async function select(id,remember=true,refresh=false,sequence=false){
     chart.actionWarning=isIndex(t)?'':t.identityIssue||(!available?'复权数据未就绪':
       rows.length&&rows.length<raw.length?'已隔离存疑区间 · 自 '+rows[0][0]+' 起':ledger.issues.length?'含待核记录':'');
     if(remember){
-      recent=[id,...recent.filter(x=>x!==id)].slice(0,30);put('recent',recent);
+      if(account)recent=account.visit(id);
+      else {recent=[id,...recent.filter(x=>x!==id)].slice(0,30);put('recent',recent)}
       // Browsing '最近' cannot move each visited item to the head of the active list.
       if(tab==='history')historyOrder=[...recent.filter(key=>!historyOrder.includes(key)),...historyOrder.filter(key=>recent.includes(key))];
       saveIssues();
@@ -463,8 +480,8 @@ function toggleFocus(){
   $('expand').setAttribute('aria-label',active?'还原视图':'放大图表');
   closePopups();
 }
-function updatePrefs(){
-  put('prefs',prefs);
+function updatePrefs(save=true){
+  if(save)put('prefs',prefs);
   document.documentElement.classList.toggle('greenUp',prefs.upColor==='green');
   $('maOptions').innerHTML=MA_PERIODS.map(n=>'<label><span><i style="background:'+MA_COLORS[n]+'"></i>MA'+n+'</span><input type="checkbox" data-period="'+n+'" '+(prefs.ma.includes(n)?'checked':'')+'></label>').join('');
   $('gridCheck').checked=prefs.grid;$('tooltipCheck').checked=prefs.tooltip;
@@ -534,7 +551,10 @@ document.querySelector('.listHead').onclick=e=>{
 $('editList').onclick=()=>{
   if(tab==='screen'){$('screenOpen').click();return}
   if(tab==='watch')editing=!editing;
-  if(tab==='history'){historyOrder=[];recent=[];put('recent',recent)}
+  if(tab==='history'){
+    historyOrder=[];recent=[];
+    if(account)account.visit(null);else put('recent',recent);
+  }
   drawList();
 };
 document.addEventListener('keydown',e=>{
@@ -630,6 +650,58 @@ for(const [input,key] of [['volumeCheck','volume'],['gridCheck','grid'],['extrem
 }
 $('defaults').onclick=()=>{Object.assign(prefs,initialPrefs);updatePrefs();closeMenus()};
 let catalogVersion=-1,catalogRevision='',loadNumber=0,syncTimer=0,syncRequest=0,userChecking=false;
+function renderProfileStatus(){
+  const button=$('watchSync'),state=account.status();
+  button.hidden=tab!=='watch'&&state==='saved';
+  button.dataset.state=state;
+  button.textContent={saved:'已同步',saving:'同步中',pending:'待同步',offline:'离线'}[state];
+  button.title=state==='pending'?'修改暂未保存，请保持此页打开，点击重试':'自选和偏好随账号同步，点击立即检查';
+  button.setAttribute('aria-label','账号资料'+button.textContent+'，点击同步');
+}
+if(account){
+  window.addEventListener('profile-status',renderProfileStatus);
+  $('watchSync').onclick=async()=>{
+    const saved=await account.sync();
+    notify(saved?'自选和偏好已同步':account.dirty()?'暂未保存，请保持此页打开，稍后自动重试':'暂未连接，将自动重试');
+  };
+}
+function applyAccount(keys,initial=false){
+  if(!byId.size)return;
+  if(keys.includes('watch'))watch=account.list('watch');
+  if(keys.includes('recent')){
+    recent=account.list('recent');
+    historyOrder=recent.slice();
+  }
+  if(keys.includes('prefs')){
+    Object.assign(prefs,initialPrefs,get('prefs',{}));
+    updatePrefs(false);
+  }
+  if(keys.includes('screenCapRange'))window.dispatchEvent(new CustomEvent('profile-cap'));
+  const scale=keys.includes('chartScale')&&get('chartScale',null);
+  if(scale){
+    Object.assign(chart.ranges,scale.ranges);
+    chart.changeCycle(scale.cycle);
+    chart.months=chart.ranges[chart.cycle];
+    if(!initial&&chart.rows.length)chart.range(chart.months);
+    syncScale();
+  }
+  const mode=priceMode;
+  if(keys.includes('priceMode'))priceMode=get('priceMode','forward');
+  if(initial)return;
+  if(keys.includes('watch')||keys.includes('recent')){
+    if((tab==='watch'&&keys.includes('watch'))||(tab==='history'&&keys.includes('recent')))drawList();
+    for(const star of document.querySelectorAll('button[data-pin]')){
+      const saved=watch.includes(star.dataset.pin);
+      star.classList.toggle('favorite',saved);
+      star.title=saved?'移出自选':'加入自选';
+      star.setAttribute('aria-label',star.title);
+    }
+  }
+  if(chart.item?.id===selected){
+    if(mode!==priceMode)select(selected,false,true);
+    else if(scale)drawQuote(chart.item);
+  }
+}
 async function refreshCatalog(initial=false){
     const sequence=++loadNumber;
     const [payload,directory,basis,marketCaps]=await Promise.all([load('/api/instruments'),window.companySearch.load(),
@@ -654,18 +726,29 @@ async function refreshCatalog(initial=false){
       t.rank=PRIORITY.includes(t.id)?PRIORITY.indexOf(t.id):names.length?100:500;
       byId.set(t.id,t);
     }
-    const previous=get('savedIssues',{}), oldWatch=watch, oldRecent=recent;
-    watch=view.sameIssue(watch,previous,byId);recent=view.sameIssue(recent,previous,byId);
-    historyOrder=historyOrder.filter(key=>recent.includes(key));
     endScreenSequence();
-    const changedIds=[...new Set([...oldWatch,...oldRecent].filter(k=>
-      previous[k]&&byId.get(k)?.securityId&&previous[k]!==byId.get(k).securityId))];
-    if(changedIds.length){
-      put('previousIssues',[...get('previousIssues',[]),...changedIds.map(k=>[k,previous[k]])]);
-      put('watch',watch);put('recent',recent);
-      notify('证券身份已变更，原自选或记录已隔离 · '+changedIds.map(k=>k.slice(2)).join(' '));
+    let changedIds;
+    if(account){
+      account.attach(byId,DEFAULTS,initialPrefs,values=>{
+        const cap=view.capRange(...values);
+        return cap.error?null:[view.capInYi(cap.min),view.capInYi(cap.max)];
+      },applyAccount);
+      applyAccount(initial?['watch','recent','prefs','screenCapRange','chartScale','priceMode']:['watch','recent'],true);
+      changedIds=account.replaced();
+    }else{
+      const previous=get('savedIssues',{}),oldWatch=watch,oldRecent=recent;
+      watch=view.sameIssue(watch,previous,byId);recent=view.sameIssue(recent,previous,byId);
+      historyOrder=historyOrder.filter(key=>recent.includes(key));
+      changedIds=[...new Set([...oldWatch,...oldRecent].filter(k=>
+        previous[k]&&byId.get(k)?.securityId&&previous[k]!==byId.get(k).securityId))];
+      if(changedIds.length){
+        put('previousIssues',[...get('previousIssues',[]),...changedIds.map(k=>[k,previous[k]])]);
+        put('watch',watch);put('recent',recent);
+      }
+      saveIssues();
     }
-    saveIssues();updateReturns(true);
+    if(changedIds.length)notify('证券身份已变更，原自选或记录已隔离 · '+changedIds.map(k=>k.slice(2)).join(' '));
+    updateReturns(true);
     $('updated').textContent='截至 '+payload.asof;
     if(!payload.identityRevision)$('updated').textContent+=' · 请退出托盘后重新启动以启用证券核验';
     query.disabled=false;
@@ -728,7 +811,9 @@ if(publishedTerminal){
   addEventListener('hashchange',()=>location.replace('/'+location.hash));
   if('BroadcastChannel' in window){
     sessionChannel=new BroadcastChannel('dream-session');
-    sessionChannel.onmessage=event=>{if(event.data==='signed-out')location.replace('/')};
+    sessionChannel.onmessage=event=>{
+      if(event.data==='signed-out')window.dreamProfile?window.dreamProfile.close():location.replace('/');
+    };
   }
 }
 function showCloudSync(cloud){
@@ -747,10 +832,15 @@ function showCloudSync(cloud){
 }
 $('cloudLogout').onclick=async()=>{
   try{
-    const r=await fetch('/logout',{method:'POST',headers:{'X-Atlas-Request':'update'}});
+    const profile=window.dreamProfile;
+    if(profile?.dirty())await profile.sync();
+    const headers={'X-Atlas-Request':'update'};
+    if(profile)headers['X-Dream-Profile']=profile.tag;
+    const r=await fetch('/logout',{method:'POST',headers});
+    if(r.status===412)return profile?profile.close():location.replace('/');
     if(!r.ok&&r.status!==401)throw Error();
     sessionChannel?.postMessage('signed-out');
-    location.replace('/');
+    if(profile)profile.close();else location.replace('/');
   }catch{notify('退出失败，请重试')}
 };
 function renderUpdate(u){
@@ -841,7 +931,7 @@ $('checkNow').onclick=async()=>{
 };
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollUpdates()});
 async function boot(){
-  query.disabled=true;updatePrefs();syncScale();
+  query.disabled=true;updatePrefs(!account);syncScale();
   try{
     await refreshCatalog(true);pollUpdates();
   }catch(e){console.error(e);errorNotice('行情服务连接失败，请稍后重试。',boot)}

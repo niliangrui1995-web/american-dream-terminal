@@ -230,6 +230,12 @@ aside{width:var(--side);flex:none;background:var(--pane);border-right:1px solid 
 .sideFoot button{color:var(--label);line-height:26px}
 .sideFoot button:hover{color:var(--main)}
 .sideFoot svg{margin-right:6px}
+#watchSync{font-size:11px;color:var(--muted);white-space:nowrap;padding:0 4px}
+#watchSync::before{content:"";display:inline-block;width:5px;height:5px;border-radius:50%;margin:0 5px 2px 0;background:var(--sea)}
+#watchSync:not([data-state="saved"])::before{background:var(--warm)}
+#watchSync:is([data-state="pending"],[data-state="offline"]){color:var(--warm)}
+#watchSync:hover{color:var(--main)}
+.sideFoot:has(#watchSync:not([hidden])) #listCount:after{display:none}
 .watchOrder .listRow{user-select:none;-webkit-touch-callout:none;cursor:grab}
 .watchOrder .listRow:active,.watchOrder .listRow.watchMoving{cursor:grabbing}
 .watchOrder .listRow .remove{cursor:pointer}
@@ -739,7 +745,6 @@ body.focusMode #indicatorMenu{max-height:calc(100dvh - var(--quote) - 66px)}
 
 /* Keep overrides at their normal specificity so hover and selection still win. */
 :where(html[data-theme="light"]) *{scrollbar-color:#b3bdc0 transparent}
-:where(html[data-theme="light"]) .brand img{content:url("dream.svg#day")}
 :where(html[data-theme="light"]) .searchBox{background:var(--base);border-color:var(--stroke)}
 :where(html[data-theme="light"]) .searchBox:hover{border-color:#87929c}
 :where(html[data-theme="light"]) .searchBox input::placeholder{color:var(--dim)}

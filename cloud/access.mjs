@@ -1,7 +1,10 @@
 import { readAuthJson, verifyGoogleIdToken } from "./google.mjs";
-import login from "./login.html";
-// Deployed as a text module from web/clocks.js, shared with the terminal.
+import template from "./login.html";
+// Deploy both as text from web/. Keep the protected asset routes private.
 import clocks from "./clocks.txt";
+import mark from "./dream.svg";
+
+const login = template.replaceAll("../web/dream.svg", "data:image/svg+xml," + encodeURIComponent(mark));
 
 const CHALLENGE = "__Host-dream-challenge";
 const AUTH = "__Host-dream-google";
@@ -48,6 +51,7 @@ function clearChallenges(req, headers, keep = 0) {
 function sessionDigest(value, env) {
   // A change of client or allowed account invalidates all previously issued sessions.
   const scope = [env.GOOGLE_CLIENT_ID, env.GOOGLE_SUB_HASH, env.GOOGLE_EMAIL_HASH];
+  if (env.GOOGLE_EXTRA_ACCOUNTS) scope.push(env.GOOGLE_EXTRA_ACCOUNTS);
   return digest(enc.encode(JSON.stringify(["session", ...scope, value])));
 }
 export async function sessionId(req, env) {
@@ -55,7 +59,7 @@ export async function sessionId(req, env) {
   return value ? sessionDigest(value, env) : "";
 }
 
-function sameSite(req, action) {
+export function sameSite(req, action) {
   return req.headers.get("Origin") === new URL(req.url).origin &&
     req.headers.get("X-Atlas-Request") === action &&
     (!req.headers.has("Sec-Fetch-Site") || req.headers.get("Sec-Fetch-Site") === "same-origin");
@@ -76,14 +80,17 @@ export async function signIn(req, env, store, defaults) {
   if (!value) return failure(409);
   const nonce = await digest(enc.encode("login:" + value));
   if (!nonce.startsWith(body.slot)) return failure(409);
-  const ok = await verifyGoogleIdToken(body?.credential, {
+  const subject = await verifyGoogleIdToken(body?.credential, {
     clientId: env.GOOGLE_CLIENT_ID, subjectHash: env.GOOGLE_SUB_HASH,
     emailHash: env.GOOGLE_EMAIL_HASH, nonce,
+    additional: JSON.parse(env.GOOGLE_EXTRA_ACCOUNTS || "[]"),
   });
-  if (!ok) return failure(403);
+  if (!subject) return failure(403);
+  const account = await digest(enc.encode("profile:google:" + subject));
+  const original = subject === env.GOOGLE_SUB_HASH.toLowerCase();
   const key = randomToken();
   const session = await sessionDigest(key, env);
-  if (!await store.openSession(nonce, session, body.transition === true)) return failure(409);
+  if (!await store.openSession(nonce, session, body.transition === true, account, original)) return failure(409);
   headers.append("Set-Cookie", cookie(name, "", 0));
   // The browser session keeps a running tab working. Only a fresh Google
   // exchange grants one navigation to the terminal, enforced by the store.
@@ -94,7 +101,8 @@ export async function signIn(req, env, store, defaults) {
 export async function signOut(req, env, store, defaults) {
   if (!sameSite(req, "update")) return new Response(null, {status:403, headers:defaults});
   const session = await sessionId(req, env);
-  if (session) await store.closeSession(session);
+  if (session && !await store.closeSession(session,req.headers.get("X-Dream-Profile")))
+    return new Response(null,{status:412,headers:defaults});
   const headers = new Headers(defaults);
   headers.append("Set-Cookie", cookie(AUTH, "", 0));
   clearChallenges(req, headers);

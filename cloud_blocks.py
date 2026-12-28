@@ -27,7 +27,7 @@ SITE = (
     "app.css", "app.js", "chart.js", "company-names.local.json", "dream.ico",
     "dream.svg", "icons.js", "index.html", "names.js", "quotes.js",
     "screen.css", "screen.js", "watchlist.js", "sessions.js", "intraday.js", "intraday.css", "valuation.js",
-    "clocks.js", "zone-map.js", "timezones.json",
+    "clocks.js", "zone-map.js", "timezones.json", "profile.js",
 )
 
 
