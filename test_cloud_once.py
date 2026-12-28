@@ -360,6 +360,60 @@ class OneShotTests(unittest.TestCase):
         rebind.assert_called_once()
         network.assert_not_called()
 
+    def offline_fixture(self):
+        self.snap.baseline["i"] = self.day
+        self.snap.dbfile = self.folder / "updates/daily.sqlite3"
+        self.snap.directory_day = self.day
+        reports = self.folder / "reports"
+        reports.mkdir()
+        (reports / "stocks.csv").write_text("symbol,name\nA,Example\n", encoding="utf-8")
+        self.snap.original = {"s:A": {"last": self.day}}
+        # The market closed early on Thursday, with a holiday and weekend
+        # between that session and the Monday pre-open review.
+        now = datetime.fromisoformat("2026-12-28T02:39:00+00:00")
+        with once.store.connect(self.snap.dbfile, write=True) as db:
+            db.execute("INSERT INTO runs VALUES(?, 1, ?, NULL, '', 0)",
+                       (self.day, int(now.timestamp()) - 3600))
+            once.close_review.save(db, self.day, dict(step=3, checked=int(now.timestamp()) - 1200))
+        return now
+
+    def test_offline_restores_newer_review_and_next_real_close_without_advancing_time(self):
+        now = self.offline_fixture()
+        stamp = int(now.timestamp())
+        before = self.snap.dbfile.read_bytes()
+        with patch.object(once.DailyUpdater, "run", side_effect=AssertionError("online")):
+            for seen_at in (now, now + timedelta(minutes=5)):
+                status = once.closed_status(self.snap, seen_at)
+                self.assertEqual(status["checked"], stamp - 1200)
+                self.assertEqual(status["next"], int(datetime.fromisoformat(
+                    "2026-12-28T16:30:00-05:00").timestamp()))
+                self.assertEqual((status["step"], status["requests"]), (3, 0))
+        self.assertEqual(self.snap.dbfile.read_bytes(), before)
+        with once.store.connect(self.snap.dbfile, write=True) as db:
+            db.execute("UPDATE runs SET checked=?", (stamp - 600,))
+            db.commit()
+        self.assertEqual(once.closed_status(self.snap, now)["checked"], stamp - 600)
+        with once.store.connect(self.snap.dbfile, write=True) as db:
+            db.execute("DELETE FROM runs")
+            db.execute("DELETE FROM metadata")
+            db.commit()
+        self.assertIsNone(once.closed_status(self.snap, now)["checked"])
+
+    def test_offline_only_keeps_last_check_for_matching_day_and_version(self):
+        now = self.offline_fixture()
+        stamp = int(now.timestamp())
+        saved = dict(day=self.day, version=self.snap.version, checked=stamp - 300, at=stamp - 60)
+        self.enterContext(patch.object(once.market_cap, "revalidate_stored"))
+        self.enterContext(patch.object(once, "screen_once", return_value=self.screen))
+        for change, expected in (({}, 300), (dict(day="2026-12-23"), 1200),
+                                 (dict(version=9), 1200), (dict(checked=stamp + 1), 1200),
+                                 (dict(checked=stamp - 2400), 1200), (dict(checked=None), 1200)):
+            with self.subTest(change=change):
+                once.save_json(self.folder / "updates/cloud-progress.json",
+                               dict(pendingReviews={}, lastSuccess=dict(saved, **change)))
+                _, status, _ = once.update_once(self.snap, now, offline=True)
+                self.assertEqual(status["checked"], stamp - expected)
+
     def test_same_day_empty_cap_batch_cannot_displace_verified_values(self):
         sender = Mock()
         sender.state.return_value = dict(active={"site":"ok"},info=dict(asof=self.day,hasCaps=True))
@@ -407,6 +461,8 @@ class OneShotTests(unittest.TestCase):
         self.assertNotIn("pendingPublish", saved)
         self.assertEqual(saved["published"], dict(day=self.day, revision="new"))
         self.assertEqual(saved["lastSuccess"]["revision"],"new")
+        self.assertEqual(saved["lastSuccess"]["checked"], 1)
+        self.assertEqual(saved["lastSuccess"]["version"], self.snap.version)
         _, info, active = sender.publish.call_args.args
         self.assertEqual(info["source"], "a"*40)
         history = [dict(slot="h"+str(i), digest="digest", stamp=mark)

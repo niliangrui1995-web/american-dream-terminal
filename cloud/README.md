@@ -26,6 +26,8 @@
 
 私有工作区的 `data/updates/cloud-progress.json` 记录最近一次成功批次，失败时记录阶段、时间和异常类型。检查任务运行记录和实际发布版本后，再使用原入口补跑。该文件不随网页打包。
 
+离线发布时，“上次检查”显示该交易日最近一次有效检查的时间。发布器会核对日线补查记录、收盘核验记录和同一行情版本的成功检查记录。单独发布网页不会把发布时间算作行情检查时间。“下次收盘更新”按交易所日历计算。
+
 ## 配置边缘服务
 
 使用自己的 HTTPS 域名。按 [Cloudflare 的 Worker 部署格式](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) 上传 `worker.mjs`、`access.mjs`、`google.mjs`、`quote-feed.mjs`、`intraday.mjs`、`valuation.mjs`、`logos.mjs` 七个 ES 模块和一个文本模块 `login.html`。入口为 `worker.mjs`，使用兼容日期 `2026-12-27`。绑定 `STATE` 至导出的 `TerminalStore`。首次创建用 SQLite 迁移 `new_sqlite_classes: ["TerminalStore"]`，升级时保留原命名空间和同一个工作区标识。

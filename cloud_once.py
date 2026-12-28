@@ -162,7 +162,7 @@ def display(snapshot, pricing, update, screen):
     return info, block
 
 
-def closed_status(snapshot, now):
+def closed_status(snapshot, now, last_success=None):
     """Inspect stored checkpoints without starting an update or writing to the database."""
     updater = DailyUpdater(snapshot, lambda: None)
     first = min(snapshot.baseline.values())
@@ -170,10 +170,18 @@ def closed_status(snapshot, now):
     times = checkpoints(first, now, schedule[day], next_due) if day in schedule else ()
     with store.connect(snapshot.dbfile) as db:
         review = close_review.read(db, day) if times else {}
-        updater.show(day=day, stages=[dict(name=n, at=t) for n, t in zip(close_review.STEPS, times)])
+        updater.show(day=day, next=int(next_due.timestamp()),
+                     stages=[dict(name=n, at=t) for n, t in zip(close_review.STEPS, times)])
         updater.report(db, day, next_due, now, 0, times, review, schedule=schedule)
         row = db.execute("SELECT checked FROM runs WHERE day=?", (day,)).fetchone()
-        updater.show(checked=row[0] if row else review.get("checked"))
+        # Gap downloads and close reviews run independently. A retry may also
+        # confirm an unchanged verdict without touching either database row.
+        checks = [row[0] if row else None, review.get("checked")]
+        if (isinstance(last_success, dict) and last_success.get("day") == day
+                and last_success.get("version") == snapshot.version):
+            checks.append(last_success.get("checked"))
+        stamp = int(now.timestamp())
+        updater.show(checked=max((t for t in checks if type(t) is int and 0 < t <= stamp), default=None))
     return updater.status()
 
 
@@ -265,7 +273,7 @@ def update_once(snapshot, now, *, offline=False):
     progress = read_json(path, {})
     batches = []
     if offline:
-        status = closed_status(snapshot, now)
+        status = closed_status(snapshot, now, progress.get("lastSuccess"))
     else:
         snapshot = recover_previous(snapshot, now, progress)
         save_json(path, progress)
@@ -460,7 +468,8 @@ def _publish_once(sender, offline, deploy_site, now, phase):
         progress.pop("pendingPublish")
         progress["published"] = dict(day=result["day"], revision=result["revision"])
     progress["lastSuccess"] = dict(at=int(time.time()), day=result["day"], next=status.get("next"),
-                                   revision=result["revision"])
+                                   revision=result["revision"], version=snapshot.version,
+                                   checked=status.get("checked"))
     save_json(path, progress)
     result["pendingReviews"] = status.get("pendingReviews", {})
     return result
