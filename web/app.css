@@ -610,3 +610,59 @@ body.focusMode #indicatorMenu{max-height:calc(100dvh - var(--quote) - 66px)}
     to { transform: translate3d(var(--travel),0,0) skewX(-25.82deg); }
   }
 }
+
+/* Keep the valuation summary inside the existing desktop quote height. */
+.quoteBand{display:flex;align-items:center;min-width:0;flex:none;border-bottom:1px solid var(--stroke)}
+.quoteBand>.quote{flex:1;min-width:0;min-height:calc(var(--quote) - 1px);border:0}
+.quoteBand:has(#peSummary:not([hidden]))>.quote{column-gap:clamp(10px,1.3vw,24px);padding-block:4px;padding-right:14px}
+#peSummary{display:grid;flex:none;min-width:151px;margin-right:var(--gutter);padding:0 3px 0 14px;border-left:1px solid var(--edge);border-radius:0 4px 4px 0}
+#peSummary:hover,#peSummary:focus-visible{background:var(--raise)}
+#peSummary span,#peDetails header,#peBody section>div{display:flex;align-items:center;justify-content:space-between;gap:12px}
+#peSummary span{line-height:17px}
+#peSummary small{color:var(--label);font-size:12px}
+#peSummary b{font-size:13px;font-weight:600}
+#peSummary b[data-state=forecast]{color:var(--warm)}
+#peSummary b[data-state=none]{color:var(--dim)}
+#peDetails{position:fixed;inset:auto var(--gutter) auto auto;margin:0;padding:15px 18px;width:min(418px,calc(100vw - 24px));max-height:calc(100dvh - 168px);overflow:auto;color:var(--main);background:var(--menu);border:1px solid var(--edge);border-radius:10px;box-shadow:0 18px 48px #0009}
+#peDetails header h2{margin:0;font-size:16px;font-weight:600}
+#peDetails header button{border-radius:4px;width:26px;height:26px;font:20px/1 var(--numbers);color:var(--muted)}
+#peDetails header button:hover{background:var(--edge);color:var(--main)}
+#peBody>p{color:var(--label);margin-bottom:12px}
+#peBody p,#peDetails footer{color:var(--muted);font-size:12px;line-height:1.6;margin:4px 0 0;overflow-wrap:anywhere}
+#peBody section,#peDetails footer{border-top:1px solid var(--edge);padding:10px 0}
+#peBody section strong{font-size:13px;font-weight:600}
+#peBody section b{font-size:16px;font-weight:600}
+#peBody section:last-child b{color:var(--warm)}
+#peDetails footer{margin:0;padding-bottom:0}
+@container quote (min-width:460px) and (max-width:790px){
+ .quote:has(+ #peSummary:not([hidden])) .stats{display:grid;grid-template-columns:repeat(3,max-content);gap:2px 13px}
+ .quote:has(+ #peSummary:not([hidden])) .metric{display:flex;align-items:center;gap:6px;justify-content:space-between}
+ .quote:has(+ #peSummary:not([hidden])) .metric :is(small,b){line-height:19px}
+}
+@container quote (max-width:700px){
+ .quote:has(+ #peSummary:not([hidden])) .assetName small{max-width:98px}
+ .quote:has(+ #peSummary:not([hidden])) .value strong{font-size:24px}
+ .quote:has(+ #peSummary:not([hidden])) .value span{font-size:12px}
+}
+@container quote (min-width:460px) and (max-width:620px){
+ .quote:has(+ #peSummary:not([hidden])) .identity .logo{display:none}
+ .quote:has(+ #peSummary:not([hidden])) .miniTitle{font-size:17px;gap:3px}
+ .quote:has(+ #peSummary:not([hidden])) .assetName small{max-width:81px}
+ .quote:has(+ #peSummary:not([hidden])) .value{gap:6px}
+ .quote:has(+ #peSummary:not([hidden])) .value strong{font-size:21px}
+ .quote:has(+ #peSummary:not([hidden])) .stats{grid-template-columns:repeat(2,max-content);gap:1px 10px}
+ .quote:has(+ #peSummary:not([hidden])) .metric{gap:4px}
+ .quote:has(+ #peSummary:not([hidden])) .metric :is(small,b){line-height:16px;font-size:12px}
+ .quote:has(+ #peSummary:not([hidden])) .metric small{font-size:11px}
+}
+@media(min-width:926px) and (max-width:1150px){
+ .quoteBand:has(#peSummary:not([hidden]))>.quote{padding-inline:12px;column-gap:10px}
+ #peSummary{min-width:132px;padding-left:9px;margin-right:10px}
+ #peSummary span{gap:8px}
+}
+@media(max-width:676px){
+ .quoteBand{flex-direction:column;align-items:stretch}
+ #peSummary{margin:0 12px;padding:4px 0 6px;grid-template-columns:repeat(3,1fr);gap:6px;border:0}
+ #peSummary span{display:grid;justify-content:center;gap:2px}
+ #peDetails{right:12px}
+}

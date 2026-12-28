@@ -43,6 +43,7 @@
   <script defer src="quotes.js"></script>
   <script defer src="sessions.js"></script>
   <script defer src="intraday.js"></script>
+  <script defer src="valuation.js"></script>
   <script defer src="app.js"></script>
   <script defer src="screen.js"></script>
 </head>
@@ -169,7 +170,14 @@
       </div>
     </aside>
     <main id="main">
-      <section class="quote" id="quote" aria-live="polite" aria-atomic="true"></section>
+      <div class="quoteBand">
+        <section class="quote" id="quote" aria-live="polite" aria-atomic="true"></section>
+        <button id="peSummary" type="button" aria-label="查看市盈率与计算口径" popovertarget="peDetails" hidden>
+          <span><small>市盈率TTM</small><b>…</b></span>
+          <span><small>市盈率(静)</small><b>…</b></span>
+          <span><small>市盈率(动)</small><b>…</b></span>
+        </button>
+      </div>
       <div id="sessionStrip" role="group" aria-label="美东时段报价，点击查看分时" hidden>
         <button id="sessionDay" data-phase="all" title="查看全天分时"></button>
         <button class="sessionQuote" data-phase="pre">
@@ -269,6 +277,14 @@
     </main>
   </div>
   <div role="status" id="toast" hidden></div>
+  <section id="peDetails" popover="auto" aria-labelledby="peTitle">
+    <header>
+      <h2 id="peTitle">市盈率</h2>
+      <button type="button" popovertarget="peDetails" popovertargetaction="hide" aria-label="关闭市盈率详情">×</button>
+    </header>
+    <div id="peBody"></div>
+    <footer>市盈率按股价除以每股收益计算。动态值用 Nasdaq 季度预测估算，与富途采用的标普预测利润口径有差异。盘前、盘后报价不参与计算。</footer>
+  </section>
   <dialog id="actionDlg" class="research" aria-labelledby="actionTitle">
     <header class="researchTitle"><h2 id="actionTitle">除权记录</h2><button class="icon" data-dismiss data-icon="close" aria-label="关闭"></button></header>
     <div id="actionBody"></div>

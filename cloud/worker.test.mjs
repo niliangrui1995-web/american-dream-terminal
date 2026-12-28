@@ -34,13 +34,14 @@ const publisher = randomBytes(32).toString("base64url");
 const logoData = Buffer.from("offline issuer artwork");
 const logoTag = createHash("sha256").update(logoData).digest("base64url");
 const logoSource = "https://logoapi.sh/icon/example.com.png?size=128";
+const forecastPath = "/api/valuation?id=s:SPCX&feed=forecast";
 const {privateKey, publicKey} = generateKeyPairSync("rsa", {modulusLength:2048});
 const jwk = {...publicKey.export({format:"jwk"}), kid:"test", use:"sig", alg:"RS256"};
 
 function setup(t) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  const charts=[],logos=[];
+  const charts=[],logos=[],forecasts=[];
   t.mock.method(globalThis, "fetch", async (url,options) => {
     if(url===logoSource){
       logos.push({url,options});
@@ -50,6 +51,12 @@ function setup(t) {
       charts.push({url,options});
       return Response.json({data:{symbol:"SPCX",previousClose:"$81.00",
         chart:[{x:1782882000000,z:{dateTime:"5:00 AM ET"},y:82}]}});
+    }
+    if (url==="https://api.nasdaq.com/api/analyst/SPCX/earnings-forecast") {
+      forecasts.push({url,options});
+      return Response.json({data:{symbol:"SPCX",quarterlyForecast:{rows:[
+        {fiscalEnd:"Dec 2026",consensusEPSForecast:2.94,noOfEstimates:10}
+      ]}}});
     }
     assert.equal(url, "https://www.googleapis.com/oauth2/v3/certs");
     return Response.json({keys:[jwk]}, {headers:{"Cache-Control":"public, max-age=30"}});
@@ -84,7 +91,7 @@ function setup(t) {
     origin,cookie,"Content-Type":"application/json","X-Atlas-Request":"google",...fields
   });
   const bridge = (path,body,fields={})=>post("/bridge/"+path,body,{Authorization:"Bearer "+publisher,...fields});
-  return {get,post,auth,bridge,store,db,env,charts,logos};
+  return {get,post,auth,bridge,store,db,env,charts,logos,forecasts};
 }
 
 function issue(nonce,fields={}) {
@@ -200,6 +207,7 @@ test("only the login page is public and publishing is independently authenticate
   assert.equal(landing.headers.get("Cache-Control"), "no-store");
   assert.match(await landing.text(), /accounts\.google\.com\/gsi\/client/);
   for (const path of ["/api/screen", "/api/instruments", "/api/quotes","/api/bars?id=s:SPCX",
+    forecastPath,"/api/valuation?id=s:SPCX&feed=reported","/valuation.js",
     "/api/actions?id=s:SPCX","/api/market-caps","/api/logo?id=s:SPCX&v="+logoTag,"/api/update/status","/api/screen/status",
     "/api/health","/api/sparks","/app.js","/company-names.local.json","/index.html?x"]) {
     assert.equal((await get(path)).status,401,path);
@@ -366,6 +374,16 @@ test("publication verifies complete slots and version, allows only signed-in rea
   }
   assert.equal((await read("/api/intraday?id=s:NONEXIST&feed=yahoo")).status,404);
   assert.equal(app.charts.length,0);
+  // The previous site and listing directory predate valuations.
+  assert.equal((await read("/valuation.js")).status,404);
+  assert.equal((await read(forecastPath)).status,404);
+  for (const query of ["id=i:SPX&feed=forecast","id=s:SPCX&feed=nasdaq","id=s:SPCX","feed=forecast",
+                       "id=s:SPCX&id=s:AAPL&feed=forecast","id=s:SPCX&feed=reported&feed=forecast",
+                       "id=s:SPCX&feed=forecast&days=7"]) {
+    assert.equal((await read("/api/valuation?"+query)).status,400,query);
+  }
+  assert.equal((await read("/api/valuation?id=s:NONEXIST&feed=reported")).status,404);
+  assert.equal(app.forecasts.length,0);
 
   const previous=change.revision, revision=crypto.randomUUID(), asof="2026-07-01";
   const updated={...info,version:8,asof,layout:2,ledgerThrough:asof,
@@ -400,7 +418,15 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal((await publish({...migration,info:{...updated,screen:{...updated.screen,step:3}}})).status,422);
   assert.equal((await publish({...migration,info:{...updated,screen:{...updated.screen,reportVersion:7}}})).status,422);
   assert.deepEqual((await (await read("/api/bars?id=s:SPCX")).json()).rows,[row,last]);
+  const valuationScript=readFileSync(new URL("../web/valuation.js",import.meta.url));
+  await upload("site",{...fixture(site),"index.html":gzipSync(homepage),"valuation.js":gzipSync(valuationScript)});
   assert.equal((await publish(migration)).status,200);
+  const script=await read("/valuation.js");
+  assert.equal(script.status,200);
+  assert.match(script.headers.get("Content-Type"),/^text\/javascript/);
+  assert.equal(script.headers.get("X-Dream-Revision"),revision);
+  assert.deepEqual(gunzipSync(await script.arrayBuffer()),valuationScript);
+  assert.equal((await get("/valuation.js")).status,401);
   const minute=await read(quotePath);
   assert.equal(minute.headers.get("X-Dream-Revision"),revision);
   const answer=await minute.json();
@@ -414,6 +440,23 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal(app.charts[0].options.redirect,"error");
   assert.equal((await get(quotePath)).status,401);
   assert.equal((await read("/api/intraday?id="+tickers[1]+"&feed=nasdaq")).status,404);
+  assert.equal((await read("/api/valuation?id="+tickers[1]+"&feed=forecast")).status,404);
+  const estimate=await read(forecastPath);
+  assert.equal(estimate.status,200);
+  assert.equal(estimate.headers.get("X-Dream-Revision"),revision);
+  const forecast=await estimate.json();
+  assert.equal(forecast.id,target);
+  assert.equal(forecast.securityId,answer.securityId);
+  assert.equal(forecast.version,8);
+  assert.equal(forecast.feed,"forecast");
+  assert.deepEqual(forecast.series,{symbol:"SPCX",rows:[["Dec 2026",2.94,10]]});
+  assert.deepEqual(await (await read(quotePath)).json(),answer);
+  assert.deepEqual(await (await read(forecastPath)).json(),forecast);
+  assert.equal((await get(forecastPath)).status,401);
+  assert.equal(app.forecasts.length,1);
+  assert.equal(app.charts.length,1);
+  assert.equal(app.forecasts[0].options.redirect,"error");
+  assert.deepEqual(Object.keys(app.forecasts[0].options.headers).sort(),["Accept","User-Agent"]);
   const bars=await read("/api/bars?id=s:SPCX");
   assert.equal(bars.headers.get("X-Dream-Revision"),revision);
   assert.deepEqual(await bars.json(),{id:target,securityId:"current-"+target,version:8,rows:[row,last,today]});
@@ -472,7 +515,8 @@ test("owner sign-out expires the three host-only cookies and revokes only this b
   const removed=out.headers.getSetCookie().sort();
   assert.deepEqual(removed,["challenge","entry","google"].map(name=>
     "__Host-dream-"+name+"=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0"));
-  for (const path of ["/app.js","/api/quotes","/api/screen","/api/intraday?id=s:SPCX&feed=nasdaq"]) {
+  for (const path of ["/app.js","/api/quotes","/api/screen","/api/intraday?id=s:SPCX&feed=nasdaq",
+                     "/valuation.js",forecastPath]) {
     const denied=await app.get(path,{cookie});
     assert.equal(denied.status,401);
     checkAccessHeaders(denied);

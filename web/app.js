@@ -295,6 +295,7 @@ function errorNotice(text,fn){
 async function select(id,remember=true,refresh=false,sequence=false){
   const t=byId.get(id);if(!t)return;
   const req=++requestNo;selected=id;
+  valuations?.reset();
   minutes?.loading(t);
   if(!refresh){
     if(!sequence)endScreenSequence();
@@ -354,6 +355,8 @@ async function select(id,remember=true,refresh=false,sequence=false){
     const old=refresh&&chart.item?.id===id&&chart.rows.length?{n:chart.n,first:chart.rows[chart.start][0],
       latest:chart.start+chart.n===chart.rows.length,auto:chart.start===chart.defaultStart}:null;
     chart.install(t,rows);showConflict();drawQuote(t);drawList();
+    if(chart.rows.length)valuations?.install(t,catalogVersion,catalogRevision,window.asof,
+      conflictDay===t.last&&conflicts.has(t.id),ledger);
     minutes?.install(t,raw);
     if(!chart.rows.length){
       $('notice').textContent=ledger?.usableFrom?'证券或复权资料待核实，暂不绘制存疑区间。':'当前仅有零成交记录，暂无可核实的 K 线。';
@@ -545,6 +548,7 @@ document.addEventListener('keydown',e=>{
   if(e.defaultPrevented||e.isComposing||e.keyCode===229||document.querySelector('dialog[open]'))return;
   const menu=menuButtons.find(([,box])=>!$(box).hidden);
   if(e.key==='Escape'){
+    if(valuations&&$('peDetails').hidePopover&&$('peDetails').matches(':popover-open'))return;
     if(!$('dropdown').hidden){closeSearch();$('plot').focus({preventScroll:true})}
     else if(menu){closeMenus();$(menu[0]).focus({preventScroll:true})}
     else if(editing){editing=false;drawList()}
@@ -719,6 +723,7 @@ function renderStages(u){
     (fresh?(s.preliminary?['初选名单',...(s.waitingFor||[])].join(' · '):'正式名单已更新'):'等待当日选股数据');
   drawGaps('syncConflicts','conflictTitle','conflictRows',audit.conflicts||[],'日线价量待核查');
   conflictDay=u.day;conflicts=new Set(audit.conflicts||[]);showConflict();
+  if(chart.item?.last===conflictDay&&conflicts.has(selected))valuations?.reset();
 }
 const publishedTerminal=document.documentElement.hasAttribute('data-published');
 let sessionChannel;
@@ -832,8 +837,10 @@ async function boot(){
     await refreshCatalog(true);pollUpdates();
   }catch(e){console.error(e);errorNotice('行情服务连接失败，请稍后重试。',boot)}
 }
+const valuations=window.valuationView?.create(load);
 const minutes=window.createMinuteView?.({
   load,lookup:id=>byId.get(id),redrawList:drawList,
+  regularQuote:(t,point)=>valuations?.current(t,point),
   changeSort(){sortBy='';direction=1;endScreenSequence()},
   redrawQuote(){if(chart.item?.id===selected)drawQuote(chart.item)},
   closeMenus,chart

@@ -1,7 +1,7 @@
 'use strict';
 // On-demand view only. Candles, watchlist order, technical indicators and
 // screening inputs never receive minute values.
-window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,closeMenus,chart})=>{
+window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQuote,closeMenus,chart})=>{
   const model=window.marketSessions;
   const {clock,labels,phases}=model;
   const colors={pre:'#f2bf7d',regular:'#85c9f6',post:'#a8abff'};
@@ -291,6 +291,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,closeMen
     refresh.dataset.error=String(!!warning);
     refresh.setAttribute('aria-busy',String(busy));
     refresh.querySelector('span').textContent=warning||(source?source+' · 可能延迟':busy?'读取中':'分时');
+    if(d===latest&&!warning)regularQuote?.(item,model.regularPrice(item,d,data));
     if(!active)return;
     redrawQuote();
     const foot=$('minuteFoot');

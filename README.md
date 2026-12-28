@@ -14,6 +14,20 @@
 
 图表、20 周期均量、选股详情和网页选股 CSV 统一使用万股。原始日线、计算和数据接口仍以股为单位。
 
+## 市盈率
+
+打开股票后，报价栏右侧显示三行市盈率。点击查看分母、实际覆盖日期、来源和未能计算的原因。价格采用已核实的未复权收盘价，有下一交易日的可比常规时段报价时随之更新。盘前、盘后、历史分时光标和 K 线复权方式不改变估值。
+
+| 指标 | 口径 |
+| --- | --- |
+| 市盈率 TTM | 股价除以最近四个连续财季的稀释每股收益合计。按财季起止日核对跨财年衔接。 |
+| 市盈率（静） | 股价除以最近完整财年披露的稀释每股收益。年报数可能和四个单季之和略有差异。 |
+| 市盈率（动） | 股价除以分析师预计每股收益。用 Nasdaq 季度一致预期，按季末月份和未来 12 个月覆盖天数加权。缺末季而只有四个连续财季时，单独标 `*` 并列出覆盖期。 |
+
+历史口径参照[富途美股字段说明](https://support.futunn.com/topic120?lang=zh-cn)，数据按需读取[东方财富美股财报](https://emweb.eastmoney.com/PC_USF10/pages/index.html?code=NVDA&color=w&type=web#/cwfx)。根据每期公告日和公司行动判断是否需换算每股单位。伯克希尔按[等值股说明](https://www.berkshirehathaway.com/qtrly/3rdqtr26.pdf#page=23)区分 A、B 类。动态项的 `≈` 表示基于 [Nasdaq 季度预测](https://www.nasdaq.com/market-activity/stocks/aapl/earnings)的估值。富途使用公司市值及标普未来十二个月的平均预测利润，两种算法的结果可能不同。
+
+实际为负显示「亏损」，预测为负显示「预亏」。收益为零、存托股或报告币种的换算依据不足、数据无法核实时显示「—」。数据可能延迟、更正或中断。估值仅供个人查阅，不写入日线、选股和历史回测。
+
 ## 快速启动
 
 使用 Python 3.12。在 Windows PowerShell 中进入项目目录，首次安装执行以下命令。
@@ -111,7 +125,7 @@ Nasdaq 未标明市值日期时，核对采集时间是否在对应收盘可用�
 
 ```powershell
 .\.venv\Scripts\python.exe -B -X utf8 -m unittest -v
-node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_sessions.cjs test_terminal_ui_qa.cjs test_logos.cjs
+node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_sessions.cjs test_terminal_ui_qa.cjs test_logos.cjs test_valuation.cjs
 ```
 
 更新与选股测试使用临时数据库和模拟行情。依赖已有基础行情的接口测试在缺少本地文件时跳过。Node.js 只用于前端测试。
@@ -120,6 +134,7 @@ node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs tes
 | --- | --- |
 | `terminal.py`、`web/` | 本机 HTTP 服务、搜索和图表 |
 | `intraday.py`、`web/sessions.js`、`web/intraday.js` | 分时来源、开收盘日历、时段校验和交互 |
+| `quote_feed.py`、`valuation.py`、`web/valuation.js` | 按证券隔离的短期缓存、财报和预测、市盈率计算和界面 |
 | `daily_update.py` | 收盘调度、补查、限流与状态 |
 | `close_review.py` | 分阶段进度、日文件复用和价量差异核验 |
 | `daily_sources.py` | 按日期和代码获取并校验行情 |

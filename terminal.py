@@ -25,6 +25,7 @@ import market_cap
 from listing_history import install_boundaries
 from price_basis import QuoteBasis, version as basis_version
 import security_master as identities
+import valuation
 
 
 ROOT = Path(__file__).resolve().parent
@@ -241,6 +242,7 @@ class LocalServer(ThreadingHTTPServer):
 
         self.snapshot = snapshot
         self.minutes = intraday.MinuteQuotes()
+        self.valuations = valuation.Valuations()
         self.logos = company_logos.CompanyLogos((getattr(snapshot, "data_dir", None) or DATA) / "company-logos")
         self.pricing = QuoteBasis((getattr(snapshot, "data_dir", None) or DATA) / "screening")
         self.updater = None
@@ -334,13 +336,16 @@ class Handler(BaseHTTPRequestHandler):
                                     basisRevision=basis_version(self.server.pricing.root))))
         if route == "/api/instruments":
             return self.respond(*data.catalog)
-        if route == "/api/intraday":
+        if route in ("/api/intraday", "/api/valuation"):
+            prices = route == "/api/intraday"
+            service = self.server.minutes if prices else self.server.valuations
+            kind = "分时" if prices else "估值"
             if (set(query) != {"id", "feed"} or any(len(v) != 1 for v in query.values())
-                    or query["feed"][0] not in intraday.FEEDS):
-                return self.problem(400, "请选择一只股票和分时来源")
-            status, body = self.server.minutes.read(data, query["id"][0], query["feed"][0])
+                    or query["feed"][0] not in service.feeds):
+                return self.problem(400, f"请选择一只股票和{kind}来源")
+            status, body = service.read(data, query["id"][0], query["feed"][0])
             if status != 200:
-                return self.problem(status, "暂时没有可核实的分时行情")
+                return self.problem(status, f"暂时没有可核实的{kind}数据")
             return self.respond(body, compressed(body))
         if route not in ("/api/bars", "/api/sparks"):
             return self.problem(404, "接口不存在")

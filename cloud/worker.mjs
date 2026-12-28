@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { minutes, validMinuteQuery } from "./intraday.mjs";
+import { valuations, validValuationQuery } from "./valuation.mjs";
 import { companyLogo } from "./logos.mjs";
 import { SESSION_SECONDS, digest, matchesHash, sessionId, loginPage, signIn, signOut,
   arriving, consumeEntry } from "./access.mjs";
@@ -17,11 +18,13 @@ const types = {
   css: "text/css; charset=utf-8", json: "application/json; charset=utf-8",
   ico: "image/x-icon", svg: "image/svg+xml",
 };
-const resources = new Set([
+const baseResources = [
   "app.css", "app.js", "chart.js", "company-names.local.json", "dream.ico",
   "dream.svg", "icons.js", "index.html", "names.js", "quotes.js",
   "screen.css", "screen.js", "watchlist.js", "sessions.js", "intraday.js", "intraday.css",
-]);
+];
+// Older published sites don't reference valuation.js. Preserve rollback compatibility.
+const resources = new Set([...baseResources, "valuation.js"]);
 const slots = ["site", "api", ...Array.from({length: 256}, (_, i) => "h"+i),
   ...Array.from({length: 16}, (_, i) => "d"+i)];
 const allow = new Set(slots);
@@ -108,7 +111,7 @@ function split(slot, bytes) {
     length+=value[1];
   }
   if (length+n+4!==bytes.byteLength) throw Error("size");
-  if (slot==="site" && [...resources].some(name=>!fields[name])) throw Error("site");
+  if (slot==="site" && baseResources.some(name=>!fields[name])) throw Error("site");
   if (slot==="api" && Object.values(paths).some(name=>!fields[name])) throw Error("api");
   const stamp=slot[0]==="d"?directoryStamp(fields,bytes,n+4):"";
   return {header,offset:n+4,stamp,keys:Object.keys(fields).filter(k=>!k.startsWith("a:")&&k!=="@parts").length};
@@ -253,11 +256,12 @@ export class TerminalStore extends DurableObject {
       const logo=this.#part(m,"api","l:"+key);
       return logo ? {asset:JSON.parse(dec.decode(logo)),revision:m.revision} : {code:404};
     }
-    if (route==="/api/bars" || route==="/api/intraday") {
+    if (route==="/api/bars" || route==="/api/intraday" || route==="/api/valuation") {
       const fields=this.#part(m,"d"+bucket(key,16),"r:"+key);
       if (!fields) return {code:404};
       const meta=JSON.parse(dec.decode(fields));
-      if (route==="/api/intraday") {
+      if (route!=="/api/bars") {
+        // The existing intraday flag identifies vetted, current stock listings.
         if (meta.id!==key || !meta.securityId || meta.intraday!==true) return {code:404};
         return {id:key,securityId:meta.securityId,version:m.info.version,revision:m.revision};
       }
@@ -365,12 +369,13 @@ async function handle(request,env) {
     const image=await companyLogo(record.asset);
     return image?json({image},200,record.revision):error(404);
   }
-  if (path==="/api/intraday") {
+  if (path==="/api/intraday" || path==="/api/valuation") {
     const id=url.searchParams.get("id"), feed=url.searchParams.get("feed");
-    if (url.searchParams.size!==2||!validMinuteQuery(id,feed)) return error(400);
+    const [valid,serve]=path==="/api/valuation"?[validValuationQuery,valuations]:[validMinuteQuery,minutes];
+    if (url.searchParams.size!==2||!valid(id,feed)) return error(400);
     const identity=await stub.read(path,id);
     if (identity.code) return error(identity.code);
-    const result=await minutes(identity,feed);
+    const result=await serve(identity,feed);
     return result.code?error(result.code):json(result.value,200,result.revision);
   }
   if (path==="/api/bars"||path==="/api/actions") {

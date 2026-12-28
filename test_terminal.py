@@ -9,7 +9,7 @@ import subprocess
 from threading import Thread
 import unittest
 from urllib.parse import urlencode
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import terminal
 from read_daily import bars
@@ -54,6 +54,10 @@ class TerminalTests(unittest.TestCase):
         self.assertFalse(self.request("/", method="HEAD")[0])
         self.assertIn(b'src="dream.svg"', page)
         self.assertEqual(self.request("/dream.svg")[1]["Content-Type"], "image/svg+xml")
+        self.assertIn(b'src="valuation.js"', page)
+        script, headers = self.request("/valuation.js")
+        self.assertIn("javascript", headers["Content-Type"])
+        self.assertEqual(script, (terminal.WEB / "valuation.js").read_bytes())
 
     def test_market_cap_api_is_local_and_rejects_query_strings(self):
         sample = dict(day="2025-01-02", version=12, identityRevision="issue", source="Nasdaq",
@@ -101,6 +105,45 @@ class TerminalTests(unittest.TestCase):
             self.assertEqual(json.loads(body)["securityId"], self.catalog["s:AAPL"]["securityId"])
             self.assertEqual(self.request(query)[0], body)
             fetch.assert_called_once_with("s:AAPL", "nasdaq")
+        self.assertEqual(self.request("/api/bars?id=s:AAPL")[0], before)
+
+    def test_valuation_api_checks_listing_and_caches_each_feed_separately(self):
+        base = "/api/valuation?id=s:AAPL"
+        forecast = base + "&feed=forecast"
+        reported = base + "&feed=reported"
+        before = self.request("/api/bars?id=s:AAPL")[0]
+        estimate = dict(symbol="AAPL", rows=[["Dec 2026", 2.94, 10]])
+        actual = dict(symbol="AAPL", rows=[["123", "AAPL.O", "USD", "2026/Q4", "007",
+                                           "2026-06-28", "2026-09-26", 2.10, 100, "2026-11-02"]])
+        with patch("valuation.fetch_valuation", side_effect=[estimate, actual, estimate]) as fetch:
+            self.request(forecast, 403, headers={"Host": "other-host.invalid"})
+            for path in (base, base + "&feed=nasdaq", forecast + "&feed=reported",
+                         forecast + "&id=s:MSFT", forecast + "&days=7", "/api/valuation?feed=forecast"):
+                self.request(path, 400)
+            self.request("/api/valuation?id=i:SPX&feed=forecast", 404)
+            self.request("/api/valuation?id=s:UNLISTED&feed=reported", 404)
+            fetch.assert_not_called()
+            saved = {}
+            for path, feed, series in ((forecast, "forecast", estimate), (reported, "reported", actual)):
+                raw, headers = self.request(path)
+                saved[path] = raw
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                body = json.loads(raw)
+                self.assertEqual(body["id"], "s:AAPL")
+                self.assertEqual(body["securityId"], self.catalog["s:AAPL"]["securityId"])
+                self.assertEqual(body["version"], self.server.snapshot.version)
+                self.assertEqual(body["feed"], feed)
+                self.assertEqual(body["series"], series)
+            for path, raw in saved.items():
+                self.assertEqual(self.request(path)[0], raw)
+            self.assertEqual(fetch.call_args_list, [call("s:AAPL", "forecast"), call("s:AAPL", "reported")])
+            item = self.server.snapshot.items["s:AAPL"]
+            with patch.dict(item, identityIssue="待核"):
+                self.request(forecast, 404)
+            with patch.dict(item, securityId="new-listing"):
+                self.assertEqual(json.loads(self.request(forecast)[0])["securityId"], "new-listing")
+            self.assertEqual(self.request(forecast)[0], saved[forecast])
+            self.assertEqual(fetch.call_count, 3)
         self.assertEqual(self.request("/api/bars?id=s:AAPL")[0], before)
 
     def check_id(self, key):

@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch, MagicMock
 
 import intraday as minutes
+import quote_feed
 
 
 class MinuteTests(unittest.TestCase):
@@ -52,7 +53,7 @@ class MinuteTests(unittest.TestCase):
             self.assertEqual(fetch.call_count, 4)
 
     def test_expiry_and_parallel_request_guard(self):
-        with patch.object(minutes.time, "monotonic", return_value=10) as tick:
+        with patch.object(quote_feed.time, "monotonic", return_value=10) as tick:
             def same(*_):
                 self.assertEqual(self.feed.read(self.snap, "s:BRK.B", "yahoo"), (429, None))
                 return {"symbol": "BRK-B"}
@@ -88,13 +89,13 @@ class MinuteTests(unittest.TestCase):
             minutes.project(data, "s:OTHER", "nasdaq")
 
     def test_failed_or_oversize_request_never_replaces_a_price(self):
-        for status, chunks in [(302, []), (200, [b"["]), (200, [b" " * (minutes.MAX_BYTES + 1)]),
+        for status, chunks in [(302, []), (200, [b"["]), (200, [b" " * (quote_feed.MAX_BYTES + 1)]),
                                (200, [b'{"data":null}'])]:
             response = MagicMock()
             response.__enter__.return_value = response
             response.status_code = status
             response.iter_content.return_value = chunks
-            with patch.object(minutes.requests, "get", return_value=response) as request:
+            with patch.object(quote_feed.requests, "get", return_value=response) as request:
                 self.assertEqual(minutes.MinuteQuotes().read(self.snap, "s:BRK.B", "nasdaq"), (502, None))
                 self.assertFalse(request.call_args.kwargs["allow_redirects"])
                 self.assertEqual(set(request.call_args.kwargs["headers"]), {"User-Agent", "Accept"})

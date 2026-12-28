@@ -149,6 +149,17 @@ window.marketSessions=(()=>{
     }
     return {s,points,summaries,count,feed,received,base,source:nasdaq?'Nasdaq':'Yahoo Finance'};
   }
+  // A current regular-session price is usable for valuation only if its
+  // previous close is on the same basis as the last published daily quote.
+  function regularPrice(t,s,data){
+    const p=data?.summaries.regular?.last;
+    if(!p||p.phase!=='regular'||s.day<=t.quoteDay||s.previous!==t.quoteDay||
+      data.s!==s||data.base.conflict||!positive(data.base.previous)||!positive(t.close)||
+      !agree(data.base.previous,t.close)||!positive(p.value)||!Number.isSafeInteger(p.ts)||
+      p.ts<s.open||p.ts>s.close||p.ts===s.close&&!p.official)return null;
+    return {day:s.day,price:p.value,ts:p.ts,stamp:s.day+' 美东 '+clock(p.m)+' · '+data.source+
+      (p.official?' 收盘':' 常规时段（可能延迟）')};
+  }
   function nearest(points,minute){
     if(!points.length)return -1;
     let lo=0,hi=points.length;
@@ -159,5 +170,5 @@ window.marketSessions=(()=>{
     }
     return lo===points.length||lo>0&&minute-points[lo-1].m<points[lo].m-minute?lo-1:lo;
   }
-  return {usable,calendar,latest,activity,decode,nearest,phases,labels,clock};
+  return {usable,calendar,latest,activity,decode,regularPrice,nearest,phases,labels,clock};
 })();

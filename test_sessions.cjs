@@ -29,6 +29,21 @@ test('half days, closed holidays, clock rollover and stale calendars',()=>{
   assert.throws(()=>model.calendar([hours(s.day),hours(s.day)]));
   assert.throws(()=>model.calendar([hours(s.day,'09:30','16:00')]));
 });
+test('valuation uses verified regular points, never pre/post, historical or conflicted prices',()=>{
+  const rows=[[next.start,5],[next.open+30,17],[next.close+60,28]];
+  const price=(points,extra={},item=t)=>model.regularPrice(item,next,decode(
+    reply(points,{regularTime:next.open+30,previous:15,...extra},'yahoo',next.end+1800),item,next));
+  assert.equal(price([rows[0]]),null);
+  assert.equal(price([rows[2]]),null);
+  assert.equal(price(rows,{previous:90}),null);
+  assert.equal(price(rows,{}, {...t,quoteDay:next.day}),null);
+  assert.equal(price(rows,{}, {...t,quoteDay:'2026-12-23'}),null);
+  const regular=price(rows);
+  assert.equal(regular.price,17);
+  assert.equal(regular.day,next.day);
+  assert.match(regular.stamp,/09:30/);
+  assert.equal(price(rows,{regularTime:next.close,regular:20}).price,20);
+});
 test('US spring and fall clock changes use exchange hours, independent of browser timezone',()=>{
   const days=model.calendar([hours('2026-03-06'),hours('2026-03-09','13:30','20:00'),
     hours('2026-10-30','13:30','20:00'),hours('2026-11-02')]);
