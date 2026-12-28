@@ -456,11 +456,17 @@ function closeMenus(){
   }
 }
 function closePopups(){closeSearch();closeMenus()}
+function checkAccountList(){
+  if(tab==='watch'||tab==='history')account?.check();
+}
 function showList(open){
   $('showList').setAttribute('aria-expanded', String(open));
   $('shade').hidden=!open;
   $('side').classList.toggle('shown',open);
-  if(open)minutes?.scheduleWatch();
+  if(open){
+    checkAccountList();
+    minutes?.scheduleWatch();
+  }
 }
 $('dock').onclick=()=>{
   const collapsed=document.body.classList.toggle('listCollapsed'),dock=$('dock');
@@ -468,6 +474,7 @@ $('dock').onclick=()=>{
   dock.setAttribute('aria-label',dock.title);
   dock.setAttribute('aria-expanded',String(!collapsed));
   dock.innerHTML=icon(collapsed?'undock':'dock');
+  if(!collapsed)checkAccountList();
 };
 $('showList').onclick=()=>showList($('shade').hidden);
 $('shade').onclick=()=>showList(false);
@@ -529,6 +536,7 @@ $('tabs').onclick=e=>{
     endScreenSequence();
     if(next==='history')historyOrder=recent.slice();
     tab=next;editing=false;sortBy='';drawList();$('instruments').scrollTop=0;
+    checkAccountList();
   }
 };
 $('pickGroups').onclick=e=>{
@@ -652,17 +660,20 @@ $('defaults').onclick=()=>{Object.assign(prefs,initialPrefs);updatePrefs();close
 let catalogVersion=-1,catalogRevision='',loadNumber=0,syncTimer=0,syncRequest=0,userChecking=false;
 function renderProfileStatus(){
   const button=$('watchSync'),state=account.status();
-  button.hidden=tab!=='watch'&&state==='saved';
+  button.hidden=tab!=='watch'&&(state==='saved'||state==='defaults');
   button.dataset.state=state;
-  button.textContent={saved:'已同步',saving:'同步中',pending:'待同步',offline:'离线'}[state];
-  button.title=state==='pending'?'修改暂未保存，请保持此页打开，点击重试':'自选和偏好随账号同步，点击立即检查';
-  button.setAttribute('aria-label','账号资料'+button.textContent+'，点击同步');
+  button.textContent={saved:'已同步',defaults:'默认自选',saving:'同步中',pending:'待同步',offline:'离线'}[state];
+  button.title=state==='defaults'?'云端还没有自选列表，点击重新检查':
+    state==='pending'?'修改暂未保存，请保持此页打开，点击重试':'自选和偏好随账号同步，点击立即检查';
+  button.setAttribute('aria-label',state==='defaults'?'默认自选，点击检查云端':'账号资料'+button.textContent+'，点击同步');
 }
 if(account){
   window.addEventListener('profile-status',renderProfileStatus);
   $('watchSync').onclick=async()=>{
-    const saved=await account.sync();
-    notify(saved?'自选和偏好已同步':account.dirty()?'暂未保存，请保持此页打开，稍后自动重试':'暂未连接，将自动重试');
+    const saved=await account.check();
+    if(saved)notify(account.status()==='defaults'?'云端还没有自选列表，当前显示默认自选':
+      '自选和偏好已同步 · '+watch.length+' 个标的');
+    else notify(account.dirty()?'暂未保存，请保持此页打开，稍后自动重试':'暂未连接，将自动重试');
   };
 }
 function applyAccount(keys,initial=false){
@@ -920,6 +931,7 @@ async function pollUpdates(manual=false){
 $('checkNow').onclick=async()=>{
   if(publishedTerminal){
     $('checkNow').disabled=true;
+    account.check();
     return pollUpdates(true);
   }
   $('checkNow').disabled=true;userChecking=true;

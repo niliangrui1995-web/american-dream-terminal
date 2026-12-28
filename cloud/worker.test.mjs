@@ -641,12 +641,12 @@ function setupProfiles(t){
       {origin,"Content-Type":"application/json",...headers,...extra});
     return {cookie,seed,headers,get,post,html};
   }
-  async function client(claims={},storage={}){
+  async function client(claims={},storage={},touchOnly=false){
     const user=await login(claims);
     const state={events:[],calls:[],changes:[],status:[],left:false,reads:[],timers:new Map(),source:user};
     let n=0;
     const account=build(user.seed,{
-      visible:()=>true,later(fn,ms){state.timers.set(++n,{fn,ms});return n},cancel:id=>state.timers.delete(id),
+      touchOnly,visible:()=>!state.hidden,later(fn,ms){state.timers.set(++n,{fn,ms});return n},cancel:id=>state.timers.delete(id),
       status:s=>state.status.push(s),leave:()=>state.left=true,id:()=>crypto.randomUUID(),
       signal:(tag,version)=>state.events.push({tag,version}),
       legacy:key=>{state.reads.push(key);return storage[key]},
@@ -832,7 +832,48 @@ test("two devices retain concurrent pins, reordering, preferences and independen
   assert.deepEqual(b.watch(),a.watch());
   assert.ok(a.state.changes.includes("watch"));
   assert.equal(b.state.events.at(-1).tag,b.seed.tag);
-  assert.deepEqual([...b.state.timers.values()].map(v=>v.ms),[30000]);
+  assert.deepEqual([...b.state.timers.values()].map(v=>v.ms),[10000]);
+});
+
+test("a phone opened before desktop import picks up its exact list without publishing old phone data",async t=>{
+  const {client,login}=setupProfiles(t);
+  const phone=await client({},{watch:["s:XYZ"]},true);
+  assert.deepEqual(phone.watch(),sortedDefaults);
+  assert.equal(phone.account.status(),"defaults");
+  assert.ok(!phone.state.reads.includes("watch"));
+  assert.equal(phone.account.dirty(),false);
+  const first=[...phone.state.timers.values()][0];
+  assert.equal(first.ms,0);
+  await first.fn();
+  assert.equal(phone.account.status(),"defaults");
+  assert.deepEqual((await login()).seed.fields,{});
+  const saved=["i:SPX","s:BRK.B","s:SPCX","s:AAPL","s:NVDA"];
+  const desk=await client({},{watch:saved});
+  await desk.save();
+  const before=phone.state.calls.length;
+  await Promise.all([phone.account.check(),phone.account.check(),phone.account.check()]);
+  assert.equal(phone.state.calls.length,before+1);
+  assert.deepEqual(phone.watch(),saved);
+  assert.equal(phone.account.status(),"saved");
+  assert.deepEqual(phone.state.changes,["watch"]);
+  const reopened=await client({},{watch:["s:XYZ"]},true);
+  assert.deepEqual(reopened.watch(),saved);
+  assert.equal(reopened.account.dirty(),false);
+  desk.account.pin("s:BRK.B",true);
+  await desk.save();
+  const poll=[...phone.state.timers.values()][0];
+  assert.equal(poll.ms,10000);
+  phone.state.hidden=true;
+  await poll.fn();
+  assert.deepEqual(phone.watch(),saved);
+  phone.state.hidden=false;
+  await phone.account.check();
+  assert.deepEqual(phone.watch(),desk.watch());
+  phone.account.pin("s:XYZ",false);
+  await phone.save();
+  await desk.save();
+  assert.deepEqual(phone.watch(),desk.watch());
+  assert.equal(desk.watch()[0],"s:XYZ");
 });
 
 test("independent chart ranges and recent records converge across concurrent sessions",async t=>{

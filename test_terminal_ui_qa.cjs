@@ -25,7 +25,7 @@ test('the standalone terminal restricts resources before loading its first asset
   }
 });
 
-function fixture(n=1){
+function fixture(n=1,dreamProfile){
   const parts = new Map(), documentListeners = {}, windowListeners={};
   class Node {
     constructor(id) {
@@ -99,7 +99,7 @@ function fixture(n=1){
     }
   }
   const matchMedia=()=>({addEventListener(){},matches:false});
-  const env=vm.createContext({document:doc,window:{matchMedia,addEventListener:(name,cb)=>windowListeners[name]=cb,
+  const env=vm.createContext({document:doc,window:{matchMedia,dreamProfile,addEventListener:(name,cb)=>windowListeners[name]=cb,
     dispatchEvent:ev=>windowListeners[ev.type]?.(ev),
     companySearch:{load:()=>({}),labels:t=>[t.name]}}, matchMedia,CustomEvent:class{constructor(type){this.type=type}},
     icon:()=>'',logo:()=>'',setupWatchlist:()=>()=>{}, ResizeObserver:class{observe(){}},
@@ -121,14 +121,40 @@ function fixture(n=1){
   return {el,errors,log,run,state,ready,key,settle,documentListeners};
 }
 
+test('opening the list checks the account, replaces defaults, then shows the verified total',async()=>{
+  let refresh, checks=0, saved=false;
+  const account={
+    attach(map,defaults,prefs,parse,onChange){refresh=onChange},
+    get:(k,fallback)=>fallback,replaced:()=>[],
+    list:key=>key==='watch'?Array.from({length:saved?5:12},(_,i)=>'s:QA'+String(i).padStart(3,'0')):[],
+    status:()=>saved?'saved':'defaults',
+    async check(){checks++;saved=true;refresh(['watch']);return true}
+  };
+  const {el,ready,run}=fixture(12,account);
+  await ready();
+  assert.equal(el('watchSync').textContent,'默认自选');
+  assert.equal(el('listCount').textContent,'12 个标的');
+  run('showList(true)');
+  assert.equal(checks,1);
+  assert.equal(el('listCount').textContent,'5 个标的');
+  assert.equal(el('watchSync').textContent,'已同步');
+  run('showList(false)');
+  assert.equal(checks,1);
+  el('tabs').onclick({target:{dataset:{tab:'watch'}}});
+  assert.equal(checks,2);
+  await el('watchSync').onclick();
+  assert.equal(el('toast').textContent,'自选和偏好已同步 · 5 个标的');
+});
+
 test('the cloud refresh button checks the current snapshot in place without reopening the page',async()=>{
   const source=readFileSync(join(__dirname,'web/app.js'),'utf8');
   const code=source.slice(source.indexOf('async function pollUpdates('),
     source.indexOf("document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollUpdates()"));
-  const button={}, applied=[], requests=[], notices=[];
+  const button={}, applied=[], requests=[], notices=[], checks=[];
   let revision='current';
   const ui={
     publishedTerminal:true,document:{hidden:false},location:{reload(){assert.fail('unexpected reload')}},
+    account:{check:()=>checks.push(revision)},
     syncTimer:0,syncRequest:0,catalogVersion:3,catalogRevision:'current',
     $:id=>id==='checkNow'?button:{hidden:true,dataset:{}},
     clearTimeout(){},setTimeout(){return 1},
@@ -145,6 +171,7 @@ test('the cloud refresh button checks the current snapshot in place without reop
   await button.onclick();
   assert.deepEqual(applied,['new']);
   assert.deepEqual(requests,['/api/update/status','/api/update/status']);
+  assert.deepEqual(checks,['current','new']);
   assert.match(notices.pop(),/已加载/);
 });
 

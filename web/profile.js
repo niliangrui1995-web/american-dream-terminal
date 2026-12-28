@@ -4,6 +4,7 @@
 // Send edits only. On a concurrent change, replay the user's intentions on
 // the latest list instead of overwriting an entire account from an old tab.
 function createAccountProfile(seed,io){
+  const pollMs=10000;
   const copy=value=>JSON.parse(JSON.stringify(value));
   const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
   const {tag,legacy}=seed;
@@ -20,7 +21,9 @@ function createAccountProfile(seed,io){
   }
   function schedule(delay){
     io.cancel(timer);
-    if(!stopped&&(edits.length||io.visible()))timer=io.later(sync,delay);
+    if(!stopped&&(edits.length||io.visible()))timer=io.later(()=>{
+      if(edits.length||io.visible())return sync();
+    },delay);
   }
   function close(){
     if(stopped)return;
@@ -82,7 +85,7 @@ function createAccountProfile(seed,io){
         if(stopped)return false;
         retry=1000;
         state('saved');
-        schedule(30000);
+        schedule(pollMs);
         return true;
       }catch{
         state(edits.length?'pending':'offline');
@@ -93,6 +96,9 @@ function createAccountProfile(seed,io){
     })();
     return busy;
   }
+  // A focus event, opening the sidebar and switching tabs can arrive together.
+  // Reuse the pending read. A newer version notification still forces a recheck.
+  function check(){return busy??sync()}
   function get(key,fallback){
     return Object.hasOwn(fields,key)?copy(fields[key]):fallback;
   }
@@ -125,6 +131,7 @@ function createAccountProfile(seed,io){
     return [...new Set(items.filter(r=>lookup.has(r[0])&&!visible(r)).map(r=>r[0]))];
   }
   function attach(catalog,standard,initialPrefs,parseCap,onChange){
+    const first=!lookup;
     lookup=catalog;
     changed=onChange;
     basePrefs=copy(initialPrefs);
@@ -135,6 +142,9 @@ function createAccountProfile(seed,io){
     if(legacy&&io.legacy){
       const read=io.legacy, saved=read('savedIssues')||{};
       for(const key of ['watch','recent']){
+        // Bootstrap an old list from the desktop web terminal only. A phone
+        // can still make explicit edits to the same account after login.
+        if(key==='watch'&&io.touchOnly)continue;
         if(Object.hasOwn(fields,key))continue;
         const prior=read(key);
         if(!Array.isArray(prior))continue;
@@ -170,7 +180,9 @@ function createAccountProfile(seed,io){
       }
       io.legacy=null;
     }
-    schedule(edits.length?0:30000);
+    // Market assets may take time to load. The login snapshot can already
+    // be behind another device when the stock directory becomes ready.
+    schedule(edits.length||first?0:pollMs);
   }
   function pin(id,remove){
     const row=item(id);
@@ -210,8 +222,9 @@ function createAccountProfile(seed,io){
     edit('recent',(old=[])=>row?[row,...old.filter(r=>r[0]!==id)].slice(0,30):[],180);
     return list('recent');
   }
-  return {tag,get,put,attach,pin,order,visit,list,replaced,sync,close,
-    status:()=>status, dirty:()=>!!edits.length,
+  return {tag,get,put,attach,pin,order,visit,list,replaced,sync,check,close,
+    status:()=>status==='saved'&&!Object.hasOwn(current,'watch')?'defaults':status,
+    dirty:()=>!!edits.length,
     event(key,version){
       if(key!==tag)close();
       else if(version>revision)sync();
@@ -240,6 +253,7 @@ if(typeof document!=='undefined'&&document.documentElement.hasAttribute('data-pu
     if(!bus)try{localStorage.setItem('atlas.profileEvent',JSON.stringify({tag,revision,stamp:Date.now()}))}catch{}
   };
   const profile=window.dreamProfile=createAccountProfile(seed,{
+    touchOnly:matchMedia('(pointer: coarse) and (hover: none)').matches&&!matchMedia('(any-pointer: fine)').matches,
     visible:()=>!document.hidden,later:(fn,ms)=>setTimeout(fn,ms),cancel:id=>clearTimeout(id),id:()=>crypto.randomUUID(),
     status:()=>window.dispatchEvent(new Event('profile-status')),
     signal:notify,
@@ -275,10 +289,10 @@ if(typeof document!=='undefined'&&document.documentElement.hasAttribute('data-pu
     }
   });
   notify(seed.tag,seed.revision);
-  addEventListener('online',profile.sync);
-  addEventListener('focus',profile.sync);
+  addEventListener('online',profile.check);
+  addEventListener('focus',profile.check);
   document.addEventListener('visibilitychange',()=>{
-    if(!document.hidden||profile.dirty())profile.sync();
+    if(!document.hidden||profile.dirty())profile.check();
   });
   addEventListener('pagehide',()=>{if(profile.dirty())profile.sync()});
   addEventListener('beforeunload',event=>{

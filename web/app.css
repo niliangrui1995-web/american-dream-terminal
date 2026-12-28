@@ -232,7 +232,8 @@ aside{width:var(--side);flex:none;background:var(--pane);border-right:1px solid 
 .sideFoot svg{margin-right:6px}
 #watchSync{font-size:11px;color:var(--muted);white-space:nowrap;padding:0 4px}
 #watchSync::before{content:"";display:inline-block;width:5px;height:5px;border-radius:50%;margin:0 5px 2px 0;background:var(--sea)}
-#watchSync:not([data-state="saved"])::before{background:var(--warm)}
+#watchSync[data-state="defaults"]::before{background:var(--muted)}
+#watchSync:is([data-state="saving"],[data-state="pending"],[data-state="offline"])::before{background:var(--warm)}
 #watchSync:is([data-state="pending"],[data-state="offline"]){color:var(--warm)}
 #watchSync:hover{color:var(--main)}
 .sideFoot:has(#watchSync:not([hidden])) #listCount:after{display:none}
