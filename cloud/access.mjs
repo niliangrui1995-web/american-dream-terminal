@@ -164,8 +164,8 @@ const client = String.raw`
         auto_select:false, use_fedcm_for_button:false
       });
       google.accounts.id.renderButton(stage, {
-        type:"standard", theme:"filled_black", size:"large", text:"continue_with",
-        shape:"pill", width:336, locale:"zh_CN"
+        type:"standard", theme:"outline", size:"medium", text:"signin_with",
+        shape:"rectangular", width:208, logo_alignment:"center", locale:"zh_CN"
       });
     } catch { failed(); }
   };

@@ -193,6 +193,33 @@ test("login and terminal share the exit curve and honor reduced motion",()=>{
   assert.match(login,/aria-label="暂停动画"/);
 });
 
+test("Google sign-in stays on one line without a personal profile or iframe margin",async t=>{
+  const {get}=setup(t);
+  const html=await (await get("/")).text();
+  const js=html.match(/<script [^>]*data-challenge="[^"]+">([\s\S]*?)<\/script>/)[1];
+  const mount={},notice={};
+  let button;
+  new Script(js).runInNewContext({
+    document:{
+      currentScript:{dataset:{}},getElementById:id=>id==="google-login"?mount:notice,
+      createElement:()=>({}),head:{append:node=>node.onload()}
+    },
+    google:{accounts:{id:{initialize(){},renderButton:(target,options)=>{
+      assert.equal(target,mount);
+      button={...options};
+    }}}},
+    window:{addEventListener(){}},setTimeout(){},clearTimeout(){}
+  });
+  assert.deepEqual(button,{type:"standard",theme:"outline",size:"medium",text:"signin_with",
+    shape:"rectangular",width:208,logo_alignment:"center",locale:"zh_CN"});
+  const rule=html.match(/#google-login\s*\{([^}]+)\}/)[1];
+  assert.match(rule,/overflow:hidden/);
+  assert.match(rule,/color-scheme:only light/);
+  assert.match(rule,/width:208px;height:32px/);
+  assert.ok(html.indexOf('id="google-login"')<html.indexOf('class="instruction"'));
+  assert.match(html,/仅限已授权账号/);
+});
+
 test("only a successful Google exchange animates, a failed animation never blocks navigation",async t=>{
   const {get}=setup(t);
   const html=await (await get("/login")).text();
