@@ -20,6 +20,7 @@ import requests
 
 import cloud_blocks as blocks
 from cloud_ledger import LedgerCache
+import close_preview
 import close_review
 import company_logos
 import daily_store as store
@@ -317,7 +318,15 @@ def update_once(snapshot, now, *, offline=False):
         market_cap.revalidate_stored(snapshot, status["day"])
     elif not offline:
         market_cap.refresh(snapshot)
-    screen = screen_once(snapshot, status["day"], now, progress, batches=batches, offline=offline)
+    try:
+        screen = screen_once(snapshot, status["day"], now, progress, batches=batches, offline=offline)
+    except screener.ActionsPending as pending:
+        if offline:
+            raise
+        progress["pendingReviews"][status["day"]] = ["等待拆股和分红清单覆盖当日"]
+        status["pendingReviews"] = progress["pendingReviews"]
+        save_json(path, progress)
+        return snapshot, status, pending
     status["pendingReviews"] = progress["pendingReviews"]
     progress["pendingPublish"] = dict(day=status["day"], signature=screen.result["signature"])
     save_json(path, progress)
@@ -343,7 +352,7 @@ def upload(sender, state, info, jobs, *, parallel=3, validate=None, rebuild_quar
     """Content-identical blocks already staged on the edge need no second upload."""
     inventory = {(v["slot"], v["digest"]): v.get("stamp") for v in state["inventory"]}
     active = {k: v for k, v in state["active"].items()
-              if not rebuild_quarters or not k.startswith("q")}
+              if (not rebuild_quarters or not k.startswith("q")) and k != "closing"}
     # A repacked Parquet source changes its fingerprints even for unchanged
     # output bytes. Remember those new marks in the atomically committed metadata.
     marks = dict((state.get("info") or {}).get("historyStamps", {}))
@@ -404,6 +413,32 @@ def prior_keys(state):
     return [history.get(f"h{i}", "") for i in range(blocks.HISTORY_PARTS)]
 
 
+def publish_preview(sender, snapshot, status, pending, source, now):
+    """Keep every official data block and screen frozen until a full run succeeds."""
+    root = DATA / "screening"
+    basis = basis_version(root)
+    state = sender.state()
+    if not source or "site" not in state["active"] or "api" not in state["active"]:
+        raise ValueError("预览需要现有正式行情及已核实的代码版本")
+    before = state["info"]
+    preview, payload, review = close_preview.build(snapshot, status, pending, before, now)
+    info = dict(before, source=source, closing=preview)
+
+    def validate():
+        screener.strategies(root, require_private=True)
+        if (snapshot.refreshed() is not snapshot or basis_version(root) != basis
+                or close_review.current(snapshot, pending.day) != review):
+            raise ValueError("预览期间行情、复权或核验结果发生变化")
+
+    jobs = [("closing", payload, ""), ("site", blocks.site_block(), "")]
+    result = upload(sender, state, info, jobs, validate=validate)
+    path = DATA / "updates" / "cloud-progress.json"
+    progress = read_json(path, {})
+    progress["closing"] = dict(preview, revision=result["revision"])
+    save_json(path, progress)
+    return dict(result, closing=preview, pendingReviews=status["pendingReviews"])
+
+
 def publish_once(sender, *, offline=False, deploy_site=False, now=None):
     """Record bounded diagnostics even when no new snapshot can reach the edge."""
     phase = SimpleNamespace(name="strategy")
@@ -433,6 +468,11 @@ def _publish_once(sender, offline, deploy_site, now, phase):
     # Download, validate and screen even if the edge is temporarily unreachable.
     phase.name = "update-and-screen"
     snapshot, status, screen = update_once(Snapshot(), now, offline=offline)
+    if isinstance(screen, screener.ActionsPending):
+        if offline or not deploy_site:
+            raise screen
+        phase.name = "close-preview"
+        return publish_preview(sender, snapshot, status, screen, source, now)
     phase.name = "snapshot"
     pricing = QuoteBasis(screen.root)
     info, api = display(snapshot, pricing, status, screen)
@@ -441,6 +481,9 @@ def _publish_once(sender, offline, deploy_site, now, phase):
     if not deploy_site and "site" not in state["active"]:
         raise ValueError("首次发布请使用 --deploy-site 同步网页")
     before = state["info"] or {}
+    preview = before.get("closing", {})
+    if info["asof"] < preview.get("day", "") or info["version"] < preview.get("version", 0):
+        raise ValueError("完整行情早于当前收盘预览，保留原版")
     if before.get("asof") == info["asof"] and before.get("screen", {}).get("preliminary") is False \
             and info["screen"]["preliminary"]:
         raise ValueError("同一交易日已有正式结果，保留到新一轮终核完成")
@@ -491,6 +534,7 @@ def _publish_once(sender, offline, deploy_site, now, phase):
     progress["lastSuccess"] = dict(at=int(time.time()), day=result["day"], next=status.get("next"),
                                    revision=result["revision"], version=snapshot.version,
                                    checked=status.get("checked"))
+    progress.pop("closing", None)
     save_json(path, progress)
     result["pendingReviews"] = status.get("pendingReviews", {})
     return result

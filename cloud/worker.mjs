@@ -34,7 +34,7 @@ const slots = ["site", "api", ...Array.from({length: 256}, (_, i) => "h"+i),
 const allow = new Set(slots);
 const periodPattern = /^20\d\d[1-4]$/;
 const quarterSlot = /^q20\d\d[1-4]-(?:[0-9]|1[0-5])$/;
-const allowedSlot = slot => allow.has(slot) || quarterSlot.test(slot);
+const allowedSlot = slot => slot==="closing" || allow.has(slot) || quarterSlot.test(slot);
 const manifestKey = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const headers = {
   "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
@@ -71,6 +71,7 @@ function json(value, status=200, revision) {
 }
 function identifySlot(slot, key) {
   if (slot==="site") return resources.has(key);
+  if (slot==="closing") return key==="bars";
   if (slot==="api") return Object.values(paths).includes(key) || (key.startsWith("l:s:") && idPattern.test(key.slice(2)));
   if (slot.startsWith("h")) return idPattern.test(key)&&"h"+bucket(key,256)===slot;
   if (slot.startsWith("q")) return idPattern.test(key)&&bucket(key,16)===Number(slot.slice(7));
@@ -131,6 +132,10 @@ function split(slot, bytes) {
     if (group.some(name=>fields[name]) && group.some(name=>!fields[name]))throw Error("incomplete resources");
   }
   if (slot==="api" && Object.values(paths).some(name=>!fields[name])) throw Error("api");
+  if (slot==="closing") {
+    const body=new Uint8Array(bytes,n+4);
+    if (!fields.bars||body.length<20||body[0]!==31||body[1]!==139||body[2]!==8) throw Error("closing");
+  }
   const stamp=slot[0]==="d"?directoryStamp(fields,bytes,n+4):"";
   return {header,offset:n+4,stamp,keys:Object.keys(fields).filter(k=>!k.startsWith("a:")&&k!=="@parts").length};
 }
@@ -163,12 +168,20 @@ function currentStatus(m) {
   const lateFinal=screen.preliminary&&step<4&&stages[3]?.at+900<=now;
   const overdue=day>asof;
   if(overdue||missed) {
-    const message=overdue?'云端日线未更新，仍为 '+asof+'，应至少更新至 '+day:
+    const preview=overdue&&m.info.closing?.day===day ? m.info.closing : null;
+    const message=preview?day+' 已有收盘预览，复权清单截至 '+preview.ledgerThrough+'，选股等待核验':
+      overdue?'云端日线未更新，仍为 '+asof+'，应至少更新至 '+day:
       '云端未收到 '+asof+' '+missed.name+' 的核验结果';
     update.phase='error';
     update.overdue=overdue?'market':lateFinal?'final':'review';
     update.error=[message,fields.error].filter(Boolean).join(' · ');
     update.message='请检查云端更新任务或发布记录';
+    if(preview) {
+      const {day,stocks,indices,step,version,ledgerThrough,stages,checked}=preview;
+      update.preview={day,stocks,indices,step,version,ledgerThrough,stages,checked};
+      update.message='预览仅含源行情，复权和当日选股尚未就绪';
+      update.error=message;
+    }
     update.retry=null;
     if(overdue)update.next=next?.[1]||null;
     screen.notice=message;
@@ -202,6 +215,31 @@ function sameJSON(a,b) {
   const keys=Object.keys(a);
   return keys.length===Object.keys(b).length &&
     keys.every(k=>Object.hasOwn(b,k) && sameJSON(a[k],b[k]));
+}
+
+// A preview can only add one session to the existing immutable market. It
+// can neither replace the directory or prices nor turn on an old screen.
+function validClosing(old,info,active) {
+  const p=info.closing, prior=old?.info.closing;
+  if (!Object.hasOwn(info,"closing"))
+    return !Object.hasOwn(active,"closing")&&(!prior||info.asof>=prior.day&&info.version>=prior.version);
+  if (!p||!old||info.layout!==2||!hashPattern.test(p.digest)||p.digest!==active.closing||
+      !/^[a-f0-9]{40}$/.test(info.source)||!/^[a-f0-9]{40}$/.test(p.baseSource)||
+      p.baseSource!==(prior?.baseSource||old.info.source)) return false;
+  const now=Math.floor(Date.now()/1000),[due,next]=old.info.update.deadlines||[];
+  if (!due||p.day!==due[0]||due[1]>now||(next&&next[1]<=now)||p.baseDay!==info.asof||
+      !/^\d{4}-\d\d-\d\d$/.test(p.ledgerThrough)||p.ledgerThrough<info.asof||p.ledgerThrough>=p.day||
+      !Number.isSafeInteger(p.step)||p.step<1||p.step>4||!Number.isSafeInteger(p.version)||
+      p.version<=info.version||!Number.isSafeInteger(p.stocks)||p.stocks<1||
+      !Number.isSafeInteger(p.indices)||p.indices<0||p.stocks+p.indices>info.count||
+      !Number.isSafeInteger(p.checked)||p.checked<due[1]||p.checked>now+60||
+      !Array.isArray(p.stages)||p.stages.length!==4||p.stages[0]?.at!==due[1]||
+      !p.stages.every((s,i)=>typeof s?.name==="string"&&Number.isSafeInteger(s.at)&&
+        (!i||s.at>p.stages[i-1].at)&&(i>=p.step||s.at<=p.checked))||
+      (prior&&(p.step<prior.step||p.version<prior.version||p.ledgerThrough<prior.ledgerThrough))) return false;
+  const baseInfo=({closing,source,...rest})=>rest;
+  const baseBlocks=({closing,site,...rest})=>rest;
+  return sameJSON(baseInfo(info),baseInfo(old.info))&&sameJSON(baseBlocks(active),baseBlocks(old.active));
 }
 
 // One SQLite object per private terminal. All related rows and the active pointer
@@ -351,6 +389,7 @@ export class TerminalStore extends DurableObject {
         Object.keys(active).some(k=>!allowedSlot(k)||!hashPattern.test(active[k])))
       return 422;
     if (previous!==(old?.revision||"")) return 409;
+    if (!validClosing(old,info,active)) return 409;
     if (old && info.asof===old.info.asof && old.info.hasCaps && !info.hasCaps) return 409;
     if (old && old.info.layout===2 && info.layout!==2) return 409;
     if (old && info.asof===old.info.asof && old.info.screen.preliminary===false &&
@@ -373,7 +412,7 @@ export class TerminalStore extends DurableObject {
         linked++;
       }
     }
-    if (found.length!==slots.length+linked) return 422;
+    if (found.length!==slots.length+linked+(info.closing?1:0)) return 422;
     this.ctx.storage.transactionSync(()=>{
       this.#write("snapshot",{revision,info,active,saved:Date.now()});
       for (const row of inventory) {
@@ -480,8 +519,14 @@ class PublishedMarket {
           identityRevision:m.info.identity,through:m.info.ledgerThrough}};
       }
     }
+    else if (route==="/api/close-preview") {
+      if (!currentStatus(m).preview) return {code:404};
+      bytes=this.#part("closing","bars");
+    }
     else if (Object.hasOwn(paths,route)) bytes=this.#part("api",paths[route]);
     else bytes=this.#part("site",key);
+    if (bytes&&route==="/api/instruments"&&m.info.closing&&currentStatus(m).preview)
+      return {bytes,revision:m.revision,preview:m.info.closing.day};
     return bytes?{bytes,revision:m.revision}:{code:404};
   }
 }
@@ -562,7 +607,7 @@ function resource(url) {
   } else if (url.search) return {code:400};
   else if (path==="/api/timezone") return {timeZone:true};
   else if (resources.has(key)) type=types[key.split(".").pop()];
-  else if (!Object.hasOwn(paths,path)&&path!=="/api/update/status"&&path!=="/api/screen/status")
+  else if (!Object.hasOwn(paths,path)&&path!=="/api/update/status"&&path!=="/api/screen/status"&&path!=="/api/close-preview")
     return {code:404};
   return {key,type};
 }
@@ -641,7 +686,7 @@ async function handle(request,env) {
     return json(reply.value,200,reply.revision);
   }
   return new Response(reply.bytes,{headers:{...headers,"Content-Type":type,"Content-Encoding":"gzip",
-      "X-Dream-Revision":reply.revision},
+      "X-Dream-Revision":reply.revision,...(reply.preview?{"X-Dream-Preview":reply.preview}:{})},
     encodeBody:"manual"});
 }
 

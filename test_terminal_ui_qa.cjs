@@ -92,6 +92,7 @@ function fixture(n=1,dreamProfile,published=false){
       case '/api/quotes':return {...basis,quotes:Object.fromEntries(all.map(s=>['s:'+s,[day,12,
         state.forReview?null:10,state.forReview?null:10,state.forReview?'待核实':'']]))};
       case '/api/market-caps':return {version,identityRevision:'issuer',day,caps:{},revision:'caps'};
+      case '/api/close-preview':return {...state.preview};
       case '/api/sparks':return {};
       case '/api/bars':
         if(state.failBars)throw Error('mock transient failure');
@@ -102,7 +103,7 @@ function fixture(n=1,dreamProfile,published=false){
       case '/api/update/status':
         if(state.failStatus)throw Error('update service unavailable');
         return {version,day,screening,stocks:n,stockTotal:n,indices:0,indexTotal:0,running:false,queued:false,
-          overdue:state.overdue,error:state.overdue?'云端行情未按时发布':'',
+          preview:state.preview,overdue:state.overdue,error:state.overdue?'云端行情未按时发布':'',
           cloud:published?{revision:state.revision,saved:123,signedIn:true}:null};
       case '/api/screen/status':return screening;
       case '/api/screen':return {version,day,generated:state.moved?generated+1:generated,signature,rows:all.map(row),samples:{50:n,120:n,250:n},
@@ -122,7 +123,8 @@ function fixture(n=1,dreamProfile,published=false){
     addEventListener(){},getComputedStyle:()=>({display:'none'}),
     location:{hash:'',protocol:'mock:'},localStorage:{},history:{replaceState(){}},
     console:{error:e=>errors.push(String(e))},fetch:async url=>({ok:true,json:()=>reply(url),
-      headers:{get:()=>url==='/api/screen'&&state.nextRevision||state.revision}})});
+      headers:{get:key=>key==='X-Dream-Preview'?state.preview?.day:
+        url==='/api/close-preview'&&state.previewRevision||url==='/api/screen'&&state.nextRevision||state.revision}})});
   const run=code=>vm.runInContext(code,env);
   Object.assign(env,vm.runInNewContext(readFileSync(join(__dirname,'web','profile.js'),'utf8')+
     '\n({sameReview,advanceReview})'));
@@ -168,13 +170,82 @@ test('opening the list checks the account, replaces defaults, then shows the ver
 function publishedFixture(){
   let checks=0;
   const account={
-    attach(){},get:(key,fallback)=>fallback,replaced:()=>[],list:()=>[],status:()=>'saved',
+    attach(){},put(){},get:(key,fallback)=>fallback,replaced:()=>[],list:()=>[],status:()=>'saved',
     async check(){checks++;return true}
   };
   const app=fixture(2,account,true);
   app.state.revision='current';
   return {...app,checks:()=>checks};
 }
+
+function previewFixture(){
+  const app=publishedFixture();
+  Object.assign(app.state,{overdue:'market',stale:true,status:false,preview:{
+    day:'2026-11-30',baseDay:'2026-11-27',baseVersion:1,baseIdentity:'issuer',version:3,
+    stocks:1,indices:0,step:2,rows:{
+      's:QA000':['IDQA000','2026-11-25',2,12,13,15,11,14,195,'tencent_close'],
+      's:QA001':['former','2026-11-25',2,12,13,15,11,14,195,'tencent_close']
+    }
+  }});
+  return app;
+}
+
+test('preview displays only an anchored raw daily close, preserving verified history and user settings',async()=>{
+  const {ready,el,run,state,log,errors}=previewFixture();
+  await ready();
+  const stamp=el('barStamp');
+  assert.equal(stamp.textContent,'11/30 待复权');
+  assert.equal(el('updated').textContent,'11-30 美东 · 收盘预览');
+  assert.equal(el('syncStocks').textContent,'1 可预览');
+  assert.equal(el('basis').value,'preview');
+  assert.equal(run('chart.rows.at(-1)[4]'),14);
+  assert.equal(run('chart.previousClose(2)'),null);
+  assert.equal(run('chart.item.pct'),null);
+  assert.equal(run('priceMode'),'forward');
+  assert.equal(run('byId.get("s:QA001").last'),'2026-11-27');
+  const switchCycle=cycle=>el('cycles').onclick({target:{closest:()=>({dataset:{cycle}})}});
+  for(const cycle of ['week','month','quarter','year']){
+    await switchCycle(cycle);
+    assert.equal(stamp.dateTime,'2026-11-27');
+    assert.equal(run('chart.rows.at(-1)[4]'),12);
+    assert.equal(el('previewBasis').hidden,true);
+    await switchCycle('day');
+    assert.equal(stamp.dateTime,'2026-11-30');
+    assert.equal(run('chart.rows.length'),3);
+  }
+  for(const mode of ['forward','backward','source','preview']){
+    el('basis').value=mode;
+    el('basis').onchange();
+    assert.equal(stamp.dateTime,mode==='preview'?'2026-11-30':'2026-11-27');
+    assert.equal(run('chart.rows.length'),mode==='preview'?3:2);
+    assert.equal(run('cache.get(selected).reply.rows.length'),2);
+  }
+  assert.equal(run('priceMode'),'source');
+  assert.equal(log.filter(x=>x==='/api/close-preview').length,1);
+  assert.equal(log.filter(x=>x.startsWith('/api/bars?')).length,1);
+  state.preview=null;
+  await run('marketSync.check()');
+  assert.equal(stamp.textContent,'11/27 待更新');
+  assert.equal(run('chart.rows.length'),2);
+  assert.equal(el('previewBasis').hidden,true);
+  assert.deepEqual(errors,[]);
+});
+
+test('a mismatched close, security, date, volume or catalog revision cannot extend the series',async()=>{
+  for(const [i,bad] of [[0,'old'],[1,'2020-01-01'],[2,4],[3,99],[4,0],[5,1],[6,20],[7,99],[8,0],[8,1.1]]){
+    const {ready,run,state}=previewFixture();
+    state.preview.rows['s:QA000'][i]=bad;
+    await ready();
+    assert.equal(run('chart.rows.length'),2);
+  }
+  const {state,run}=previewFixture();
+  state.previewRevision='other';
+  await assert.rejects(run('refreshCatalog(true)'),/版本不符/);
+  state.previewRevision='';
+  state.preview.baseIdentity='new';
+  await assert.rejects(run('refreshCatalog(true)'),/版本不符/);
+  assert.equal(run('byId.size'),0);
+});
 
 test('the cloud refresh button reuses one status and refreshes a changed catalog in place',async()=>{
   const {ready,el,log,state,run,checks}=publishedFixture();

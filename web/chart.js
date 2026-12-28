@@ -216,6 +216,7 @@ class DailyChart{
   }
   previousClose(i){
     const prior=this.rows[i-1]?.[4],bar=this.rows[i];
+    if(this.item.previewRow&&!this.index&&this.item.last===bar[0])return null;
     // Backward adjustment scales both prices, hiding their original float32
     // representation. Only reuse equality already checked against this pair.
     if(prior&&this.cycle==='day'&&i===this.rows.length-1&&this.item.pair&&

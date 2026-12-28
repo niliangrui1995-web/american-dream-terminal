@@ -17,10 +17,27 @@ window.quoteView = (() => {
     t.pct = !t.identityIssue && close && prev ? change(close,prev) : null;
   }
   function title(t, mode) {
+    if(t.previewRow)return t.last+' · 收盘预览 · 源行情'+(t.pair?' · 等待复权核验，暂不显示日涨跌':'');
     if (!t.pair) return t.last;
     return [t.quoteDay || '无成交', mode === 'source' ? '源行情日涨跌' : '复权日涨跌',
       t.quoteNote, t.quoteDay && t.quoteDay !== t.last ? '已跳过零成交记录' : '',
       t.securityId ? '证券 ID ' + t.securityId : ''].filter(Boolean).join(' · ');
+  }
+  function closingItem(t, packet) {
+    const row=packet?.rows?.[t.id];
+    if(!Array.isArray(row)||row.length!==10||t.last!==packet.baseDay||t.identityIssue||
+        !/^\d{4}-\d\d-\d\d$/.test(packet.day)||packet.day<=t.last)return t;
+    const [sid,first,count,prior,o,h,l,c,v,source]=row,stock=t.id.startsWith('s:');
+    if(first!==t.first||count!==t.count||prior!==t.close||!Number.isFinite(prior)||
+       ![o,h,l,c].every(Number.isFinite)||Math.min(o,c)<l||Math.max(o,c)>h||
+       (l<=0&&!t.id.startsWith('i:COR'))||typeof source!=='string'||!/^[a-z_]+$/.test(source))return t;
+    if(stock){
+      if(!sid||sid!==t.securityId||t.quoteDay!==packet.baseDay||!Number.isSafeInteger(v)||v<=0)return t;
+    }else if(!t.id.startsWith('i:')||t.category!=='index'||sid!==null||v!==null)return t;
+    const note=stock?'收盘预览 · 待复权':'';
+    return {...t,confirmed:t,previewRow:[packet.day,o,h,l,c,v,source,false],last:packet.day,
+      count:count+1,close:c,prev:prior,quoteDay:packet.day,quoteNote:note,
+      pair:stock?[packet.day,c,null,null,note]:null,pct:stock?null:change(c,prior)};
   }
   function subtitle(t, asof) {
     if (!t.pair) return t.short;
@@ -157,6 +174,6 @@ window.quoteView = (() => {
       return item && (!identities[id] || !item.securityId || identities[id] === item.securityId);
     });
   }
-  return {apply, title, subtitle, verify, series, compare, sameIssue, marketCap, verifiedVolume, capText, capTitle,
+  return {apply, title, subtitle, closingItem, verify, series, compare, sameIssue, marketCap, verifiedVolume, capText, capTitle,
     capRange, inCapRange, capInYi};
 })();

@@ -412,7 +412,7 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
 #updates time{padding:0;border:0}
 #updates i{width:16px;height:16px}
 #updates[data-phase=error] em{background:#ffb65a}
-#updates[data-verdict="已过期"] i{color:var(--warm)}
+#updates[data-verdict="已过期"] i,#updates[data-verdict="收盘预览"] i{color:var(--warm)}
 #updates[data-phase=loading] em{background:var(--accent)}
 #updates[data-phase=loading] i,#checkNow:disabled i{animation:spin 1.4s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}

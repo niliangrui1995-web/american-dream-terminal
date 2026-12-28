@@ -55,13 +55,20 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('checkNow').lastElementChild.textContent='刷新网页行情';
   }
   function renderUpdate(u){
+    const preview=u.preview;
+    if(preview){
+      // The official catalog is deliberately unchanged. Never reuse its counts,
+      // gaps, verdicts or timestamps for the next day's raw close.
+      u={...u,...preview,review:{},backlog:0,missingSymbols:[],emptySymbols:[],
+        message:'股票日 K 预览使用源行情。复权及更长周期截至 '+u.day};
+    }
     const busy=u.running||u.queued, state=busy?'loading':u.phase;
     $('updates').dataset.phase=state;
     $('updateState').textContent=busy?'更新中':u.error?'待重试':'自动更新';
     $('targetDay').textContent=u.day?u.day+' 美东':'';
     const s=u.screening,verified=s?.ready&&!s.stale&&!s.running&&!s.error&&s.day===u.day&&!s.waiting&&
       s.version===u.version&&(s.reportVersion??s.version)===u.version;
-    const brief=u.overdue?'已过期':busy||s?.running?'核验中':u.error||s?.error?'待重试':
+    const brief=preview?'收盘预览':u.overdue?'已过期':busy||s?.running?'核验中':u.error||s?.error?'待重试':
       !verified?'待核验':s.preliminary?'初选':s.preliminary===false&&s.step===4?'已终核':'待核验';
     if(u.day){
       $('updated').textContent=u.day.slice(5)+' 美东 · '+brief;
@@ -70,8 +77,8 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     }
     $('updates').dataset.verdict=brief;
     $('syncNote').textContent=[u.error,u.message,u.backlog?'另有 '+u.backlog+' 个交易日待复查':''].filter(Boolean).join(' · ');
-    $('syncStocks').textContent=qty(u.stocks)+' / '+qty(u.stockTotal);
-    $('syncIndices').textContent=qty(u.indices)+' / '+qty(u.indexTotal);
+    $('syncStocks').textContent=preview?qty(u.stocks)+' 可预览':qty(u.stocks)+' / '+qty(u.stockTotal);
+    $('syncIndices').textContent=preview?qty(u.indices)+' 可预览':qty(u.indices)+' / '+qty(u.indexTotal);
     renderStages(u);
     $('lastCheck').textContent=localDateTime(u.checked);
     $('nextClose').textContent=localDateTime(u.next);
@@ -84,7 +91,8 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     if(u.cloud){
       showCloudSync(u.cloud);
       if(u.overdue){
-        $('updateState').textContent=u.overdue==='market'?'行情过期':'核验超时';
+        $('updateState').textContent=preview?'等待复权':u.overdue==='market'?'行情过期':'核验超时';
+        if(preview)$('syncHint').textContent='仅预览日期、证券身份和价量通过检查的日线。复权核验前不计算股票日涨跌，不沿用上一交易日的选股结果。';
         $('updates').setAttribute('aria-label',u.error);
         $('nextClose').parentElement.hidden=!u.next;
         if(u.screening?.stale)window.dispatchEvent(new CustomEvent('screen-overdue',{detail:u.error}));

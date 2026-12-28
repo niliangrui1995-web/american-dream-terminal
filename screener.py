@@ -400,6 +400,14 @@ def exports(root, payload, ledger):
     csvfile("price_review.csv", ["代码", "日期", "提示", *header[-5:]], (r + run for r in ledger))
 
 
+class ActionsPending(ValueError):
+    """A verified, complete vendor pair whose two dates still lag the close."""
+
+    def __init__(self, day, through, quotes):
+        super().__init__("公司行动清单尚未覆盖 " + day + "，等待数据源发布")
+        self.day, self.through, self.quotes = day, through, quotes
+
+
 def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batches=(),
             progress=print, stop=None):
     root.mkdir(parents=True, exist_ok=True)
@@ -413,8 +421,9 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
     feeds = Feeds(stop, root) if online else None
     review = close_review.current(snapshot, day)
     try:
+        manifest = None
         try:
-            sync_events(root, day, feeds, final=review.get("step") == 4)
+            manifest = sync_events(root, day, feeds, final=review.get("step") == 4)
         except (Unavailable, KeyError, ValueError, TypeError):
             LOG.warning("未取得完整的公司行动文件")
         # Closing prints are optional corroboration. A delayed manifest must
@@ -424,6 +433,8 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
         quotes = sync_closing_quotes(root, day, pool, feeds, progress, batches, recheck=recheck)
         actions = Actions(root)
         if actions.through < day:
+            if online and actions.through and manifest and manifest == actions.info:
+                raise ActionsPending(day, actions.through, quotes)
             raise ValueError("公司行动清单尚未覆盖 " + day + "，等待数据源发布")
     finally:
         if feeds:
