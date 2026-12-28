@@ -18,11 +18,11 @@
 
 1. **核对发布版本。** 记录已核实的 GitHub `main` 提交号。按 [项目测试说明](README.md#开发与测试) 和 [云端验收说明](cloud/README.md#验收) 运行相关测试。对比目标提交与正式站实际生效的 Worker 和网页快照，覆盖此前尚未上线的改动。若远端又有新提交，先核对差异，再以核验过的最新提交为准。
 2. **按需先更新 Worker。** 仅更新兼容现有 Worker 的网页、选股计算或行情时跳过此步。Worker 运行模块、登录页、接口、资源清单或分块格式变化时，先确认与旧快照兼容。
-   - 通过 Cloudflare 插件向原 Worker 发布同一提交的完整模块。以 `cloud/worker.mjs` 的实际依赖为准，包括 `access.mjs`、`google.mjs`、`intraday.mjs`、目标版本引用的 `logos.mjs` 等模块及文本资源 `login.html`。
+   - 通过 Cloudflare 插件向原 Worker 发布同一提交的完整模块。以 `cloud/worker.mjs` 的实际依赖为准，包括 `access.mjs`、`google.mjs`、`intraday.mjs`、目标版本引用的 `logos.mjs` 等模块及文本资源 `login.html`。登录页与终端共用 `web/clocks.js`，修改它也需要更新 Worker，将该文件原文以 `text/plain` 上传为 `clocks.txt`。
    - 保留原路由、`STATE` 命名空间、绑定和登录白名单。回读部署记录，确认目标版本已承接正式流量。
 3. **让 Dot 按次发布。** 使用已有 ChatGPT Dot 项目对话及已配置的私有工作区。核对 GitHub 目标提交，并将工作区启动器 `cloud_release.py` 的 SHA-256 与目标提交中的文件摘要比对。启动器有变时先核实来源和摘要再更新。
    - 纯代码发布执行 `.venv/bin/python -B cloud_release.py --url https://terminal.example.com --offline`，将示例地址替换为已核实的正式站 HTTPS 地址。需要拉取外部行情时才去掉 `--offline`，保持原有行情核验时刻。
    - 启动器对新版本先检查依赖并运行测试，通过后挂载私有行情，按需重新选股，按摘要增量发布。Dot 沿用网页和行情发布凭据，不授予 Worker 管理权限。
-4. **回读并验收。** 核对 GitHub 目标提交、Dot 的 `refs/heads/verified` 与正式快照 `info.source` 一致，检查 `revision`、上传和复用的分块数、行情日期及选股状态。用浏览器在正式站验证本次改动。涉及认证时验证 Google 登录、刷新后会话保持及未登录时的访问限制。分别说明 GitHub 同步、Worker 部署、Dot 发布和正式站验收结果，标明跳过或未验证的环节。
+4. **回读并验收。** 核对 GitHub 目标提交、Dot 的 `refs/heads/verified` 与正式快照 `info.source` 一致，检查 `revision`、上传和复用的分块数、行情日期及选股状态。用浏览器在正式站验证本次改动。涉及认证时验证 Google 登录、整页刷新和新开链接先登录、页内刷新行情保留会话及未登录时的访问限制。分别说明 GitHub 同步、Worker 部署、Dot 发布和正式站验收结果，标明跳过或未验证的环节。
 
 测试失败、启动器未核实、证券身份或行情不一致，或权限、绑定、实际版本与预期不符时，停止后续发布，保留上一份有效快照并查明原因。GitHub 暂时不可用时，复用旧版本不能视作新版本上线。私有工作区标识、绑定值和账号信息不得写入公开仓库。密钥和会话凭据不得写入仓库、对话或日志。

@@ -133,10 +133,33 @@
 
 /* Keep list detail and actionable controls on screen even on short laptops. */
 #screenScroll{scroll-padding-top:38px}
-#screenList tr.on .screenTicker strong{color:white}
+#screenList tr.on .screenTicker strong{color:var(--emphasis)}
 #screenList tr:focus-within .screenTicker:focus-visible{outline-offset:2px}
 #screenTools input[type=checkbox]:focus-visible{outline:1px solid var(--accent);outline-offset:1px}
 #screenStatus{max-height:15dvh;overflow-y:auto;flex:none}
+
+/* Status chips and filters use the same ink as their watchlist counterparts. */
+:where(html[data-theme="light"]) #screenOpen{border-color:var(--edge);background:var(--base)}
+:where(html[data-theme="light"]) #screenOpen:hover{background:var(--raise)}
+:where(html[data-theme="light"]) :is(#screenRun,#screenChart):hover{background:var(--button-hover)}
+:where(html[data-theme="light"]) .research{box-shadow:0 20px 90px #17202b36}
+:where(html[data-theme="light"]) .research::backdrop{background:#17233250}
+:where(html[data-theme="light"]) :is(#screenStatus,.screenWarnings,#screenCapNote){background:var(--warning-wash);color:var(--warm)}
+:where(html[data-theme="light"]) #screenReason,
+:where(html[data-theme="light"]) .leading{color:var(--warm)}
+:where(html[data-theme="light"]) .capBounds{color:var(--muted)}
+:where(html[data-theme="light"]) #screenCap[data-active=true] input:not(:placeholder-shown){background:var(--select)}
+:where(html[data-theme="light"]) #screenCap input[aria-invalid=true]{background:var(--warning-wash)}
+:where(html[data-theme="light"]) #screenCapClear:hover{background:var(--select)}
+:where(html[data-theme="light"]) .routeTag,
+:where(html[data-theme="light"]) .detailStatus.pass,
+:where(html[data-theme="light"]) .ruleFlag.yes{background:var(--pass-wash)}
+:where(html[data-theme="light"]) .routeTag.trend{color:var(--trend);background:var(--trend-wash)}
+:where(html[data-theme="light"]) .routeTag.both,
+:where(html[data-theme="light"]) .detailStatus.both,
+:where(html[data-theme="light"]) #screenGroups [data-group="both"][aria-pressed=true]{color:var(--warm);background:var(--warning-wash)}
+:where(html[data-theme="light"]) .no{color:#a23225}
+:where(html[data-theme="light"]) .ruleFlag.no{background:#f9e8e3}
 @media(min-width:1181px) and (max-width:1400px){
  #screenGroups button{padding-inline:7px}
  #screenCap input{width:70px}

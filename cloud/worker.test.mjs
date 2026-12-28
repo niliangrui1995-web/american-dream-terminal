@@ -11,6 +11,7 @@ import { Script } from "node:vm";
 const hooks = registerHooks({
   resolve(name, ctx, next) {
     if (name === "cloudflare:workers") return {url:name, shortCircuit:true};
+    if (name === "./clocks.txt") return {url:new URL(name,import.meta.url).href,shortCircuit:true};
     return next(name, ctx);
   },
   load(url, ctx, next) {
@@ -18,9 +19,10 @@ const hooks = registerHooks({
       format:"module", shortCircuit:true,
       source:"export class DurableObject { constructor(ctx, env) {this.ctx=ctx; this.env=env;} }"
     };
-    if (url.endsWith("/login.html")) return {
+    if (url.endsWith("/login.html") || url.endsWith("/clocks.txt")) return {
       format:"module", shortCircuit:true,
-      source:"export default " + JSON.stringify(readFileSync(new URL(url), "utf8"))
+      source:"export default " + JSON.stringify(readFileSync(
+        url.endsWith("/clocks.txt")?new URL("../web/clocks.js",url):new URL(url), "utf8"))
     };
     return next(url,ctx);
   }
@@ -300,6 +302,42 @@ test("only the login page is public and publishing is independently authenticate
   assert.equal((await bridge("block","bad",{"X-Block":"site","X-Digest":sha("bad")})).status,422);
   assert.equal((await get("/api/screen",{Authorization:"Bearer "+publisher})).status,401);
   assert.equal((await get("/api/screen",{cookie:"__Host-dream-entry=1"})).status,401);
+});
+
+test("only the request's validated clock zone can seed the initial theme, with no challenge on refresh",async t=>{
+  const app=setup(t),{env,store}=app,before=store.state();
+  const send=async(method,timezone,path="/login",headers={})=>{
+    const request=new Request(origin+path,{method,headers:{"CF-Timezone":"Pacific/Honolulu",...headers}});
+    Object.defineProperty(request,"cf",{value:{timezone,city:"test-city-private",latitude:"1",longitude:"2"}});
+    return worker.fetch(request,env);
+  };
+  for(const [input,expected] of [["Asia/Makassar","Asia/Makassar"],["Etc/GMT+5","Etc/GMT+5"],
+    ['Asia/Tokyo" data-bad="x',null],["Unknown/Place",null],[undefined,null]]){
+    const page=await send("GET",input);
+    checkAccessHeaders(page,true);
+    const body=await page.text();
+    assert.ok(body.includes(' data-login data-zone="'+(expected||"")+'">'));
+    assert.ok(body.includes(readFileSync(new URL("../web/clocks.js",import.meta.url),"utf8")));
+    assert.ok(body.indexOf(" data-login data-zone=")<body.indexOf("<style>"));
+    assert.match(body,/id="localClock" hidden/);
+    assert.doesNotMatch(body,/test-city-private|data-bad=|<!-- world-clocks -->/);
+    const reply=await send("HEAD",input);
+    checkAccessHeaders(reply);
+    assert.equal(reply.status,204);
+    assert.equal(reply.headers.get("X-Dream-Time-Zone"),expected);
+    assert.equal(reply.headers.has("Set-Cookie"),false);
+    assert.equal(await reply.text(),"");
+  }
+  assert.equal((await send("HEAD","Asia/Tokyo","/login?extra=1")).status,405);
+  assert.deepEqual(store.state(),before);
+  const terminal=readFileSync(new URL("../web/index.html",import.meta.url),"utf8");
+  assert.ok(terminal.indexOf('src="clocks.js"')<terminal.indexOf("<style>"));
+  assert.equal(terminal.match(/src="clocks\.js"/g).length,1);
+  const cookie=await signIn(app);
+  t.mock.method(store,"read",()=>({bytes:gzipSync(terminal),revision:"test"}));
+  const market=await send("GET","Asia/Makassar","/market",{cookie});
+  assert.equal(market.status,200);
+  assert.match(await market.text(),/src="clocks.js" data-zone="Asia\/Makassar"/);
 });
 
 test("the network time zone is per authenticated request, uncached and independent of the quote store", async t=>{

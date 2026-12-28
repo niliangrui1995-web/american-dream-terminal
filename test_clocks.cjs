@@ -11,7 +11,7 @@ function deferred(){
   const promise=new Promise(done=>{resolve=done});
   return {promise,resolve};
 }
-function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=false,
+function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=false,landing=false,bootZone='',
                   ip='Asia/Jakarta',device='Europe/London',hidden=false,watch=false,asked=false}={}){
   const nodes=new Map(),timers=new Map(),listeners={};
   const state={now:Date.parse(initial),ip,device,zone:'Asia/Kathmandu'};
@@ -22,7 +22,10 @@ function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=fal
     return nodes.get(id);
   };
   const events={addEventListener(type,fn){listeners[type]=fn}};
-  const document={...events,getElementById:el,hidden};
+  const root={dataset:{}},themes=[],meta={};
+  const document={...events,getElementById:el,hidden,documentElement:root,
+    querySelector(selector){assert.equal(selector,'meta[name="theme-color"]');return meta},
+    currentScript:{dataset:{zone:bootZone,...(landing?{login:''}:{})}}};
   const status={state:permission},positions=[],requests=[],stored=[],resolved=[],cleared=[];
   const fix=(coords={},timestamp=state.now)=>({timestamp,coords:{latitude:0,longitude:0,accuracy:35,...coords}});
   const navigator={
@@ -33,12 +36,19 @@ function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=fal
     watchPosition(success,failure,settings){return positions.push({success,failure,settings})},
     clearWatch(id){cleared.push(id)}
   });
-  const window={...events,async dreamTimeZoneAt(...args){resolved.push(args);return state.zone}};
+  const window={...events,async dreamTimeZoneAt(...args){resolved.push(args);return state.zone},
+    dispatchEvent(event){assert.equal(event.type,'dreamthemechange');themes.push(root.dataset.theme)}};
   function DateTimeFormat(locale,options){
     return new Intl.DateTimeFormat(locale,options||{timeZone:state.device});
   }
   vm.runInNewContext(code,{
-    window,document,navigator,AbortController,Intl:{DateTimeFormat},
+    window,document,navigator,AbortController,Event,Intl:{DateTimeFormat},
+    async fetch(path,settings){
+      assert.ok(landing);
+      requests.push({path,settings});
+      if(state.ip instanceof Error)throw state.ip;
+      return {ok:true,headers:{get(key){assert.equal(key,'X-Dream-Time-Zone');return state.ip}}};
+    },
     Date:class extends Date{static now(){return state.now}},
     localStorage:{getItem(){return off?'off':null},setItem(...pair){stored.push(pair)}},
     sessionStorage:{getItem(){return asked?'1':null},setItem(){asked=true}},
@@ -57,13 +67,107 @@ function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=fal
     next[1].callback();
     await settle();
   };
-  async function start(){window.startWorldClocks(load);await settle()}
+  async function start(){
+    if(landing)listeners.DOMContentLoaded();
+    else window.startWorldClocks(load);
+    await settle();
+  }
   async function click(id){el(id).onclick();await settle()}
   async function fire(type,event={}){listeners[type](event);await settle()}
   const text=id=>el(id).textContent;
   return {el,text,start,click,fire,runTimer,navigator,document,status,positions,requests,
-          stored,resolved,state,timers,cleared,fix};
+          stored,resolved,state,timers,cleared,fix,meta,themes,root};
 }
+
+test('login and terminal use the same local day from the first frame, including the Kendari gateway case',async()=>{
+  for(const landing of [true,false]){
+    const f=fixture({landing,bootZone:'Asia/Jakarta',device:'Asia/Singapore',initial:'2026-12-27T22:03:04Z'});
+    assert.equal(f.root.dataset.theme,'light');
+    assert.equal(f.meta.content,'#f7f5f0');
+    await f.start();
+    assert.equal(f.el('clockOpen').hidden,false);
+    assert.equal(f.el('localClock').hidden,true);
+    assert.equal(f.text('bjTime'),'06:03:04');
+    assert.equal(f.text('nyTime'),'17:03:04');
+    assert.equal(f.text('nyShift'),'−1日');
+    assert.doesNotMatch(f.el('clockOpen').title,/当地/);
+    assert.deepEqual(f.themes,[]);
+    if(landing){
+      assert.equal(f.positions.length,0);
+      assert.equal(f.requests.length,0);
+      assert.equal(f.el('minute').transform,'rotate(18 10 10)');
+    }else assert.equal(f.el('localRow').hidden,true);
+    f.state.ip='Europe/London';
+    await f.fire('online');
+    assert.equal(f.el('localClock').hidden,false);
+    assert.equal(f.text('localTime'),'22:03:04');
+    assert.equal(f.text('localShift'),'−1日');
+    assert.equal(f.root.dataset.theme,'dark');
+    assert.equal(f.meta.content,'#101318');
+    assert.match(f.el('clockOpen').title,/当地/);
+    if(landing){
+      const {path,settings}=f.requests[0];
+      assert.equal(path,'/login');
+      assert.equal(settings.method,'HEAD');
+      assert.equal(settings.credentials,'omit');
+      assert.equal(settings.cache,'no-store');
+      assert.equal(f.positions.length,0);
+      assert.deepEqual(f.stored,[]);
+    }else assert.equal(f.el('localRow').hidden,false);
+    f.state.ip='Asia/Makassar';
+    await f.runTimer(300000);
+    assert.equal(f.el('localClock').hidden,true);
+    assert.deepEqual(f.themes,['dark','light']);
+  }
+});
+
+test('day and night change exactly once at 06:00 and 18:00 local, including fractional zones',async()=>{
+  for(const landing of [true,false]){
+    const f=fixture({landing,ip:'Asia/Kathmandu',bootZone:'Asia/Kathmandu',device:'Asia/Tokyo',
+      initial:'2026-12-28T00:14:59.750Z'});
+    assert.equal(f.root.dataset.theme,'dark');
+    await f.start();
+    assert.equal(f.text('localTime'),'05:59:59');
+    f.state.now+=250;
+    await f.runTimer(250);
+    assert.equal(f.text('localTime'),'06:00:00');
+    assert.equal(f.root.dataset.theme,'light');
+    f.state.now=Date.parse('2026-12-28T12:14:59Z');
+    await f.runTimer(1000);
+    assert.equal(f.root.dataset.theme,'light');
+    assert.equal(f.text('bjTime'),'20:14:59');
+    f.state.now+=1000;
+    await f.runTimer(1000);
+    assert.equal(f.text('localTime'),'18:00:00');
+    assert.equal(f.root.dataset.theme,'dark');
+    assert.deepEqual(f.themes,['light','dark']);
+    f.document.hidden=true;
+    await f.fire('visibilitychange');
+    assert.equal(f.timers.size,0);
+    f.state.now=Date.parse('2026-12-29T01:00:00Z');
+    f.document.hidden=false;
+    await f.fire('visibilitychange');
+    assert.equal(f.root.dataset.theme,'light');
+    assert.equal(f.text('localTime'),'06:45:00');
+    if(landing)assert.equal(f.positions.length,0);
+  }
+});
+
+test('a change of verified position repaints the theme without a reload or a price request',async()=>{
+  const f=fixture({permission:'granted',watch:true,device:'Asia/Makassar',ip:'Asia/Makassar'});
+  await f.start();
+  const watch=f.positions[0];
+  assert.equal(f.el('localClock').hidden,true);
+  f.state.zone='America/New_York';
+  await watch.success(f.fix());
+  assert.equal(f.el('localClock').hidden,false);
+  assert.equal(f.root.dataset.theme,'dark');
+  f.state.zone='Asia/Singapore';
+  await watch.success(f.fix());
+  assert.equal(f.el('localClock').hidden,true);
+  assert.deepEqual(f.themes,['dark','light']);
+  assert.deepEqual(f.requests.map(r=>r.path),['/api/timezone']);
+});
 
 test('visible times are derived from one instant, with the date and offset relative to Beijing',async()=>{
   const f=fixture({ip:'America/St_Johns'});
@@ -102,11 +206,16 @@ test('a network gateway in another domestic time zone is corrected with location
   assert.equal(f.text('localZone'),'UTC+8 · Asia/Makassar');
   assert.equal(f.text('localTime'),f.text('bjTime'));
   assert.match(f.text('clockSource'),/设备和 IP 估算/);
-  assert.match(f.text('clockSummary'),/当地/);
+  assert.doesNotMatch(f.text('clockSummary'),/当地/);
+  assert.equal(f.el('localClock').hidden,true);
+  assert.equal(f.el('localRow').hidden,true);
   assert.equal(f.positions.length,0);
   f.state.device='Asia/Jayapura';
   await f.runTimer(300000);
   assert.equal(f.text('localOffset'),'UTC+9');
+  assert.equal(f.el('localClock').hidden,false);
+  assert.equal(f.el('localRow').hidden,false);
+  assert.match(f.text('clockSummary'),/当地/);
   f.state.device='Asia/Shanghai';
   await f.fire('online');
   assert.equal(f.text('localZone'),'UTC+8 · Asia/Makassar');

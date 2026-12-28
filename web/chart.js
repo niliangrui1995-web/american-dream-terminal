@@ -1,8 +1,12 @@
 'use strict';
-const MA_COLORS={5:'#efc071',10:'#8fbafa',20:'#c5a0fa',60:'#65d3dd',120:'#ef9dbf',200:'#c4d883',250:'#e6d5bb'};
-const CHART_BG='#101318',CHART_TEXT='#f1f1ed',CHART_AXIS='#929ca9';
 const CHART_FONT='"Segoe UI","Microsoft YaHei UI","PingFang SC",Arial,sans-serif';
 const MA_PERIODS=[5,10,20,60,120,200,250];
+// Legend and menu markers can follow CSS directly. Canvas needs resolved colors.
+const MA_COLORS=Object.fromEntries(MA_PERIODS.map(n=>[n,'var(--ma'+n+')']));
+function plotColors(canvas){
+  const style=getComputedStyle(canvas);
+  return key=>style.getPropertyValue('--'+key)?.trim();
+}
 const VOLUME_PERIOD=20;
 const VOLUME_COLOR=MA_COLORS[VOLUME_PERIOD];
 const DEFAULT_PRICE_SHARE=82,MIN_PRICE_SHARE=60;
@@ -301,6 +305,7 @@ class DailyChart{
   }
   bind(){
     this.bindDivider();
+    window.addEventListener('dreamthemechange',()=>this.paintSoon());
     const c=this.canvas;
     const point=e=>{const r=c.getBoundingClientRect();return {x:e.clientX-r.left,y:e.clientY-r.top}};
     const span=()=>{let [a,b]=[...this.contacts.values()];return Math.max(10,Math.abs(a.x-b.x))};
@@ -387,9 +392,11 @@ class DailyChart{
     const d=Math.min(3,window.devicePixelRatio||1);
     if(c.width!==Math.round(W*d)||c.height!==Math.round(H*d)){c.width=Math.round(W*d);c.height=Math.round(H*d)}
     ctx.setTransform(d,0,0,d,0,0);
-    ctx.fillStyle=CHART_BG;ctx.fillRect(0,0,W,H);
-    const css=getComputedStyle(c),up=css.getPropertyValue('--up').trim(),down=css.getPropertyValue('--down').trim();
-    const grid='#20242a',divider='#2a2e34',cursorColor='#a3adba',cursorBg='#394553';
+    const ink=plotColors(c),bg=ink('plot'),axis=ink('axis'),up=ink('up'),down=ink('down');
+    const grid=ink('grid'),divider=ink('divider'),cursorColor=ink('crosshair');
+    const cursorBg=ink('cursor-bg'),cursorText=ink('cursor-text'),ma={};
+    for(const period of MA_PERIODS)ma[period]=ink('ma'+period);
+    ctx.fillStyle=bg;ctx.fillRect(0,0,W,H);
     const small=W<620,font=small?11:12;
     const face=(bold=false,size=font)=>(bold?'600 ':'')+size+'px '+CHART_FONT;
     const snap=v=>Math.round(v*d)/d;
@@ -402,7 +409,7 @@ class DailyChart{
       ctx.beginPath();ctx.moveTo(sharp(a),sharp(b));ctx.lineTo(sharp(x),sharp(y));ctx.stroke();
       if(dash.length)ctx.setLineDash([]);
     }
-    function label(str,x,y,color=CHART_AXIS,align='left',bold=false,size=font){
+    function label(str,x,y,color=axis,align='left',bold=false,size=font){
       ctx.textAlign=align;ctx.textBaseline='middle';ctx.fillStyle=color;
       ctx.font=face(bold,size);ctx.fillText(str,snap(x),snap(y));
     }
@@ -476,7 +483,7 @@ class DailyChart{
     function tick(str,yy){
       if(prefs.grid)line(left,yy,right,yy,grid,.8);
       if(showLast&&Math.abs(yy-lastY)<20||cursorY!=null&&Math.abs(yy-cursorY)<20)return;
-      label(str,W-10,yy,CHART_AXIS,'right');
+      label(str,W-10,yy,axis,'right');
     }
     const increment=niceStep(delta/Math.max(2,height/35));
     const firstTick=Math.ceil(atPrice(bottom-9)/increment-1e-8);
@@ -518,7 +525,7 @@ class DailyChart{
         line(x(i),top,x(i),bottom,grid,.8);
         if(hasVol)line(x(i),vTop,x(i),tickY,grid,.8);
       }
-      if(!cursor||xx+half<stampX-5||xx-half>stampX+stampWidth+5)label(date,xx,H-14,CHART_AXIS,'center');
+      if(!cursor||xx+half<stampX-5||xx-half>stampX+stampWidth+5)label(date,xx,H-14,axis,'center');
       prevX=xx;prevYear=year;
     }
 
@@ -548,15 +555,15 @@ class DailyChart{
         ctx.fillRect(l,vy0,bw,snap(vBase)-vy0);ctx.globalAlpha=1;
       }
       if(onlyClose(rows[i])){
-        ctx.beginPath();ctx.fillStyle=MA_COLORS[10];ctx.arc(xx,y(close),Math.min(3,Math.max(1,bw/3)),0,Math.PI*2);
+        ctx.beginPath();ctx.fillStyle=ma[10];ctx.arc(xx,y(close),Math.min(3,Math.max(1,bw/3)),0,Math.PI*2);
         ctx.fill();continue;
       }
       const wickTop=snap(y(high)),bodyTop=snap(y(Math.max(open,close)));
       ctx.fillRect(snap(xx-wickPx/(2*d)),wickTop,wickPx/d,Math.max(1/d,snap(y(low))-wickTop));
       ctx.fillRect(l,bodyTop,bw,Math.max(1/d,snap(y(Math.min(open,close)))-bodyTop));
     }
-    for(const p of enabled)series(this.ma[p],MA_COLORS[p],y,1.45);
-    if(hasVol)series(this.volMA,VOLUME_COLOR,vy,1.45);
+    for(const p of enabled)series(this.ma[p],ma[p],y,1.45);
+    if(hasVol)series(this.volMA,ma[VOLUME_PERIOD],vy,1.45);
     ctx.globalAlpha=.72;
     line(left,lastY,right,lastY,lastColor,.85,[4,4]);
     ctx.globalAlpha=1;
@@ -568,28 +575,28 @@ class DailyChart{
         const dir=xx+need<=right-5?1:-1;
         if(dir<0&&xx-need<2)return;
         const tx=xx+dir*17,ty=y(p)+offset;
-        line(xx,y(p)+Math.sign(offset)*3,xx+dir*8,ty,CHART_AXIS,.85);
-        line(xx+dir*8,ty,tx,ty,CHART_AXIS,.85);
-        label(str,tx+dir*4,ty,CHART_TEXT,dir===1?'left':'right',false,11);
+        line(xx,y(p)+Math.sign(offset)*3,xx+dir*8,ty,axis,.85);
+        line(xx+dir*8,ty,tx,ty,axis,.85);
+        label(str,tx+dir*4,ty,ink('main'),dir===1?'left':'right',false,11);
       };
       mark(hiI,hi,-12);mark(loI,lo,12);
     }
     ctx.restore();
-    if(showLast)chip(fmt(last[4]),right+3,lastY,gutter-6,lastColor,CHART_BG);
+    if(showLast)chip(fmt(last[4]),right+3,lastY,gutter-6,lastColor,bg);
     if(cursor){
       line(cx,top,cx,bottom,cursorColor,.85,[4,4]);
       if(hasVol)line(cx,vTop,cx,tickY,cursorColor,.85,[4,4]);
-      chip(stamp,stampX,H-14,stampWidth,cursorBg,CHART_TEXT);
+      chip(stamp,stampX,H-14,stampWidth,cursorBg,cursorText);
       if(cursorValue!=null){
         line(left,curY,right,curY,cursorColor,.85,[4,4]);
-        chip(cursorValue,right+3,cursorY,gutter-6,cursorBg,CHART_TEXT);
+        chip(cursorValue,right+3,cursorY,gutter-6,cursorBg,cursorText);
       }
       const dot=(yy,color)=>{
         ctx.beginPath();ctx.arc(cx,yy,3.3,0,Math.PI*2);
-        ctx.fillStyle=color;ctx.fill();ctx.lineWidth=1.3;ctx.strokeStyle=CHART_BG;ctx.stroke();
+        ctx.fillStyle=color;ctx.fill();ctx.lineWidth=1.3;ctx.strokeStyle=bg;ctx.stroke();
       };
-      for(const p of enabled)if(this.ma[p][active]!=null)dot(y(this.ma[p][active]),MA_COLORS[p]);
-      if(hasVol&&this.volMA[active]!=null)dot(vy(this.volMA[active]),VOLUME_COLOR);
+      for(const p of enabled)if(this.ma[p][active]!=null)dot(y(this.ma[p][active]),ma[p]);
+      if(hasVol&&this.volMA[active]!=null)dot(vy(this.volMA[active]),ma[VOLUME_PERIOD]);
     }
     this.lastLayout={W,H,d,right,split,top,vTop,close:fmt(last[4])};
   }
@@ -654,19 +661,20 @@ class DailyChart{
     const warning=$('flags').textContent,head=warning?88:68;
     const copy=document.createElement('canvas'),ctx=copy.getContext('2d');
     copy.width=this.canvas.width;copy.height=this.canvas.height+Math.round(head*d);
-    ctx.fillStyle=CHART_BG;ctx.fillRect(0,0,copy.width,copy.height);
+    const ink=plotColors(this.canvas);
+    ctx.fillStyle=ink('plot');ctx.fillRect(0,0,copy.width,copy.height);
     ctx.drawImage(this.canvas,0,Math.round(head*d));
     ctx.scale(d,d);
     const end=this.rows[this.start+this.n-1];
     const cycle=CYCLES[this.cycle],symbol=this.item.symbol;
     const basis=this.index?'':$('basis').selectedOptions?.[0]?.textContent;
-    ctx.fillStyle=CHART_TEXT;ctx.font='600 17px '+CHART_FONT;
+    ctx.fillStyle=ink('main');ctx.font='600 17px '+CHART_FONT;
     ctx.fillText(symbol+'   '+(this.item.short||'')+'   ·   '+cycle.unit+'K',20,25,W-120);
-    ctx.textAlign='right';ctx.fillStyle=MA_COLORS[10];ctx.fillText('美国梦',W-20,25);
-    ctx.textAlign='left';ctx.font='13px '+CHART_FONT;ctx.fillStyle=CHART_AXIS;
+    ctx.textAlign='right';ctx.fillStyle=ink('ma10');ctx.fillText('美国梦',W-20,25);
+    ctx.textAlign='left';ctx.font='13px '+CHART_FONT;ctx.fillStyle=ink('axis');
     ctx.fillText(firstDate(this.rows[this.start])+'  —  '+end[0]+'    收盘 '+close+
       (this.index?' 点':' USD')+(basis?'    '+basis:''),20,50,W-40);
-    if(warning){ctx.fillStyle=MA_COLORS[5];ctx.fillText(warning,20,71,W-40)}
+    if(warning){ctx.fillStyle=ink('ma5');ctx.fillText(warning,20,71,W-40)}
     // Copy legend rows at their measured positions so wrapping matches the chart.
     const origin=this.canvas.getBoundingClientRect();
     ctx.textBaseline='middle';

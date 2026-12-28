@@ -1,4 +1,5 @@
-<svg viewBox="0 0 42 35" xmlns="http://www.w3.org/2000/svg" fill="#f4f3ef">
+<svg viewBox="0 0 42 35" xmlns="http://www.w3.org/2000/svg" fill="#f4f3ef" id="day">
+  <style>#day:target{fill:#192632}#day:target path:first-of-type{fill:#d44324}</style>
   <path fill="#f34a28" d="M0 33 15 2H21L6 33ZM9 33 24 2H30L15 33Z"/>
   <path d="M26 17 29 10 41 33H34ZM21 27 24 20 31 33H24Z"/>
 </svg>

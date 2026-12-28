@@ -1,16 +1,23 @@
 /* The regular close and the three intraday windows always keep separate labels. */
-:root{--hour-row:clamp(36px,4.7vh,46px);--dawn:#f2bf7d;--dusk:#a8abff;--noon:#85c9f6}
+:root{
+  --hour-row:clamp(36px,4.7vh,46px);--dawn:#f2bf7d;--dusk:#a8abff;--noon:#85c9f6;
+  --minute-axis:#9ba7b6;--minute-grid:#242a33;--minute-tick:#97a3b1;--minute-ref:#a3aebc7a;
+}
+html[data-theme="light"]{
+  --dawn:#93500b;--dusk:#6545a0;--noon:#155e98;
+  --minute-axis:var(--axis);--minute-grid:#dee1dd;--minute-tick:var(--axis);--minute-ref:#42586b99;
+}
 @media(min-width:926px){:root{--hour-row:clamp(31px,3.85vh,37px)}}
 #watchHours,#sessionStrip{display:flex;align-items:center;flex:none;height:var(--hour-row);border-bottom:1px solid var(--stroke);font-size:12px}
 #watchHours{gap:4px;padding:0 15px}
 #watchHours button,#minuteRanges button,#minuteTab{padding:0 10px;border-radius:4px;line-height:25px;color:var(--label)}
 #watchHours [aria-pressed=true],#minuteRanges [aria-pressed=true]{background:#303741;color:var(--main);font-weight:600}
-#watchHours button:hover,#minuteRanges button:hover,#minuteTab:hover{color:white;background:var(--raise)}
+#watchHours button:hover,#minuteRanges button:hover,#minuteTab:hover{color:var(--emphasis);background:var(--raise)}
 #watchDate{margin-left:auto;color:var(--dim)}
 #sessionStrip{padding:0 10px 0 var(--gutter);background:#151a21;gap:clamp(10px,1.7vw,31px);container:band/inline-size}
 #sessionStrip button{display:flex;align-items:center;justify-content:center;height:100%;gap:7px;color:var(--label);font-variant-numeric:tabular-nums}
 #sessionStrip button[aria-pressed=true]{box-shadow:inset 0 -2px var(--accent);color:var(--main)}
-#sessionStrip button:hover{color:white}
+#sessionStrip button:hover{color:var(--emphasis)}
 #sessionStrip button:hover>b{text-decoration:underline;text-underline-offset:4px}
 #sessionDay{font-weight:500}
 #sessionStrip b{font-size:14px;font-weight:600;color:var(--main)}
@@ -24,25 +31,27 @@
 #sessionStrip .sessionQuote[aria-pressed=true][data-phase=regular]{box-shadow:inset 0 -2px var(--noon)}
 #sessionStrip .sessionQuote[aria-pressed=true][data-phase=post]{box-shadow:inset 0 -2px var(--dusk)}
 #sessionStrip #minuteRefresh{margin-left:auto;font-size:12px;gap:7px;color:var(--muted);padding:0 5px;min-width:26px}
-#sessionStrip #minuteRefresh:hover{color:white}
+#sessionStrip #minuteRefresh:hover{color:var(--emphasis)}
 #minuteRefresh i{display:flex}
 #minuteRefresh i svg{width:15px;height:15px}
 #minuteRefresh[data-error=true] span{color:var(--warm)}
 @media(prefers-reduced-motion:no-preference){#minuteRefresh[aria-busy=true] i{animation:spin 1.4s linear infinite}}
 #minuteTab{font-size:13px;font-weight:600;line-height:26px;margin-right:-7px}
-#minuteTab[aria-pressed=true]{background:#edece7;color:#171a1f}
+#minuteTab[aria-pressed=true]{background:var(--cycle);color:var(--cycle-ink)}
 #minuteTools,#minuteRanges,#minuteTools label{display:flex;align-items:center;gap:3px}
 #minuteTools{flex:1;justify-content:space-between;gap:12px}
 #minuteTools label{position:relative}
 #minuteDate{appearance:none;border:0;background:none;cursor:pointer;font-size:13px;line-height:28px;color:var(--label);padding:0 22px 0 6px;border-radius:4px}
-#minuteDate:hover{color:white;background:var(--raise)}
+#minuteDate:hover{color:var(--emphasis);background:var(--raise)}
 #minuteDate option{color:var(--main);background:var(--menu)}
 #minuteTools i{display:flex;position:absolute;right:4px;pointer-events:none;color:var(--label)}
 #minuteTools svg{width:14px;height:14px}
 .minute-mode :is(#ranges,#shortRange,#dateWindow,#flags,#chartPanel),
 .minute-mode .actions>:not(#expand){display:none!important}
 .minute-mode #cycles button.on{background:transparent;color:var(--label);font-weight:500}
-.minute-mode #cycles button:hover{background:var(--raise);color:white}
+.minute-mode #cycles button:hover{background:var(--raise);color:var(--emphasis)}
+:where(html[data-theme="light"]) #sessionStrip{background:var(--base)}
+:where(html[data-theme="light"]) :is(#watchHours,#minuteRanges) [aria-pressed=true]{background:#dfe4e4}
 #minutePanel{position:relative;min-height:0;flex:1;isolation:isolate;overflow:hidden;user-select:none}
 #minuteReadout{display:flex;align-items:center;gap:13px;position:absolute;inset:0 14px auto var(--gutter);height:43px;font-size:13px;color:var(--label);white-space:nowrap;pointer-events:none;z-index:1}
 #minuteReadout b{font-weight:600}

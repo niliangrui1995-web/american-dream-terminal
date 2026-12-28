@@ -429,8 +429,15 @@ async function handle(request,env) {
     if (request.method!=="POST" || url.search) return error(405);
     return path==="/auth/google" ? signIn(request, env, stub, headers) : signOut(request, env, stub, headers);
   }
+  // Login can update its own time zone without renewing the Google challenge.
+  // The authenticated time-zone API and all site assets remain private.
+  if (path==="/login" && request.method==="HEAD" && !url.search) {
+    const zone=networkZone(request.cf?.timezone);
+    return new Response(null,{status:204,headers:zone?{...headers,"X-Dream-Time-Zone":zone}:headers});
+  }
   if (request.method!=="GET") return error(405);
-  if (path==="/" || path==="/login" || path==="/index.html") return loginPage(request, env, headers);
+  if (path==="/" || path==="/login" || path==="/index.html")
+    return loginPage(request,env,headers,networkZone(request.cf?.timezone));
   const session=await sessionId(request,env);
   if (path==="/market") {
     const site=request.headers.get("Sec-Fetch-Site"), mode=request.headers.get("Sec-Fetch-Mode");
@@ -441,6 +448,8 @@ async function handle(request,env) {
     const reply=await stub.read("/", "index.html");
     if (reply.code) return error(reply.code);
     let html=await inflate(reply.bytes).text();
+    const zone=networkZone(request.cf?.timezone);
+    if (zone) html=html.replace('src="clocks.js" data-zone=""','src="clocks.js" data-zone="'+zone+'"');
     if (entry.animate) html=html.replace("<html data-published ", '<html data-published data-arriving="true" ');
     return new Response(html,{headers:{...terminalHeaders,"Content-Type":types.html,
       "X-Dream-Revision":reply.revision}});

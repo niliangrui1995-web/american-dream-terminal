@@ -7,6 +7,11 @@
   --brand:#fa502d; --accent:#ff8769; --select:#272b30;
   --red:#ff625f; --green:#2bc39d; --up:var(--red); --down:var(--green);
   --sea:#60d3ae; --warm:#f4bd74;
+  --emphasis:#fff; --cycle:#edece7; --cycle-ink:#171a1f; --button-hover:#d9d9d4;
+  --plot:var(--base); --axis:#929ca9; --grid:#20242a; --divider:#2a2e34;
+  --crosshair:#a3adba; --cursor-bg:#394553; --cursor-text:var(--main);
+  --ma5:#efc071; --ma10:#8fbafa; --ma20:#c5a0fa; --ma60:#65d3dd;
+  --ma120:#ef9dbf; --ma200:#c4d883; --ma250:#e6d5bb;
   --side:clamp(292px,22vw,366px);
   --gutter:22px;
   --top:clamp(52px,6.4vh,66px);
@@ -20,6 +25,22 @@
   font-size:14px;
   color:var(--main);
   background:var(--base);
+}
+/* Warm paper outside the plot, a brighter sheet for the data itself. */
+html[data-theme="light"]{
+  color-scheme:light;
+  --base:#f7f5f0; --pane:#fffefa; --raise:#eeefea; --menu:#fffefa;
+  --line:#eaeae5; --stroke:#d9dbd7; --edge:#c7ccc9;
+  --main:#192632; --label:#344557; --muted:#53616e; --dim:#5f6872;
+  --brand:#d44324; --accent:#b13419; --select:#f9eee7;
+  --red:#c93432; --green:#067559; --sea:#096a56; --warm:#835512;
+  --emphasis:var(--main); --cycle:var(--main); --cycle-ink:var(--pane); --button-hover:#344557;
+  --plot:var(--pane); --axis:#5c6873; --grid:#e8e9e5; --divider:#d2d6d5;
+  --crosshair:#617182; --cursor-bg:#344557; --cursor-text:#fffefa;
+  --ma5:#93500b; --ma10:#225da6; --ma20:#7542ab; --ma60:#067083;
+  --ma120:#a3316a; --ma200:#576928; --ma250:#7e5042;
+  --shade:0 16px 36px #25303a15,0 3px 9px #25303a0d;
+  --warning-wash:#fbf0d9; --pass-wash:#dfefe8; --trend-wash:#ece8f8; --trend:#6545a0;
 }
 :root.greenUp {--up:var(--green);--down:var(--red)}
 *{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:#434a54 transparent}
@@ -36,7 +57,7 @@ svg{vertical-align:middle}
 i svg{width:100%;height:100%}
 i[data-icon]{width:18px;height:18px}
 .icon{width:32px;height:32px;border-radius:5px;color:var(--muted)}
-.icon:hover,.icon.active{color:white;background:#ffffff0f}
+.icon:hover,.icon.active{color:var(--emphasis);background:#ffffff0f}
 .ellipsis{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .up{color:var(--up)}.down{color:var(--down)}.flat{color:var(--muted)}
 .disabled{opacity:.47}
@@ -60,7 +81,7 @@ i[data-icon]{width:18px;height:18px}
 .searchWrap{width:clamp(340px,31vw,558px);position:relative;min-width:0}
 .searchBox{display:flex;align-items:center;padding:0 10px 0 13px;gap:10px;color:var(--label);background:#22272e;border:1px solid #353c45;border-radius:6px;height:clamp(34px,4.1vh,40px);cursor:text;transition:background-color .12s,border-color .12s}
 .searchBox:hover{border-color:#49525f}
-.searchBox input{flex:1;min-width:0;background:none;border:0;padding:0;font-size:13px;color:white}
+.searchBox input{flex:1;min-width:0;background:none;border:0;padding:0;font-size:13px;color:var(--emphasis)}
 .searchBox input:focus-visible{outline:0}
 .searchBox input::placeholder{color:#a9b1bc}
 .searchWrap.open .searchBox{background:var(--menu);box-shadow:0 0 0 2px #ff795913;border-color:var(--accent)}
@@ -71,7 +92,7 @@ kbd{display:inline-block;text-align:center;min-width:20px;padding:0 4px;border:1
 #dropdown{width:max(100%,520px);left:0;top:calc(100% + 8px)}
 .filterBar{gap:4px;padding:10px 12px;border-bottom:1px solid var(--stroke)}
 .filterBar button,#ranges button,.switch button{color:var(--muted);font-size:13px;line-height:27px;padding:0 12px;border-radius:4px}
-.filterBar button:hover,#ranges button:hover,.switch button:hover{color:white;background-color:#ffffff0b}
+.filterBar button:hover,#ranges button:hover,.switch button:hover{color:var(--emphasis);background-color:#ffffff0b}
 .filterBar button.on,.switch button.on{color:var(--main);background:#373e46;font-weight:600}
 .sub{font-size:12px;color:var(--muted);padding:9px 16px 6px}
 #results{max-height:min(100dvh - 216px,488px);overflow:auto;overscroll-behavior:contain;padding-bottom:5px}
@@ -92,7 +113,7 @@ kbd{display:inline-block;text-align:center;min-width:20px;padding:0 4px;border:1
 .menu{min-width:206px;right:0;top:calc(100% + 9px);padding:15px 17px}
 .menu h3{font-weight:600;font-size:14px;margin:0 0 9px}
 .menu label,.options{display:flex;gap:20px;align-items:center;justify-content:space-between;cursor:pointer;font-size:13px;white-space:nowrap;line-height:35px;color:var(--label)}
-.menu label:hover{color:white}
+.menu label:hover{color:var(--emphasis)}
 .menu label input{height:15px;width:15px;margin:0}
 .menu label span{display:flex;align-items:center;gap:10px}
 .menu label i,.legend i{width:14px;height:2px;border-radius:1px}
@@ -102,11 +123,12 @@ kbd{display:inline-block;text-align:center;min-width:20px;padding:0 4px;border:1
 #volLabel,.textButton{margin-top:6px;border-top:1px solid var(--edge);padding-top:8px}
 .textButton{font-size:12px;color:var(--accent);width:100%;line-height:22px;text-align:left}
 
-/* Three fixed-width readings. A change of date or zone must not move the search field. */
-#clockOpen{display:grid;grid-template-columns:78px 78px 118px;height:39px;align-items:center;border-radius:6px;font-size:12px;color:var(--muted)}
+/* Keep the digits aligned. The local reading takes no space when it matches Beijing. */
+#clockOpen{display:flex;--city:78px;--local:118px;height:39px;align-items:center;border-radius:6px;font-size:12px;color:var(--muted)}
 #clockOpen:is(:hover,.active){background:#ffffff09;color:var(--main)}
 #clockOpen svg{display:none}
-#clockOpen>span{display:grid;justify-items:center;line-height:15px}
+#clockOpen>span{display:grid;justify-items:center;line-height:15px;width:var(--city)}
+#clockOpen #localClock{width:var(--local)}
 #clockOpen>span+span{border-left:1px solid var(--edge)}
 #clockOpen time{display:inline;font:600 14px/17px var(--numbers);font-variant-numeric:tabular-nums;color:var(--main)}
 #clockOpen small{color:var(--warm);font-size:11px}
@@ -294,8 +316,8 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
 #cycles,#ranges,.actions,#indicators,#adjustTools,.basisChoice{display:flex;align-items:center}
 #cycles{flex:none;gap:3px}
 #cycles button{min-width:42px;border-radius:4px;line-height:26px;font-size:13px;font-weight:500;color:var(--label)}
-#cycles button:hover,#rangeChoice:hover,#basis:hover,#eventsOpen:hover,#indicators:hover{background:var(--raise);color:white}
-#cycles button.on{background:#edece7;color:#171a1f;font-weight:650}
+#cycles button:hover,#rangeChoice:hover,#basis:hover,#eventsOpen:hover,#indicators:hover{background:var(--raise);color:var(--emphasis)}
+#cycles button.on{background:var(--cycle);color:var(--cycle-ink);font-weight:650}
 #shortRange{display:none}
 #shortRange,.basisChoice{position:relative;align-items:center;flex:none;color:var(--label)}
 #shortRange i,.basisChoice i{position:absolute;right:3px;pointer-events:none;width:13px;height:13px}
@@ -392,16 +414,16 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
 .syncCounts>div{height:26px}
 .syncCounts strong{font-size:14px;letter-spacing:.2px;font-weight:600}
 #updateMenu summary{font-size:12px;line-height:27px;color:#c3cbdc;cursor:pointer}
-#updateMenu summary:hover{color:white}
+#updateMenu summary:hover{color:var(--emphasis)}
 .gapRows{max-height:109px;overflow-y:auto;display:flex;gap:4px;flex-wrap:wrap;margin:5px 0 11px}
 .gapRows button{padding:3px 7px;background:var(--raise);color:#bfcbde;border-radius:4px;font-size:12px}
-.gapRows button:hover{background:var(--edge);color:white}
+.gapRows button:hover{background:var(--edge);color:var(--emphasis)}
 .syncTimes{padding:10px 0 7px;border-top:1px solid var(--edge);margin-top:10px}
 .syncTimes>div{height:26px}
 .syncTimes b{color:#dee4ee;font-weight:500;font-size:13px}
 .syncHint{font-size:11.5px;line-height:1.7;color:var(--muted)}
 #checkNow{width:100%;align-items:center;justify-content:center;display:flex;gap:8px;margin-top:14px;background:var(--main);color:var(--base);border-radius:7px;font-size:13px;line-height:35px}
-#checkNow:hover{background:#d9d9d4}
+#checkNow:hover{background:var(--button-hover)}
 #cloudPanel:not([hidden]){display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px;border-top:1px solid #ffffff12;padding-top:10px;color:#aab9cc;font-size:12px}
 #cloudLogout{padding:5px 7px;background:#ffffff08;border:1px solid #ffffff15;border-radius:5px;color:#c3d4ed;font-size:12px}
 #cloudLogout:hover{background:#ffffff14}
@@ -500,7 +522,7 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
  .ticker svg{display:block;width:43px;max-width:62px}
 }
 @media(max-width:1380px){
- #clockOpen{grid-template-columns:70px 70px 110px}
+ #clockOpen{--city:70px;--local:110px}
 }
 @media(min-width:1211px) and (max-width:1380px){.topTools{gap:12px}}
 @media(min-width:761px) and (max-width:1380px){
@@ -509,9 +531,8 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
  #updates time{font-size:11px}
 }
 @media(max-width:1160px){
- #clockOpen{grid-template-columns:70px 110px}
- #clockOpen #nyClock{display:none}
- #clockOpen>span:nth-of-type(2){border:0}
+ #clockOpen:has(#localClock:not([hidden])) #nyClock{display:none}
+ #clockOpen:has(#localClock:not([hidden]))>span:nth-of-type(2){border:0}
 }
 @media(max-width:760px){#clockMenu{left:auto;right:0}}
 @media(max-width:580px){
@@ -715,3 +736,59 @@ body.focusMode #indicatorMenu{max-height:calc(100dvh - var(--quote) - 66px)}
  #peSummary span{display:grid;justify-content:center;gap:2px}
  #peDetails{right:12px}
 }
+
+/* Keep overrides at their normal specificity so hover and selection still win. */
+:where(html[data-theme="light"]) *{scrollbar-color:#b3bdc0 transparent}
+:where(html[data-theme="light"]) .brand img{content:url("dream.svg#day")}
+:where(html[data-theme="light"]) .searchBox{background:var(--base);border-color:var(--stroke)}
+:where(html[data-theme="light"]) .searchBox:hover{border-color:#87929c}
+:where(html[data-theme="light"]) .searchBox input::placeholder{color:var(--dim)}
+:where(html[data-theme="light"]) kbd{border-color:var(--edge)}
+:where(html[data-theme="light"]) .popup,
+:where(html[data-theme="light"]) #peDetails,
+:where(html[data-theme="light"]) #watchDrag{box-shadow:var(--shade)}
+:where(html[data-theme="light"]) .favorite svg{stroke:#a9610b;fill:#da8c17}
+:where(html[data-theme="light"]) :is(.icon:hover,.icon.active,.filterBar button:hover,.switch button:hover),
+:where(html[data-theme="light"]) #ranges button:hover,
+:where(html[data-theme="light"]) #clockOpen:is(:hover,.active),
+:where(html[data-theme="light"]) #clockMenu #clockLocate{background:var(--raise)}
+:where(html[data-theme="light"]) #clockMenu #clockLocate:hover{background:var(--edge)}
+:where(html[data-theme="light"]) :is(.filterBar,.switch) button.on,
+:where(html[data-theme="light"]) #ranges button.on{background:#dfe4e4}
+:where(html[data-theme="light"]) .result.focused{background:var(--select)}
+:where(html[data-theme="light"]) #tape{background:var(--base)}
+:where(html[data-theme="light"]) .ticker span{color:var(--label)}
+:where(html[data-theme="light"]) .ticker:hover{background:var(--pane)}
+:where(html[data-theme="light"]) .ticker[aria-current=true]{background:var(--select)}
+:where(html[data-theme="light"]) .listRow:hover:not(.selected):not(.watchTarget){background:var(--base)}
+html[data-theme="light"] .logo{outline:1px solid #1926321a;outline-offset:-1px}
+:where(html[data-theme="light"]) .logo.fallback{background:#e4e8e9}
+:where(html[data-theme="light"]) #pickGroups [data-group="both"][aria-pressed=true]{color:var(--warm);background:var(--warning-wash)}
+:where(html[data-theme="light"]) #pickGroups [data-group="path:MRGC"][aria-pressed=true]{color:var(--sea);background:var(--pass-wash)}
+:where(html[data-theme="light"]) #pickGroups [data-group="path:SXHCG"][aria-pressed=true]{color:var(--trend);background:var(--trend-wash)}
+:where(html[data-theme="light"]) .quoteBand,
+:where(html[data-theme="light"]) #chartPanel,
+:where(html[data-theme="light"]) #minutePanel{background:var(--plot)}
+:where(html[data-theme="light"]) #chartDivider::after{background:#96a2aa}
+:where(html[data-theme="light"]) .legend .noVol{background:#fffefae6}
+:where(html[data-theme="light"]) #hover{background:#fffefafa;box-shadow:var(--shade)}
+:where(html[data-theme="light"]) #zoom{background:#fffefaf7;box-shadow:0 2px 8px #24314112}
+:where(html[data-theme="light"]) #toast{color:var(--pane);background:var(--main);border-color:transparent;box-shadow:var(--shade)}
+:where(html[data-theme="light"]) #updates,
+:where(html[data-theme="light"]) #syncProgress,
+:where(html[data-theme="light"]) #updateMenu summary,
+:where(html[data-theme="light"]) .gapRows button{color:var(--label)}
+:where(html[data-theme="light"]) #updates:is(:hover,.active){background:var(--raise);color:var(--main)}
+:where(html[data-theme="light"]) #updates[data-phase=error] em{background:var(--warm)}
+:where(html[data-theme="light"]) #updates[data-phase=error]~#updateMenu #syncNote{color:var(--warm)}
+:where(html[data-theme="light"]) #syncStages li::before{background:#8f9ba4}
+:where(html[data-theme="light"]) #syncStages small{color:var(--dim)}
+:where(html[data-theme="light"]) .syncTimes b{color:var(--main)}
+:where(html[data-theme="light"]) #cloudPanel:not([hidden]){color:var(--muted);border-color:var(--stroke)}
+:where(html[data-theme="light"]) #cloudLogout{background:var(--base);border-color:var(--stroke);color:var(--label)}
+:where(html[data-theme="light"]) #cloudLogout:hover{background:var(--raise)}
+
+/* Pass the vermilion line from the login scene to red/green candle silhouettes. */
+html[data-theme="light"] #dreamIntro .openingCandles{fill:var(--brand);stroke:var(--brand)}
+html[data-theme="light"] #dreamIntro .openingCandles path[fill]{fill:var(--green);stroke:var(--green)}
+html[data-theme="light"] #dreamIntro::after{box-shadow:-1px 0 var(--brand),-5px 0 #d4432417,-14px 0 #d4432409}

@@ -30,7 +30,7 @@
 
 ## 配置边缘服务
 
-使用自己的 HTTPS 域名。按 [Cloudflare 的 Worker 部署格式](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) 上传 `worker.mjs`、`access.mjs`、`google.mjs`、`quote-feed.mjs`、`intraday.mjs`、`valuation.mjs`、`logos.mjs` 七个 ES 模块和一个文本模块 `login.html`。入口为 `worker.mjs`，使用兼容日期 `2026-12-27`。绑定 `STATE` 至导出的 `TerminalStore`。首次创建用 SQLite 迁移 `new_sqlite_classes: ["TerminalStore"]`，升级时保留原命名空间和同一个工作区标识。
+使用自己的 HTTPS 域名。按 [Cloudflare 的 Worker 部署格式](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) 上传 `worker.mjs`、`access.mjs`、`google.mjs`、`quote-feed.mjs`、`intraday.mjs`、`valuation.mjs`、`logos.mjs` 七个 ES 模块和两个文本模块。将 `cloud/login.html` 上传为 `login.html`，将同一提交的 `web/clocks.js` 原文以 `text/plain` 上传为 `clocks.txt`。入口为 `worker.mjs`，使用兼容日期 `2026-12-27`。绑定 `STATE` 至导出的 `TerminalStore`。首次创建用 SQLite 迁移 `new_sqlite_classes: ["TerminalStore"]`，升级时保留原命名空间和同一个工作区标识。
 
 先更新 Worker，再发布带图标引用的新快照。旧快照仍可访问。`/api/logo` 仅供已登录的浏览器按证券和版本读取。发布器将合资格的图标引用写入市值批次，原图不进入行情分块。Worker 仅请求预先核准的来源，验证摘要后返回图片。来源失效或审核未通过时，网页显示股票代码首字母。无需额外密钥。
 
@@ -50,7 +50,9 @@
 
 服务器存储摘要和过期时间。浏览器使用仅限会话的 HttpOnly Cookie，已打开页面读取行情的会话最长七天。「刷新网页行情」直接核对发布版本。退出登录会撤销当前会话和未使用的进入权限。关闭不需要的公开预览地址。更换 Google 客户端或账号白名单后，旧会话不能继续登录。切勿将身份或密钥写入代码、网页或仓库。
 
-顶栏时钟随 Worker 一起支持已登录用户访问 `GET /api/timezone`，只返回请求对应的 Cloudflare 时区名，无有效时区时返回空值。禁止缓存，接口不接受查询参数。插件发布 Worker 后，再随网页快照同时提供 `clocks.js`、`zone-map.js` 和 `timezones.json`。登录页不申请位置权限，只有登录后的终端页允许同源定位。进入终端后自动请求位置权限，前台页面获准后使用浏览器的位置监听。停用、撤权或切至后台时取消监听。坐标只在浏览器内用于查找时区，发布端和行情库不保存定位结果。已有快照仍可使用，无需新增绑定。
+Worker 把本次请求的有效 Cloudflare 时区名交给页面，在首屏绘制前结合设备时区选择主题。登录页通过带随机数的内联脚本使用同一份时钟代码。复查网络时只发无 Cookie 的 `HEAD /login`，响应无正文，仅在时区有效时带 `X-Dream-Time-Zone`，不会创建登录挑战。终端继续使用受保护的 `GET /api/timezone`。两者不缓存，不接受查询参数，不回传 IP、城市或坐标。修改 `web/clocks.js` 后先更新 Worker，再随网页快照同时提供 `clocks.js`、`zone-map.js` 和 `timezones.json`。
+
+登录页不申请位置权限，只有登录后的终端页允许同源定位。进入终端后自动请求位置权限，前台页面获准后使用浏览器的位置监听。停用、撤权或切至后台时取消监听。坐标只在浏览器内用于查找时区，发布端和行情库不保存定位结果。已有快照仍可使用，无需新增绑定。
 
 ## 验收
 

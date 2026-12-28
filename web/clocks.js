@@ -1,7 +1,10 @@
 'use strict';
 
 // Wall clocks are independent of the trading date, chart and update schedule.
-window.startWorldClocks=load=>{
+(()=>{
+  // Both pages run this script in the head, before displaying the first frame.
+  const boot=document.currentScript?.dataset;
+  const landing=boot?.login!==undefined;
   const el=id=>document.getElementById(id);
   const put=(id,text)=>{const node=el(id);if(node.textContent!==text)node.textContent=text};
   function zone(name){
@@ -65,20 +68,6 @@ window.startWorldClocks=load=>{
     const weekday='周'+'日一二三四五六'[new Date(midnight).getUTCDay()];
     return {place,midnight,date,time,weekday,offset,iso};
   }
-  const preference='atlas.clockLocation';
-  let disabled=false;
-  try{disabled=localStorage.getItem(preference)==='off'}catch{}
-  const locationAPI=navigator.geolocation;
-  const canWatch=typeof locationAPI?.watchPosition==='function'&&typeof locationAPI.clearWatch==='function';
-  const canLocate=(canWatch||typeof locationAPI?.getCurrentPosition==='function')&&
-    typeof window.dreamTimeZoneAt==='function';
-  let device=deviceZone(),ip=null,adjusted=null,geo=null,permission=null,locating=false;
-  let seconds,periodic,controller,generation=0;
-  const promptKey='atlas.clockPermissionAsked';
-  let asked=false,watch=null,locationToken=0,fix=0,permissionQuery=0,allowed=false,declined=false;
-  let priorPermission=null;
-  try{asked=sessionStorage.getItem(promptKey)==='1'}catch{}
-
   function reconcile(network,local){
     // An ISP can route through another time zone within the same country.
     // The device can disambiguate it, but a foreign home clock must not
@@ -96,12 +85,41 @@ window.startWorldClocks=load=>{
     // Never assign a particular city when several zones are plausible.
     return candidates.length===1?candidates[0]:null;
   }
+  function theme(local){
+    const root=document.documentElement, hour=Number(local.time.slice(0,2));
+    const next=hour>=6&&hour<18?'light':'dark';
+    if(root.dataset.theme===next)return;
+    const previous=root.dataset.theme;
+    root.dataset.theme=next;
+    const meta=document.querySelector('meta[name="theme-color"]');
+    if(meta)meta.content=next==='light'?'#f7f5f0':'#101318';
+    if(previous)window.dispatchEvent(new Event('dreamthemechange'));
+  }
+  let device=deviceZone(),ip=zone(boot?.zone),adjusted=reconcile(ip,device);
+  theme(reading(adjusted||ip||device,Date.now()));
+
+  const preference='atlas.clockLocation';
+  let disabled=false;
+  if(!landing)try{disabled=localStorage.getItem(preference)==='off'}catch{}
+  const locationAPI=landing?null:navigator.geolocation;
+  const canWatch=typeof locationAPI?.watchPosition==='function'&&typeof locationAPI.clearWatch==='function';
+  let load,canLocate=false;
+  let geo=null,permission=null,locating=false,first=true;
+  let seconds,periodic,controller,generation=0;
+  const promptKey='atlas.clockPermissionAsked';
+  let asked=false,watch=null,locationToken=0,fix=0,permissionQuery=0,allowed=false,declined=false;
+  let priorPermission=null;
+  if(!landing)try{asked=sessionStorage.getItem(promptKey)==='1'}catch{}
   function paint(){
     const now=Date.now(),bj=reading(beijing,now),exchange=reading(ny,now),local=reading(geo||adjusted||ip||device,now);
+    const merged=local.offset===bj.offset;
+    theme(local);
+    el('localClock').hidden=merged;
     function draw(id,item){
       const shift=(item.midnight-bj.midnight)/86400000;
       put(id+'Time',item.time);
       if(id!=='bj')put(id+'Shift',shift<0?'−1日':shift>0?'+1日':'');
+      if(landing)return;
       put(id+'Full',item.date+' '+item.weekday+'　'+item.time);
       el(id+'Full').dateTime=item.iso;
       put(id+'Zone',item.offset+' · '+item.place.name);
@@ -109,13 +127,21 @@ window.startWorldClocks=load=>{
     draw('ny',exchange);
     draw('bj',bj);
     draw('local',local);
-    put('localOffset',local.offset);
+    if(landing){
+      const [h,m]=exchange.time.split(':').map(Number);
+      el('hour').setAttribute('transform','rotate('+(h*30+m/2)+' 10 10)');
+      el('minute').setAttribute('transform','rotate('+m*6+' 10 10)');
+    }else{
+      el('localRow').hidden=merged;
+      put('localOffset',local.offset);
+    }
     // The accessible description only changes once per minute or when the zone changes.
     const short=item=>item.date.slice(5)+' '+item.time.slice(0,5);
-    const summary='纽约 '+short(exchange)+' · 北京 '+short(bj)+' · 当地 '+short(local)+' '+local.offset;
+    const summary='纽约 '+short(exchange)+' · 北京 '+short(bj)+
+      (merged?'':' · 当地 '+short(local)+' '+local.offset);
     if(el('clockOpen').title!==summary){
       el('clockOpen').title=summary;
-      put('clockSummary',summary);
+      if(!landing)put('clockSummary',summary);
     }
     el('clockOpen').hidden=false;
   }
@@ -125,6 +151,7 @@ window.startWorldClocks=load=>{
     seconds=setTimeout(tick,1000-Date.now()%1000);
   }
   function showSource(){
+    if(landing)return paint();
     const usingGeo=canLocate&&!disabled&&!declined&&(locating||geo||watch!==null||permission?.state==='granted');
     put('clockSource',geo?'已按定位自动识别时区':adjusted?'当地时间按设备和 IP 估算':
       ip?'当地时间按 IP 估算':device===utc?'暂用协调世界时':'当地时间取自设备时区');
@@ -137,14 +164,17 @@ window.startWorldClocks=load=>{
     const timeout=setTimeout(()=>request.abort(),7000);
     let current=null;
     try{
-      const result=await load('/api/timezone',{mode:'same-origin',credentials:'same-origin',
-        redirect:'error',cache:'no-store',signal:request.signal});
-      current=zone(result?.timeZone);
+      const options={mode:'same-origin',credentials:'same-origin',redirect:'error',cache:'no-store',signal:request.signal};
+      if(landing){
+        // Check the network without sending cookies or creating a new login challenge.
+        const reply=await fetch('/login',{...options,method:'HEAD',credentials:'omit'});
+        if(reply.ok)current=zone(reply.headers.get('X-Dream-Time-Zone'));
+      }else current=zone((await load('/api/timezone',options))?.timeZone);
     }catch{}finally{clearTimeout(timeout)}
     if(token!==generation)return;
     ip=current;
     adjusted=reconcile(ip,device);
-    el('clockRefresh').removeAttribute('aria-busy');
+    if(!landing)el('clockRefresh').removeAttribute('aria-busy');
     showSource();
   }
   function stopLocation(){
@@ -259,25 +289,17 @@ window.startWorldClocks=load=>{
     if(document.hidden)return;
     device=deviceZone();
     adjusted=reconcile(ip,device);
-    if(disabled||retry||watch!==null&&!geo&&!locating)stopLocation();
-    if(disabled||!canLocate)put('clockHint',canLocate?'已停用定位。':'当前浏览器不支持定位。');
-    el('clockRefresh').setAttribute('aria-busy','true');
-    readIP(generation);
-    locate(explicit);
+    if(!landing){
+      if(disabled||retry||watch!==null&&!geo&&!locating)stopLocation();
+      if(disabled||!canLocate)put('clockHint',canLocate?'已停用定位。':'当前浏览器不支持定位。');
+      el('clockRefresh').setAttribute('aria-busy','true');
+      locate(explicit);
+    }
+    if(!first||!ip)readIP(generation);
+    first=false;
     showSource();
     periodic=setTimeout(refresh,5*60*1000);
   }
-  el('clockRefresh').onclick=()=>refresh(false,true);
-  el('clockLocate').onclick=()=>{
-    disabled=!disabled&&!declined&&!!(locating||geo||watch!==null||permission?.state==='granted');
-    try{localStorage.setItem(preference,disabled?'off':'on')}catch{}
-    refresh(!disabled);
-  };
-  window.addEventListener('storage',event=>{
-    if(event.key!==preference)return;
-    disabled=event.newValue==='off';
-    refresh();
-  });
   function pause(){
     cancel();
     permissionQuery++;
@@ -290,9 +312,31 @@ window.startWorldClocks=load=>{
     clearTimeout(seconds);
     if(!document.hidden){tick();refresh()}
   }
-  window.addEventListener('online',()=>refresh());
-  window.addEventListener('pagehide',pause);
-  window.addEventListener('pageshow',event=>{if(event.persisted)resume()});
-  document.addEventListener('visibilitychange',()=>document.hidden?pause():resume());
-  resume();
-};
+  function start(loader){
+    // Only the terminal can request location. Its deferred map script has
+    // finished loading by the time the terminal calls startWorldClocks.
+    load=loader;
+    canLocate=(canWatch||typeof locationAPI?.getCurrentPosition==='function')&&
+      typeof window.dreamTimeZoneAt==='function';
+    if(!landing){
+      el('clockRefresh').onclick=()=>refresh(false,true);
+      el('clockLocate').onclick=()=>{
+        disabled=!disabled&&!declined&&!!(locating||geo||watch!==null||permission?.state==='granted');
+        try{localStorage.setItem(preference,disabled?'off':'on')}catch{}
+        refresh(!disabled);
+      };
+      window.addEventListener('storage',event=>{
+        if(event.key!==preference)return;
+        disabled=event.newValue==='off';
+        refresh();
+      });
+    }
+    window.addEventListener('online',()=>refresh());
+    window.addEventListener('pagehide',pause);
+    window.addEventListener('pageshow',event=>{if(event.persisted)resume()});
+    document.addEventListener('visibilitychange',()=>document.hidden?pause():resume());
+    resume();
+  }
+  if(landing)document.addEventListener('DOMContentLoaded',()=>start(),{once:true});
+  else window.startWorldClocks=start;
+})();

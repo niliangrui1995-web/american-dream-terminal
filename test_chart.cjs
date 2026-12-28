@@ -7,6 +7,7 @@ const vm = require('node:vm');
 
 const code = readFileSync(join(__dirname, 'web', 'chart.js'), 'utf8');
 const parts = new Map();
+const windowListeners={};
 const getElementById = (id) => {
   if (!parts.has(id)) parts.set(id, { style:{}, hidden:false, classList:{ toggle(){},add(){},remove(){} },
     setPointerCapture(){},setAttribute(k,v){this[k]=String(v)} });
@@ -15,7 +16,7 @@ const getElementById = (id) => {
 const {Chart,groupSessions,periodKey,adjustedDaily,onlyClose,average,volume,volumeInWan} = vm.runInNewContext(
   code + '\n({Chart:DailyChart,groupSessions,periodKey,adjustedDaily,onlyClose,average,volume,volumeInWan});', {
   document: { getElementById, querySelectorAll: () => [], createElement:getElementById },
-  window: { asof:'2026-02-01', devicePixelRatio:1.25 }, icon: ()=>'',
+  window: { asof:'2026-02-01', devicePixelRatio:1.25, addEventListener:(k,fn)=>windowListeners[k]=fn }, icon: ()=>'',
   getComputedStyle: element => element.style,
 });
 function sample(count, isIndex = false) {
@@ -207,13 +208,13 @@ function plot(width=1000,height=410,isIndex=false){
   Object.assign(chart.prefs,{ma:[5,10,20],volume:true,grid:true,extremes:true});
   const box={width,height,left:0,top:0};
   const palette={'--up':'#ff625f','--down':'#2bc39d'};
-  const events={},text=[],rects=[],chips=[];
+  const events={},text=[],rects=[],chips=[],strokes=[];
   chart.canvas={
     getBoundingClientRect:()=>box,style:{getPropertyValue:key=>palette[key]},
     addEventListener:(name,fn)=>events[name]=fn,setPointerCapture(){}
   };
   chart.ctx={
-    setTransform(){},setLineDash(){},beginPath(){},moveTo(){},lineTo(){},stroke(){},
+    setTransform(){},setLineDash(){},beginPath(){},moveTo(){},lineTo(){},stroke(){strokes.push(this.strokeStyle)},
     fill(){},arc(){},rect(){},clip(){},save(){},restore(){},clearRect(){},
     measureText:s=>({width:s.length*7}),
     fillText(s,x,y){text.push({s,x,y})},
@@ -223,12 +224,28 @@ function plot(width=1000,height=410,isIndex=false){
   chart.contacts=new Map();
   chart.bind();
   function paint(){
-    text.length=rects.length=chips.length=0;
+    text.length=rects.length=chips.length=strokes.length=0;
     chart.draw();
     return chart.lastLayout;
   }
-  return {chart,box,palette,events,text,rects,chips,paint};
+  return {chart,box,palette,events,text,rects,chips,strokes,paint};
 }
+
+test('theme change repaints candles, both MA20 lines and cursor without losing the active bar',()=>{
+  const {chart,palette,rects,strokes,chips,paint}=plot();
+  const pointer=chart.pointer={index:83,y:null},start=chart.start;
+  chart.paintSoon=paint;
+  for(const [paper,red,ma20,chip] of [['#fffefa','#c93432','#7542ab','#344557'],['#101318','#ff625f','#c5a0fa','#394553']]){
+    Object.assign(palette,{'--plot':paper,'--up':red,'--ma20':ma20,'--cursor-bg':chip});
+    windowListeners.dreamthemechange();
+    assert.equal(rects[0].color,paper);
+    assert.equal(rects[1].color,red);
+    assert.equal(strokes.filter(c=>c===ma20).length,2);
+    assert.ok(chips.some(c=>c.color===chip));
+    for(const id of ['maLegend','volLegend'])assert.match(getElementById(id).innerHTML,/var\(--ma20\)/);
+    assert.equal(chart.pointer,pointer);assert.equal(chart.start,start);
+  }
+});
 
 test('desktop price panel grows for every cycle, preserving volume, labels and date axis',()=>{
   const {chart,box,paint}=plot(1100,485);
@@ -375,7 +392,8 @@ test('index chart keeps the close-only warning and omits every volume overlay',(
 });
 
 test('PNG keeps the selected adjustment, conflict warning and the native chart pixels',()=>{
-  const {chart}=plot();
+  const {chart,palette}=plot();
+  Object.assign(palette,{'--plot':'#fffefa','--main':'#192632'});
   chart.item.symbol='TEST';
   chart.pointer={index:89,y:null};
   chart.conflictWarning='日线价量冲突 · 待核查';
@@ -383,7 +401,8 @@ test('PNG keeps the selected adjustment, conflict warning and the native chart p
   for(const id of ['maLegend','volLegend'])getElementById(id).children=[];
   const labels=[],images=[];
   const ctx={
-    fillRect(){},scale(){},fillText(s){labels.push(s)},
+    fillRect(){assert.equal(this.fillStyle,palette['--plot'])},scale(){},
+    fillText(s){if(!labels.length)assert.equal(this.fillStyle,palette['--main']);labels.push(s)},
     drawImage(...args){images.push(args)}
   };
   const copy=getElementById('canvas');

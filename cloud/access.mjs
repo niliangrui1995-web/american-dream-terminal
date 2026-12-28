@@ -1,5 +1,7 @@
 import { readAuthJson, verifyGoogleIdToken } from "./google.mjs";
 import login from "./login.html";
+// Deployed as a text module from web/clocks.js, shared with the terminal.
+import clocks from "./clocks.txt";
 
 const CHALLENGE = "__Host-dream-challenge";
 const AUTH = "__Host-dream-google";
@@ -177,7 +179,7 @@ const client = String.raw`
 })();
 `;
 
-export async function loginPage(req, env, defaults) {
+export async function loginPage(req, env, defaults, timeZone) {
   if (!/^[\w.-]+\.apps\.googleusercontent\.com$/.test(env.GOOGLE_CLIENT_ID) ||
       !login.includes("</body>")) return new Response(null, {status:503, headers:defaults});
   const value = randomToken();
@@ -186,7 +188,9 @@ export async function loginPage(req, env, defaults) {
   const tag = '<script nonce="' + nonce + '"';
   const boot = tag + ' data-client="' + env.GOOGLE_CLIENT_ID + '" data-challenge="' +
     challenge + '">' + client + '</script>';
-  const html = login.replaceAll("<script>", tag + ">").replace("</body>", () => boot + "</body>");
+  const clock = tag + ' data-login data-zone="' + (timeZone || "") + '">' + clocks + '</script>';
+  const html = login.replaceAll("<script>", tag + ">")
+    .replace("<!-- world-clocks -->", () => clock).replace("</body>", () => boot + "</body>");
   const headers = new Headers(defaults);
   clearChallenges(req, headers, 7);
   headers.append("Set-Cookie", cookie(CHALLENGE + "-" + challenge.slice(0,16), value, LOGIN_SECONDS));

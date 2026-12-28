@@ -4,7 +4,7 @@
 window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQuote,closeMenus,chart})=>{
   const model=window.marketSessions;
   const {clock,labels,phases}=model;
-  const colors={pre:'#f2bf7d',regular:'#85c9f6',post:'#a8abff'};
+  const tones={pre:'dawn',regular:'noon',post:'dusk'};
   const strip=$('sessionStrip'), panel=$('minutePanel'), tab=$('minuteTab'), picker=$('minuteDate');
   const plot=$('minutePlot'), refresh=$('minuteRefresh'), watchBox=$('watchHours');
   const now=()=>Math.floor(Date.now()/1000);
@@ -328,6 +328,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     if(active&&!frame)frame=requestAnimationFrame(()=>{frame=0;if(active)draw()});
   }
   new ResizeObserver(paint).observe(plot);
+  window.addEventListener('dreamthemechange',paint);
   function draw(){
     const {width:w,height:h}=plot.getBoundingClientRect();
     if(!item||w<140||h<90)return;
@@ -340,6 +341,9 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     g.setTransform(ratio,0,0,ratio,0,0);g.clearRect(0,0,w,h);
     $('minuteReadout').replaceChildren();
     if(!points.length){offset=null;return}
+    const ink=plotColors(plot),axis=ink('minute-axis'),grid=ink('minute-grid'),tick=ink('minute-tick');
+    const colors={};
+    for(const name of phases)colors[name]=ink(tones[name]);
     const data=record.data,session=data.s,spans=session.spans;
     const [from,to]=spans[phase];
     const compact=w<600,showLabels=phase==='all'&&h>=230;
@@ -360,7 +364,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     offset={left,right,from,to,points};
     const info=data.summaries[p.phase],pct=change(p.value,info.ref);
     const guide=p.phase==='post'?'收盘':'前收';
-    $('minuteReadout').innerHTML='<b style="color:'+colors[p.phase]+'"><i class="dot" style="background:currentColor"></i>'+
+    $('minuteReadout').innerHTML='<b style="color:var(--'+tones[p.phase]+')"><i class="dot" style="background:currentColor"></i>'+
       (p.official?'收盘':labels[p.phase])+'</b><span>'+cursorTime(p)+' ET</span><b>'+detailPrice(p.value)+'</b>'+
       '<b class="'+trend(pct)+'">'+percent(pct)+'</b>'+
       '<span class="basis">'+(info.ref?'较'+guide+' '+detailPrice(info.ref):guide+'待核对')+
@@ -369,7 +373,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
       g.beginPath();g.lineWidth=1;g.strokeStyle=color;g.setLineDash(dash);
       g.moveTo(a,b);g.lineTo(u,v);g.stroke();g.setLineDash([]);
     }
-    function label(s,a,b,color='#9ba7b6',align='center',bold=false,limit=w){
+    function label(s,a,b,color=axis,align='center',bold=false,limit=w){
       g.font=font(bold);g.textAlign=align;g.textBaseline='middle';g.fillStyle=color;g.fillText(s,a,b,limit);
     }
     function chip(text,a,b,width,bg,fg){
@@ -389,8 +393,8 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     }
     for(let v=botPrice,k=0;v<=topPrice+step*.001&&k<20;v=botPrice+(++k)*step){
       const yy=Math.round(y(v))+.5;
-      line(left,yy,right,yy,'#242a33');
-      if(Math.abs(yy-cursorY)>19)label(f(v),right+10,yy,'#97a3b1','left',false,gutter-13);
+      line(left,yy,right,yy,grid);
+      if(Math.abs(yy-cursorY)>19)label(f(v),right+10,yy,tick,'left',false,gutter-13);
     }
     const marks=phase==='all'?[from,570,spans.regular[1],to]:[from,to];
     const gap=compact?60:76;
@@ -400,16 +404,16 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     for(const m of marks){
       const a=x(m);
       if(phase==='all'&&(m===570||m===spans.regular[1]))line(a,top,a,base,'#606f80',[4,4]);
-      else line(a,top,a,base,'#242a33');
+      else line(a,top,a,base,grid);
       const at=m===from?left:m===to?right:a;
       if(!hover||Math.abs(at-cursorX)>(m===from||m===to?68:50))
-        label(clock(m),at,base+16,'#9ba7b6',m===from?'left':m===to?'right':'center');
+        label(clock(m),at,base+16,axis,m===from?'left':m===to?'right':'center');
     }
     for(const name of scope()){
       const group=data.points[name],color=colors[name],ref=data.summaries[name].ref;
       const [a,b]=spans[name];
       if(ref&&ref<topPrice&&ref>botPrice){
-        line(x(a),y(ref),x(b),y(ref),'#a3aebc7a',[5,4]);
+        line(x(a),y(ref),x(b),y(ref),ink('minute-ref'),[5,4]);
       }
       if(!group.length)continue;
       const fill=g.createLinearGradient(0,top,0,base);
@@ -432,10 +436,10 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
       }
     }
     if(hover){
-      line(xp,top,xp,base,'#9ba7b6',[4,4]);line(left,yp,right,yp,'#9ba7b6',[4,4]);
+      line(xp,top,xp,base,axis,[4,4]);line(left,yp,right,yp,axis,[4,4]);
       chip(clock(p.m),cursorX-26,base+15,52,'#38475a','#fff');
     }else line(xp,yp,right,yp,colors[p.phase]+'b4',[4,3]);
-    chip(f(p.value),right+2,cursorY,gutter-5,colors[p.phase],'#101318');
+    chip(f(p.value),right+2,cursorY,gutter-5,colors[p.phase],ink('plot'));
     for(const [r,c] of [[7,colors[p.phase]+'3f'],[3.5,colors[p.phase]]]){
       g.beginPath();g.arc(xp,yp,r,0,2*Math.PI);g.fillStyle=c;g.fill();
     }

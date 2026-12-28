@@ -19,7 +19,7 @@ const decode=(r,stock=t,day=s,daily)=>model.decode(r,stock,day,7,daily);
 
 function minuteCache(provider){
   let now=s.end+1900;
-  const context={window:{marketSessions:model},Date:{now:()=>now*1000},
+  const context={window:{marketSessions:model,addEventListener(){}},Date:{now:()=>now*1000},
     document:{hidden:false,addEventListener(){}},$:()=>({addEventListener(){}}),
     ResizeObserver:class{observe(){}}};
   const src=readFileSync(join(__dirname,'web','intraday.js'),'utf8');
@@ -190,7 +190,7 @@ test('reject contradictory exact timestamps regardless of order, keep latest per
 // Exercise the same visibility and date-change events as a long-running tab.
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 function minuteView(load,start){
-  const nodes=new Map(),events={};
+  const nodes=new Map(),events={},frames=[];
   const el=id=>{
     if(!nodes.has(id))nodes.set(id,{id,children:[],dataset:{},classList:{toggle(){},contains(){return false}},
       querySelector:q=>el(id+q),querySelectorAll:()=>[],addEventListener(){},setAttribute(){},
@@ -200,16 +200,42 @@ function minuteView(load,start){
   let time=start;
   const document={getElementById:el,querySelector:el,querySelectorAll:()=>[],hidden:false,
     addEventListener:(key,fn)=>events[key]=fn};
-  const ctx=vm.createContext({document,window:{},Option:class{},ResizeObserver:class{observe(){}},
+  const ctx=vm.createContext({document,window:{addEventListener:document.addEventListener},
+    requestAnimationFrame:fn=>frames.push(fn),getComputedStyle:el=>el.style,
+    Option:class{},ResizeObserver:class{observe(){}},
     Date:class extends Date{static now(){return time*1000}},setTimeout(){},clearTimeout(){}});
   for(const f of ['chart','sessions','intraday'])vm.runInContext(readFileSync(join(__dirname,'web',f+'.js'),'utf8'),ctx);
   const view=ctx.window.createMinuteView({load:url=>load(new URL(url,'https://example.invalid').searchParams,time),
     redrawList(){},redrawQuote(){},closeMenus(){},chart:{paintSoon(){}}});
   view.reset(dates.map(d=>[d.day,d.open,d.close]),7,'');
   return {el,view,open(stock){view.loading(stock);view.install(stock,[]);el('minuteTab').onclick()},
+    theme(){events.dreamthemechange();for(const draw of frames.splice(0))draw()},
     date(d){el('minuteDate').value=d.day;el('minuteDate').onchange()},
     tick(stamp,hidden=false){time=stamp;document.hidden=hidden;events.visibilitychange()}};
 }
+test('theme changes recolor all three intraday traces without requesting new data',async()=>{
+  let requests=0;
+  const ui=minuteView((query,now)=>{
+    requests++;
+    if(query.get('feed')==='nasdaq')throw Error('offline');
+    return reply([[s.start,10],[s.open,13],[s.end-60,16]],{},'yahoo',now);
+  },s.end+60);
+  const plot=ui.el('minutePlot'),filled=[],palette={};
+  const g={setTransform(){},clearRect(){filled.length=0},beginPath(){},setLineDash(){},moveTo(){},lineTo(){},
+    stroke(){},arc(){},roundRect(){},fill(){filled.push(this.fillStyle)},fillRect(){},fillText(){},
+    measureText:()=>({width:34}),createLinearGradient:()=>({addColorStop(){}})};
+  plot.getContext=()=>g;plot.getBoundingClientRect=()=>({width:900,height:390});
+  plot.style={getPropertyValue:k=>palette[k]||'#455667'};
+  ui.open(t);await settle();
+  const count=requests;
+  for(const [pre,regular,post] of [['#93500b','#155e98','#6545a0'],['#f2bf7d','#85c9f6','#a8abff']]){
+    Object.assign(palette,{'--dawn':pre,'--noon':regular,'--dusk':post});
+    ui.theme();
+    for(const tone of [pre,regular,post])assert.ok(filled.includes(tone));
+    assert.match(ui.el('minuteReadout').innerHTML,/var\(--dusk\).*16:59/);
+    assert.equal(requests,count);
+  }
+});
 test('historical cache cannot freeze a later trading day halfway through its session',async()=>{
   let requests=0;
   const app=minuteView((params,time)=>{
