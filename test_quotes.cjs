@@ -125,6 +125,39 @@ test('旧报价列出末次实际成交日，未成交和身份冲突分别显�
   assert.match(view.subtitle({...t,identityIssue:'变更'},'2025-04-03'),/^身份待核/);
 });
 
+test('十进制订正价与相同的单精度前收平盘，复权校验仍用原始比值',()=>{
+  const {Chart,change,percent,trend}=vm.runInNewContext('({Chart:DailyChart,change,percent,trend})',scope);
+  for(const price of [10.06,2.69,9.99,1.2,.01911]){
+    const reference=Math.fround(price);
+    const q=['2025-04-03',price,reference,reference,''];
+    const source=[['2025-04-01',20,20,20,20,120],
+      ['2025-04-02',reference,reference,reference,reference,90],
+      ['2025-04-03',price,price,price,price,80]];
+    const before=structuredClone(source);
+    for(const mode of ['source','forward','backward']){
+      const t=item();
+      view.apply(t,q,mode);
+      assert.equal(t.pct,0);
+      const bars=view.series(source,ledger,mode,adjust);
+      view.compare(t,bars,mode);
+      const chart=Object.assign(Object.create(Chart.prototype),{item:t,rows:bars,cycle:'day'});
+      const pct=change(bars[2][4],chart.previousClose(2));
+      assert.equal(percent(pct),'0.00%');
+      assert.equal(trend(pct),'flat');
+      assert.equal(chart.barDirection(2),0);
+      chart.cycle='week';
+      assert.equal(chart.previousClose(2),bars[1][4]);
+      chart.cycle='day';t.quoteDay='2025-04-01';
+      assert.equal(chart.previousClose(2),bars[1][4]);
+      t.quoteDay=bars[2][0];
+      const wrong=structuredClone(bars);
+      wrong[2][4]*=1.000001;
+      assert.throws(()=>view.compare(t,wrong,mode),/复权基准/);
+    }
+    assert.deepEqual(source,before);
+  }
+});
+
 test('除息日的源行情与复权允许异号，每种口径的列表和图表分别一致',()=>{
   for(const mode of ['source','forward','backward']) {
     const t=item();

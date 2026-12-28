@@ -121,6 +121,24 @@ function fixture(n=1){
   return {el,errors,log,run,state,ready,key,settle,documentListeners};
 }
 
+test('zero stays neutral while genuine small moves retain their direction',async()=>{
+  const {run}=fixture();
+  for(const [close,previous,amount,pct,cls] of [
+    [10.06,Math.fround(10.06),'0.00','0.00%','flat'],
+    [Math.fround(2.69),2.69,'0.00','0.00%','flat'],
+    [293.69,293.70,'-0.01','-0.0034%','down'],
+    [16.7602,16.76,'+0.0002','+0.0012%','up'],
+    [882000.01,882000,'+0.01','微涨','up'],
+    [300.00001,300,'+0.000010','微涨','up'],
+    [5,5,'0.00','0.00%','flat']
+  ]){
+    assert.equal(run(`priceDiff(${close},${previous})`),amount);
+    assert.equal(run(`percent(change(${close},${previous}))`),pct);
+    assert.equal(run(`trend(change(${close},${previous}))`),cls);
+  }
+  assert.equal(run('percent(change(1,null))'),'—');
+});
+
 test('the clock shares popup dismissal, Escape focus return and search shortcuts',async()=>{
   const {el,ready,documentListeners,run}=fixture();
   await ready();

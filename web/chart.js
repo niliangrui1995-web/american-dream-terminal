@@ -109,8 +109,19 @@ function price(x, digits=x=>Math.abs(x)>=1||!x?2:Math.abs(x)>=.01?4:6) {
 }
 const signed=(x,d=2)=>x==null?'—':(x>0?'+':'')+price(x,d);
 const trend=x=>x>0?'up':x<0?'down':'flat';
-const change=(c,p)=>p?(c-p)/Math.abs(p)*100:null;
-const percent=v=>v==null?'—':signed(v)+'%';
+// A verified decimal close may follow the same quote stored as float32.
+// Require an exact round trip, not a blanket tolerance on small returns.
+function priceDelta(a,b){
+  const d=a-b;
+  if(d===0)return 0;
+  if(Math.abs(d)<.00005&&(
+    Math.fround(a)===b&&Number(a.toFixed(a<1?6:4))===a||
+    Math.fround(b)===a&&Number(b.toFixed(b<1?6:4))===b))return 0;
+  return d;
+}
+const change=(c,p)=>p?priceDelta(c,p)/Math.abs(p)*100:null;
+const percent=v=>v==null?'—':v&&Math.abs(v)<.005?
+  (Math.abs(v)<.00005?(v<0?'微跌':'微涨'):signed(v,4)+'%'):signed(v)+'%';
 const volumeInWan=x=>Number.isFinite(x)&&x>=0?x/10000:null;
 const smallVolume=new Intl.NumberFormat('en-US',{maximumFractionDigits:6});
 function volume(x){
@@ -144,10 +155,6 @@ function chartFormatter(range,slots){
     const digits=Math.max(precision,a===0||a>=1?2:a>=.01?4:a>=.0001?6:8);
     return price(x,digits);
   };
-}
-function barDirection(rows,i){
-  const [,open,,,close]=rows[i];
-  return close===open?close-(rows[i-1]?.[4]??close):close-open;
 }
 function since(day,months){
   const d=new Date(day+'T12:00:00Z'), initial=d.getUTCDate();
@@ -198,6 +205,18 @@ class DailyChart{
     }
     this.volMA=this.index?[]:average(rows,5,VOLUME_PERIOD);
     this.range(this.months);
+  }
+  previousClose(i){
+    const prior=this.rows[i-1]?.[4],bar=this.rows[i];
+    // Backward adjustment scales both prices, hiding their original float32
+    // representation. Only reuse equality already checked against this pair.
+    if(prior&&this.cycle==='day'&&i===this.rows.length-1&&this.item.pair&&
+       this.item.quoteDay===bar[0]&&this.item.pct===0&&Math.abs(bar[4]/prior-1)<2**-23)return bar[4];
+    return prior;
+  }
+  barDirection(i){
+    const [,open,,,close]=this.rows[i];
+    return priceDelta(close,open)||priceDelta(close,this.previousClose(i)??close);
   }
   changeCycle(next){
     if(!Object.hasOwn(CYCLES,next)||next===this.cycle)return false;
@@ -417,7 +436,7 @@ class DailyChart{
     }
     const delta=highest-lowest||Math.abs(highest)*.04||.001;
     const fmt=chartFormatter(delta,Math.max(3,split/40));
-    const last=rows[end],lastColor=barDirection(rows,end)>=0?up:down;
+    const last=rows[end],lastColor=this.barDirection(end)>=0?up:down;
     ctx.font=face(true);
     const samples=[fmt(highest),fmt(lowest),fmt(last[4])];
     if(hasVol)samples.push(volume(vMax),volume(Math.min(vMax,9999)));
@@ -520,7 +539,7 @@ class DailyChart{
     const bw=bodyPx/d;
     for(let i=start;i<=end;i++){
       const [,open,high,low,close,v]=rows[i],xx=x(i);
-      const color=barDirection(rows,i)>=0?up:down;
+      const color=this.barDirection(i)>=0?up:down;
       const l=snap(xx-bw/2);
       ctx.fillStyle=color;
       if(hasVol&&v>0){
@@ -578,7 +597,7 @@ class DailyChart{
   describe({active,enabled,hasVol,split,x,H,W,right=W-72,cursor,fmt}){
     const r=this.rows[active],unverified=this.item.identityIssue||
       (this.cycle==='day'&&active===this.rows.length-1&&this.item.pair&&this.item.pct==null);
-    const prev=unverified?null:this.rows[active-1]?.[4];
+    const prev=unverified?null:this.previousClose(active);
     const pct=change(r[4],prev);
     const key=[this.item.id,this.cycle,this.start,this.n,active,enabled,split,W,H,hasVol,cursor,this.prefs.tooltip].join('/');
     if(key===this.legendKey)return;
@@ -586,7 +605,7 @@ class DailyChart{
     const end=this.rows[this.start+this.n-1][0];
     $('maLegend').innerHTML=enabled.map(n=>'<span style="color:'+MA_COLORS[n]+'"><i style="background:currentColor"></i>MA'+n+' <b>'+fmt(this.ma[n][active])+'</b></span>').join('');
     $('volLegend').hidden=!hasVol;$('volLegend').style.top=(split+4)+'px';
-    $('volLegend').innerHTML=hasVol?'<span>成交量 <b class="'+trend(barDirection(this.rows,active))+'">'+volume(r[5])+'</b></span>'+
+    $('volLegend').innerHTML=hasVol?'<span>成交量 <b class="'+trend(this.barDirection(active))+'">'+volume(r[5])+'</b></span>'+
       '<span style="color:'+VOLUME_COLOR+'"><i style="background:currentColor"></i>MA'+VOLUME_PERIOD+' <b>'+volume(this.volMA[active])+'</b></span>':'';
     if(this.index){
       $('volLegend').hidden=false;
@@ -614,7 +633,7 @@ class DailyChart{
         r[6]==='tencent_otc'?'场外交易记录':'';
       const dates=this.cycle==='day'?'':'<time>'+barDates(r)+'</time>';
       tip.innerHTML='<header>'+cycleTitle(r,this.cycle)+(dates?' · '+r[9]+' 个交易日':'')+dates+'</header>'+
-        ['开盘','最高','最低','收盘'].map((k,i)=>pair(k,i<3&&onlyClose(r)?'—':fmt(r[i+1]),prev==null?'':trend(r[i+1]-prev))).join('')+
+        ['开盘','最高','最低','收盘'].map((k,i)=>pair(k,i<3&&onlyClose(r)?'—':fmt(r[i+1]),prev==null?'':trend(priceDelta(r[i+1],prev)))).join('')+
         pair('涨跌幅',percent(pct),trend(pct))+
         (this.index?'':pair('成交量',volume(r[5])))+
         (hasVol?pair('20'+unit+'均量',volume(this.volMA[active])):'')+

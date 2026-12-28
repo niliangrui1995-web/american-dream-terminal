@@ -81,7 +81,12 @@ const menuSelector=['.menu',...menuButtons.map(([btn])=>'#'+btn)].join(',');
 const escapeHTML=str=>String(str).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const normal=s=>s.normalize('NFKC').toLowerCase().replace(/[\s.&^,_\-\/·・]/g,'');
 const qty=n=>n.toLocaleString('en-US');
-const priceDiff=(v,p)=>p==null?'—':signed(v-p,Math.abs(v)<1?4:2);
+function priceDiff(v,p){
+  if(p==null)return '—';
+  const delta=priceDelta(v,p),small=Math.abs(delta);
+  if(small&&small<.0000005)return delta<0?'微跌':'微涨';
+  return signed(delta,small&&small<.00005?6:Math.abs(v)<1||small&&small<.005?4:2);
+}
 const isIndex=t=>t.category==='index';
 const cats={index:'指数',preferred:'优先股',warrant:'权证',unit:'单位证券',right:'权利',debt:'债券',other:'证券',equity_candidate:'股票'};
 function notify(str){
@@ -216,7 +221,7 @@ function drawList(){
     const t=byId.get(id),timedRow=timed.get(id),row=timedRow||t;
     const name=escapeHTML(timedRow?.name||view.subtitle(t,window.asof));
     const title=escapeHTML(timedRow?.title||t.name+' · '+view.title(t,quoteMode()));
-    const formatted=timedRow?minutes.timePct(row.pct):percent(row.pct);
+    const formatted=percent(row.pct);
     const last=editing?'<span class="remove" data-pin="'+id+'" title="移出自选">'+icon('minus',16)+'</span>':'<span class="pill '+trend(row.pct)+'">'+formatted+'</span>';
     const badge=tab==='screen'&&screenBadges.get(id);
     const code='<strong class="ellipsis">'+escapeHTML(t.symbol)+'</strong>';
@@ -256,11 +261,11 @@ function drawQuote(t){
     return;
   }
   const [,o,h,l,c,v]=r,unverified=t.identityIssue||(chart.cycle==='day'&&t.pair&&t.pct==null);
-  const pc=unverified?null:chart.rows.at(-2)?.[4],diff=change(c,pc),cl=trend(diff);
+  const pc=unverified?null:chart.previousClose(chart.rows.length-1),diff=change(c,pc),cl=trend(diff);
   const field=value=>onlyClose(r)?'—':price(value);
   const prefix=chart.cycle==='day'?'':cycle.unit;
   const metric=(label,value,color='',tip='')=>'<div class="metric" title="'+tip+'"><small>'+label+'</small><b class="'+color+'">'+value+'</b></div>';
-  const cmp=n=>pc==null?'':trend(n-pc);
+  const cmp=n=>pc==null?'':trend(priceDelta(n,pc));
   const amount=capValue(t);
   const hold=capBatch?.capReview?.[t.id];
   const note=amount==null && hold?.[0] && hold[0]===t.securityId && capBatch.day===t.last &&

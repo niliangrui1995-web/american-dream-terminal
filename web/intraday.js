@@ -9,7 +9,6 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   const plot=$('minutePlot'), refresh=$('minuteRefresh'), watchBox=$('watchHours');
   const now=()=>Math.floor(Date.now()/1000);
   const timePrice=v=>v==null?'—':price(v,Math.abs(v)<.01?6:Math.abs(v)<1?4:2);
-  const timePct=v=>v&&Math.abs(v)<.005?(Math.abs(v)<.00005?(v<0?'微跌':'微涨'):signed(v,4)+'%'):percent(v);
   const detailPrice=v=>v==null?'—':price(v,v>=1?4:6).replace(/(\.\d\d)0+$/,'$1').replace(/(\.\d{3,}?)0+$/,'$1');
   const cursorTime=p=>clock(p.m);
   const supported=t=>model.usable(t)&&!!latest;
@@ -273,7 +272,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     const val=points.map(p=>p.value);
     const measure=(label,n)=>'<div class="metric"><small>'+label+'</small><b>'+timePrice(n)+'</b></div>';
     return '<div class="value timeValue '+kind+'"><strong>'+timePrice(p.value)+'</strong><span>'+
-      '<small>'+(p.official?'收盘':labels[p.phase])+' '+cursorTime(p)+'</small>'+timePct(ret)+'</span></div>'+
+      '<small>'+(p.official?'收盘':labels[p.phase])+' '+cursorTime(p)+'</small>'+percent(ret)+'</span></div>'+
       '<div class="stats">'+measure('首个报价',val[0])+measure('分时最高',Math.max(...val))+
       measure('分时最低',Math.min(...val))+measure('前收',d.base.previous)+measure('收盘',d.base.close)+'</div>';
   }
@@ -293,7 +292,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
       button.querySelector('span').textContent=p?.official?'收盘':labels[name];
       button.querySelector('b').textContent=p?timePrice(p.value):!due?'未开始':busy?'…':'—';
       const pct=button.querySelector('em');
-      pct.textContent=p?timePct(sum.pct):'';pct.className=trend(sum?.pct);
+      pct.textContent=p?percent(sum.pct):'';pct.className=trend(sum?.pct);
       button.querySelector('time').textContent=p?desc:'';
       button.title=d.day+' '+labels[name]+' · 美东 '+desc+(p?' · '+detailPrice(p.value)+' 美元'+
         (sum.ref?' · 相对'+(name==='post'?'收盘':'前收')+' '+detailPrice(sum.ref):' · 比较基准待核对'):'')+' · 点击看分时';
@@ -363,7 +362,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     const guide=p.phase==='post'?'收盘':'前收';
     $('minuteReadout').innerHTML='<b style="color:'+colors[p.phase]+'"><i class="dot" style="background:currentColor"></i>'+
       (p.official?'收盘':labels[p.phase])+'</b><span>'+cursorTime(p)+' ET</span><b>'+detailPrice(p.value)+'</b>'+
-      '<b class="'+trend(pct)+'">'+timePct(pct)+'</b>'+
+      '<b class="'+trend(pct)+'">'+percent(pct)+'</b>'+
       '<span class="basis">'+(info.ref?'较'+guide+' '+detailPrice(info.ref):guide+'待核对')+
       (p.isolated?' · 源报价短暂回到前收，单独标点':'')+'</span>';
     function line(a,b,u,v,color,dash=[]){
@@ -464,5 +463,5 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     else return;
     e.preventDefault();paint();
   });
-  return {reset,loading,install,leave,list,watch,header,paint,scheduleWatch,timePct};
+  return {reset,loading,install,leave,list,watch,header,paint,scheduleWatch};
 };

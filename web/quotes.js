@@ -14,7 +14,7 @@ window.quoteView = (() => {
     t.close = close;
     t.quoteNote = t.identityIssue || warning;
     const prev = mode === 'source' ? previous : adjusted;
-    t.pct = !t.identityIssue && close && prev ? (close-prev)/prev*100 : null;
+    t.pct = !t.identityIssue && close && prev ? change(close,prev) : null;
   }
   function title(t, mode) {
     if (!t.pair) return t.last;
@@ -69,13 +69,18 @@ window.quoteView = (() => {
     if (!last) return;
     if (t.pair) {
       if (t.quoteDay !== last[0]) throw Error('实际成交日期不一致');
-      if (t.pct != null && (!prev || Math.abs((last[4]-prev[4])/prev[4]*100 - t.pct) > 1e-7))
-        throw Error('复权基准不一致');
+      if (t.pct != null) {
+        // Validate original returns before applying the presentation rule.
+        const base = t.pair[mode==='source'?2:3],close = t.pair[1];
+        if (!prev || !base || t.pct!==change(close,base) ||
+            Math.abs((last[4]-prev[4])/prev[4]*100 - (close-base)/base*100) > 1e-7)
+          throw Error('复权基准不一致');
+      }
     } else {
       // Older local servers may still be running while the files are updated.
       t.quoteDay = last[0];
       if (mode !== 'backward') t.close = last[4];
-      t.pct = prev ? (last[4]-prev[4])/prev[4]*100 : null;
+      t.pct = prev ? change(last[4],prev[4]) : null;
     }
   }
   function marketCap(t, batch, version, identity, day, securityId) {
