@@ -67,7 +67,7 @@
     }
     .studio{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
     .access{
-      position:absolute;left:50%;top:50%;width:273px;
+      position:absolute;left:50%;top:50%;width:min(308px,100vw - 32px);
       transform:translate(-50%,-50%);text-align:center;
     }
     html[data-cinema] .access{
@@ -92,19 +92,21 @@
       letter-spacing:.3em;text-transform:uppercase;
     }
     .category::before,.category::after{content:"";width:24px;height:1px;background:var(--vermilion)}
-    .entry-action{margin-top:clamp(24px,4.4vh,56px);height:42px}
-    /* The official medium button is 208 × 32. Its iframe also includes
-       transparent margins which some dark-mode browsers paint white. */
+    .entry-action{margin-top:clamp(24px,4.1vh,50px);height:44px;display:grid;place-items:center}
+    /* Keep Google's native, non-personalized medium control. Scale the whole
+       pill, including its hit area, without painting over the iframe. */
     #google-login{
       display:flex;align-items:center;justify-content:center;
-      width:208px;height:32px;zoom:1.3125;overflow:hidden;border-radius:4px;
+      width:224px;height:32px;zoom:1.375;overflow:hidden;border-radius:999px;
       color-scheme:only light;background:#fff;
-      box-shadow:0 6px 22px #03060945;
-      transition:box-shadow .18s ease;
+      box-shadow:0 1px 2px #03060920;
+      transition:box-shadow .16s ease;
     }
     #google-login iframe{color-scheme:only light}
-    #google-login:empty{background:#1c2128;box-shadow:inset 0 0 0 1px #373e48}
-    #google-login:not(:empty):hover{box-shadow:0 0 0 1px #ff8264,0 6px 26px #db4b251c}
+    #google-login:empty{background:transparent;box-shadow:inset 0 0 0 1px #373e48}
+    #google-login:not(:empty):hover{box-shadow:0 0 0 2px #ffffff32}
+    @media(max-width:343px){#google-login{zoom:1.21}}
+    @media(max-width:304px){#google-login{zoom:1}}
     #google-login:focus-within,.controls button:focus-visible{outline:2px solid #ff8769;outline-offset:4px}
     .instruction{display:flex;justify-content:center;align-items:center;gap:7px;margin-top:16px;color:#969faa;font-size:12px;letter-spacing:.1em}
     .instruction svg{width:13px;height:13px;flex:none}
@@ -129,9 +131,9 @@
       background:#f7f5f0;
     }
     html[data-theme="light"] .instruction{color:var(--muted)}
-    html[data-theme="light"] #google-login{box-shadow:0 2px 3px #51332309,0 5px 15px #5133230e}
+    html[data-theme="light"] #google-login{box-shadow:0 1px 2px #1926320a}
     html[data-theme="light"] #google-login:empty{background:#fffefa;box-shadow:inset 0 0 0 1px #cdd0d0}
-    html[data-theme="light"] #google-login:not(:empty):hover{box-shadow:0 0 0 1px #c2492e,0 5px 18px #59230f13}
+    html[data-theme="light"] #google-login:not(:empty):hover{box-shadow:0 0 0 2px #19263213}
     html[data-theme="light"] #google-login:focus-within,
     html[data-theme="light"] .controls button:focus-visible{outline-color:#ad341d}
     html[data-theme="light"] :is(#login-status,noscript){color:#9f311b}
@@ -774,6 +776,11 @@ function film(t,reach,pan){
 const REVEAL=4.92, END=5.86;
 let frame,previous,departure,deadline;
 let running=!reduce.matches,time=running?0:END;
+// Store the opening date only. Neither a sign-in nor an account hint is cached.
+const filmDay=root.dataset.localDay||new Date().toLocaleDateString('sv-SE');
+try{
+ if(running&&localStorage.getItem('dream.openingDay')===filmDay)time=END-1.04;
+}catch{}
 let width,height,horizon,lockup,baseline,span,safeTop;
 function staging(next){
  if(root.dataset.scene===next&&access.inert===(next!=='ready'))return;
@@ -781,7 +788,10 @@ function staging(next){
  access.inert=next!=='ready';
  root.dataset.scene=next;
  if(moveFocus)brand.focus({preventScroll:true});
- if(next==='ready')clearTimeout(deadline);
+ if(next==='ready'){
+   clearTimeout(deadline);
+   try{localStorage.setItem('dream.openingDay',filmDay)}catch{}
+ }
 }
 function reveal(t){
  const sweep=ease((t-REVEAL)/.57),button=ease((t-5.35)/.51);

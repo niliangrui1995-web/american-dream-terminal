@@ -28,6 +28,7 @@ SITE = (
     "dream.svg", "icons.js", "index.html", "names.js", "quotes.js",
     "screen.css", "screen.js", "watchlist.js", "sessions.js", "intraday.js", "intraday.css", "valuation.js",
     "clocks.js", "zone-map.js", "timezones.json", "profile.js", "market-sync.js", "updates.js",
+    "review.js", "review.css",
 )
 
 
@@ -202,7 +203,7 @@ def _publication_rows(snapshot, baseline, marks, cache):
         yield from ((k, old, extra, None) for k, old, extra in histories(snapshot, wanted=pending))
 
 
-def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None, cache=None):
+def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None, cache=None, signals=None):
     """Only rebuild history buckets whose sources or identity boundaries changed."""
     if marks is None:
         marks = history_keys(snapshot)
@@ -238,6 +239,11 @@ def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None, cac
                          if k not in ("version", "revision", "identityRevision", "through")}
                 if cache:
                     cache.remember(key, marks[index], extra, (extra or old)[-1], local)
+            # Attach only this issue's dated signals, outside the reusable
+            # corporate-action cache and the immutable daily price buckets.
+            points = signals.get(header["securityId"]) if signals else None
+            if points:
+                local = dict(local, reviewSignals=points)
             dest["a:" + key] = pack(encode(local))
         if check:
             check(key, old, extra, ledger)

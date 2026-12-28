@@ -87,6 +87,7 @@
   }
   function theme(local){
     const root=document.documentElement, hour=Number(local.time.slice(0,2));
+    if(landing)root.dataset.localDay=local.date;
     const next=hour>=6&&hour<18?'light':'dark';
     if(root.dataset.theme===next)return;
     const previous=root.dataset.theme;

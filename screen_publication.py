@@ -2,6 +2,7 @@
 import shutil
 
 import point_in_time as history
+import screen_review
 from screen_data import atomic, read_json, save_json
 
 FILES = ("rps.parquet", "screen.csv", "review.csv", "selected.csv",
@@ -75,10 +76,11 @@ def install(root, snapshot, pool, quotes, report):
             shutil.copyfile(root / name, target)
             prior.append(name)
 
-    def replace_exports(edition):
+    def replace_exports(edition, db):
         report["history"].update(edition)
         if not verified(report):
             raise ValueError("缺少当日终核凭据")
+        screen_review.record(db, report)
         save_report(stage, report)
         save_json(marker, dict(edition=edition["edition"], signature=report["signature"], prior=prior))
         for name in FILES:

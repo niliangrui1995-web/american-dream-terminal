@@ -8,7 +8,8 @@
   --red:#ff625f; --green:#2bc39d; --up:var(--red); --down:var(--green);
   --sea:#60d3ae; --warm:#f4bd74;
   --emphasis:#fff; --cycle:#edece7; --cycle-ink:#171a1f; --button-hover:#d9d9d4;
-  --plot:var(--base); --axis:#929ca9; --grid:#20242a; --divider:#2a2e34;
+  --plot:var(--base); --axis:#929ca9; --grid:#1c2026; --divider:#2a2e34;
+  --signal1:#ffad63; --signal2:#80baff; --signal3:#c2a0ff; --signal4:#c3cad2;
   --crosshair:#a3adba; --cursor-bg:#394553; --cursor-text:var(--main);
   --ma5:#efc071; --ma10:#8fbafa; --ma20:#c5a0fa; --ma60:#65d3dd;
   --ma120:#ef9dbf; --ma200:#c4d883; --ma250:#e6d5bb;
@@ -35,7 +36,8 @@ html[data-theme="light"]{
   --brand:#d44324; --accent:#b13419; --select:#f9eee7;
   --red:#c93432; --green:#067559; --sea:#096a56; --warm:#835512;
   --emphasis:var(--main); --cycle:var(--main); --cycle-ink:var(--pane); --button-hover:#344557;
-  --plot:var(--pane); --axis:#5c6873; --grid:#e8e9e5; --divider:#d2d6d5;
+  --plot:var(--pane); --axis:#5c6873; --grid:#eeefeb; --divider:#d2d6d5;
+  --signal1:#a8550c; --signal2:#255fac; --signal3:#7847b0; --signal4:#435265;
   --crosshair:#617182; --cursor-bg:#344557; --cursor-text:#fffefa;
   --ma5:#93500b; --ma10:#225da6; --ma20:#7542ab; --ma60:#067083;
   --ma120:#a3316a; --ma200:#576928; --ma250:#7e5042;
@@ -75,7 +77,7 @@ i[data-icon]{width:18px;height:18px}
 .topTools{margin-left:auto;gap:16px;position:relative}
 .status,.topTools time{font-size:12px;white-space:nowrap;color:var(--muted)}
 .status{gap:8px;color:var(--label)}
-.status em{width:6px;height:6px;border-radius:50%;background:var(--sea)}
+.status em{width:6px;height:6px;border-radius:50%;background:var(--signal2)}
 #settings{margin-left:-9px}
 #settings svg{width:19px;height:19px}
 .searchWrap{width:clamp(340px,31vw,558px);position:relative;min-width:0}
@@ -195,10 +197,10 @@ aside{width:var(--side);flex:none;background:var(--pane);border-right:1px solid 
 .listHead button:first-child{text-align:left}
 .listHead button:after{content:attr(data-order);color:var(--accent);font-size:11px}
 #instruments{flex:1;min-height:0;overflow-y:auto;scrollbar-width:none;overscroll-behavior:contain}
-.listRow{position:relative;width:100%;min-height:clamp(44px,6.25vh,58px);cursor:pointer;font-size:14px;border-bottom:1px solid var(--line)}
+.listRow{position:relative;width:100%;min-height:clamp(47px,6.15vh,58px);cursor:pointer;font-size:14px;border-bottom:1px solid color-mix(in srgb,var(--line) 68%,transparent)}
 .listRow:hover{background:#ffffff06}
 .listRow.selected{background:var(--select)}
-.listRow.selected:before{content:'';position:absolute;left:0;width:3px;height:100%;background:var(--brand)}
+.listRow.selected:before{content:'';position:absolute;left:0;width:2px;height:72%;top:14%;border-radius:0 2px 2px 0;background:var(--brand)}
 .listRow .name{display:flex;align-items:center;gap:10px;text-align:left;min-width:0}
 .listRow .labels{min-width:0}
 .listRow .name:has(.pickCode){container-type:inline-size;gap:7px}
@@ -277,7 +279,8 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
 .miniTitle .icon svg{width:16px;height:16px}
 .assetName small{display:block;font-size:12px;color:var(--muted);line-height:20px;max-width:175px}
 .value{gap:13px;white-space:nowrap}
-.value strong{font:600 clamp(31px,2.65vw,44px)/1.1 var(--numbers);font-variant-numeric:tabular-nums;letter-spacing:-1px}
+.value strong{font:650 clamp(33px,2.85vw,46px)/1.1 var(--numbers);font-variant-numeric:tabular-nums;letter-spacing:-1px}
+.quoteUnit{margin-right:4px;color:var(--muted);font-size:11px;font-weight:500}
 .value span{line-height:20px;font-size:14px;font-weight:600}
 .stats{margin-left:auto;display:flex;align-items:center;gap:clamp(22px,2.55vw,54px)}
 .metric{white-space:nowrap}
@@ -317,7 +320,9 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
 .toolbar{container:chart-tools / inline-size;height:clamp(40px,5.3vh,50px);border-bottom:1px solid var(--line);flex:none;padding:0 15px 0 18px;font-size:13px;gap:12px;position:relative;z-index:5}
 /* Keep the quote and market sessions visible while giving desktop charts more room. */
 @media(min-width:926px){
- :root{--top:clamp(46px,5.4vh,54px);--strip:clamp(32px,4vh,39px);--quote:clamp(60px,7.2vh,72px);--foot:clamp(30px,3.4vh,33px)}
+ :root{--top:clamp(42px,5vh,49px);--strip:clamp(30px,3.7vh,36px);--quote:clamp(60px,7vh,70px);--foot:clamp(30px,3.4vh,33px)}
+ #clockOpen time{color:var(--label);font-size:13px;font-weight:500}
+ #clockOpen>span>span:first-child{color:var(--muted)}
  .toolbar{height:clamp(36px,4.2vh,42px)}
 }
 #cycles,#ranges,.actions,#indicators,#adjustTools,.basisChoice{display:flex;align-items:center}
@@ -354,7 +359,10 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
 #chartDivider:is(:hover,:focus-visible,.dragging)::after{background:var(--accent)}
 .legend{font:12px/20px var(--ui);font-variant-numeric:tabular-nums;pointer-events:none;position:absolute;left:22px;right:82px;top:6px;gap:0 19px;flex-wrap:wrap;color:var(--muted)}
 .legend span{display:inline-flex;gap:6px;align-items:center;white-space:nowrap}
-.legend b{font-weight:600}
+.legend b{font-weight:600;color:var(--label)}
+.legend span>i{width:11px}
+#volLegend span:first-child>b.up{color:var(--up)}
+#volLegend span:first-child>b.down{color:var(--down)}
 .legend .noVol{background:#101318de;border-radius:4px;padding-right:8px;color:var(--dim);font-size:12px}
 #volLegend{gap:0 15px}
 #volLegend i{margin-right:2px}

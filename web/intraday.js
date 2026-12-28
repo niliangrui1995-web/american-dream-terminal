@@ -293,7 +293,9 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
       button.querySelector('b').textContent=p?timePrice(p.value):!due?'未开始':busy?'…':'—';
       const pct=button.querySelector('em');
       pct.textContent=p?percent(sum.pct):'';pct.className=trend(sum?.pct);
-      button.querySelector('time').textContent=p?desc:'';
+      const time=button.querySelector('time');
+      time.textContent=p?desc:'';
+      time.dataset.basis=p?(sum.ref?(name==='post'?' · 较收盘':' · 较前收'):' · 基准待核'):'';
       button.title=d.day+' '+labels[name]+' · 美东 '+desc+(p?' · '+detailPrice(p.value)+' 美元'+
         (sum.ref?' · 相对'+(name==='post'?'收盘':'前收')+' '+detailPrice(sum.ref):' · 比较基准待核对'):'')+' · 点击看分时';
     }

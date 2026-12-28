@@ -1,5 +1,18 @@
 'use strict';
 
+// Review only an exact screen edition. Browser tabs can mark different issues
+// in parallel; on conflict apply the individual edit to the latest account.
+function sameReview(a,b){
+  return !!a&&!!b&&a.day===b.day&&a.signature===b.signature&&a.generated===b.generated;
+}
+function advanceReview(old,batch,sid,seen){
+  const {day,signature,generated}=batch;
+  if(old&&(old.day>day||old.day===day&&old.generated>generated))return old;
+  const done=new Set(sameReview(old,batch)?old.seen:[]);
+  if(seen)done.add(sid);else done.delete(sid);
+  return {day,signature,generated,current:sid,seen:[...done].slice(-8192)};
+}
+
 // A page gets its own snapshot on the one authorized /market navigation.
 // Send edits only. On a concurrent change, replay the user's intentions on
 // the latest list instead of overwriting an entire account from an old tab.
@@ -116,7 +129,7 @@ function createAccountProfile(seed,io){
     return Object.hasOwn(fields,key)?copy(fields[key]):fallback;
   }
   function put(key,value){
-    if(!['prefs','priceMode','chartScale','screenCapRange'].includes(key))return;
+    if(!['prefs','priceMode','chartScale','screenCapRange','showSignals'].includes(key))return;
     const data=copy(value);
     const changes=(old,next)=>Object.fromEntries(Object.entries(next).filter(([k,v])=>!same(old?.[k],v)));
     if(key==='prefs'){
@@ -235,7 +248,13 @@ function createAccountProfile(seed,io){
     edit('recent',(old=[])=>row?[row,...old.filter(r=>r[0]!==id)].slice(0,30):[],180);
     return list('recent');
   }
-  return {tag,get,put,attach,pin,order,visit,list,replaced,sync,check,wake,close,
+  function review(batch,id,seen){
+    const sid=lookup.get(id)?.securityId;
+    if(!sid||!id.startsWith('s:'))return;
+    const {day,signature,generated}=batch;
+    edit('reviewProgress',old=>advanceReview(old,{day,signature,generated},sid,seen),140);
+  }
+  return {tag,get,put,attach,pin,order,visit,review,list,replaced,sync,check,wake,close,
     status:label,
     dirty:()=>!!edits.length,
     event(key,version){

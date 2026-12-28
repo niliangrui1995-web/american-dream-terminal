@@ -1,5 +1,6 @@
 """The incremental publisher must produce the full reader's exact bytes."""
 import gzip
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -42,6 +43,19 @@ class IncrementalLedgerTests(unittest.TestCase):
 
     def cache(self, builder="version"):
         return LedgerCache(self.path, builder, self.snap, self.book)
+
+    def test_review_points_follow_issue_only_and_leave_the_action_cache_clean(self):
+        points = [["2026-03-30", 2, 990, 978, None, 1774933200]]
+        signals = {"issue-s:A": points, "old-id": [["2026-03-30", 3, 911, 911, 911, 1774933200]]}
+        cache = self.cache()
+        marked = {slot: blob for slot, blob, _ in blocks.market_blocks(
+            self.snap, self.pricing, self.marks, marks=self.marks, cache=cache, signals=signals)}
+        cache.save()
+        for key in ("s:A", "s:B"):
+            block = marked["d"+str(blocks.bucket(key, blocks.RECENT_PARTS))]
+            entry = json.loads(gzip.decompress(blocks.extract(block, "a:"+key)))
+            self.assertEqual(entry.get("reviewSignals"), points if key=="s:A" else None)
+        self.assertEqual(self.first, self.build(self.cache()))
 
     def build(self, cache=None, *, marks=None, check=None):
         result = {slot: (blob, stamp) for slot, blob, stamp in blocks.market_blocks(

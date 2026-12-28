@@ -23,6 +23,9 @@ html[data-theme="light"]{
 #sessionStrip b{font-size:14px;font-weight:600;color:var(--main)}
 #sessionStrip em{font-size:13px;font-style:normal;font-weight:600}
 #sessionStrip time{color:var(--muted);font-size:11.5px}
+@container band (min-width:1061px){
+ #sessionStrip time::after{content:attr(data-basis)}
+}
 #sessionStrip .sessionQuote svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.45;stroke-linecap:round;stroke-linejoin:round}
 .sessionQuote[data-phase=pre] svg{color:var(--dawn)}
 .sessionQuote[data-phase=regular] svg{color:var(--noon)}

@@ -17,6 +17,7 @@ import market_cap
 import point_in_time as history
 import quote_identity
 import screen_publication
+import screen_review
 import strategy_modes
 from price_basis import checked_plan
 import daily_store as store
@@ -346,6 +347,7 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     if comparison:
         payload["comparison"] = comparison
     payload["history"] = {**previous, "membershipVerified": False, "pendingListings": pending}
+    payload["review"] = screen_review.build(root, payload, dates, x, cuts)
     exports(output, payload, ledger)
     if preview:
         screen_publication.save_report(root, payload)

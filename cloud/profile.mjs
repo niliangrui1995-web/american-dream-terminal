@@ -41,12 +41,25 @@ function capRange(x) {
   });
   return amount.every(Number.isSafeInteger) && (!x[1] || amount[0]<=amount[1]);
 }
+function progress(x) {
+  const issue=id=>typeof id==="string" && /^US-[0-9a-f]{24}$/.test(id);
+  if(!keys(x,["day","signature","generated","seen","current"])||
+     typeof x.day!=="string"||!/^20\d\d-\d\d-\d\d$/.test(x.day)||
+     typeof x.signature!=="string"||!(/^[0-9a-f]{64}$/.test(x.signature))||
+     !Number.isSafeInteger(x.generated)||x.generated<=0||
+     !Array.isArray(x.seen)||x.seen.length>8192||!x.seen.every(issue)||!unique(x.seen)||
+     !issue(x.current))return false;
+  const date=new Date(x.day+"T00:00:00Z");
+  return Number.isFinite(+date)&&date.toISOString().slice(0,10)===x.day;
+}
 const validators={
   watch:rows=>holdings(rows,8192),
   recent:rows=>holdings(rows,30),
   prefs, chartScale,
   priceMode:x=>["forward","source","backward"].includes(x),
-  screenCapRange:capRange
+  screenCapRange:capRange,
+  reviewProgress:progress,
+  showSignals:x=>typeof x==="boolean"
 };
 function valid(change) {
   return keys(change,["revision","request","fields"]) && Number.isSafeInteger(change.revision) &&

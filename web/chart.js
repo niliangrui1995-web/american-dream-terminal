@@ -9,6 +9,9 @@ function plotColors(canvas){
 }
 const VOLUME_PERIOD=20;
 const VOLUME_COLOR=MA_COLORS[VOLUME_PERIOD];
+const SIGNAL_NAMES=['','强势股','趋势股','双强股','正式入选'];
+const signalDate=new Intl.DateTimeFormat('zh-CN',{timeZone:'America/New_York',
+  year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
 const DEFAULT_PRICE_SHARE=82,MIN_PRICE_SHARE=60;
 function panelHeights(tickY,share){
   // Retain room for the volume legend and bars on short screens.
@@ -184,6 +187,7 @@ class DailyChart{
     this.bind();
   }
   install(item,dailyRows){
+    if(this.item?.securityId!==item.securityId)this.signals=null;
     this.item=item;this.dailyRows=dailyRows;this.legendKey='';
     this.cycle??='day';
     this.index=item.category==='index';
@@ -462,7 +466,9 @@ class DailyChart{
     const legend=$('maLegend'),volLegend=$('volLegend');
     const legendEnd=enabled.length?(legend.offsetTop||6)+(legend.offsetHeight||20):0;
     const top=Math.min(split-40,Math.max(7,legendEnd+4));
-    const bottom=split-(this.index?26:1);
+    const signals=!this.index&&this.cycle==='day'&&this.signals?.size&&split>112&&
+      rows.slice(start,end+1).some(row=>this.signals.has(row[0]));
+    const bottom=split-(this.index?26:signals?17:1);
     const vBase=tickY-1,vTop=Math.min(vBase-12,split+(volLegend.offsetHeight||20)+7);
     const extremes=prefs.extremes&&n>6&&hi>lo&&bottom-top>135;
     const pad=Math.min((bottom-top)*.22,Math.max(extremes?21:13,(bottom-top)*.065));
@@ -551,7 +557,7 @@ class DailyChart{
       ctx.fillStyle=color;
       if(hasVol&&v>0){
         const vy0=Math.min(snap(vy(v)),snap(vBase)-1/d);
-        ctx.globalAlpha=cursor&&i===active?1:.69;
+        ctx.globalAlpha=cursor&&i===active ? .88 : .50;
         ctx.fillRect(l,vy0,bw,snap(vBase)-vy0);ctx.globalAlpha=1;
       }
       if(onlyClose(rows[i])){
@@ -563,7 +569,27 @@ class DailyChart{
       ctx.fillRect(l,bodyTop,bw,Math.max(1/d,snap(y(Math.min(open,close)))-bodyTop));
     }
     for(const p of enabled)series(this.ma[p],ma[p],y,1.45);
-    if(hasVol)series(this.volMA,ma[VOLUME_PERIOD],vy,1.45);
+    if(hasVol)series(this.volMA,ma[VOLUME_PERIOD],vy,1.8);
+    // A small rail below the price plot avoids concealing a wick or a label.
+    // Positions always use the exact daily bar, never a neighbouring session.
+    if(signals){
+      const cy=split-10;
+      for(let i=start;i<=end;i++){
+        const signal=this.signals.get(rows[i][0]);
+        if(!signal)continue;
+        const kind=signal[0],xx=x(i),radius=cursor&&i===active?5:Math.max(.75,Math.min(3.5,step*.37));
+        ctx.fillStyle=ink('signal'+kind)||axis;
+        if(kind===2)ctx.fillRect(xx-radius,cy-radius,radius*2,radius*2);
+        else{
+          ctx.beginPath();
+          if(kind===3){
+            ctx.moveTo(xx,cy-radius*1.25);ctx.lineTo(xx+radius*1.18,cy);
+            ctx.lineTo(xx,cy+radius*1.25);ctx.lineTo(xx-radius*1.18,cy);
+          }else ctx.arc(xx,cy,radius,0,Math.PI*2);
+          ctx.fill();
+        }
+      }
+    }
     ctx.globalAlpha=.72;
     line(left,lastY,right,lastY,lastColor,.85,[4,4]);
     ctx.globalAlpha=1;
@@ -639,12 +665,17 @@ class DailyChart{
         this.cycle==='day'&&this.item.repairedZeroDay===r[0]?'零成交记录已订正 · 收盘价和股数已核对':
         r[6]==='tencent_otc'?'场外交易记录':'';
       const dates=this.cycle==='day'?'':'<time>'+barDates(r)+'</time>';
+      const signal=!this.index&&this.cycle==='day'&&this.signals?.get(r[0]);
+      const signalInfo=signal?'<div class="signalDetail" data-path="'+signal[0]+'">'+
+        '<strong>'+SIGNAL_NAMES[signal[0]]+' · 终核</strong>'+
+        [50,120,250].map((n,j)=>pair('RPS '+n,signal[j+1]==null?'—':price(signal[j+1]/10,1))).join('')+
+        '<time>核验于 '+signalDate.format(new Date(signal[4]*1000))+' 美东</time></div>':'';
       tip.innerHTML='<header>'+cycleTitle(r,this.cycle)+(dates?' · '+r[9]+' 个交易日':'')+dates+'</header>'+
         ['开盘','最高','最低','收盘'].map((k,i)=>pair(k,i<3&&onlyClose(r)?'—':fmt(r[i+1]),prev==null?'':trend(priceDelta(r[i+1],prev)))).join('')+
         pair('涨跌幅',percent(pct),trend(pct))+
         (this.index?'':pair('成交量',volume(r[5])))+
         (hasVol?pair('20'+unit+'均量',volume(this.volMA[active])):'')+
-        (warning?'<small>'+warning+'</small>':'');
+        (warning?'<small>'+warning+'</small>':'')+signalInfo;
       const margin=W<550?8:16;
       const onLeft=x>(right+margin)/2;
       const belowMA=($('maLegend').offsetHeight||20)+20;

@@ -54,11 +54,14 @@ class TerminalTests(unittest.TestCase):
         self.assertFalse(self.request("/", method="HEAD")[0])
         self.assertIn(b'src="dream.svg"', page)
         self.assertEqual(self.request("/dream.svg")[1]["Content-Type"], "image/svg+xml")
-        for name in ("valuation.js", "market-sync.js", "updates.js"):
+        for name in ("valuation.js", "market-sync.js", "updates.js", "review.js"):
             self.assertIn(f'src="{name}"'.encode(), page)
             script, headers = self.request("/" + name)
             self.assertIn("javascript", headers["Content-Type"])
             self.assertEqual(script, (terminal.WEB / name).read_bytes())
+        css, headers = self.request("/review.css")
+        self.assertIn("text/css", headers["Content-Type"])
+        self.assertEqual(css, (terminal.WEB / "review.css").read_bytes())
 
     def test_local_clock_can_resolve_positions_without_sending_them_to_the_server(self):
         page, headers = self.request("/")

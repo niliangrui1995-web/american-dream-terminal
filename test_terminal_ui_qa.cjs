@@ -80,7 +80,7 @@ function fixture(n=1,dreamProfile,published=false){
     const symbol=id.slice(2),securityId='ID'+symbol;
     const basis={version,revision:'events',identityRevision:'issuer',through:day};
     const signature='sig'+state.generation, generated=state.generation;
-    const screening={version,day,generated,signature,ready:state.status,
+    const screening={version,day,generated,signature,ready:state.status,step:state.step,preliminary:state.preliminary,
       reportVersion:state.reportVersion??version,running:false,stale:!!state.stale,cloud:{revision:state.revision}};
     switch(url.split('?')[0]){
       case '/api/instruments':{
@@ -104,6 +104,8 @@ function fixture(n=1,dreamProfile,published=false){
           cloud:published?{revision:state.revision,saved:123,signedIn:true}:null};
       case '/api/screen/status':return screening;
       case '/api/screen':return {version,day,generated:state.moved?generated+1:generated,signature,rows:all.map(row),samples:{50:n,120:n,250:n},
+        step:state.step,preliminary:state.preliminary,review:state.review,
+        history:state.review?{membershipVerified:!state.preliminary,priorDays:1}:undefined,audit:{day,signature},
         comparison:state.comparison,counts:{pass:n},covered:n,total:n,eventsThrough:day,meta:{title:'QA',rules:['MRGC','SXHCG',''].map(name=>({name,expr:'C>0'})),
           branches:{MRGC:[],SXHCG:[]},percent:[],minMarketCap:1e10}};
       default: throw Error(url)
@@ -120,7 +122,9 @@ function fixture(n=1,dreamProfile,published=false){
     console:{error:e=>errors.push(String(e))},fetch:async url=>({ok:true,json:()=>reply(url),
       headers:{get:()=>url==='/api/screen'&&state.nextRevision||state.revision}})});
   const run=code=>vm.runInContext(code,env);
-  for(const name of ['names.js','chart.js','quotes.js','market-sync.js','updates.js','app.js','screen.js']){
+  Object.assign(env,vm.runInNewContext(readFileSync(join(__dirname,'web','profile.js'),'utf8')+
+    '\n({sameReview,advanceReview})'));
+  for(const name of ['names.js','chart.js','quotes.js','market-sync.js','updates.js','app.js','review.js','screen.js']){
     const source=readFileSync(join(__dirname,'web',name),'utf8');
     run(source.replace(/^boot\(\);$/m,''));
     if(name==='names.js')env.window.companySearch.load=()=>({});
@@ -179,14 +183,20 @@ test('the cloud refresh button reuses one status and refreshes a changed catalog
   assert.equal(button.disabled,false);
   assert.match(el('toast').textContent,/最新发布/);
   assert.equal(log.filter(p=>p==='/api/instruments').length,1);
-  state.revision='new';
+  state.revision='new';state.step=4;state.preliminary=false;
   await button.onclick();
   assert.equal(run('catalogRevision'),'new');
+  assert.equal(el('updated').textContent,'11-27 美东 · 已终核');
   assert.equal(log.filter(p=>p==='/api/instruments').length,2);
   assert.equal(log.filter(p=>p==='/api/update/status').length,3);
   assert.equal(log.includes('/api/screen/status'),false);
   assert.equal(checks(),2);
   assert.match(el('toast').textContent,/已加载/);
+  state.reportVersion=state.version-1;
+  await run('marketSync.check()');
+  assert.equal(el('updated').textContent,'11-27 美东 · 待核验');
+  assert.equal(run('[...screenLists.values()].every(group=>group.size===0)'),true);
+  assert.equal(el('screenSave').disabled,true);
 });
 
 test('the desktop screener still works without an updater, but cloud failures disable export',async()=>{
@@ -403,4 +413,92 @@ test('retrying a rejected action request keeps good bars and fetches the missing
  assert.equal(run('chart.item.id'),'s:QA001');assert.equal(el('notice').hidden,true);
  assert.equal(log.filter(s=>s.startsWith('/api/actions')&&s.endsWith('QA001')).length,2);
  assert.equal(log.filter(s=>s.startsWith('/api/bars')&&s.endsWith('QA001')).length,1);
+});
+
+function addReview(state){
+  state.generation=1795800000;
+  state.step=4;state.preliminary=false;
+  state.changes={QA002:{hits:[],values:[0,0,0],status:'fail'}};
+  state.review={priorDay:'2026-11-25',comparable:true,items:{
+    IDQA000:{previousPath:1,streak:2,drawdown:.204,highGap:-.21,ranks:[null,1,4],previousRanks:[null,9,3]},
+    IDQA001:{previousPath:0,streak:1},IDQA002:{previousPath:2},IDQA003:{previousPath:1,streak:3}},
+    departed:[{securityId:'prior-issue',symbol:'QA000',previousPath:3}],
+    series:{IDQA000:[['2026-11-25',1,920,994,912,state.generation-1],
+      ['2026-11-24',2,980,950,960,state.generation-1],['2026-11-26',2,999,999,999,state.generation+1]]}};
+}
+test('verified deltas filter and sort independently, including old tickers with no current chart',async()=>{
+  const {state,el,ready,settle,run}=fixture(4);addReview(state);
+  await ready();el('screenOpen').click();await settle();
+  const change=key=>el('screenChanges').onclick({target:{closest:()=>({dataset:{change:key}})}});
+  assert.equal(el('screenChanges').hidden,false);
+  assert.match(el('screenChanges').innerHTML,/今日入选<b>3.*新增入选<b>1.*连续入选<b>2.*今日退出<b>2.*新增双强<b>1/);
+  change('new');assert.match(el('screenList').innerHTML,/QA001/);
+  assert.doesNotMatch(el('screenList').innerHTML,/QA000/);
+  change('kept');assert.match(el('screenList').innerHTML,/QA000.*QA003/);
+  change('upgraded');assert.match(el('screenDetail').innerHTML,/新增双强.*第 1 ↑8/);
+  change('exit');assert.match(el('screenList').innerHTML,/QA002.*已离池/);
+  assert.match(el('screenDetail').innerHTML,/退出 · 技术条件未通过/);
+  el('screenList').onclick({target:{closest:()=>({dataset:{symbol:'QA000'},querySelector:()=>el('old')})}});
+  assert.match(el('screenDetail').innerHTML,/未关联同代码/);
+  assert.doesNotMatch(el('screenDetail').innerHTML,/screenChart|data-pin/);
+  assert.equal(run('screenLists.get("pass").size'),3);
+  el('screenCapMin').value='102';el('screenCapMin').oninput();
+  assert.equal(el('screenCount').textContent,'共 1 只');
+  assert.doesNotMatch(el('screenList').innerHTML,/已离池/);
+});
+
+test('resume skips seen issues, deliberately skipped or failed charts stay unread, new batches reset',async()=>{
+  const {state,el,ready,settle,run,errors}=fixture(4);addReview(state);await ready();
+  el('screenOpen').click();await settle();el('screenReview').click();await settle();
+  assert.equal(el('reviewPane').hidden,false);
+  assert.match(el('reviewBody').innerHTML,/双强股.*21.00%.*20.40%/);
+  assert.match(el('reviewProgress').textContent,/已看 1 \/ 3/);
+  assert.match(el('instruments').innerHTML,/已复盘/);
+  el('reviewSkip').click();await settle();
+  assert.equal(run('selected'),'s:QA001');
+  assert.equal(run('reviewUI.viewed("s:QA000")'),false);
+  assert.equal(run('reviewUI.viewed("s:QA001")'),true);
+  state.failBars=true;el('reviewNext').click();await settle();
+  assert.equal(run('reviewUI.viewed("s:QA003")'),false);
+  assert.equal(el('notice').hidden,false);
+  assert.equal(errors.length,1);
+  state.failBars=false;el('notice').querySelector('button').click();await settle();
+  assert.equal(run('reviewUI.viewed("s:QA003")'),true);
+  el('reviewClose').click();el('resumePicks').click();await settle();
+  assert.equal(run('selected'),'s:QA000');
+  assert.equal(el('reviewToggle').textContent,'收起复盘');
+  state.generation++;await run('marketSync.check()');await settle();
+  assert.equal(el('reviewPane').hidden,true);
+  assert.equal(run('reviewUI.viewed("s:QA000")'),false);
+  assert.match(el('resumePicks').textContent,/开始复盘/);
+  run('chart.changeCycle("week");priceMode="raw"');
+  el('resumePicks').click();await settle();
+  assert.equal(run('selected'),'s:QA000');
+  assert.equal(run('chart.cycle'),'day');
+  assert.equal(run('priceMode'),'forward');
+});
+
+test('signals require confirmed identities and a fresh batch, hide on demand, and never mark a preview',async()=>{
+  const {state,run,el,ready,settle}=fixture(4);addReview(state);
+  state.preliminary=true;state.step=3;
+  state.review.series.IDQA000.push(null,['2026-11-26',1,988,999,999,-1],
+    ['2026-11-26',2,1111,900,null,state.generation-1],
+    ['2026-11-26',4,900,950,950,null]);
+  await ready();await settle();
+  assert.equal(run('chart.signals.size'),1);
+  assert.equal(run('chart.signals.get("2026-11-25")[0]'),1);
+  assert.match(el('updated').textContent,/初选/);
+  state.preliminary=false;state.step=4;state.generation+=2;
+  await run('marketSync.check()');
+  assert.equal(run('chart.signals.get("2026-11-27")[0]'),3);
+  assert.match(el('updated').textContent,/已终核/);
+  el('signalCheck').checked=false;el('signalCheck').onchange();
+  assert.equal(run('chart.signals'),null);
+  el('signalCheck').checked=true;el('signalCheck').onchange();
+  assert.equal(run('chart.signals.has("2026-11-27")'),true);
+  state.stale=true;await run('marketSync.check()');
+  assert.equal(run('chart.signals.size'),0);
+  assert.equal(el('screenChanges').hidden,true);
+  assert.equal(el('screenReview').hidden,true);
+  assert.equal(el('reviewToggle').hidden,true);
 });

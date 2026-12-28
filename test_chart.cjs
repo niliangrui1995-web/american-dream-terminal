@@ -231,6 +231,23 @@ function plot(width=1000,height=410,isIndex=false){
   return {chart,box,palette,events,text,rects,chips,strokes,paint};
 }
 
+test('only an exact daily session shows the verified path, scores and verification time',()=>{
+  const {chart,paint,palette,rects}=plot();
+  const hover=getElementById('hover'),day=chart.rows[83][0];
+  chart.signals=new Map([[day,[2,999,null,967,1798460000]]]);
+  palette['--signal2']='#987abc';
+  chart.pointer={index:83,y:null};paint();
+  assert.match(hover.innerHTML,/趋势股 · 终核.*RPS 50.*99.9.*RPS 120.*—.*RPS 250.*96.7.*核验于/);
+  const dot=rects.find(r=>r.color==='#987abc');
+  assert.ok(dot&&Math.abs(dot.x+dot.w/2-(chart.geom.left+(83-chart.start+.5)*chart.geom.step))<.001);
+  chart.pointer={index:82,y:null};paint();assert.doesNotMatch(hover.innerHTML,/终核/);
+  chart.changeCycle('week');chart.pointer={index:chart.rows.length-1,y:null};paint();
+  assert.doesNotMatch(hover.innerHTML,/终核/);
+  assert.equal(rects.some(r=>r.color==='#987abc'),false);
+  chart.install({id:'s:OTHER',securityId:'other'},chart.dailyRows);
+  assert.equal(chart.signals,null);
+});
+
 test('theme change repaints candles, both MA20 lines and cursor without losing the active bar',()=>{
   const {chart,palette,rects,strokes,chips,paint}=plot();
   const pointer=chart.pointer={index:83,y:null},start=chart.start;

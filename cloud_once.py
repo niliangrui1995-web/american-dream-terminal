@@ -143,12 +143,18 @@ def display(snapshot, pricing, update, screen):
             or quotes["identityRevision"] != identity or quotes["version"] != snapshot.version
             or caps["version"] != snapshot.version or pricing.error):
         raise ValueError("复权或市值数据版本不一致")
+    # Ship long series on demand with the issue's action ledger. Keep the
+    # verified result on disk unchanged, including its full digest.
+    public = report
+    review = report.get("review") or {}
+    if review.get("series"):
+        public = dict(report, review={k: v for k, v in review.items() if k != "series"})
     api = {
         "health": snapshot.health,
         "instruments": snapshot.catalog[0],
         "quotes": encode(quotes),
         "market-caps": encode(caps),
-        "screen": encode(report),
+        "screen": encode(public),
         "sparks": encode({key: snapshot.sparks[key] for key in blocks.TAPE if key in snapshot.sparks}),
     }
     fields = {name: blocks.pack(data) for name, data in api.items()}
@@ -167,6 +173,8 @@ def display(snapshot, pricing, update, screen):
                 layout=2, ledgerThrough=quotes["through"],
                 hasCaps=bool(caps.get("caps")),
                 basis=quotes["revision"], identity=identity, update=details, screen=status)
+    if review.get("seriesDigest"):
+        info["signalDigest"] = review["seriesDigest"]
     return info, block
 
 
@@ -445,6 +453,7 @@ def _publish_once(sender, offline, deploy_site, now, phase):
     info["builder"] = blocks.builder_revision()
     same = (all(info[field] == before.get(field) for field in
                 ("asof", "version", "count", "identity", "basis", "layout", "ledgerThrough"))
+            and info.get("signalDigest") == before.get("signalDigest")
             and info["builder"] == before.get("builder") and marks == old)
     cache = None if same else LedgerCache(DATA / "updates" / "cloud-ledgers-v1.gz", info["builder"],
                                          snapshot, pricing.book)
@@ -453,7 +462,8 @@ def _publish_once(sender, offline, deploy_site, now, phase):
         if deploy_site:
             yield "site", blocks.site_block(), ""
         if not same:
-            yield from blocks.market_blocks(snapshot, pricing, old, marks=marks, cache=cache)
+            yield from blocks.market_blocks(snapshot, pricing, old, marks=marks, cache=cache,
+                                            signals=(screen.result.get("review") or {}).get("series"))
         yield "api", api, ""
 
     def validate():

@@ -81,11 +81,12 @@
 .screenTicker small,.detailHeading small{white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;color:var(--muted);font-size:11px}
 .leading{color:#dfc79b;font-weight:600!important}
 .routeTag,.ruleFlag,.detailStatus{font:550 11px var(--ui);padding:3px 6px;border-radius:5px}
-.routeTag,.detailStatus.pass,.ruleFlag.yes{color:var(--sea);background:#163733}
+.routeTag{--path:var(--signal1)}
+.routeTag.trend{--path:var(--signal2)}
+.routeTag.both{--path:var(--signal3)}
+.routeTag,.detailStatus.pass{color:var(--path,var(--label));background:color-mix(in srgb,currentColor 10%,transparent)}
+.ruleFlag.yes{color:var(--label);background:var(--raise)}
 .routeTag+.routeTag{margin-left:4px}
-.routeTag.trend{color:#cdb7ff;background:#312a49}
-.routeTag.both,.detailStatus.both{color:#f4cc87;background:#3c3020}
-#screenGroups [data-group="both"][aria-pressed=true]{color:#ffda99;background:#493820}
 .condition{font-size:12px;color:var(--muted)}
 #screenPager{flex:none;gap:9px;padding:6px 15px;color:var(--muted);font-size:12px;border-top:1px solid var(--stroke)}
 #screenCount{margin-right:auto}
@@ -110,12 +111,12 @@
 .screenMetrics small{font-size:12px;color:var(--muted);line-height:20px}
 .screenMetrics strong{font:550 13px var(--numbers);margin-top:2px}
 .signalLegend{gap:15px;font-size:11px;margin-top:14px}
-.yes{color:var(--sea)}
-.no{color:#f49488}
+.yes{color:var(--signal2)}
+.no{color:var(--warm)}
 .na{color:var(--muted)}
 .pathGroup{border-bottom:1px solid var(--stroke);padding:12px 0}
 .pathHeader{margin:2px 0 8px}
-.ruleFlag.no{background:#392628}
+.ruleFlag.no{background:color-mix(in srgb,var(--warm) 10%,transparent)}
 .ruleFlag.na{background:var(--raise)}
 .pathLine{display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.7;color:var(--label);padding:4px 0}
 .pathLine b{color:var(--label);font-weight:550;margin-right:4px}
@@ -151,15 +152,7 @@
 :where(html[data-theme="light"]) #screenCap[data-active=true] input:not(:placeholder-shown){background:var(--select)}
 :where(html[data-theme="light"]) #screenCap input[aria-invalid=true]{background:var(--warning-wash)}
 :where(html[data-theme="light"]) #screenCapClear:hover{background:var(--select)}
-:where(html[data-theme="light"]) .routeTag,
-:where(html[data-theme="light"]) .detailStatus.pass,
-:where(html[data-theme="light"]) .ruleFlag.yes{background:var(--pass-wash)}
-:where(html[data-theme="light"]) .routeTag.trend{color:var(--trend);background:var(--trend-wash)}
-:where(html[data-theme="light"]) .routeTag.both,
-:where(html[data-theme="light"]) .detailStatus.both,
-:where(html[data-theme="light"]) #screenGroups [data-group="both"][aria-pressed=true]{color:var(--warm);background:var(--warning-wash)}
-:where(html[data-theme="light"]) .no{color:#a23225}
-:where(html[data-theme="light"]) .ruleFlag.no{background:#f9e8e3}
+#screenGroups [data-group="both"][aria-pressed=true]{color:var(--signal3);background:color-mix(in srgb,var(--signal3) 10%,transparent)}
 @media(min-width:1181px) and (max-width:1400px){
  #screenGroups button{padding-inline:7px}
  #screenCap input{width:70px}

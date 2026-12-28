@@ -59,6 +59,16 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('updates').dataset.phase=state;
     $('updateState').textContent=busy?'更新中':u.error?'待重试':'自动更新';
     $('targetDay').textContent=u.day?u.day+' 美东':'';
+    const s=u.screening,verified=s?.ready&&!s.stale&&!s.running&&!s.error&&s.day===u.day&&!s.waiting&&
+      s.version===u.version&&(s.reportVersion??s.version)===u.version;
+    const brief=u.overdue?'已过期':busy||s?.running?'核验中':u.error||s?.error?'待重试':
+      !verified?'待核验':s.preliminary?'初选':s.preliminary===false&&s.step===4?'已终核':'待核验';
+    if(u.day){
+      $('updated').textContent=u.day.slice(5)+' 美东 · '+brief;
+      $('updated').dateTime=u.day;
+      $('updates').title=u.day+' 美东收盘 · '+(brief==='已终核'?'日线已核验 · 正式名单':brief)+' · 查看更新详情';
+    }
+    $('updates').dataset.verdict=brief;
     $('syncNote').textContent=[u.error,u.message,u.backlog?'另有 '+u.backlog+' 个交易日待复查':''].filter(Boolean).join(' · ');
     $('syncStocks').textContent=qty(u.stocks)+' / '+qty(u.stockTotal);
     $('syncIndices').textContent=qty(u.indices)+' / '+qty(u.indexTotal);
@@ -103,6 +113,8 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
   };
   function offline(){
     $('updates').dataset.phase='error';$('updateState').textContent='服务离线';
+    $('updates').dataset.verdict='离线';$('updates').title='未连上行情服务，显示上次行情';
+    $('updated').textContent=($('updated').dateTime||'').slice(5)+' · 离线';
     $('syncNote').textContent='未连上行情服务，请检查连接后重试。';
     $('checkNow').disabled=false;$('checkNow').lastElementChild.textContent='重新连接';
     userChecking=false;

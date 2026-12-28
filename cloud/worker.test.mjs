@@ -290,7 +290,7 @@ async function signIn(app,transition=false) {
 
 // Exercise the actual login scripts with a controllable frame clock. Canvas
 // appearance is checked in a browser. This fixture checks access and timing.
-function opening({reduced=false,noCanvas=false,theme="light",width=1280,height=720}={}) {
+function opening({reduced=false,noCanvas=false,theme="light",width=1280,height=720,storage,day}={}) {
   const html=readFileSync(new URL("./login.html",import.meta.url),"utf8");
   let now=0,serial=0,draws=0;
   const frames=new Map(),timers=new Map(),nodes=new Map();
@@ -318,10 +318,11 @@ function opening({reduced=false,noCanvas=false,theme="light",width=1280,height=7
     return nodes.get(id);
   }
   const root=node("html"),access=node(".access"),window=node("window");
+  if(day)root.dataset.localDay=day;
   root.dataset.theme=theme;
   const document=Object.assign(node("document"),{documentElement:root,body:node("body"),
     querySelector:node,getElementById:key=>node("#"+key),createElement:node});
-  const scope={document,window,innerWidth:width,innerHeight:height,devicePixelRatio:1,
+  const scope={document,window,localStorage:storage,innerWidth:width,innerHeight:height,devicePixelRatio:1,
     matchMedia:()=>Object.assign(node("media"),{matches:reduced}),performance:{now:()=>now},
     Path2D:class{},requestAnimationFrame:fn=>{frames.set(++serial,fn);return serial;},
     cancelAnimationFrame:id=>frames.delete(id),clearTimeout:id=>timers.delete(id),
@@ -364,6 +365,32 @@ test("the full-width opening precedes the wordmark and Google button in both pal
     assert.equal(f.access.inert,false);
     assert.equal(f.document.activeElement,f.node("#brand"));
   }
+});
+
+test("only a completed local-day opening shortens the next visit, with full replay and no login state",()=>{
+  const data=new Map(),storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
+  const args={storage,day:"2026-12-27"};
+  const first=opening(args);
+  first.advance(1500);
+  assert.equal(data.size,0);
+  first.advance(4800);
+  assert.deepEqual([...data],[["dream.openingDay",args.day]]);
+  const repeat=opening(args);
+  repeat.advance(450);
+  assert.equal(repeat.root.dataset.scene,"reveal");
+  assert.equal(repeat.access.inert,true);
+  repeat.advance(750);
+  assert.equal(repeat.root.dataset.scene,"ready");
+  assert.equal(repeat.access.inert,false);
+  repeat.node(".replay").fire("click");
+  repeat.advance(1600);
+  assert.equal(repeat.root.dataset.scene,"film");
+  const tomorrow=opening({...args,day:"2026-12-28"});
+  tomorrow.advance(1500);
+  assert.equal(tomorrow.root.dataset.scene,"film");
+  const blocked=opening({storage:{getItem(){throw Error()},setItem(){throw Error()}}});
+  blocked.node(".skip").fire("click");
+  assert.equal(blocked.access.inert,false);
 });
 
 test("reduced motion, unavailable canvas and skipping never strand a user outside sign-in",()=>{
@@ -447,12 +474,13 @@ test("Google sign-in stays on one line without a personal profile or iframe marg
     }}}},
     window:{addEventListener(){}},setTimeout(){},clearTimeout(){}
   });
-  assert.deepEqual(button,{type:"standard",theme:"outline",size:"medium",text:"signin_with",
-    shape:"rectangular",width:208,logo_alignment:"center",locale:"zh_CN"});
+  assert.deepEqual(button,{type:"standard",theme:"outline",size:"medium",text:"continue_with",
+    shape:"pill",width:224,logo_alignment:"left",locale:"zh_CN"});
   const rule=html.match(/#google-login\s*\{([^}]+)\}/)[1];
   assert.match(rule,/overflow:hidden/);
   assert.match(rule,/color-scheme:only light/);
-  assert.match(rule,/width:208px;height:32px/);
+  assert.match(rule,/width:224px;height:32px/);
+  assert.match(rule,/border-radius:999px/);
   assert.ok(html.indexOf('id="google-login"')<html.indexOf('class="instruction"'));
   assert.match(html,/仅限已授权账号/);
 });
@@ -523,7 +551,7 @@ test("only the login page is public and publishing is independently authenticate
   assert.equal(landing.headers.get("Cache-Control"), "no-store");
   assert.match(await landing.text(), /accounts\.google\.com\/gsi\/client/);
   for (const path of ["/api/screen", "/api/instruments", "/api/quotes","/api/bars?id=s:SPCX",
-    "/api/timezone","/clocks.js","/zone-map.js","/timezones.json","/market-sync.js","/updates.js",
+    "/api/timezone","/clocks.js","/zone-map.js","/timezones.json","/market-sync.js","/updates.js","/review.js","/review.css",
     forecastPath,"/api/valuation?id=s:SPCX&feed=reported","/valuation.js",
     "/api/actions?id=s:SPCX","/api/market-caps","/api/logo?id=s:SPCX&v="+logoTag,"/api/update/status","/api/screen/status",
     "/api/health","/api/sparks","/app.js","/company-names.local.json"]) {
@@ -912,6 +940,39 @@ test("profile updates accept only typed preferences, bounded batches and same-or
   assert.equal((await user.post(valid)).status,200);
 });
 
+test("cross-device reviews merge issue IDs per edition and do not alter watchlists or other accounts",async t=>{
+  const {client,login}=setupProfiles(t);
+  const a=await client(),b=await client();
+  const batch={day:"2026-12-24",signature:"d".repeat(64),generated:1798460000};
+  a.account.review(batch,"s:NVDA",true);
+  a.account.put("showSignals",false);
+  b.account.review(batch,"s:AAPL",true);
+  await a.save();await b.save();
+  const sid=id=>securities.get("s:"+id).securityId;
+  const result=async()=> (await login()).seed.fields;
+  const shared=await result();
+  assert.deepEqual(shared,{reviewProgress:{...batch,current:sid("AAPL"),seen:[sid("NVDA"),sid("AAPL")]},showSignals:false});
+  assert.deepEqual((await login(secondary)).seed.fields,{});
+  a.account.review(batch,"s:NVDA",false);await a.save();
+  assert.deepEqual((await result()).reviewProgress.seen,[sid("AAPL")]);
+  const next={...batch,generated:batch.generated+30,signature:"a".repeat(64)};
+  b.account.review(next,"s:SPCX",true);await b.save();
+  a.account.review(batch,"s:NVDA",true);await a.save();
+  assert.deepEqual((await result()).reviewProgress,{...next,current:sid("SPCX"),seen:[sid("SPCX")]});
+});
+
+test("review progress requires unique issue IDs and a typed, dated edition",async t=>{
+  const {login}=setupProfiles(t),a=await login(),id=securities.get("s:NVDA").securityId;
+  const valid={day:"2026-12-24",signature:"f".repeat(64),generated:1798460000,seen:[id],current:id};
+  const post=fields=>a.post({revision:0,request:crypto.randomUUID(),fields});
+  for(const bad of [{day:"2026-02-30"},{generated:0},{signature:"incorrect"},{seen:[id,id]},
+      {seen:["NVDA"]},{current:"i:SPX"},{account:"other"}]){
+    assert.equal((await post({reviewProgress:{...valid,...bad}})).status,422);
+  }
+  assert.equal((await post({showSignals:1})).status,422);
+  assert.equal((await post({reviewProgress:valid,showSignals:true})).status,200);
+});
+
 test("only the original owner imports legacy data once, and a cleared watchlist remains empty",async t=>{
   const {client,login}=setupProfiles(t);
   const old={watch:["i:SPX","s:SPCX","i:SPX","gone"],recent:["s:NVDA","s:XYZ"],prefs:{...prefs,grid:false},
@@ -1295,7 +1356,11 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal((await bridge("block",partial,{"X-Block":"site","X-Digest":sha(partial)})).status,422);
   const incomplete=frame({...updatedSite,"updates.js":gzipSync("incomplete")});
   assert.equal((await bridge("block",incomplete,{"X-Block":"site","X-Digest":sha(incomplete)})).status,422);
-  const additions=["clocks.js","zone-map.js","timezones.json","profile.js","market-sync.js","updates.js"];
+  for(const only of ["review.js","review.css"]){
+    const half=frame({...updatedSite,[only]:gzipSync("incomplete")});
+    assert.equal((await bridge("block",half,{"X-Block":"site","X-Digest":sha(half)})).status,422);
+  }
+  const additions=["clocks.js","zone-map.js","timezones.json","profile.js","market-sync.js","updates.js","review.js","review.css"];
   for(const name of additions)
     updatedSite[name]=gzipSync(readFileSync(new URL("../web/"+name,import.meta.url)));
   await upload("site",updatedSite);
@@ -1303,7 +1368,8 @@ test("publication verifies complete slots and version, allows only signed-in rea
   for(const name of additions){
     const result=await read("/"+name);
     assert.equal(result.status,200);
-    assert.ok(result.headers.get("Content-Type").startsWith(name.endsWith(".js")?"text/javascript":"application/json"));
+    const type=name.endsWith(".js")?"text/javascript":name.endsWith(".css")?"text/css":"application/json";
+    assert.ok(result.headers.get("Content-Type").startsWith(type));
     assert.deepEqual(Buffer.from(await result.arrayBuffer()),updatedSite[name]);
   }
   const script=await read("/valuation.js");

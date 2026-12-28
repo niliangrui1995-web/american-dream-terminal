@@ -34,7 +34,11 @@ class BlockTests(unittest.TestCase):
         scripts = re.findall(r'<script[^>]+src="([^"]+)"', page)
         for name in ("market-sync.js", "updates.js", "names.js"):
             self.assertLess(scripts.index(name), scripts.index("app.js"))
-        self.assertLess(scripts.index("app.js"), scripts.index("screen.js"))
+        self.assertLess(scripts.index("app.js"), scripts.index("review.js"))
+        self.assertLess(scripts.index("review.js"), scripts.index("screen.js"))
+        self.assertIn('href="review.css"', page)
+        self.assertEqual(gzip.decompress(blocks.extract(site, "review.css")),
+                         (blocks.WEB / "review.css").read_bytes())
         for name in scripts:
             self.assertEqual(gzip.decompress(blocks.extract(site, name)), (blocks.WEB / name).read_bytes())
 
@@ -325,6 +329,16 @@ class OneShotTests(unittest.TestCase):
 
     def display(self):
         return once.display(self.snap, self.pricing, dict(day=self.day), self.screen)
+
+    def test_long_review_series_stay_out_of_the_shared_screen_response(self):
+        history = {"abc": [["2026-12-23", 1, 940, 991, 968, 1798146000]]}
+        self.report["review"] = dict(series=history, seriesDigest="c"*64, items={"abc": {"streak": 2}})
+        info, api = self.display()
+        shown = json.loads(gzip.decompress(blocks.extract(api, "screen")))
+        self.assertEqual(info["signalDigest"], "c"*64)
+        self.assertNotIn("series", shown["review"])
+        self.assertEqual(shown["review"]["items"]["abc"]["streak"], 2)
+        self.assertEqual(self.report["review"]["series"], history)
 
     def test_published_schedule_starts_at_next_real_close_plus_thirty_minutes(self):
         info, _ = self.display()

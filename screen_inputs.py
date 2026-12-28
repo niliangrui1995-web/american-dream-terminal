@@ -48,7 +48,7 @@ def fingerprint(snapshot, root=HOME, source=INPUT):
     files += [Path(__file__).with_name(n + ".py") for n in (
         "screener", "screen_inputs", "daily_store", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
         "security_master", "price_basis", "point_in_time", "close_review", "verify_screen", "universe",
-        "market_sessions", "screen_publication", "zero_review", "strategy_modes", "quote_identity", "verify_rules")]
+        "market_sessions", "screen_publication", "screen_review", "zero_review", "strategy_modes", "quote_identity", "verify_rules")]
     # A Git checkout resets mtimes even on a UI-only release. Read editable
     # rules afresh, including equal-length edits that preserve their timestamps.
     data = [(f.name, store.file_hash(f) if f.suffix == ".parquet" else hashlib.sha256(f.read_bytes()).hexdigest())

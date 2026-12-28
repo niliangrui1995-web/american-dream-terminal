@@ -27,7 +27,8 @@ const baseResources = [
 // Sites published before the clocks or valuation panel remain readable.
 const clockResources = ["clocks.js", "zone-map.js", "timezones.json"];
 const updateResources = ["market-sync.js", "updates.js"];
-const resources = new Set([...baseResources, "valuation.js", "profile.js", ...clockResources, ...updateResources]);
+const reviewResources = ["review.js", "review.css"];
+const resources = new Set([...baseResources, "valuation.js", "profile.js", ...clockResources, ...updateResources, ...reviewResources]);
 const slots = ["site", "api", ...Array.from({length: 256}, (_, i) => "h"+i),
   ...Array.from({length: 16}, (_, i) => "d"+i)];
 const allow = new Set(slots);
@@ -126,7 +127,7 @@ function split(slot, bytes) {
   }
   if (length+n+4!==bytes.byteLength) throw Error("size");
   if (slot==="site" && baseResources.some(name=>!fields[name])) throw Error("site");
-  if (slot==="site") for (const group of [clockResources,updateResources]) {
+  if (slot==="site") for (const group of [clockResources,updateResources,reviewResources]) {
     if (group.some(name=>fields[name]) && group.some(name=>!fields[name]))throw Error("incomplete resources");
   }
   if (slot==="api" && Object.values(paths).some(name=>!fields[name])) throw Error("api");

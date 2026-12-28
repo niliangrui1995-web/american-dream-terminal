@@ -246,7 +246,7 @@ def publish(root, snapshot, pool, quotes, payload, *, before_commit=None):
                           traded=eligible, membershipVerified=day == edition,
                           pendingListings=pending, digest=digest)
             if before_commit:
-                before_commit(result)
+                before_commit(result, db)
         return result
 
 
