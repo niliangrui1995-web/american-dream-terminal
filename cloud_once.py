@@ -25,17 +25,17 @@ import daily_store as store
 from daily_update import DailyUpdater, calendar, checkpoints
 from intraday import schedule as market_hours
 import market_cap
+from market_paths import DATA, ROOT
 from market_sessions import DELAY
+from market_snapshot import Snapshot, encode
 from point_in_time import archived
-from price_basis import QuoteBasis
+from price_basis import QuoteBasis, version as basis_version
 import screener
 import screen_publication
 from screen_data import read_json, save_json
 from screen_service import ScreenService, quote_retry_due
-import terminal
 
 USER_AGENT = "AmericanDreamTerminal/1.0 (daily sync; +https://github.com/niliangrui1995-web/american-dream-terminal)"
-ROOT = terminal.ROOT
 LOG = logging.getLogger("once")
 
 
@@ -61,6 +61,14 @@ def read_key(path):
     if not re.fullmatch(r"[a-zA-Z0-9_-]{43}", key):
         raise ValueError("同步密钥格式错误")
     return key
+
+
+def verify_readback(remote, expected):
+    """Verify the committed manifest, ignoring separately staged blocks and storage stats."""
+    if remote.get("revision") != expected["revision"]:
+        raise ValueError("远端版本已变化，需重新核对")
+    if remote.get("active") != expected["active"] or remote.get("info") != expected["info"]:
+        raise ValueError("远端版本号相同，但分块清单或发布信息与预期不符")
 
 
 class Sender:
@@ -96,11 +104,10 @@ class Sender:
 
     def publish(self, state, info, active):
         rev = str(uuid.uuid4())
-        data = dict(previous=state["revision"], revision=rev, active=active, info=info)
-        if self.send("publish", terminal.encode(data)).get("revision") != rev:
+        data = encode(dict(previous=state["revision"], revision=rev, active=active, info=info))
+        if self.send("publish", data).get("revision") != rev:
             raise ValueError("没有收到版本回执")
-        if self.state()["revision"] != rev:
-            raise ValueError("发布后读回的版本不符")
+        verify_readback(self.state(), json.loads(data))
         return rev
 
 
@@ -128,7 +135,7 @@ def display(snapshot, pricing, update, screen):
     if any(status.get(field) != report.get(field) for field in
            ("signature", "generated", "step", "preliminary")):
         raise ValueError("发布期间选股批次发生变化")
-    caps["revision"] = blocks.digest(terminal.encode(caps))[:16]
+    caps["revision"] = blocks.digest(encode(caps))[:16]
     identity = str(snapshot.issue_stamp)
     if (quotes["through"] < report["day"] or caps["day"] != report["day"]
             or caps["identityRevision"] != identity
@@ -138,15 +145,15 @@ def display(snapshot, pricing, update, screen):
     api = {
         "health": snapshot.health,
         "instruments": snapshot.catalog[0],
-        "quotes": terminal.encode(quotes),
-        "market-caps": terminal.encode(caps),
-        "screen": terminal.encode(report),
-        "sparks": terminal.encode({key: snapshot.sparks[key] for key in blocks.TAPE if key in snapshot.sparks}),
+        "quotes": encode(quotes),
+        "market-caps": encode(caps),
+        "screen": encode(report),
+        "sparks": encode({key: snapshot.sparks[key] for key in blocks.TAPE if key in snapshot.sparks}),
     }
     fields = {name: blocks.pack(data) for name, data in api.items()}
     for key, (_, style, src, digest, mime) in logos.items():
         if style != "inline":
-            fields["l:" + key] = terminal.encode([company_logos.source_url(src), digest, mime])
+            fields["l:" + key] = encode([company_logos.source_url(src), digest, mime])
     block = blocks.frame(fields)
     details = dict(update, version=snapshot.version, identityRevision=identity,
                    capRevision=caps["revision"], basisRevision=quotes["revision"])
@@ -196,7 +203,7 @@ def retry_due(report, status, now, attempts=0):
 
 
 def screen_once(snapshot, day, now, progress, *, batches=(), force=False, offline=False):
-    screen = ScreenService(terminal.DATA / "screening")
+    screen = ScreenService(DATA / "screening")
     current = screen.state(snapshot, day)
     previous = screen.result if current["day"] == day else None
     attempts = progress.get("quoteAttempts", 0) if progress.get("day") == day else 0
@@ -239,7 +246,7 @@ def recover_previous(snapshot, now, progress):
     review = close_review.current(snapshot, day)
     if not review:
         return snapshot
-    screen = ScreenService(terminal.DATA / "screening")
+    screen = ScreenService(DATA / "screening")
     result = screen.result or {}
     if (review.get("step") == 4 and result.get("day") == day and result.get("step") == 4
             and not result.get("preliminary") and archived(screen.root, result)):
@@ -269,7 +276,7 @@ def update_once(snapshot, now, *, offline=False):
     """Use exactly the desktop updater and rule engine, without a server or a scheduling loop."""
     if now.utcoffset() is None:
         raise ValueError("更新时刻缺少时区")
-    path = terminal.DATA / "updates" / "cloud-progress.json"
+    path = DATA / "updates" / "cloud-progress.json"
     progress = read_json(path, {})
     batches = []
     if offline:
@@ -375,8 +382,7 @@ def upload(sender, state, info, jobs, *, parallel=3, validate=None, rebuild_quar
         info.pop("historyStamps", None)
     if active == state["active"] and comparable(info) == comparable(state["info"]):
         revision = state["revision"]
-        if sender.state()["revision"] != revision:
-            raise ValueError("发布期间远端版本已变化，需重新核对")
+        verify_readback(sender.state(), state)
     else:
         revision = sender.publish(state, info, active)
     return dict(revision=revision, blocks=count, bytes=size, day=info["asof"], count=info["count"])
@@ -395,7 +401,7 @@ def publish_once(sender, *, offline=False, deploy_site=False, now=None):
     try:
         return _publish_once(sender, offline, deploy_site, now, phase)
     except Exception as exc:
-        path = terminal.DATA / "updates" / "cloud-progress.json"
+        path = DATA / "updates" / "cloud-progress.json"
         try:
             progress = read_json(path, {})
             # An exception's message can include URLs or private filenames.
@@ -414,10 +420,10 @@ def _publish_once(sender, offline, deploy_site, now, phase):
     if source and not re.fullmatch("[0-9a-f]{40}", source):
         raise ValueError("DREAM_SOURCE_SHA 应为 40 位小写十六进制 Git 提交号")
     now = now or datetime.now(timezone.utc)
-    screener.strategies(terminal.DATA / "screening", require_private=True)
+    screener.strategies(DATA / "screening", require_private=True)
     # Download, validate and screen even if the edge is temporarily unreachable.
     phase.name = "update-and-screen"
-    snapshot, status, screen = update_once(terminal.Snapshot(), now, offline=offline)
+    snapshot, status, screen = update_once(Snapshot(), now, offline=offline)
     phase.name = "snapshot"
     pricing = QuoteBasis(screen.root)
     info, api = display(snapshot, pricing, status, screen)
@@ -452,7 +458,7 @@ def _publish_once(sender, offline, deploy_site, now, phase):
         screener.strategies(screen.root, require_private=True)
         current = screen.state(snapshot, status["day"])
         if (snapshot.refreshed() is not snapshot or
-                terminal.basis_version(screen.root) != info["basis"] or
+                basis_version(screen.root) != info["basis"] or
                 current["signature"] != info["screen"]["signature"] or current["stale"] or
                 current["generated"] != info["screen"]["generated"] or
                 (not current["preliminary"] and not archived(screen.root, screen.result)) or
@@ -462,7 +468,7 @@ def _publish_once(sender, offline, deploy_site, now, phase):
     phase.name = "publish"
     result = upload(sender, state, info, resources(), validate=validate, rebuild_quarters=not same)
     phase.name = "readback"
-    path = terminal.DATA / "updates" / "cloud-progress.json"
+    path = DATA / "updates" / "cloud-progress.json"
     progress = read_json(path, {})
     if progress.get("pendingPublish") == dict(day=status["day"], signature=info["screen"]["signature"]):
         progress.pop("pendingPublish")
@@ -491,7 +497,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:
         sender = Sender(args.url, read_key(args.key))
-        with store.writer_lock(terminal.DATA / "updates" / "cloud.sqlite3") as locked:
+        with store.writer_lock(DATA / "updates" / "cloud.sqlite3") as locked:
             if not locked:
                 raise RuntimeError("另一个云端同步进程正在工作")
             result = publish_once(sender, offline=args.offline, deploy_site=args.deploy_site)

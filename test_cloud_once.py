@@ -6,6 +6,8 @@ import json
 from datetime import datetime, timedelta
 from pathlib import Path
 import struct
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
@@ -156,6 +158,10 @@ class PublisherTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 once.endpoint(url)
 
+    def test_cloud_job_does_not_depend_on_the_local_terminal(self):
+        subprocess.run([sys.executable, "-B", "-c", "import sys; sys.modules['terminal'] = None; import cloud_once"],
+                       cwd=Path(once.__file__).parent, check=True, timeout=30)
+
     def test_unchanged_content_does_not_upload_or_publish(self):
         result = once.upload(self.sender, self.state, self.info, [("h0", self.content, "first")])
         self.sender.block.assert_not_called()
@@ -177,6 +183,35 @@ class PublisherTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "远端版本"):
             once.upload(self.sender, self.state, self.info, [])
         self.sender.publish.assert_not_called()
+
+    def test_unchanged_batch_rechecks_the_manifest_but_not_staged_blocks(self):
+        self.sender.state.return_value = dict(self.state, inventory=[], size=123)
+        self.assertEqual(once.upload(self.sender, self.state, self.info, [])["revision"], "old")
+        self.sender.state.return_value = dict(self.state, active={"h0": "different"})
+        with self.assertRaisesRegex(ValueError, "分块清单"):
+            once.upload(self.sender, self.state, self.info, [])
+        self.sender.publish.assert_not_called()
+
+    def test_publish_receipt_must_match_the_readback_including_source_and_digests(self):
+        sender = once.Sender("https://unit.invalid", "unused")
+        info = dict(self.info, source="a" * 40, schedule=[("2026-01-07", 123)])
+        for override in ({}, {"active": {}}, {"info": dict(info, source="b" * 40)}, {"revision": "other"}):
+            def reply(path, body):
+                if path == "publish":
+                    remote.update(json.loads(body))
+                    return {"revision": remote["revision"]}
+                self.assertEqual(path, "state")
+                return {**remote, **override}
+
+            remote = {}
+            with self.subTest(override=override), patch.object(sender, "send", side_effect=reply) as send:
+                if override:
+                    with self.assertRaisesRegex(ValueError, "远端版本"):
+                        sender.publish(self.state, info, self.state["active"])
+                else:
+                    revision = sender.publish(self.state, info, self.state["active"])
+                    self.assertEqual(revision, remote["revision"])
+                self.assertEqual(send.call_count, 2)
 
     def test_volatile_timestamps_do_not_republish_but_new_verdict_does(self):
         self.state["info"].update(update=dict(checked=1, added=10, requests=3,
@@ -251,7 +286,7 @@ class PublisherTests(unittest.TestCase):
 class OneShotTests(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(TemporaryDirectory()))
-        self.enterContext(patch.object(once.terminal, "DATA", self.folder))
+        self.enterContext(patch.object(once, "DATA", self.folder))
         self.day = "2026-12-24"
         now = datetime.fromisoformat(self.day + "T13:30:00-05:00")
         self.now = now
@@ -418,7 +453,7 @@ class OneShotTests(unittest.TestCase):
         sender = Mock()
         sender.state.return_value = dict(active={"site":"ok"},info=dict(asof=self.day,hasCaps=True))
         self.caps["caps"] = {}
-        self.enterContext(patch.object(once.terminal, "Snapshot", return_value=self.snap))
+        self.enterContext(patch.object(once, "Snapshot", return_value=self.snap))
         self.enterContext(patch.object(once, "QuoteBasis", return_value=self.pricing))
         self.enterContext(patch.object(once, "update_once", return_value=(
             self.snap, dict(day=self.day), self.screen)))
@@ -436,8 +471,8 @@ class OneShotTests(unittest.TestCase):
         self.assertFalse(once.retry_due(self.report, dict(day="2026-12-28"), self.now + timedelta(hours=1)))
 
     def test_unavailable_edge_keeps_checkpoint_and_restart_reuses_confirmed_blocks(self):
-        self.enterContext(patch.object(once.terminal, "Snapshot", return_value=self.snap))
-        self.enterContext(patch.object(once.terminal, "basis_version", return_value="basis"))
+        self.enterContext(patch.object(once, "Snapshot", return_value=self.snap))
+        self.enterContext(patch.object(once, "basis_version", return_value="basis"))
         self.enterContext(patch.object(once, "QuoteBasis", return_value=self.pricing))
         self.enterContext(patch.object(once, "ScreenService", return_value=self.screen))
         self.enterContext(patch.object(once.market_cap, "refresh"))

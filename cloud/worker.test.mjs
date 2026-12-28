@@ -81,7 +81,7 @@ function setup(t) {
     }
   };
   const ctx={storage, blockConcurrencyWhile:fn=>fn()};
-  const store = new TerminalStore(ctx,{});
+  let store = new TerminalStore(ctx,{});
   const env = {
     STATE:{getByName:()=>store}, HOST:"private.example", WORKSPACE:"demo",
     PUBLISH_HASH:sha(publisher), GOOGLE_CLIENT_ID:"test.apps.googleusercontent.com",
@@ -96,11 +96,113 @@ function setup(t) {
     origin,cookie,"Content-Type":"application/json","X-Atlas-Request":"google",...fields
   });
   const bridge = (path,body,fields={})=>post("/bridge/"+path,body,{Authorization:"Bearer "+publisher,...fields});
-  return {get,post,auth,bridge,store,db,env,charts,logos,forecasts};
+  return {get,post,auth,bridge,db,env,charts,logos,forecasts,
+    get store(){return store},restart(){store=new TerminalStore(ctx,{})}};
 }
 
+// Use the real snapshot reader for navigation tests without building a market.
+function seedPage(app,body) {
+  const script=gzipSync("const loaded=true;");
+  const site=frame({"index.html":body,"app.js":script}), sum=sha(site);
+  const end=4+site.readUInt32BE(0);
+  app.db.prepare("INSERT INTO blocks VALUES(?,?,?,?,?,?)").run("site",sum,"",2,
+    site.toString("utf8",4,end),site.subarray(end));
+  app.db.prepare("INSERT INTO control VALUES(?,?)").run("snapshot",
+    JSON.stringify({revision:"test",info:{},active:{site:sum}}));
+}
+
+test("one RPC per private read, with fresh authentication even on a warm or restarted store",async t=>{
+  const app=setup(t), cookie=await signIn(app);
+  const body=gzipSync("<html data-published>session</html>");
+  seedPage(app,body);
+  const rpc=[];
+  app.env.STATE.getByName=()=>new Proxy(app.store,{
+    get(target,key) {
+      return (...args)=>{rpc.push(key);return target[key](...args)};
+    }
+  });
+  const sql=t.mock.method(app.store.db,"exec");
+  const read=async (path,status)=>{
+    rpc.length=0;
+    sql.mock.resetCalls();
+    const response=await app.get(path,{cookie});
+    assert.equal(response.status,status,path);
+    assert.equal(rpc.length,1,path);
+    return response;
+  };
+  const count=part=>sql.mock.calls.filter(c=>c.arguments[0].includes(part)).length;
+  assert.equal(await (await read("/market",200)).text(),gunzipSync(body).toString());
+  assert.equal(count("SELECT idx"),1);
+  assert.equal(count("FROM control"),2); // profile and active publication
+  await read("/market",303);
+  const script=async()=>gunzipSync(await (await read("/app.js",200)).arrayBuffer()).toString();
+  assert.equal(await script(),"const loaded=true;");
+  assert.equal(count("FROM google_sessions"),1);
+  assert.equal(count("FROM control"),0);
+  assert.equal(count("SELECT idx"),0);
+  await read("/api/bars",400);
+  await read("/unknown",404);
+  app.restart();
+  assert.equal(await script(),"const loaded=true;");
+  assert.equal(count("FROM control"),1);
+  assert.equal(count("SELECT idx"),1);
+  app.db.exec("UPDATE google_sessions SET expires=0");
+  for (const path of ["/app.js","/api/bars","/unknown","/api/timezone","/api/quotes",
+    "/api/intraday?id=s:SPCX&feed=nasdaq",forecastPath,"/api/logo?id=s:SPCX&v="+logoTag]) {
+    await read(path,401);
+    assert.equal(count("FROM google_sessions"),1);
+    assert.equal(sql.mock.callCount(),1);
+  }
+  assert.equal(app.charts.length+app.forecasts.length+app.logos.length,0);
+});
+
+test("large block indexes evict the least recently used entry without changing its data",t=>{
+  const {db,store}=setup(t), session=sha("reader"), active={};
+  db.prepare("INSERT INTO google_sessions VALUES(?,?)").run(session,Number.MAX_SAFE_INTEGER);
+  const ids=["s:A","s:B","s:C","s:D","s:E"];
+  for (const id of ids) {
+    const slot="d"+[...id].reduce((b,c)=>(b*31+c.charCodeAt(0))%16,0);
+    const body=Buffer.from(JSON.stringify({id,version:1,base:0,rows:[]}));
+    const idx=JSON.stringify({["r:"+id]:[0,body.length]}).padEnd(120*1024);
+    active[slot]=sha(body);
+    db.prepare("INSERT INTO blocks VALUES(?,?,?,?,?,?)").run(slot,sha(body),"v1:1",1,idx,body);
+  }
+  db.prepare("INSERT INTO control VALUES(?,?)").run("snapshot",
+    JSON.stringify({revision:"test",info:{version:1},active}));
+  const sql=t.mock.method(store.db,"exec");
+  const indexReads=()=>sql.mock.calls.filter(c=>c.arguments[0].includes("SELECT idx")).length;
+  function read(id) {
+    assert.equal(store.read(session,"/api/bars",id).meta.id,id);
+  }
+  ids.slice(0,4).forEach(read);
+  read(ids[0]);
+  read(ids[4]);
+  read(ids[0]);
+  assert.equal(indexReads(),5);
+  read(ids[1]);
+  assert.equal(indexReads(),6);
+});
+
+test("a staging batch shares the active pointer, while bridge readback always queries SQLite",async t=>{
+  const app=setup(t), blob=frame({}), sum=sha(blob);
+  const sql=t.mock.method(app.store.db,"exec");
+  const reads=()=>sql.mock.calls.filter(c=>c.arguments[0].includes("FROM control")).length;
+  for (const slot of ["h0","h1","h2"]) {
+    const result=await app.bridge("block",blob,{"X-Block":slot,"X-Digest":sum,"X-History":sum});
+    assert.equal(result.status,200);
+  }
+  assert.equal(reads(),1);
+  for (const n of [2,3]) {
+    const state=await (await app.bridge("state","{}")).json();
+    assert.equal(state.inventory.length,3);
+    assert.deepEqual(state.active,{});
+    assert.equal(reads(),n);
+  }
+});
+
 test("live deadline invalidates missed closing jobs without changing the published snapshot",t=>{
-  const {db,store}=setup(t);
+  const app=setup(t), {db}=app, session=sha("deadline-reader");
+  db.prepare("INSERT INTO google_sessions VALUES(?,?)").run(session,Number.MAX_SAFE_INTEGER);
   const at=s=>Date.parse(s)/1000;
   const day="2026-12-24", next=at("2026-12-28T21:30:00Z"), later=at("2026-12-29T21:30:00Z");
   const final=at("2026-12-28T13:30:00Z");
@@ -112,10 +214,11 @@ test("live deadline invalidates missed closing jobs without changing the publish
   function save(){
     db.prepare("INSERT OR REPLACE INTO control VALUES(?,?)").run("snapshot",
       JSON.stringify({revision:"active",saved:100,info,active:{}}));
+    app.restart(); // Direct fixture replacement bypasses publish().
   }
   save();
-  const screen=()=>store.read("/api/screen/status").value;
-  const update=()=>store.read("/api/update/status").value;
+  const screen=()=>app.store.read(session,"/api/screen/status").value;
+  const update=()=>app.store.read(session,"/api/update/status").value;
   assert.equal(screen().ready,true);
   clock+=899;
   assert.equal(screen().stale,false);
@@ -123,7 +226,7 @@ test("live deadline invalidates missed closing jobs without changing the publish
   assert.equal(update().overdue,"final");
   assert.equal(screen().ready,false);
   assert.equal(screen().waiting,false);
-  assert.equal(store.read("/api/screen").code,409);
+  assert.equal(app.store.read(session,"/api/screen").code,409);
   Object.assign(info.screen,{step:4,preliminary:false});
   save();
   clock=next-1;
@@ -135,7 +238,7 @@ test("live deadline invalidates missed closing jobs without changing the publish
   assert.equal(update().next,later);
   assert.equal(update().overdue,"market");
   assert.equal(update().cloud.saved,100);
-  assert.equal(store.state().info.screen.ready,true);
+  assert.equal(app.store.state().info.screen.ready,true);
   clock=later;
   assert.equal(screen().expectedDay,"2026-12-29");
   delete info.update.deadlines;
@@ -466,7 +569,7 @@ test("only the request's validated clock zone can seed the initial theme, with n
   assert.ok(terminal.indexOf('src="clocks.js"')<terminal.indexOf("<style>"));
   assert.equal(terminal.match(/src="clocks\.js"/g).length,1);
   const cookie=await signIn(app);
-  t.mock.method(store,"read",()=>({bytes:gzipSync(terminal),revision:"test"}));
+  seedPage(app,gzipSync(terminal));
   const market=await send("GET","Asia/Makassar","/market",{cookie});
   assert.equal(market.status,200);
   assert.match(await market.text(),/src="clocks.js" data-zone="Asia\/Makassar"/);
@@ -534,11 +637,9 @@ test("login tabs use independent challenges and keep only a bounded set of pendi
 test("one document per login, even for rapid reopens, with no automatic return to the market",async t=>{
   const app=setup(t);
   const body=gzipSync('<html data-published lang="zh-CN">quotes</html>');
-  const reads=[];
-  t.mock.method(app.store,"read",(path,key)=>{
-    reads.push([path,key]);
-    return {bytes:body,revision:"test"};
-  });
+  seedPage(app,body);
+  const sql=t.mock.method(app.store.db,"exec");
+  const reads=()=>sql.mock.calls.filter(c=>c.arguments[0].includes("substr(body")).length;
   const login=async path=>{
     const result=await app.get(path,{cookie});
     checkAccessHeaders(result,true);
@@ -556,15 +657,17 @@ test("one document per login, even for rapid reopens, with no automatic return t
     assert.equal(await response.text(),"");
   }
   assert.equal((await app.get("/market?x",navigation)).status,303);
-  assert.equal(reads.length,0);
+  assert.equal(reads(),0);
   const results=await Promise.all([app.get("/market",navigation),app.get("/market",navigation)]);
   assert.deepEqual(results.map(r=>r.status).sort(),[200,303]);
-  assert.deepEqual(reads,[["/","index.html"]]);
+  assert.equal(reads(),1);
+  assert.equal(await results.find(r=>r.status===200).text(),
+    '<html data-published data-arriving="true" lang="zh-CN">quotes</html>');
   for(const path of ["/","/login","/index.html"]) await login(path);
   assert.equal((await app.get("/market",{cookie:cookie+"; __Host-dream-entry=1"})).status,303);
   for(const path of ["/api/instruments","/api/bars?id=s:SPCX","/api/screen","/api/timezone"])
     assert.equal((await app.get(path,navigation)).status,401);
-  assert.equal(reads.length,1);
+  assert.equal(reads(),1);
   assert.equal((await app.get("/api/timezone",{cookie})).status,200);
 });
 
@@ -621,7 +724,7 @@ function setupProfiles(t){
   app.env.GOOGLE_EXTRA_ACCOUNTS=JSON.stringify([guestEntry]);
   const web=readFileSync(new URL("../web/index.html",import.meta.url),"utf8");
   const body=gzipSync(web.replace("<html ","<html data-published "));
-  t.mock.method(app.store,"read",()=>({bytes:body,revision:"site"}));
+  seedPage(app,body);
   const code=readFileSync(new URL("../web/profile.js",import.meta.url),"utf8");
   const cycles=Object.fromEntries(["day","week","month","quarter","year"].map(
     (k,i)=>[k,{min:[1,3,6,12,36][i],span:[6,36,60,60,60][i]}]));
@@ -694,7 +797,7 @@ test("only the original owner can navigate an old snapshot with unscoped setting
   const app=setup(t);
   app.env.GOOGLE_EXTRA_ACCOUNTS=JSON.stringify([guestEntry]);
   const page='<html data-published lang="zh-CN">Legacy terminal</html>';
-  t.mock.method(app.store,"read",()=>({bytes:gzipSync(page),revision:"old"}));
+  seedPage(app,gzipSync(page));
   const c=await challenge(app.get);
   const result=await app.auth(c.cookie,issue(c.nonce,secondary));
   assert.equal(result.status,204);
@@ -1018,6 +1121,13 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal((await publish({active:{...active,h0:sha("missing")}})).status,422);
   assert.equal((await publish()).status,200);
   assert.equal((await publish()).status,200);
+  const reversed=obj=>Object.fromEntries(Object.entries(obj).reverse());
+  assert.equal((await publish({active:reversed(active),info:reversed(info)})).status,200);
+  assert.equal((await publish({active:{...active,h0:sha("different")}})).status,409);
+  assert.equal((await publish({info:{...info,source:"a".repeat(40)}})).status,409);
+  assert.equal((await publish({info:{...info,screen:{...info.screen,generated:2}}})).status,409);
+  assert.deepEqual(app.store.state().info,info);
+  assert.deepEqual(app.store.state().active,active);
   assert.equal((await publish({revision:crypto.randomUUID()})).status,409);
   assert.equal((await publish({previous:change.revision,revision:crypto.randomUUID(),
     info:{...info,hasCaps:false}})).status,409);
@@ -1190,8 +1300,30 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal((await publish({previous:revision,revision:crypto.randomUUID(),info:{
     ...updated,screen:{...updated.screen,preliminary:true,step:3}}})).status,409);
   // Even a valid staged blob cannot replace the one pinned by this directory.
+  const pinned=active["q20262-"+part];
   await upload("q20262-"+part,{[target]:gzipSync(JSON.stringify(today))});
   assert.equal((await publish({previous:revision,revision:crypto.randomUUID(),info:updated})).status,422);
+  assert.deepEqual((await (await read("/api/bars?id=s:SPCX")).json()).rows,[row,last,today]);
+  // Publish a site with different offsets. A warmed reader must switch only at commit.
+  active["q20262-"+part]=pinned;
+  const next=crypto.randomUUID(), replacement=gzipSync("replacement");
+  await upload("site",{...updatedSite,"app.css":gzipSync("changed offsets"),"valuation.js":replacement});
+  assert.deepEqual(gunzipSync(await (await read("/valuation.js")).arrayBuffer()),valuationScript);
+  // Interrupt the write after switching the SQL pointer, before deleting old blocks.
+  const execute=app.store.db.exec;
+  const fault=t.mock.method(app.store.db,"exec",(sql,...args)=>{
+    if (sql.startsWith("DELETE FROM blocks")) throw Error("simulated rollback");
+    return execute(sql,...args);
+  });
+  assert.equal((await publish({previous:revision,revision:next,info:updated})).status,503);
+  fault.mock.restore();
+  assert.equal(app.store.state().revision,revision);
+  assert.deepEqual(gunzipSync(await (await read("/valuation.js")).arrayBuffer()),valuationScript);
+  assert.equal((await publish({previous:revision,revision:next,info:updated})).status,200);
+  const changed=await read("/valuation.js");
+  assert.equal(changed.headers.get("X-Dream-Revision"),next);
+  assert.deepEqual(Buffer.from(await changed.arrayBuffer()),replacement);
+  app.restart();
   assert.deepEqual((await (await read("/api/bars?id=s:SPCX")).json()).rows,[row,last,today]);
 });
 

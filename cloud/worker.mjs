@@ -190,9 +190,22 @@ function validInfo(info) {
     validSchedule(info.update,info.asof)&&!info.update.running&&!info.screen.running;
 }
 
+// A transport retry can reorder JSON object keys, but cannot replace content
+// under an already acknowledged revision. Array order remains significant.
+function sameJSON(a,b) {
+  if (a===b) return true;
+  if (!a || !b || typeof a!=="object" || typeof b!=="object" || Array.isArray(a)!==Array.isArray(b))
+    return false;
+  const keys=Object.keys(a);
+  return keys.length===Object.keys(b).length &&
+    keys.every(k=>Object.hasOwn(b,k) && sameJSON(a[k],b[k]));
+}
+
 // One SQLite object per private terminal. All related rows and the active pointer
 // are switched in one transaction. No external calls inside that transaction.
 export class TerminalStore extends DurableObject {
+  #market;
+
   constructor(ctx, env) {
     super(ctx,env);
     this.db=ctx.storage.sql;
@@ -240,7 +253,7 @@ export class TerminalStore extends DurableObject {
   enter(session) {
     if (!hashPattern.test(session)) return null;
     const now = Math.floor(Date.now()/1000);
-    return this.ctx.storage.transactionSync(() => {
+    const entry=this.ctx.storage.transactionSync(() => {
       // A session can load data, but never grant a second document, even when
       // two navigations arrive together or the browser restores its cookies.
       const row=this.db.exec(`SELECT e.animate,p.account,p.original FROM terminal_entries e
@@ -252,6 +265,7 @@ export class TerminalStore extends DurableObject {
       const {tag,revision,fields}=this.#value("profile:"+row.account);
       return {animate:row.animate===1,profile:{tag,revision,fields,legacy:row.original===1}};
     });
+    return entry && {...entry,reply:this.#read("/", "index.html")};
   }
   syncProfile(session,tag,change,check) {
     return this.ctx.storage.transactionSync(()=>{
@@ -291,6 +305,7 @@ export class TerminalStore extends DurableObject {
     });
   }
   state() {
+    // Publication receipts are checked against storage, independent of any warm reader.
     const m=this.#value("snapshot");
     const inventory=this.db.exec("SELECT slot,digest,stamp,length(body) as bytes FROM blocks").toArray();
     return {revision:m?.revision||"",info:m?.info||null,active:m?.active||{},inventory,
@@ -301,7 +316,7 @@ export class TerminalStore extends DurableObject {
       return 400;
     let parts;
     try { parts=split(slot, bytes); } catch { return 422; }
-    const current=this.#value("snapshot")?.active[slot]||"";
+    const current=this.#currentMarket()?.snapshot.active[slot]||"";
     if (current===sum) return 200;
     this.ctx.storage.transactionSync(()=>{
       this.db.exec("DELETE FROM blocks WHERE slot=? AND digest<>?",slot,current);
@@ -313,7 +328,8 @@ export class TerminalStore extends DurableObject {
   publish(payload) {
     const {previous,revision,active,info}=payload;
     const old=this.#value("snapshot");
-    if (old && old.revision===revision) return 200;
+    if (old && old.revision===revision)
+      return sameJSON(old.active,active) && sameJSON(old.info,info) ? 200 : 409;
     if (!validInfo(info)||!active||!manifestKey.test(revision)||
         Object.keys(active).some(k=>!allowedSlot(k)||!hashPattern.test(active[k])))
       return 422;
@@ -348,33 +364,76 @@ export class TerminalStore extends DurableObject {
           this.db.exec("DELETE FROM blocks WHERE slot=? AND digest=?",row.slot,row.digest);
       }
     });
+    // Only a committed publication changes the active manifest. Staging and
+    // failed or conflicting publishes must leave the current reader intact.
+    this.#market=undefined;
     return 200;
   }
-  #part(m,slot,key) {
-    const sum=m.active[slot];
+  read(session,route,key) {
+    // Authentication and the subsequent read share one synchronous RPC.
+    return this.signedIn(session) ? this.#read(route,key) : {code:401};
+  }
+  #currentMarket() {
+    // null is a known empty store while staging the first release.
+    if (this.#market===undefined) {
+      const snapshot=this.#value("snapshot");
+      this.#market=snapshot ? new PublishedMarket(this.db,snapshot) : null;
+    }
+    return this.#market;
+  }
+  #read(route,key) {
+    return this.#currentMarket()?.read(route,key) ?? {code:503};
+  }
+}
+
+// One immutable publication per reader. Cache only its parsed indexes, never
+// account data, authorization decisions, computed deadlines or payload bytes.
+const INDEX_BUDGET = 512 * 1024; // encoded index characters, not JS heap bytes
+class PublishedMarket {
+  #indexes=new Map();
+  #size=0;
+
+  constructor(db,snapshot) {
+    this.db=db;
+    this.snapshot=snapshot;
+  }
+  #part(slot,key) {
+    const sum=this.snapshot.active[slot];
     if (!sum) return null;
-    const row=this.db.exec("SELECT idx FROM blocks WHERE slot=? AND digest=?",slot,sum).toArray()[0];
-    if (!row) return null;
-    const index=JSON.parse(row.idx);
+    let entry=this.#indexes.get(slot);
+    if (entry) this.#indexes.delete(slot);
+    else {
+      const row=this.db.exec("SELECT idx FROM blocks WHERE slot=? AND digest=?",slot,sum).toArray()[0];
+      if (!row) return null;
+      entry={index:JSON.parse(row.idx),size:row.idx.length};
+      // A validated block has at most 128 KiB of index. Evict least recently used first.
+      while (this.#size+entry.size>INDEX_BUDGET && this.#indexes.size) {
+        const oldest=this.#indexes.keys().next().value;
+        this.#size-=this.#indexes.get(oldest).size;
+        this.#indexes.delete(oldest);
+      }
+      this.#size+=entry.size;
+    }
+    this.#indexes.set(slot,entry);
+    const {index}=entry;
     if (!Object.hasOwn(index,key)) return null;
     const [offset,length]=index[key];
     return this.db.exec("SELECT substr(body,?,?) AS part FROM blocks WHERE slot=? AND digest=?",
-      offset+1,length,slot,sum).one().part;
+      offset+1,length,slot,sum).toArray()[0]?.part ?? null;
   }
   read(route, key) {
-    const m=this.#value("snapshot");
-    if (!m) return {code:503};
+    const m=this.snapshot;
     if (route==="/api/update/status"||route==="/api/screen/status") {
       const update=currentStatus(m);
       return {value:route==="/api/screen/status"?update.screening:update,revision:m.revision};
     }
     if(route==="/api/screen"&&currentStatus(m).screening.stale)return {code:409};
     if (route==="/api/logo") {
-      const logo=this.#part(m,"api","l:"+key);
+      const logo=this.#part("api","l:"+key);
       return logo ? {asset:JSON.parse(dec.decode(logo)),revision:m.revision} : {code:404};
     }
     if (route==="/api/bars" || route==="/api/intraday" || route==="/api/valuation") {
-      const fields=this.#part(m,"d"+bucket(key,16),"r:"+key);
+      const fields=this.#part("d"+bucket(key,16),"r:"+key);
       if (!fields) return {code:404};
       const meta=JSON.parse(dec.decode(fields));
       if (route!=="/api/bars") {
@@ -386,26 +445,26 @@ export class TerminalStore extends DurableObject {
       if (m.info.layout===2) {
         meta.version=m.info.version;
         for (const period of meta.segments) {
-          const slice=this.#part(m,"q"+period+"-"+bucket(key,16),key);
+          const slice=this.#part("q"+period+"-"+bucket(key,16),key);
           if (!slice) return {code:503};
           segments.push(slice);
         }
       }
       if (meta.id!==key||meta.version!==m.info.version) return {code:503};
-      const base=meta.base ? this.#part(m,"h"+bucket(key,256),key) : null;
+      const base=meta.base ? this.#part("h"+bucket(key,256),key) : null;
       if (meta.base&&!base) return {code:503};
       return {meta,base,segments,revision:m.revision};
     }
     let bytes;
     if (route==="/api/actions") {
-      bytes=this.#part(m,"d"+bucket(key,16),"a:"+key);
+      bytes=this.#part("d"+bucket(key,16),"a:"+key);
       if (m.info.layout===2 && bytes) {
         return {ledger:bytes,revision:m.revision,fields:{version:m.info.version,revision:m.info.basis,
           identityRevision:m.info.identity,through:m.info.ledgerThrough}};
       }
     }
-    else if (Object.hasOwn(paths,route)) bytes=this.#part(m,"api",paths[route]);
-    else bytes=this.#part(m,"site",key);
+    else if (Object.hasOwn(paths,route)) bytes=this.#part("api",paths[route]);
+    else bytes=this.#part("site",key);
     return bytes?{bytes,revision:m.revision}:{code:404};
   }
 }
@@ -459,6 +518,38 @@ async function bridge(request, env, path, stub) {
   return error(404);
 }
 
+// Parse at the edge. Only validated keys cross the RPC boundary, and even
+// errors for private resources require a current session before disclosure.
+function resource(url) {
+  const {pathname:path,searchParams:params}=url;
+  let key=path.slice(1), type=types.json;
+  if (path==="/api/logo") {
+    const id=params.get("id"), tag=params.get("v");
+    if (params.size!==2 || !id?.startsWith("s:") || !idPattern.test(id) ||
+        !/^[A-Za-z0-9_-]{43}$/.test(tag)) return {code:400};
+    return {key:id,tag};
+  }
+  if (path==="/api/intraday" || path==="/api/valuation") {
+    const id=params.get("id"), feed=params.get("feed");
+    const [valid,serve]=path==="/api/valuation"?[validValuationQuery,valuations]:[validMinuteQuery,minutes];
+    if (params.size!==2||!valid(id,feed)) return {code:400};
+    return {key:id,feed,serve};
+  }
+  if (path==="/api/bars"||path==="/api/actions") {
+    key=params.get("id");
+    if (params.size!==1||!idPattern.test(key)||(path.endsWith("actions")&&key[0]!=="s"))
+      return {code:400};
+  } else if (path==="/api/sparks") {
+    if (params.size!==1||params.get("ids")!=="i:SPX,i:IXIC,i:DJI,i:NDX,i:VIX")
+      return {code:400};
+  } else if (url.search) return {code:400};
+  else if (path==="/api/timezone") return {timeZone:true};
+  else if (resources.has(key)) type=types[key.split(".").pop()];
+  else if (!Object.hasOwn(paths,path)&&path!=="/api/update/status"&&path!=="/api/screen/status")
+    return {code:404};
+  return {key,type};
+}
+
 async function handle(request,env) {
   const url=new URL(request.url), path=url.pathname;
   if (url.protocol!=="https:" || url.host!==env.HOST || !env.WORKSPACE) return error(404);
@@ -485,7 +576,7 @@ async function handle(request,env) {
       (!mode || mode==="navigate") && await stub.enter(session);
     // The redirect preserves a stock fragment without sending it to the server.
     if (!entry) return new Response(null,{status:303,headers:{...headers,Location:"/"}});
-    const reply=await stub.read("/", "index.html");
+    const {reply}=entry;
     if (reply.code) return error(reply.code);
     let html=await inflate(reply.bytes).text();
     const placeholder='<meta name="dream-profile" content="">';
@@ -500,47 +591,27 @@ async function handle(request,env) {
       "X-Dream-Revision":reply.revision}});
   }
   // Pasting a resource URL into the address bar must not open a data feed.
-  if (request.headers.get("Sec-Fetch-Mode")==="navigate") return error(401);
-  const signedIn=Boolean(session && await stub.signedIn(session));
-  if (!signedIn) return error(401);
-  let key=path.slice(1), type=types.json;
-  if (path==="/api/timezone") {
-    if (url.search) return error(400);
+  if (!session || request.headers.get("Sec-Fetch-Mode")==="navigate") return error(401);
+  const query=resource(url);
+  if (query.code || query.timeZone) {
+    if (!await stub.signedIn(session)) return error(401);
+    if (query.code) return error(query.code);
     // Use this request's Cloudflare metadata only. No forwarding headers, IP
     // address, exact coordinates or location history enter the response/store.
     return json({timeZone:networkZone(request.cf?.timezone)});
   }
+  const {key,type}=query;
+  const reply=await stub.read(session,path,key);
+  if (reply.code) return error(reply.code);
   if (path==="/api/logo") {
-    const id=url.searchParams.get("id"), tag=url.searchParams.get("v");
-    if (url.searchParams.size!==2 || !id?.startsWith("s:") || !idPattern.test(id) ||
-        !/^[A-Za-z0-9_-]{43}$/.test(tag)) return error(400);
-    const record=await stub.read(path,id);
-    if (!Array.isArray(record.asset) || record.asset[1]!==tag) return error(404);
-    const image=await companyLogo(record.asset);
-    return image?json({image},200,record.revision):error(404);
+    if (!Array.isArray(reply.asset) || reply.asset[1]!==query.tag) return error(404);
+    const image=await companyLogo(reply.asset);
+    return image?json({image},200,reply.revision):error(404);
   }
-  if (path==="/api/intraday" || path==="/api/valuation") {
-    const id=url.searchParams.get("id"), feed=url.searchParams.get("feed");
-    const [valid,serve]=path==="/api/valuation"?[validValuationQuery,valuations]:[validMinuteQuery,minutes];
-    if (url.searchParams.size!==2||!valid(id,feed)) return error(400);
-    const identity=await stub.read(path,id);
-    if (identity.code) return error(identity.code);
-    const result=await serve(identity,feed);
+  if (query.serve) {
+    const result=await query.serve(reply,query.feed);
     return result.code?error(result.code):json(result.value,200,result.revision);
   }
-  if (path==="/api/bars"||path==="/api/actions") {
-    key=url.searchParams.get("id");
-    if (url.searchParams.size!==1||!idPattern.test(key)||(path.endsWith("actions")&&key[0]!=="s"))
-      return error(400);
-  } else if (path==="/api/sparks") {
-    if (url.searchParams.size!==1||url.searchParams.get("ids")!=="i:SPX,i:IXIC,i:DJI,i:NDX,i:VIX")
-      return error(400);
-  } else if (url.search) return error(400);
-  else if (resources.has(key)) type=types[key.split(".").pop()];
-  else if (!Object.hasOwn(paths,path)&&path!=="/api/update/status"&&path!=="/api/screen/status")
-    return error(404);
-  const reply=await stub.read(path,key);
-  if (reply.code) return error(reply.code);
   if (reply.meta) return serveBars(reply);
   if (reply.ledger) {
     const local=await inflate(reply.ledger).json();
@@ -548,8 +619,8 @@ async function handle(request,env) {
     return json({...local,...reply.fields},200,reply.revision);
   }
   if (reply.value) {
-    if (reply.value.cloud) reply.value.cloud.signedIn=signedIn;
-    if (reply.value.screening?.cloud) reply.value.screening.cloud.signedIn=signedIn;
+    if (reply.value.cloud) reply.value.cloud.signedIn=true;
+    if (reply.value.screening?.cloud) reply.value.screening.cloud.signedIn=true;
     return json(reply.value,200,reply.revision);
   }
   return new Response(reply.bytes,{headers:{...headers,"Content-Type":type,"Content-Encoding":"gzip",
