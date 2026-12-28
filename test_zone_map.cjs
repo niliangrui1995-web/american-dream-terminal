@@ -60,6 +60,15 @@ test('positions can cross islands, date lines, state borders and seasonal clock 
   assert.ok(gzipSync(raw,{level:5}).length<2*1024*1024);
 });
 
+test('a browser accuracy circle that straddles a border does not claim a precise zone',async()=>{
+  const zone=browser(ok);
+  assert.equal(await zone(-3.99,122.51,500),'Asia/Makassar');
+  for(const point of [[-21,129.001,500],[-8.155,114.435,8000],[36.999,-111.5,600]]){
+    assert.ok(await zone(point[0],point[1]));
+    assert.equal(await zone(...point),null);
+  }
+  for(const accuracy of [NaN,Infinity,-1,'0',null])assert.equal(await zone(40.7,-74,accuracy),null);
+});
 test('an unavailable or obsolete map falls back and a later request can recover',async()=>{
   let seen=0;
   const zone=browser(async()=>{

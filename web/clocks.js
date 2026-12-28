@@ -68,9 +68,16 @@ window.startWorldClocks=load=>{
   const preference='atlas.clockLocation';
   let disabled=false;
   try{disabled=localStorage.getItem(preference)==='off'}catch{}
-  const canLocate=!!navigator.geolocation?.getCurrentPosition&&typeof window.dreamTimeZoneAt==='function';
+  const locationAPI=navigator.geolocation;
+  const canWatch=typeof locationAPI?.watchPosition==='function'&&typeof locationAPI.clearWatch==='function';
+  const canLocate=(canWatch||typeof locationAPI?.getCurrentPosition==='function')&&
+    typeof window.dreamTimeZoneAt==='function';
   let device=deviceZone(),ip=null,adjusted=null,geo=null,permission=null,locating=false;
   let seconds,periodic,controller,generation=0;
+  const promptKey='atlas.clockPermissionAsked';
+  let asked=false,watch=null,locationToken=0,fix=0,permissionQuery=0,allowed=false,declined=false;
+  let priorPermission=null;
+  try{asked=sessionStorage.getItem(promptKey)==='1'}catch{}
 
   function reconcile(network,local){
     // An ISP can route through another time zone within the same country.
@@ -118,9 +125,9 @@ window.startWorldClocks=load=>{
     seconds=setTimeout(tick,1000-Date.now()%1000);
   }
   function showSource(){
-    const usingGeo=canLocate&&!disabled&&(locating||geo||permission?.state==='granted');
-    put('clockSource',geo?'当地时间取自浏览器定位':adjusted?'当地时间已按设备和 IP 校正':
-      ip?'当地时间按 IP 推断':device===utc?'暂用协调世界时':'当地时间取自设备时区');
+    const usingGeo=canLocate&&!disabled&&!declined&&(locating||geo||watch!==null||permission?.state==='granted');
+    put('clockSource',geo?'已按定位自动识别时区':adjusted?'当地时间按设备和 IP 估算':
+      ip?'当地时间按 IP 估算':device===utc?'暂用协调世界时':'当地时间取自设备时区');
     put('clockLocate',usingGeo?'停用定位':'使用定位');
     el('clockLocate').disabled=!canLocate;
     paint();
@@ -140,73 +147,129 @@ window.startWorldClocks=load=>{
     el('clockRefresh').removeAttribute('aria-busy');
     showSource();
   }
-  async function locate(token,explicit){
-    if(!canLocate)return;
-    // Only a direct button press may open the browser's permission prompt.
-    if(!explicit){
-      let status=null;
-      try{status=await navigator.permissions?.query({name:'geolocation'})}catch{}
-      if(token!==generation)return;
-      if(permission)permission.onchange=null;
-      permission=status;
-      if(status)status.onchange=()=>{
-        if(!disabled&&!document.hidden&&(!locating||status.state!=='granted'))refresh();
-      };
-      if(disabled||status?.state!=='granted'){
-        geo=null;
-        if(!disabled&&status?.state==='denied')put('clockHint','要使用定位，请在浏览器的网站权限中允许访问位置。');
-        showSource();
-        return;
-      }
+  function stopLocation(){
+    locationToken++;
+    if(watch!==null){
+      try{locationAPI.clearWatch(watch)}catch{}
+      watch=null;
     }
+    locating=false;
+    geo=null;
+  }
+  function startLocation(explicit=false){
+    if(disabled||document.hidden||!canLocate||watch!==null||locating)return;
+    if(explicit)declined=false;
+    const granted=permission?permission.state==='granted':allowed;
+    if(!explicit&&(declined||!granted&&(asked||permission?.state==='denied'))){
+      put('clockHint',permission?.state==='denied'?'请在浏览器的网站权限中允许访问位置。':
+        '未获定位权限。点「使用定位」后可自动跟随位置。');
+      showSource();
+      return;
+    }
+    if(!asked){
+      asked=true;
+      try{sessionStorage.setItem(promptKey,'1')}catch{}
+    }
+    const token=++locationToken;
+    let lastTimestamp=-Infinity;
     locating=true;
-    put('clockHint','正在确认当地时区…');
+    put('clockHint',granted?'正在确认当地时区…':'允许浏览器访问位置后，时区会随移动自动更新。');
     showSource();
-    function finish(result,message){
-      if(token!==generation)return;
+    function finish(result,message,seq){
+      if(token!==locationToken||seq!==fix||document.hidden||disabled)return;
       geo=result;
       locating=false;
       put('clockHint',result?'':message);
       showSource();
     }
     function failed(error){
-      finish(null,error?.code===1?'未获定位权限，请在浏览器中允许访问位置。':'暂时无法取得位置，可稍后刷新时区。');
+      if(token!==locationToken)return;
+      if(error?.code===1){
+        allowed=false;
+        declined=true;
+        stopLocation();
+        put('clockHint','未获定位权限，请在浏览器中允许访问位置。');
+        showSource();
+      }else finish(null,'暂时无法定位，将自动重试。',++fix);
     }
+    async function moved(position){
+      if(token!==locationToken||document.hidden||disabled)return;
+      if(Number.isFinite(position?.timestamp)&&position.timestamp<lastTimestamp)return;
+      const seq=++fix;
+      let result=null;
+      try{
+        const {latitude,longitude,accuracy}=position.coords;
+        const age=Date.now()-position.timestamp;
+        if(Number.isFinite(latitude)&&Math.abs(latitude)<=90&&Number.isFinite(longitude)&&
+           Math.abs(longitude)<=180&&Number.isFinite(accuracy)&&accuracy>0&&accuracy<=100000&&
+           Number.isFinite(age)&&age>=-1000&&age<=60000){
+          lastTimestamp=position.timestamp;
+          allowed=true;
+          result=zone(await window.dreamTimeZoneAt(latitude,longitude,accuracy));
+        }
+      }catch{}
+      finish(result,'定位精度不足或时区边界不明确，将自动重试。',seq);
+    }
+    const options={enableHighAccuracy:true,maximumAge:30000,timeout:15000};
     try{
-      navigator.geolocation.getCurrentPosition(async position=>{
-        if(token!==generation)return;
-        let result=null;
-        try{
-          const {latitude,longitude}=position.coords;
-          if(Number.isFinite(latitude)&&Math.abs(latitude)<=90&&Number.isFinite(longitude)&&Math.abs(longitude)<=180)
-            result=zone(await window.dreamTimeZoneAt(latitude,longitude));
-        }catch{}
-        finish(result,'暂时无法识别该位置的时区。');
-      },failed,{enableHighAccuracy:false,maximumAge:60000,timeout:10000});
+      if(canWatch){
+        const id=locationAPI.watchPosition(moved,failed,options);
+        if(token!==locationToken)locationAPI.clearWatch(id);
+        else if(id>0)watch=id;
+        else failed();
+      }else locationAPI.getCurrentPosition(moved,failed,options);
     }catch{failed()}
+  }
+  function permissionChanged(){
+    if(!permission||disabled||document.hidden)return;
+    priorPermission=permission.state;
+    allowed=permission.state==='granted';
+    declined=!allowed;
+    if(!allowed)stopLocation();
+    startLocation();
+  }
+  async function locate(explicit){
+    if(!canLocate||disabled||document.hidden)return;
+    const token=++permissionQuery;
+    // Keep explicit retries in the user's click for gesture-gated browsers.
+    if(explicit)startLocation(true);
+    let status=null;
+    try{status=await navigator.permissions?.query({name:'geolocation'})}catch{}
+    if(token!==permissionQuery||disabled||document.hidden)return;
+    if(permission)permission.onchange=null;
+    permission=status;
+    if(status){
+      if(status.state==='granted'&&priorPermission!=='granted')declined=false;
+      priorPermission=status.state;
+      status.onchange=permissionChanged;
+    }
+    if(status?.state==='denied'||status?.state==='prompt'&&geo){
+      allowed=false;
+      stopLocation();
+    }
+    if(!explicit||status?.state==='denied')startLocation();
   }
   function cancel(){
     generation++;
     controller?.abort();
     clearTimeout(periodic);
-    locating=false;
   }
-  function refresh(explicit=false){
+  function refresh(explicit=false,retry=false){
     cancel();
     if(document.hidden)return;
     device=deviceZone();
     adjusted=reconcile(ip,device);
-    if(disabled)geo=null;
-    put('clockHint',canLocate?'':'当前浏览器不支持定位。');
+    if(disabled||retry||watch!==null&&!geo&&!locating)stopLocation();
+    if(disabled||!canLocate)put('clockHint',canLocate?'已停用定位。':'当前浏览器不支持定位。');
     el('clockRefresh').setAttribute('aria-busy','true');
     readIP(generation);
-    locate(generation,explicit);
+    locate(explicit);
     showSource();
     periodic=setTimeout(refresh,5*60*1000);
   }
-  el('clockRefresh').onclick=()=>refresh();
+  el('clockRefresh').onclick=()=>refresh(false,true);
   el('clockLocate').onclick=()=>{
-    disabled=!disabled&&!!(locating||geo||permission?.state==='granted');
+    disabled=!disabled&&!declined&&!!(locating||geo||watch!==null||permission?.state==='granted');
     try{localStorage.setItem(preference,disabled?'off':'on')}catch{}
     refresh(!disabled);
   };
@@ -217,6 +280,8 @@ window.startWorldClocks=load=>{
   });
   function pause(){
     cancel();
+    permissionQuery++;
+    stopLocation();
     clearTimeout(seconds);
     if(permission)permission.onchange=null;
     permission=ip=adjusted=geo=null;

@@ -12,7 +12,7 @@ function deferred(){
   return {promise,resolve};
 }
 function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=false,
-                  ip='Asia/Jakarta',device='Europe/London',hidden=false}={}){
+                  ip='Asia/Jakarta',device='Europe/London',hidden=false,watch=false,asked=false}={}){
   const nodes=new Map(),timers=new Map(),listeners={};
   const state={now:Date.parse(initial),ip,device,zone:'Asia/Kathmandu'};
   let sequence=0;
@@ -23,11 +23,16 @@ function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=fal
   };
   const events={addEventListener(type,fn){listeners[type]=fn}};
   const document={...events,getElementById:el,hidden};
-  const status={state:permission},positions=[],requests=[],stored=[],resolved=[];
+  const status={state:permission},positions=[],requests=[],stored=[],resolved=[],cleared=[];
+  const fix=(coords={},timestamp=state.now)=>({timestamp,coords:{latitude:0,longitude:0,accuracy:35,...coords}});
   const navigator={
     geolocation:{getCurrentPosition(success,failure,settings){positions.push({success,failure,settings})}},
     permissions:{async query(){return status}}
   };
+  if(watch)Object.assign(navigator.geolocation,{
+    watchPosition(success,failure,settings){return positions.push({success,failure,settings})},
+    clearWatch(id){cleared.push(id)}
+  });
   const window={...events,async dreamTimeZoneAt(...args){resolved.push(args);return state.zone}};
   function DateTimeFormat(locale,options){
     return new Intl.DateTimeFormat(locale,options||{timeZone:state.device});
@@ -36,6 +41,7 @@ function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=fal
     window,document,navigator,AbortController,Intl:{DateTimeFormat},
     Date:class extends Date{static now(){return state.now}},
     localStorage:{getItem(){return off?'off':null},setItem(...pair){stored.push(pair)}},
+    sessionStorage:{getItem(){return asked?'1':null},setItem(){asked=true}},
     setTimeout(callback,delay){timers.set(++sequence,{callback,delay});return sequence},
     clearTimeout(id){timers.delete(id)}
   });
@@ -56,7 +62,7 @@ function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=fal
   async function fire(type,event={}){listeners[type](event);await settle()}
   const text=id=>el(id).textContent;
   return {el,text,start,click,fire,runTimer,navigator,document,status,positions,requests,
-          stored,resolved,state,timers};
+          stored,resolved,state,timers,cleared,fix};
 }
 
 test('visible times are derived from one instant, with the date and offset relative to Beijing',async()=>{
@@ -90,12 +96,12 @@ test('visible times are derived from one instant, with the date and offset relat
   assert.equal(f.el('clockOpen').hidden,false);
 });
 
-test('a network gateway in a different domestic time zone is corrected without a location prompt',async()=>{
-  const f=fixture({ip:'Asia/Jakarta',device:'Asia/Singapore'});
+test('a network gateway in another domestic time zone is corrected with location switched off',async()=>{
+  const f=fixture({ip:'Asia/Jakarta',device:'Asia/Singapore',off:true});
   await f.start();
   assert.equal(f.text('localZone'),'UTC+8 · Asia/Makassar');
   assert.equal(f.text('localTime'),f.text('bjTime'));
-  assert.match(f.text('clockSource'),/设备和 IP 校正/);
+  assert.match(f.text('clockSource'),/设备和 IP 估算/);
   assert.match(f.text('clockSummary'),/当地/);
   assert.equal(f.positions.length,0);
   f.state.device='Asia/Jayapura';
@@ -111,7 +117,7 @@ test('a network gateway in a different domestic time zone is corrected without a
   f.state.device='Asia/Jakarta';
   await f.fire('online');
   assert.equal(f.text('localZone'),'UTC+7 · Asia/Jakarta');
-  assert.doesNotMatch(f.text('clockSource'),/校正/);
+  assert.doesNotMatch(f.text('clockSource'),/设备和 IP/);
   assert.equal(f.positions.length,0);
 });
 test('an authorized position wins over a calibrated zone and fallback never reuses another network',async()=>{
@@ -119,7 +125,7 @@ test('an authorized position wins over a calibrated zone and fallback never reus
   await f.start();
   assert.equal(f.text('localOffset'),'UTC+8');
   f.state.zone='Asia/Jayapura';
-  await f.positions[0].success({coords:{latitude:-2.54,longitude:140.72}});
+  await f.positions[0].success(f.fix({latitude:-2.54,longitude:140.72}));
   assert.equal(f.text('localOffset'),'UTC+9');
   assert.match(f.text('clockSource'),/定位/);
   await f.click('clockLocate');
@@ -159,8 +165,8 @@ test('both US DST boundaries update the local and exchange offsets without reloa
   }
 });
 
-test('IP and device fallbacks never request ungranted location, even on manual refresh',async()=>{
-  const f=fixture();
+test('a dismissed location prompt is not repeated by network changes or manual time refresh',async()=>{
+  const f=fixture({asked:true});
   await f.start();
   assert.equal(f.text('localTime'),'09:03:04');
   assert.match(f.text('clockSource'),/IP/);
@@ -186,13 +192,12 @@ test('IP and device fallbacks never request ungranted location, even on manual r
 test('only the in-browser lookup receives coordinates and opt-out survives IP changes',async()=>{
   const f=fixture();
   await f.start();
-  await f.click('clockLocate');
   f.status.state='granted';
   f.status.onchange();
   assert.equal(f.positions.length,1);
   const coords={latitude:27.7172,longitude:85.324};
-  await f.positions[0].success({coords});
-  assert.deepEqual(f.resolved,[[coords.latitude,coords.longitude]]);
+  await f.positions[0].success(f.fix(coords));
+  assert.deepEqual(f.resolved,[[coords.latitude,coords.longitude,35]]);
   assert.equal(f.text('localTime'),'07:48:04');
   assert.match(f.text('clockSource'),/定位/);
   assert.equal(f.text('clockLocate'),'停用定位');
@@ -202,7 +207,7 @@ test('only the in-browser lookup receives coordinates and opt-out survives IP ch
   await f.fire('online');
   assert.equal(f.positions.length,1);
   assert.equal(f.text('localTime'),'03:03:04');
-  assert.deepEqual(f.stored,[['atlas.clockLocation','on'],['atlas.clockLocation','off']]);
+  assert.deepEqual(f.stored,[['atlas.clockLocation','off']]);
   for(const {path,settings} of f.requests){
     assert.equal(path,'/api/timezone');
     assert.equal(settings.mode,'same-origin');
@@ -217,7 +222,7 @@ test('only the in-browser lookup receives coordinates and opt-out survives IP ch
   await next.fire('storage',{key:'atlas.clockLocation',newValue:'on'});
   assert.equal(next.positions.length,1);
   await next.fire('storage',{key:'atlas.clockLocation',newValue:'off'});
-  await next.positions[0].success({coords});
+  await next.positions[0].success(next.fix(coords));
   assert.equal(next.resolved.length,0);
 });
 
@@ -225,25 +230,25 @@ test('existing permission allows relocation, loss of permission or unusable posi
   const f=fixture({permission:'granted'});
   const coords={latitude:0,longitude:0};
   await f.start();
-  await f.positions[0].success({coords});
+  await f.positions[0].success(f.fix(coords));
   assert.equal(f.text('localOffset'),'UTC+5:45');
   f.state.zone='Australia/Eucla';
   await f.runTimer(300000);
-  await f.positions[1].success({coords});
+  await f.positions[1].success(f.fix(coords));
   assert.equal(f.text('localOffset'),'UTC+8:45');
   f.state.zone=null;
   await f.click('clockRefresh');
-  await f.positions[2].success({coords});
+  await f.positions[2].success(f.fix(coords));
   assert.match(f.text('clockSource'),/IP/);
   await f.click('clockRefresh');
-  await f.positions[3].success({coords:{latitude:91,longitude:0}});
+  await f.positions[3].success(f.fix({latitude:91}));
   assert.equal(f.resolved.length,3);
   await f.click('clockRefresh');
   f.positions[4].failure({code:3});
   assert.match(f.text('clockHint'),/暂时/);
   f.state.zone='UTC';
   await f.click('clockRefresh');
-  await f.positions[5].success({coords});
+  await f.positions[5].success(f.fix(coords));
   assert.equal(f.text('localOffset'),'UTC');
   f.status.state='denied';f.status.onchange();await settle();
   assert.match(f.text('clockSource'),/IP/);
@@ -258,7 +263,7 @@ test('no hidden polling, and late IP, permission and time-zone responses cannot 
   f.document.hidden=false;
   await f.fire('visibilitychange');
   f.state.zone=lateZone.promise;
-  const lookup=f.positions[0].success({coords:{latitude:10,longitude:20}});
+  const lookup=f.positions[0].success(f.fix({latitude:10,longitude:20}));
   f.document.hidden=true;
   await f.fire('visibilitychange');
   assert.ok(f.requests[0].settings.signal.aborted);
@@ -278,4 +283,129 @@ test('no hidden polling, and late IP, permission and time-zone responses cannot 
   f.state.ip='Asia/Tokyo';
   await f.fire('pageshow',{persisted:true});
   assert.equal(f.text('localOffset'),'UTC+9');
+});
+
+test('foreground watch follows movement without new IP, stale callbacks or duplicate watches',async()=>{
+  const f=fixture({watch:true,hidden:true,device:'Asia/Singapore'});
+  await f.start();
+  assert.equal(f.positions.length,0);
+  f.document.hidden=false;await f.fire('visibilitychange');
+  assert.equal(f.positions.length,1);
+  const watch=f.positions[0];
+  assert.equal(watch.settings.enableHighAccuracy,true);
+  assert.ok(watch.settings.maximumAge<=30000);
+  f.status.state='granted';f.status.onchange();
+  f.state.zone='Asia/Makassar';
+  await watch.success(f.fix({latitude:-3.99,longitude:122.51}));
+  assert.equal(f.text('localTime'),f.text('bjTime'));
+  assert.equal(f.text('localZone'),'UTC+8 · Asia/Makassar');
+  assert.match(f.text('clockSource'),/自动识别/);
+  const late=deferred();
+  f.state.zone=late.promise;
+  const old=watch.success(f.fix());
+  f.state.zone='Asia/Jayapura';
+  await watch.success(f.fix({latitude:-2.54,longitude:140.72}));
+  late.resolve('America/New_York');await old;
+  f.state.zone='Asia/Jakarta';
+  await watch.success(f.fix({},f.state.now-5000));
+  assert.equal(f.text('localOffset'),'UTC+9');
+  f.state.ip='Europe/London';
+  await f.fire('online');
+  await f.runTimer(300000);
+  assert.equal(f.positions.length,1);
+  assert.equal(f.text('localOffset'),'UTC+9');
+  assert.equal(f.requests.length,3);
+  f.document.hidden=true;await f.fire('visibilitychange');
+  assert.deepEqual(f.cleared,[1]);
+  assert.equal(f.timers.size,0);
+  f.document.hidden=false;await f.fire('visibilitychange');
+  assert.equal(f.positions.length,2);
+  assert.equal(f.text('localOffset'),'UTC');
+  await watch.success(f.fix());
+  assert.equal(f.text('localOffset'),'UTC');
+  await f.positions[1].success(f.fix());
+  assert.equal(f.text('localOffset'),'UTC+7');
+  f.status.state='denied';f.status.onchange();
+  assert.deepEqual(f.cleared,[1,2]);
+  assert.equal(f.text('localOffset'),'UTC');
+  assert.match(f.text('clockSource'),/估算/);
+  await f.fire('online');
+  assert.equal(f.positions.length,2);
+});
+
+test('automatic permission is requested once per tab, never when denied, revoked or turned off',async()=>{
+  for(const settings of [{permission:'denied'},{off:true},{asked:true}]){
+    const f=fixture({...settings,watch:true});
+    await f.start();await f.fire('online');await f.click('clockRefresh');
+    assert.equal(f.positions.length,0);
+  }
+  const active=fixture({permission:'granted',watch:true});
+  await active.start();
+  active.status.state='prompt';active.status.onchange();
+  await active.fire('online');
+  assert.equal(active.positions.length,1);
+  assert.deepEqual(active.cleared,[1]);
+  active.status.state='granted';active.status.onchange();
+  assert.equal(active.positions.length,2);
+  active.positions[1].failure({code:1});
+  await active.runTimer(300000);
+  assert.equal(active.positions.length,2);
+  assert.equal(active.text('clockLocate'),'使用定位');
+  const f=fixture({watch:true});
+  delete f.navigator.permissions;
+  await f.start();
+  assert.equal(f.positions.length,1);
+  f.positions[0].failure({code:1});
+  await f.fire('online');await f.runTimer(300000);await f.click('clockRefresh');
+  assert.match(f.text('clockHint'),/权限/);
+  assert.equal(f.positions.length,1);
+  await f.click('clockLocate');
+  assert.equal(f.positions.length,2);
+  await f.positions[1].success(f.fix());
+  assert.equal(f.text('localOffset'),'UTC+5:45');
+  await f.click('clockLocate');
+  assert.deepEqual(f.cleared,[1,2]);
+  assert.match(f.text('clockSource'),/IP/);
+});
+
+test('unreliable fixes and delayed lookups do not override newer evidence',async()=>{
+  const f=fixture({watch:true,permission:'granted'});
+  await f.start();
+  const {success,failure}=f.positions[0];
+  for(const sample of [f.fix({},f.state.now-60001),f.fix({},f.state.now+80000),
+    f.fix({accuracy:NaN}),f.fix({accuracy:-1}),f.fix({accuracy:0}),f.fix({accuracy:120000}),f.fix({longitude:Infinity})]){
+    await success(sample);
+    assert.match(f.text('clockSource'),/估算/);
+  }
+  assert.equal(f.resolved.length,0);
+  f.state.zone=null;
+  await success(f.fix());
+  assert.match(f.text('clockHint'),/精度/);
+  const late=deferred();
+  f.state.zone=late.promise;
+  const old=success(f.fix());
+  failure({code:3});
+  late.resolve('Asia/Shanghai');await old;
+  assert.equal(f.text('localOffset'),'UTC+7');
+  await f.runTimer(300000);
+  assert.deepEqual(f.cleared,[1]);
+  assert.equal(f.positions.length,2);
+  f.state.zone='Asia/Makassar';
+  await f.positions[1].success(f.fix());
+  assert.equal(f.text('localOffset'),'UTC+8');
+  assert.equal(f.text('clockHint'),'');
+  await f.fire('pagehide');
+  assert.deepEqual(f.cleared,[1,2]);
+});
+
+test('granting permission in browser settings during a hidden tab restores location on return',async()=>{
+  const f=fixture({watch:true});
+  await f.start();
+  f.status.state='denied';f.status.onchange();
+  f.document.hidden=true;await f.fire('visibilitychange');
+  f.status.state='granted';
+  f.document.hidden=false;await f.fire('visibilitychange');
+  assert.equal(f.positions.length,2);
+  await f.positions[1].success(f.fix());
+  assert.match(f.text('clockSource'),/定位/);
 });

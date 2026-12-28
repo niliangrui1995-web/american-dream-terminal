@@ -18,7 +18,7 @@ window.dreamTimeZoneAt=(()=>{
       return Object.entries(data.zones);
     }finally{clearTimeout(stop)}
   }
-  function inside(code,x,y){
+  function inside(code,x,y,radius,cosine){
     let i=0;
     function delta(){
       let n=0;
@@ -35,26 +35,43 @@ window.dreamTimeZoneAt=(()=>{
     let x0=delta(),y0=delta(),odd=false;
     while(i<code.length){
       const x1=x0+delta(),y1=y0+delta();
+      if(radius&&y>=Math.min(y0,y1)-radius&&y<=Math.max(y0,y1)+radius){
+        // Point-to-segment distance in local map units. Decline uncertain
+        // fixes near a border, including tiny enclaves and holes.
+        const ax=(x0-x)*cosine,ay=y0-y,dx=(x1-x0)*cosine,dy=y1-y0;
+        const t=Math.max(0,Math.min(1,-(ax*dx+ay*dy)/(dx*dx+dy*dy||1)));
+        if((ax+t*dx)**2+(ay+t*dy)**2<=radius**2)return null;
+      }
       if((y0>y)!==(y1>y)&&x<(x1-x0)*(y-y0)/(y1-y0)+x0)odd=!odd;
       x0=x1;y0=y1;
     }
     return odd;
   }
-  return async(latitude,longitude)=>{
+  return async(latitude,longitude,accuracy=0)=>{
     if(!Number.isFinite(latitude)||!Number.isFinite(longitude)||
-       Math.abs(latitude)>90||Math.abs(longitude)>180)return null;
+       Math.abs(latitude)>90||Math.abs(longitude)>180||
+       !Number.isFinite(accuracy)||accuracy<0)return null;
     try{
       map??=load().catch(()=>{map=null;return null});
       const zones=await map;
       if(!zones)return null;
       const x=longitude*1000,y=latitude*1000;
+      // One map unit is .001 degree. Include a margin for simplification
+      // and rounding when matching a browser fix with a known error radius.
+      const radius=accuracy?(accuracy+200)/110:0;
+      const cosine=Math.cos(latitude*Math.PI/180);
       let found=null;
       for(const [zone,parts] of zones){
         for(const polygon of parts){
           const [west,south,east,north]=polygon;
           if(x<west||x>east||y<south||y>north)continue;
-          let match=inside(polygon[4],x,y);
-          for(let j=5;match&&j<polygon.length;j++)if(inside(polygon[j],x,y))match=false;
+          let match=inside(polygon[4],x,y,radius,cosine);
+          if(match===null)return null;
+          for(let j=5;match&&j<polygon.length;j++){
+            const hole=inside(polygon[j],x,y,radius,cosine);
+            if(hole===null)return null;
+            if(hole)match=false;
+          }
           if(!match)continue;
           // Two civil conventions are mapped in Xinjiang. Prefer Beijing
           // time for this Chinese-language terminal. Other ambiguous boundaries
