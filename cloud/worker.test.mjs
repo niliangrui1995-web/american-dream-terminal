@@ -252,6 +252,7 @@ test("only the login page is public and publishing is independently authenticate
   assert.equal(landing.headers.get("Cache-Control"), "no-store");
   assert.match(await landing.text(), /accounts\.google\.com\/gsi\/client/);
   for (const path of ["/api/screen", "/api/instruments", "/api/quotes","/api/bars?id=s:SPCX",
+    "/api/timezone","/clocks.js","/zone-map.js","/timezones.json",
     forecastPath,"/api/valuation?id=s:SPCX&feed=reported","/valuation.js",
     "/api/actions?id=s:SPCX","/api/market-caps","/api/logo?id=s:SPCX&v="+logoTag,"/api/update/status","/api/screen/status",
     "/api/health","/api/sparks","/app.js","/company-names.local.json","/index.html?x"]) {
@@ -265,6 +266,31 @@ test("only the login page is public and publishing is independently authenticate
   assert.equal((await bridge("block","bad",{"X-Block":"site","X-Digest":sha("bad")})).status,422);
   assert.equal((await get("/api/screen",{Authorization:"Bearer "+publisher})).status,401);
   assert.equal((await get("/api/screen",{cookie:"__Host-dream-entry=1"})).status,401);
+});
+
+test("the network time zone is per authenticated request, uncached and independent of the quote store", async t=>{
+  const app=setup(t);
+  const cookie=await signIn(app);
+  const before=app.store.state();
+  const zone=async cf=>{
+    const request=new Request(origin+"/api/timezone",{headers:{cookie,
+      "CF-Timezone":"Pacific/Honolulu","X-Forwarded-For":"192.0.2.1"}});
+    Object.defineProperty(request,"cf",{value:cf});
+    const result=await worker.fetch(request,app.env);
+    assert.equal(result.status,200);
+    checkAccessHeaders(result);
+    return result.json();
+  };
+  for(const timeZone of ["America/New_York","Asia/Jakarta","Asia/Makassar","Asia/Jayapura",
+    "America/Argentina/Buenos_Aires","Asia/Kathmandu","Etc/GMT+5","UTC"]) {
+    assert.deepEqual(await zone({timezone:timeZone,city:"unused",latitude:"1",longitude:"2"}),{timeZone});
+  }
+  for(const timezone of [null,undefined,false,7,{},[],["Asia/Tokyo"],"","US/foo","-07:00","Bad/Zone"," / "])
+    assert.deepEqual(await zone({timezone}),{timeZone:null});
+  assert.deepEqual(await zone(undefined),{timeZone:null});
+  assert.equal((await app.get("/api/timezone?region=unused",{cookie})).status,400);
+  assert.equal((await app.post("/api/timezone","",{cookie})).status,405);
+  assert.deepEqual(app.store.state(),before);
 });
 
 test("origin, physical browser challenge, verified Google account and one-time exchange are mandatory", async t=>{
@@ -369,19 +395,21 @@ test("publication verifies complete slots and version, allows only signed-in rea
   const cookie=await signIn(app,true);
   const read=async path=>{
     const response=await get(path,{cookie});
-    checkAccessHeaders(response);
+    checkAccessHeaders(response,false,path==="/"||path==="/index.html");
     return response;
   };
   for (const path of ["/app.js","/api/instruments","/api/market-caps","/api/screen","/api/screen/status"]) {
     assert.equal((await read(path)).status,200,path);
   }
   const first=await get("/",{cookie:cookie+"; __Host-dream-entry=1"});
-  checkAccessHeaders(first);
+  checkAccessHeaders(first,false,true);
   assert.equal(first.status,200);
   assert.match(first.headers.get("Set-Cookie"),/^__Host-dream-entry=;.*Max-Age=0$/);
   assert.match(await first.text(),/<html data-published data-arriving="true" lang="zh-CN">/);
   const refresh=await read("/");
   assert.equal(gunzipSync(await refresh.arrayBuffer()).toString(),homepage);
+  assert.equal((await read("/index.html")).status,200);
+  assert.equal((await read("/clocks.js")).status,404);
   const data=await (await read("/api/bars?id=s%3ASPCX")).json();
   assert.deepEqual(data.rows,[row,last]);
   assert.equal(data.securityId,"current-s:SPCX");
@@ -464,8 +492,19 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal((await publish({...migration,info:{...updated,screen:{...updated.screen,reportVersion:7}}})).status,422);
   assert.deepEqual((await (await read("/api/bars?id=s:SPCX")).json()).rows,[row,last]);
   const valuationScript=readFileSync(new URL("../web/valuation.js",import.meta.url));
-  await upload("site",{...fixture(site),"index.html":gzipSync(homepage),"valuation.js":gzipSync(valuationScript)});
+  const updatedSite={...fixture(site),"index.html":gzipSync(homepage),"valuation.js":gzipSync(valuationScript)};
+  const partial=frame({...updatedSite,"clocks.js":gzipSync("incomplete")});
+  assert.equal((await bridge("block",partial,{"X-Block":"site","X-Digest":sha(partial)})).status,422);
+  for(const name of ["clocks.js","zone-map.js","timezones.json"])
+    updatedSite[name]=gzipSync(readFileSync(new URL("../web/"+name,import.meta.url)));
+  await upload("site",updatedSite);
   assert.equal((await publish(migration)).status,200);
+  for(const name of ["clocks.js","zone-map.js","timezones.json"]){
+    const result=await read("/"+name);
+    assert.equal(result.status,200);
+    assert.ok(result.headers.get("Content-Type").startsWith(name.endsWith(".js")?"text/javascript":"application/json"));
+    assert.deepEqual(Buffer.from(await result.arrayBuffer()),updatedSite[name]);
+  }
   const script=await read("/valuation.js");
   assert.equal(script.status,200);
   assert.match(script.headers.get("Content-Type"),/^text\/javascript/);
@@ -517,7 +556,7 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.deepEqual((await (await read("/api/bars?id=s:SPCX")).json()).rows,[row,last,today]);
 });
 
-function checkAccessHeaders(res, login = false) {
+function checkAccessHeaders(res, login = false, terminal = false) {
   const h = res.headers;
   assert.equal(h.get("Cache-Control"), "no-store");
   assert.equal(h.get("X-Content-Type-Options"), "nosniff");
@@ -527,7 +566,8 @@ function checkAccessHeaders(res, login = false) {
   assert.equal(h.get("Referrer-Policy"), login ? "strict-origin-when-cross-origin" : "no-referrer");
   assert.match(h.get("Strict-Transport-Security"), /(?:^|;\s*)max-age=31536000(?:;|$)/);
   for (const feature of ["camera", "microphone", "geolocation"]) {
-    assert.ok(h.get("Permissions-Policy").split(",").map(s=>s.trim()).includes(feature+"=()"));
+    const policy=terminal&&feature==="geolocation"?"(self)":"()";
+    assert.ok(h.get("Permissions-Policy").split(",").map(s=>s.trim()).includes(feature+"="+policy));
   }
   const directives = new Map(h.get("Content-Security-Policy").split(";").map(s=>{
     const [name,...values]=s.trim().split(/\s+/);

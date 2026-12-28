@@ -48,6 +48,8 @@
 
 登录页使用 [Google 官方按钮和 ID 令牌](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)。服务端校验签名、签发者、客户端、时效、一次性随机值和身份，成功后只存会话摘要。会话最长七天。关闭不需要的公开预览地址。更换 Google 客户端或账号白名单后，旧会话不能继续登录。切勿将身份或密钥写入代码、网页或仓库。
 
+顶栏时钟随 Worker 一起支持已登录用户访问 `GET /api/timezone`，只返回请求对应的 Cloudflare 时区名，无有效时区时返回空值。禁止缓存，接口不接受查询参数。插件发布 Worker 后，再随网页快照同时提供 `clocks.js`、`zone-map.js` 和 `timezones.json`。登录页不申请位置权限，只有登录后的终端页允许同源定位。坐标只在浏览器内用于查找时区，发布端和行情库不保存定位结果。已有快照仍可使用，无需新增绑定。
+
 ## 验收
 
 在仓库根目录用 Node.js 24 测试登录、权限、会话、分块和原子发布。

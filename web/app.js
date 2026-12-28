@@ -75,21 +75,9 @@ let tab='watch',watch=get('watch',DEFAULTS.slice()),recent=get('recent',[]),sort
 let selected='',requestNo=0,filter='all',found=[],focusRow=0,toastTimer;
 const query=$('query');
 let visibleIds=[],historyOrder=[],screenSequence=null;
-const menuButtons=[['settings','settingsMenu'],['indicators','indicatorMenu'],['updates','updateMenu'],['shortcuts','shortcutMenu']];
-
-// Show the exchange clock independently of the date of the last published bars.
-function startExchangeClock(){
-  const clock=new Intl.DateTimeFormat('zh-CN',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
-  const date=new Intl.DateTimeFormat('zh-CN',{timeZone:'America/New_York',dateStyle:'full'});
-  function tick(){
-    const now=new Date();
-    $('nyTime').textContent=clock.format(now);
-    $('nyClock').title='纽约当地时间 · '+date.format(now);
-    $('nyClock').hidden=false;
-    setTimeout(tick,60100-Date.now()%60000);
-  }
-  tick();
-}
+const menuButtons=[['settings','settingsMenu'],['indicators','indicatorMenu'],['updates','updateMenu'],
+  ['shortcuts','shortcutMenu'],['clockOpen','clockMenu']];
+const menuSelector=['.menu',...menuButtons.map(([btn])=>'#'+btn)].join(',');
 const escapeHTML=str=>String(str).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const normal=s=>s.normalize('NFKC').toLowerCase().replace(/[\s.&^,_\-\/·・]/g,'');
 const qty=n=>n.toLocaleString('en-US');
@@ -100,8 +88,8 @@ function notify(str){
   $('toast').textContent=str;$('toast').hidden=false;
   clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,2200);
 }
-async function load(url){
-  const r=await fetch(url);
+async function load(url,options){
+  const r=await fetch(url,options);
   if(r.status===401&&location.protocol==='https:')location.replace('/');
   if(!r.ok)throw Error('数据加载失败 '+r.status);
   const value=await r.json(), revision=r.headers?.get('X-Dream-Revision');
@@ -501,14 +489,12 @@ $('results').addEventListener('mousemove',e=>{
 });
 $('searchWrap').addEventListener('mousedown',e=>{if(e.target!==query)e.preventDefault()});
 $('add').onclick=openSearch;
-document.addEventListener('pointerdown',e=>{
+function dismissOutside(e){
   if(!e.target.closest('#searchWrap'))closeSearch();
-  if(!e.target.closest('.menu,#settings,#indicators,#updates,#shortcuts'))closeMenus();
-});
-document.addEventListener('focusin',e=>{
-  if(!e.target.closest('#searchWrap'))closeSearch();
-  if(!e.target.closest('.menu,#settings,#indicators,#updates,#shortcuts'))closeMenus();
-});
+  if(!e.target.closest(menuSelector))closeMenus();
+}
+document.addEventListener('pointerdown',dismissOutside);
+document.addEventListener('focusin',dismissOutside);
 document.addEventListener('click',e=>{
   const pin=e.target.closest('[data-pin]'),row=e.target.closest('[data-id]');
   if(pin){addOrRemove(pin.dataset.pin);return}
@@ -854,4 +840,4 @@ const minutes=window.createMinuteView?.({
   closeMenus,chart
 });
 boot();
-startExchangeClock();
+window.startWorldClocks?.(load);

@@ -52,9 +52,7 @@ i[data-icon]{width:18px;height:18px}
 #dock{margin-left:auto}
 #dock svg{width:17px}
 .topTools{margin-left:auto;gap:16px;position:relative}
-.nyClock,.status,.topTools time{font-size:12px;white-space:nowrap;color:var(--muted)}
-.nyClock{display:flex;gap:7px;align-items:baseline}
-.nyClock time{font:600 14px var(--numbers);font-variant-numeric:tabular-nums;color:var(--main)}
+.status,.topTools time{font-size:12px;white-space:nowrap;color:var(--muted)}
 .status{gap:8px;color:var(--label)}
 .status em{width:6px;height:6px;border-radius:50%;background:var(--sea)}
 #settings{margin-left:-9px}
@@ -103,6 +101,38 @@ kbd{display:inline-block;text-align:center;min-width:20px;padding:0 4px;border:1
 .switch button{font-size:12px;padding:0 8px}
 #volLabel,.textButton{margin-top:6px;border-top:1px solid var(--edge);padding-top:8px}
 .textButton{font-size:12px;color:var(--accent);width:100%;line-height:22px;text-align:left}
+
+/* Three fixed-width readings. A change of date or zone must not move the search field. */
+#clockOpen{display:grid;grid-template-columns:78px 78px 118px;height:39px;align-items:center;border-radius:6px;font-size:12px;color:var(--muted)}
+#clockOpen:is(:hover,.active){background:#ffffff09;color:var(--main)}
+#clockOpen svg{display:none}
+#clockOpen>span{display:grid;justify-items:center;line-height:15px}
+#clockOpen>span+span{border-left:1px solid var(--edge)}
+#clockOpen time{display:inline;font:600 14px/17px var(--numbers);font-variant-numeric:tabular-nums;color:var(--main)}
+#clockOpen small{color:var(--warm);font-size:11px}
+#clockOpen small:not(:empty){margin-left:5px}
+#clockOpen #localOffset{color:var(--label)}
+#clockMenu{left:0;right:auto;width:min(354px,calc(100vw - 20px));max-height:calc(100dvh - 70px);overflow-y:auto;overscroll-behavior:contain;z-index:15}
+#clockMenu header,.clockSource,#clockRefresh{display:flex;align-items:center;justify-content:space-between}
+#clockMenu h3{margin:0}
+#clockMenu button{font-size:12px;border-radius:5px;color:var(--label);line-height:28px}
+#clockMenu button:hover{background:var(--edge);color:var(--main)}
+#clockRefresh{padding:0 6px;gap:6px;margin-right:-6px}
+#clockRefresh i{width:14px;height:14px}
+@media(prefers-reduced-motion:no-preference){#clockRefresh[aria-busy=true] i{animation:spin 1s linear infinite}}
+#clockMenu .clockRow{display:grid;grid-template-columns:auto 1fr;align-items:baseline;text-align:right;gap:3px 10px;padding:12px 0;border-bottom:1px solid var(--stroke)}
+.clockRow strong{font-size:14px;font-weight:600}
+#clockMenu .clockRow time{display:block;font-size:14px;font-weight:500;color:var(--main)}
+.clockRow small{grid-column:1/-1;font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.clockSource{margin-top:12px;gap:12px;font-size:13px;color:var(--label)}
+#clockMenu #clockLocate{padding:0 10px;background:#ffffff08;box-shadow:inset 0 0 0 1px var(--edge)}
+#clockMenu #clockLocate:hover{background:var(--edge)}
+#clockMenu p,#clockMenu footer{font-size:12px;line-height:1.65;color:var(--muted);margin:9px 0 0}
+#clockMenu #clockHint{color:var(--warm)}
+#clockHint:empty{display:none}
+#clockMenu footer{font-size:11px}
+#clockMenu a{color:inherit;text-underline-offset:2px}
+#clockMenu a:hover{color:var(--main)}
 
 /* A single row of comparable closing values and real 21-session traces */
 #tape{display:flex;align-items:center;flex:none;height:var(--strip);background:#191d23;border-bottom:1px solid var(--stroke);overflow-x:auto;scrollbar-width:none}
@@ -432,7 +462,6 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
  .ticker svg{max-width:72px;height:24px}
  .top{gap:16px}
  .topTools{gap:12px}
- .nyClock{display:none}
  .quote{column-gap:15px}
  .toolbar{gap:9px;padding-inline:14px 10px}
 }
@@ -469,6 +498,26 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
  .searchWrap{min-width:0;width:auto;flex:1;max-width:420px}
  .ticker{flex:1 0 210px;padding:0 12px}
  .ticker svg{display:block;width:43px;max-width:62px}
+}
+@media(max-width:1380px){
+ #clockOpen{grid-template-columns:70px 70px 110px}
+}
+@media(min-width:1211px) and (max-width:1380px){.topTools{gap:12px}}
+@media(min-width:761px) and (max-width:1380px){
+ #updates{display:grid;grid-template-columns:auto auto;gap:0 9px;justify-items:start;padding-inline:3px}
+ #updates i{grid-area:1 / 2 / 3 / 3}
+ #updates time{font-size:11px}
+}
+@media(max-width:1160px){
+ #clockOpen{grid-template-columns:70px 110px}
+ #clockOpen #nyClock{display:none}
+ #clockOpen>span:nth-of-type(2){border:0}
+}
+@media(max-width:760px){#clockMenu{left:auto;right:0}}
+@media(max-width:580px){
+ #clockOpen{display:flex;align-items:center;justify-content:center;width:27px;height:32px}
+ #clockOpen>span{display:none}
+ #clockOpen svg{display:block}
 }
 @media(max-width:760px){
  .topTools .status{display:none}

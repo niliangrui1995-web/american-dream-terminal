@@ -110,7 +110,7 @@ function fixture(n=1){
   const run=code=>vm.runInContext(code,env);
   for(const name of ['chart.js','quotes.js','app.js','screen.js']){
     const source=readFileSync(join(__dirname,'web',name),'utf8');
-    run(source.replace(/^boot\(\);\s*startExchangeClock\(\);\s*$/m,''));
+    run(source.replace(/^boot\(\);$/m,''));
   }
   const settle=()=>new Promise(resolve=>setImmediate(resolve));
   async function ready(){await run('refreshCatalog(true)');await settle();assert.deepEqual(errors,[])}
@@ -118,8 +118,29 @@ function fixture(n=1){
     const ev={target:el(id),key:k,preventDefault(){this.defaultPrevented=true},...extra};
     el('screenDlg').listeners.keydown(ev);return ev;
   }
-  return {el,errors,log,run,state,ready,key,settle};
+  return {el,errors,log,run,state,ready,key,settle,documentListeners};
 }
+
+test('the clock shares popup dismissal, Escape focus return and search shortcuts',async()=>{
+  const {el,ready,documentListeners,run}=fixture();
+  await ready();
+  el('settings').click();
+  el('clockOpen').click();
+  assert.equal(el('settingsMenu').hidden,true);
+  assert.equal(el('clockMenu').hidden,false);
+  assert.equal(el('clockOpen')['aria-expanded'],'true');
+  documentListeners.keydown({key:'Escape',target:el('clockRefresh')});
+  assert.equal(el('clockMenu').hidden,true);
+  assert.equal(el('clockOpen')['aria-expanded'],'false');
+  assert.equal(run('document.activeElement.id'),'clockOpen');
+  el('clockOpen').click();
+  documentListeners.pointerdown({target:el('plot')});
+  assert.equal(el('clockMenu').hidden,true);
+  el('clockOpen').click();
+  documentListeners.keydown({key:'/',target:el('clockOpen'),preventDefault(){}});
+  assert.equal(el('clockMenu').hidden,true);
+  assert.equal(el('dropdown').hidden,false);
+});
 
 test('a missing session and a disputed zero stay blank in the screen and CSV, with a separate zero filter',async()=>{
   const {el,state,ready,run,settle}=fixture(3);

@@ -23,8 +23,9 @@ const baseResources = [
   "dream.svg", "icons.js", "index.html", "names.js", "quotes.js",
   "screen.css", "screen.js", "watchlist.js", "sessions.js", "intraday.js", "intraday.css",
 ];
-// Older published sites don't reference valuation.js. Preserve rollback compatibility.
-const resources = new Set([...baseResources, "valuation.js"]);
+// Sites published before the clocks or valuation panel remain readable.
+const clockResources = ["clocks.js", "zone-map.js", "timezones.json"];
+const resources = new Set([...baseResources, "valuation.js", ...clockResources]);
 const slots = ["site", "api", ...Array.from({length: 256}, (_, i) => "h"+i),
   ...Array.from({length: 16}, (_, i) => "d"+i)];
 const allow = new Set(slots);
@@ -42,6 +43,17 @@ const headers = {
   "X-Robots-Tag": "noindex, nofollow, noarchive",
   "Strict-Transport-Security": "max-age=31536000",
 };
+// Only the authenticated, top-level trading page may ask the browser for location.
+const terminalHeaders = {...headers, "Permissions-Policy": "camera=(), microphone=(), geolocation=(self)"};
+
+function networkZone(value) {
+  if (typeof value!=="string" || value.length>80 ||
+      !/^(?:UTC|GMT|[A-Za-z]+(?:\/[A-Za-z0-9_+-]+){1,2})$/.test(value)) return null;
+  try {
+    new Intl.DateTimeFormat("en",{timeZone:value});
+    return value;
+  } catch { return null; }
+}
 
 function bucket(s, count) {
   let n=0;
@@ -112,6 +124,8 @@ function split(slot, bytes) {
   }
   if (length+n+4!==bytes.byteLength) throw Error("size");
   if (slot==="site" && baseResources.some(name=>!fields[name])) throw Error("site");
+  if (slot==="site" && clockResources.some(name=>fields[name]) && clockResources.some(name=>!fields[name]))
+    throw Error("incomplete clock resources");
   if (slot==="api" && Object.values(paths).some(name=>!fields[name])) throw Error("api");
   const stamp=slot[0]==="d"?directoryStamp(fields,bytes,n+4):"";
   return {header,offset:n+4,stamp,keys:Object.keys(fields).filter(k=>!k.startsWith("a:")&&k!=="@parts").length};
@@ -403,6 +417,12 @@ async function handle(request,env) {
     return error(401);
   }
   let key=path==="/"?"index.html":path.slice(1), type=types.json;
+  if (path==="/api/timezone") {
+    if (url.search) return error(400);
+    // Use this request's Cloudflare metadata only. No forwarding headers, IP
+    // address, exact coordinates or location history enter the response/store.
+    return json({timeZone:networkZone(request.cf?.timezone)});
+  }
   if (path==="/api/logo") {
     const id=url.searchParams.get("id"), tag=url.searchParams.get("v");
     if (url.searchParams.size!==2 || !id?.startsWith("s:") || !idPattern.test(id) ||
@@ -445,16 +465,17 @@ async function handle(request,env) {
     if (reply.value.screening?.cloud) reply.value.screening.cloud.signedIn=signedIn;
     return json(reply.value,200,reply.revision);
   }
+  const pageHeaders=key==="index.html"?terminalHeaders:headers;
   if (key==="index.html" && signedIn && arriving(request)) {
     // The very first paint must match the last sign-in frame, even on a slow connection.
     const html = await inflate(reply.bytes).text();
-    const next = new Headers(headers);
+    const next = new Headers(pageHeaders);
     next.set("Content-Type",types.html);
     consumeEntry(next);
     return new Response(html.replace("<html data-published ", '<html data-published data-arriving="true" '),
       {headers:next});
   }
-  return new Response(reply.bytes,{headers:{...headers,"Content-Type":type,"Content-Encoding":"gzip",
+  return new Response(reply.bytes,{headers:{...pageHeaders,"Content-Type":type,"Content-Encoding":"gzip",
       "X-Dream-Revision":reply.revision},
     encodeBody:"manual"});
 }

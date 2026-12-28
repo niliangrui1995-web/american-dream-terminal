@@ -83,6 +83,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        location = "(self)" if kind == STATIC_TYPES[".html"] else "()"
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=" + location)
         if zipped is not None:
             self.send_header("Vary", "Accept-Encoding")
         if use_gzip:
@@ -96,6 +98,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def api(self, route, query):
         data = self.server.snapshot
+        if route == "/api/timezone":
+            if query:
+                return self.problem(400, "时区查询不接受参数")
+            # Loopback carries no location. The client can use the device's
+            # own time zone or resolve a user-authorized position locally.
+            return self.respond(encode({"timeZone": None}))
         if route == "/api/health":
             return self.respond(data.health)
         if route == "/api/market-caps":

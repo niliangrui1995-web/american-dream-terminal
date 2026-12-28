@@ -59,6 +59,24 @@ class TerminalTests(unittest.TestCase):
         self.assertIn("javascript", headers["Content-Type"])
         self.assertEqual(script, (terminal.WEB / "valuation.js").read_bytes())
 
+    def test_local_clock_can_resolve_positions_without_sending_them_to_the_server(self):
+        page, headers = self.request("/")
+        self.assertIn("geolocation=(self)", headers["Permissions-Policy"])
+        for name in ("clocks.js", "zone-map.js", "timezones.json"):
+            raw, headers = self.request("/" + name)
+            self.assertEqual(raw, (terminal.WEB / name).read_bytes())
+            if name.endswith(".js"):
+                self.assertIn(f'src="{name}"'.encode("ascii"), page)
+            else:
+                self.assertNotIn(b'src="timezones.json"', page)
+                self.assertIn("application/json", headers["Content-Type"])
+        raw, headers = self.request("/api/timezone", headers={"CF-Timezone": "Asia/Jakarta"})
+        self.assertEqual(json.loads(raw), {"timeZone": None})
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertIn("geolocation=()", headers["Permissions-Policy"])
+        self.request("/api/timezone?region=unknown", 400)
+        self.request("/api/timezone", 403, headers={"Host": "outside.example"})
+
     def test_market_cap_api_is_local_and_rejects_query_strings(self):
         sample = dict(day="2025-01-02", version=12, identityRevision="issue", source="Nasdaq",
                       caps={f"s:X{i}": 12345678900 + i for i in range(100)})

@@ -44,6 +44,8 @@
   <script defer src="sessions.js"></script>
   <script defer src="intraday.js"></script>
   <script defer src="valuation.js"></script>
+  <script defer src="zone-map.js"></script>
+  <script defer src="clocks.js"></script>
   <script defer src="app.js"></script>
   <script defer src="screen.js"></script>
 </head>
@@ -97,7 +99,37 @@
       </section>
     </div>
     <div class="topTools">
-      <span class="nyClock" id="nyClock" hidden>纽约 <time id="nyTime"></time></span>
+      <button id="clockOpen" type="button" aria-label="各地时间与定位设置" aria-controls="clockMenu" aria-expanded="false" aria-describedby="clockSummary" hidden>
+        <svg viewBox="0 0 20 20" width="18" height="18" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+          <circle cx="10" cy="10" r="8"/><path d="M10 5.5V10L13 12"/>
+        </svg>
+        <span id="nyClock"><span>纽约<small id="nyShift"></small></span><time id="nyTime"></time></span>
+        <span><span>北京</span><time id="bjTime"></time></span>
+        <span><span>所在地<small id="localOffset"></small></span><span><time id="localTime"></time><small id="localShift"></small></span></span>
+      </button>
+      <span id="clockSummary" hidden></span>
+      <section class="popup menu" id="clockMenu" aria-label="各地时间" hidden>
+        <header>
+          <h3>各地时间</h3>
+          <button type="button" id="clockRefresh"><i data-icon="sync"></i>刷新时区</button>
+        </header>
+        <div class="clockRow">
+          <strong>纽约</strong><time id="nyFull"></time><small id="nyZone"></small>
+        </div>
+        <div class="clockRow">
+          <strong>北京</strong><time id="bjFull"></time><small id="bjZone"></small>
+        </div>
+        <div class="clockRow">
+          <strong>所在地</strong><time id="localFull"></time><small id="localZone"></small>
+        </div>
+        <div class="clockSource">
+          <span id="clockSource" role="status"></span>
+          <button type="button" id="clockLocate">使用定位</button>
+        </div>
+        <p id="clockHint"></p>
+        <p>跨日以北京为准。时区名不代表实际城市，使用代理或靠近时区边界时可能有偏差。网页在本机换算时区，不上传坐标。</p>
+        <footer>时区边界 © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap 贡献者</a> · <a href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noreferrer">ODbL</a></footer>
+      </section>
       <button id="screenOpen" aria-haspopup="dialog" title="按日线规则筛选股票"><i data-icon="screen"></i>选股</button>
       <button id="updates" title="查看日线更新" aria-label="日线自动更新" aria-controls="updateMenu" aria-expanded="false">
         <span class="status"><em></em><span id="updateState">自动更新</span></span><time id="updated"></time><i data-icon="sync"></i>

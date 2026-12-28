@@ -16,6 +16,12 @@
 
 选择盘前或盘后时，终端优先检查对应时段是否有有效报价。主来源只有其他时段的数据时，继续检查备用来源。每条曲线保留单一来源。切换时段、证券或行情版本后重新匹配。历史分时也会定期复查，避免一次缺报长期留在缓存里。
 
+## 顶栏时钟
+
+同时查看纽约、北京和所在地时间。点顶栏时钟可查看日期、UTC 偏移和时区来源。云端默认按连接 IP 判断时区，可选用浏览器定位，无法识别时使用设备时区。行情和更新日历仍以美东交易日为准。操作方法见[查看各地时间](终端使用说明.md#查看各地时间)。
+
+获准定位后，网页按需读取同站静态边界文件，在本机换算时区。仓库中的 [简化边界数据](web/timezones.json) 取自 [Timezone Boundary Builder 2026f](https://github.com/evansiroky/timezone-boundary-builder/releases/tag/2026f)，© [OpenStreetMap 贡献者](https://www.openstreetmap.org/copyright)，该衍生数据库按 [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) 提供。维护者可单独安装 `ijson==3.6.0` 和 `shapely==2.2.0`，从该版本下载 `timezones.geojson.zip`，用 `python build_timezones.py timezones.geojson.zip` 校验并重建。启动和发布无需安装这两个包。
+
 ## 市盈率
 
 打开股票后，报价栏右侧显示三行市盈率。点击查看分母、实际覆盖日期、来源和未能计算的原因。价格采用已核实的未复权收盘价，有下一交易日的可比常规时段报价时随之更新。盘前、盘后、历史分时光标和 K 线复权方式不改变估值。
@@ -28,7 +34,7 @@
 
 历史口径参照[富途美股字段说明](https://support.futunn.com/topic120?lang=zh-cn)，数据按需读取[东方财富美股财报](https://emweb.eastmoney.com/PC_USF10/pages/index.html?code=NVDA&color=w&type=web#/cwfx)。根据每期公告日和公司行动判断是否需换算每股单位。伯克希尔按[等值股说明](https://www.berkshirehathaway.com/qtrly/3rdqtr26.pdf#page=23)区分 A、B 类。动态项的 `≈` 表示基于 [Nasdaq 季度预测](https://www.nasdaq.com/market-activity/stocks/aapl/earnings)的估值。富途使用公司市值及标普未来十二个月的平均预测利润，两种算法的结果可能不同。
 
-实际为负显示「亏损」，预测为负显示「预亏」。收益为零、存托股或报告币种的换算依据不足、数据无法核实时显示「—」。数据可能延迟、更正或中断。估值仅供个人查阅，不写入日线、选股和历史回测。
+实际为负显示「亏损」，预测为负显示「预亏」。收益为零、存托股或报告币种的换算依据不足、数据无法核实时显示「—」。普通股第四季每股收益精度超过两位小数，或同日发布的数据与使用全年股数推算的结果吻合时，暂停展示四季合计及倍数。若年报和可比累计期仍能确认同期净利润为负，只提示亏损。伯克希尔等值股另行换算。数据可能延迟、更正或中断。估值仅供个人查阅，不写入日线、选股和历史回测。
 
 ## 快速启动
 
@@ -137,7 +143,7 @@ Nasdaq 未标明市值日期时，核对采集时间是否在对应收盘可用�
 
 ```powershell
 .\.venv\Scripts\python.exe -B -X utf8 -m unittest -v
-node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_sessions.cjs test_terminal_ui_qa.cjs test_logos.cjs test_valuation.cjs
+node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_sessions.cjs test_terminal_ui_qa.cjs test_logos.cjs test_valuation.cjs test_clocks.cjs test_zone_map.cjs
 ```
 
 更新与选股测试使用临时数据库和模拟行情。依赖已有基础行情的接口测试在缺少本地文件时跳过。Node.js 只用于前端测试。

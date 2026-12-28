@@ -8,7 +8,7 @@ const day='2026-12-24';
 const stock={id:'s:AAPL',symbol:'AAPL',securityId:'current',category:'equity_candidate',
   issuerCik:320193,exchange:'Nasdaq',quoteDay:day,last:day,close:345.67};
 const ledger={id:stock.id,securityId:stock.securityId,through:day,events:[]};
-const kinds={Q1:'003',Q2:'008',Q3:'006',Q4:'007',Q9:'004',FY:'001'};
+const kinds={Q1:'003',Q2:'008',Q3:'006',Q4:'007',Q6:'002',Q9:'004',FY:'001'};
 function row(period,start,end,eps,published=null,income=null,code='AAPL.O',org='10130187'){
   return [org,code,'USD',period,kinds[period.split('/')[1]],start,end,eps,income,published];
 }
@@ -39,6 +39,44 @@ test('the four quarterly and fiscal year EPS differ, regardless of row order',()
   assert.equal(report(apple.slice(0,4))[1].eps,undefined);
   assert.equal(report(apple.slice(1))[0].eps,undefined);
   assert.equal(report(apple.slice(1))[1].eps,8.98);
+});
+test('suspect Q4 denominators never enter TTM or a displayed quarter series',()=>{
+  const rows=[
+    row('2027/Q2','2026-08-02','2026-10-31',.25,'2026-12-09',12827),
+    row('2027/Q1','2026-05-01','2026-08-01',-.10,'2026-09-09',-5066),
+    row('2026/Q4','2026-02-01','2026-04-30',-.4909,'2026-06-29',-24098),
+    row('2026/Q3','2025-11-02','2026-01-31',-3.15,'2026-03-10',-156551),
+    row('2026/FY','2025-05-01','2026-04-30',-5.4,'2026-06-29',-265122),
+    row('2027/Q6','2026-05-01','2026-10-31',.15,'2026-12-09',7761),
+    row('2026/Q6','2025-05-01','2025-11-01',-1.75,'2025-12-09',-84473)
+  ];
+  const [ttm,fy]=report(rows);
+  assert.equal(ttm.eps,undefined);
+  assert.equal(ttm.series,undefined);
+  assert.equal(text(ttm,100),'亏损');
+  assert.match(ttm.reason,/全年股数/);
+  assert.equal(ttm.period,'2025-11-02 至 2026-10-31');
+  assert.equal(fy.eps,-5.4);
+  for(const [i,k,v] of [[4,8,null],[6,8,null],[5,2,'EUR'],[5,8,400000],[6,6,'2025-10-31']]){
+    const invalid=structuredClone(rows); invalid[i][k]=v;
+    assert.equal(text(report(invalid)[0],100),'—');
+  }
+  for(const i of [4,5,6])assert.equal(text(report(rows.toSpliced(i,1))[0],100),'—');
+  rows[2][7]=1.25;
+  assert.equal(report(rows)[0].eps,-1.75);
+});
+test('Q4 with matching denominator and announcement is held independently of FY earnings',()=>{
+  const rows=structuredClone(apple);
+  rows[3][8]=210; rows[4][8]=898;
+  assert.equal(report(rows)[0].eps,8.97); // distinct announcement dates
+  rows[3][9]=rows[4][9];
+  assert.equal(text(report(rows)[0],100),'—');
+  assert.equal(report(rows)[1].eps,8.98);
+  rows[4][7]=-8.98; rows[4][8]=-898;
+  assert.equal(text(report(rows)[0],100),'亏损');
+  rows[4][8]=898;
+  rows[3][7]=2.1088;
+  assert.equal(text(report(rows)[0],100),'—');
 });
 test('broken quarters, wrong share class, reused symbol, stale and future reports remain unavailable',()=>{
   for(const [index,val] of [[0,'9'],[1,'MSFT.O'],[1,'AAPL.N'],[2,'EUR'],[3,'2024/Q1'],

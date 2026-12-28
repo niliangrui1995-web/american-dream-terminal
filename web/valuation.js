@@ -43,6 +43,31 @@ window.valuationView=(()=>{
     }
     return numeric(eps)&&Math.abs(eps)<1e7?eps:null;
   }
+  // Some feeds divide Q4 income by the full year's weighted share count.
+  // A single fiscal-year denominator is unreliable after an IPO, issuance
+  // or restatement. Check on the original share basis, before split handling.
+  function uncertainFourth(q,fy){
+    if(!numeric(q?.eps))return false;
+    if(Math.abs(q.eps*100-Math.round(q.eps*100))>1e-7)return true;
+    if(!fy||fy.last!==q.last||fy.ccy!==q.ccy||!numeric(q.notice)||fy.notice!==q.notice||
+        !q.income||!fy.income||!fy.eps)return false;
+    const fraction=q.income/fy.income;
+    // Allow rounding to four places in the provider's calculation and
+    // two in the annual report. A coincident match is held for review.
+    return Math.abs(q.eps-fraction*fy.eps)<=.00005+Math.abs(fraction)*.005+1e-9;
+  }
+  function rollingLoss(seen,current,fy,first){
+    if(!fy||fy.ccy!==current.ccy||!numeric(fy.income)||!numeric(fy.eps)||
+       Math.abs(current.last-first+1-365)>18)return false;
+    if(current.label==='Q4')return fy.last===current.last&&fy.first===first&&fy.income<0&&fy.eps<0;
+    const label={Q1:'Q1',Q2:'Q6',Q3:'Q9'}[current.label];
+    const now=seen.get(current.year+'/'+label),prior=seen.get(fy.year+'/'+label);
+    if(!now||!prior||current.year!==fy.year+1||now.first!==fy.last+1||now.last!==current.last||
+       prior.first!==fy.first||prior.last+1!==first||prior.ccy!==fy.ccy||now.ccy!==fy.ccy||
+       !numeric(now.income)||!numeric(prior.income))return false;
+    const net=fy.income-prior.income+now.income;
+    return numeric(net)&&net<0;
+  }
   function history(rows,t,day,ledger){
     const cutoff=dateNumber(day);
     if(!Number.isFinite(cutoff)||!Array.isArray(rows)||!rows.length||rows.length>24)
@@ -111,7 +136,15 @@ window.valuationView=(()=>{
         return numeric(r.eps)&&r.ccy===current.ccy&&(!i||(later.first===r.last+1&&
           later.year*4+Number(later.label[1])===r.year*4+Number(r.label[1])+1));
       });
-      if(contiguous&&Math.abs(last-periods[3].first+1-365)<=18){
+      const fourth=seen.get((current.year-(current.label==='Q4'?0:1))+'/Q4');
+      const fy=fourth&&seen.get(fourth.year+'/FY');
+      if(!brk&&uncertainFourth(fourth,fy)){
+        const reason='第四季每股收益可能按全年股数推算，暂不计算滚动倍数';
+        const first=contiguous?periods[3].first:current.label==='Q3'?fourth.first:null;
+        ttm=first!=null&&rollingLoss(seen,current,fy,first)
+          ?{loss:true,period:iso(first)+' 至 '+iso(last),source,reason:'同期累计净利润为负。'+reason}
+          :missing(reason);
+      }else if(contiguous&&Math.abs(last-periods[3].first+1-365)<=18){
         const series=periods.map(r=>onCurrentBasis(r,reports,splits)).reverse();
         ttm=series.some(v=>v==null)?splitIssue:reported(series.reduce((a,b)=>a+b,0),
           iso(periods[3].first)+' 至 '+iso(last),current,{series,split:periods.some(r=>r.split)});
