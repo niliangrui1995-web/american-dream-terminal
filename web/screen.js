@@ -71,6 +71,11 @@
     const t=sec(row.symbol);
     return row.securityId&&t?.securityId&&t.securityId!==row.securityId?null:t;
   }
+  // The engine keeps the source row for investigation. It can be a previous
+  // day's close or a zero placeholder, neither of which is a trade today.
+  const dayBar=r=>r.last===report.day&&Number.isFinite(r.volume)&&r.volume>0?r:null;
+  const barHint=r=>r.last!==report.day?'缺少当日日线，末条记录为 '+r.last:
+    dayBar(r)?'':'当日没有有效成交量，暂不显示收盘价和成交量';
   const amount=r=>{
     const t=sec(r.symbol);
     if(r.last!==report.day||report.version!==catalogVersion||!t||t.identityIssue||
@@ -83,7 +88,7 @@
   const capText=v=>v==null?'—':v<1e6?'&lt;0.01':capFormat.format(v/1e8);
   const capTip=v=>(v==null?'':view.capInYi(v)+' 亿美元 · ')+view.capTitle(v,report.day,report.meta.capAsOf);
   let range, rangedRows=[], missingCaps=[], missingCount=0;
-  const pick=(r,k)=>k==='marketCap'?amount(r):k==='hits'?pathLabels(r).join(' · ')||names[r.status]:r[k];
+  const pick=(r,k)=>k==='close'?dayBar(r)?.close:k==='marketCap'?amount(r):k==='hits'?pathLabels(r).join(' · ')||names[r.status]:r[k];
   const cmp=(a,b)=>{
     const x=pick(a,key),y=pick(b,key);
     if(x==null||y==null)return (x==null)-(y==null)||a.symbol.localeCompare(b.symbol);
@@ -92,10 +97,13 @@
   const val=(r,name)=>r.values[dictionary.get(name)];
   const dot=v=>v===1?'yes':v===0?'no':'na';
   const badge=v=>'<span class="ruleFlag '+dot(v)+'">'+(v===1?'通过':v===0?'未过':'缺数')+'</span>';
+  const pendingZero=/零成交记录与同日成交证据不符/;
+  const conflict=/收盘价不符|成交量不符|日文件与本地|同日成交证据不符/;
   const reasons=[
     ['history','历史过短',/历史不足/],
     ['gaps','缺交易日或成交量',/缺当日日线|缺 .*交易日|无有效成交量|含零成交|累计 COUNT/],
-    ['conflict','价量冲突',/收盘价不符|成交量不符|日文件与本地/],
+    ['conflict','价量冲突',conflict],
+    ['zero','零成交待核',pendingZero],
     ['identity','证券身份',/证券身份|发行人|股类或交易所|身份不一致/],
     ['marketCap','市值待核实',/当日市值/],
     ['action','公司行动与行情',/^\d{4}-\d\d-\d\d |证券或公司行动|复权|经核实的连续/],
@@ -112,7 +120,7 @@
     if(hasReason(row,/身份|归属|复权|分拆|分派|除息|合股|并购|跨源分歧/)){
       tips.push('跨越存疑日期的涨幅暂不参与排名。核实后重新计算。');
     }
-    if(hasReason(row,/缺当日|收盘价不符|成交量不符/)){
+    if(!dayBar(row)||hasReason(row,conflict)){
       tips.push('等待当日收盘数据补齐或更正，再核对收盘价和成交量。');
     }
     if(!tips.length)tips.push('更新后重新核对，计算窗口内的缺口不会用前收价填充。');
@@ -230,7 +238,8 @@
         '<span class="condition '+r.status+'">'+names[r.status]+'</span>';
       return '<tr data-symbol="'+code+'"><td><button class="screenTicker" aria-label="查看 '+code+' 的选股依据">'+
         (t && cap!=null?companyMark(t):'')+'<strong>'+
-        code+'</strong><small>'+esc(t?.short||t?.name||'')+'</small></button></td><td>'+price(r.close)+'</td>'+
+        code+'</strong><small>'+esc(t?.short||t?.name||'')+'</small></button></td>'+
+        '<td title="'+esc(barHint(r))+'">'+price(dayBar(r)?.close)+'</td>'+
         '<td title="'+esc(capTip(cap))+'">'+capText(cap)+'</td>'+
         [50,120,250].map(n=>'<td class="'+(r['rps'+n]>=95?'leading':'')+'">'+num(r['rps'+n])+'</td>').join('')+
         '<td>'+hits+'</td></tr>';
@@ -267,7 +276,7 @@
       e.classList.toggle('on',chosen);
       e.querySelector('button').setAttribute('aria-current',String(chosen));
     });
-    const meta=report.meta,t=chartItem(row);
+    const meta=report.meta,t=chartItem(row),bar=dayBar(row),hint=barHint(row);
     const cap=amount(row);
     const metric=(label,v,title='')=>'<div title="'+esc(title)+'"><small>'+label+'</small><strong>'+v+'</strong></div>';
     const summary=Object.entries(meta.branches).map(([k,children])=>{
@@ -294,7 +303,7 @@
         (row.tradedBars!=null&&row.tradedBars!==row.bars?' · '+qty(row.tradedBars)+' 个成交日参与计算':'')+'</div>'+
       (issues.length?'<div class="screenWarnings">'+issues.map(esc).join('<br>')+'</div>':'')+
       reviewGuide(row,meta)+
-      '<div class="screenMetrics">'+metric('收盘价',price(row.close))+metric('成交量',volume(row.volume))+
+      '<div class="screenMetrics">'+metric('收盘价',price(bar?.close),hint)+metric('成交量',volume(bar?.volume),hint)+
         metric('市值 · 亿美元',capText(cap),capTip(cap))+
         metric('RPS 50',num(row.rps50))+metric('RPS 120',num(row.rps120))+
         metric('RPS 250',num(row.rps250))+'</div>'+
@@ -521,8 +530,8 @@
       if(typeof v==='string'&&/^[\s]*[=+@\x2d]/.test(s))s="'"+s;
       return '"'+s.replaceAll('"','""')+'"';
     };
-    const lines=[head,...rows.map(r=>[report.day,r.symbol,r.securityId,sec(r.symbol)?.name,r.close,view.capInYi(amount(r)),amount(r),r.rps50,r.rps120,r.rps250,
-      volumeInWan(r.volume),names[r.status],pathLabels(r).join(' + '),r.issues.join(' / '),report.meta.minMarketCap,...r.values,
+    const lines=[head,...rows.map(r=>[report.day,r.symbol,r.securityId,sec(r.symbol)?.name,dayBar(r)?.close,view.capInYi(amount(r)),amount(r),r.rps50,r.rps120,r.rps250,
+      volumeInWan(dayBar(r)?.volume),names[r.status],pathLabels(r).join(' + '),r.issues.join(' / '),report.meta.minMarketCap,...r.values,
       amount(r)?(report.meta.capAsOf?'Nasdaq 标注':'收盘价量匹配'):'',report.meta.strategyId,
       modeText(report.meta.drawdownMode),status,new Date(report.generated*1000).toISOString(),report.signature])];
     const url=URL.createObjectURL(new Blob(['\ufeff',lines.map(line=>line.map(field).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
@@ -549,7 +558,7 @@
       return '<tr><td>'+esc(d)+'</td><td>'+desc+'</td><td>'+(p===1&&kind==='split'?'源价已调整':'× '+Number(p.toPrecision(8)))+'</td></tr>';
     });
     const repaired=t?.repairedZeroDay?'<p>'+esc(t.repairedZeroDay)+
-      ' · 原行情为零成交量。已用同日完整日线订正，Nasdaq 已交叉核对收盘价和成交股数。开盘、最高和最低价来自日线源。</p>':'';
+      ' · 原行情报零成交量，已用同日未复权日线订正。收盘价与 Nasdaq 在允许精度内一致，成交股数相同。开盘、最高和最低价来自日线源。部分成交只计入成交量，未必改变高低价。</p>':'';
     $('actionBody').innerHTML=issue+comparison+repaired+'<p>公司行动截至 '+esc(ledger?.through||'尚未就绪')+
       '。前复权保留最新收盘价，后复权以首根可核实的成交日源价为基准。源行情可能已经调整过拆股。'+
       '股息按当前股数单位折算，现金分红不改成交量。指数不参与复权。</p>'+

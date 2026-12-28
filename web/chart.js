@@ -609,7 +609,9 @@ class DailyChart{
     tip.hidden=!cursor||!this.prefs.tooltip;
     if(!tip.hidden){
       const pair=(k,v,cls='')=>'<p><span>'+k+'</span><b class="'+cls+'">'+v+'</b></p>';
-      const warning=onlyClose(r)?'仅收盘点位，缺完整四价':r[7]?(this.index?'收盘点位待复核':'零成交量记录'):r[6]==='tencent_otc'?'场外交易记录':'';
+      const warning=onlyClose(r)?'仅收盘点位，缺完整四价':r[7]?(this.index?'收盘点位待复核':'零成交量记录'):
+        this.cycle==='day'&&this.item.repairedZeroDay===r[0]?'零成交记录已订正 · 收盘价和股数已核对':
+        r[6]==='tencent_otc'?'场外交易记录':'';
       const dates=this.cycle==='day'?'':'<time>'+barDates(r)+'</time>';
       tip.innerHTML='<header>'+cycleTitle(r,this.cycle)+(dates?' · '+r[9]+' 个交易日':'')+dates+'</header>'+
         ['开盘','最高','最低','收盘'].map((k,i)=>pair(k,i<3&&onlyClose(r)?'—':fmt(r[i+1]),prev==null?'':trend(r[i+1]-prev))).join('')+

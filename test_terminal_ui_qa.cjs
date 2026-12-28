@@ -67,10 +67,10 @@ function fixture(n=1){
   const all=Array.from({length:n},(_,i)=>name(i));
   const stock=symbol=>({id:'s:'+symbol, symbol,name:symbol+' Common Stock',category:'equity_candidate',
       securityId:'ID'+symbol,first,last:day,close:12,count:2,
-      identityIssue:state.forReview?'待核实':''});
+      identityIssue:state.forReview?'待核实':'',repairedZeroDay:state.repairedDay});
   const row=(symbol,i)=>({symbol,last:day,first,bars:2,tradedBars:2,volume:100,close:12,rps120:100-i/10,
     securityId:state.wrongIssue?'retired':stock(symbol).securityId,issues:[],notes:[],marketCap:1e10+i*1e8,
-    status:'pass',hits:i%2?['MRGC']:['MRGC','SXHCG'],values:[1,Number(!(i%2)),1]});
+    status:'pass',hits:i%2?['MRGC']:['MRGC','SXHCG'],values:[1,Number(!(i%2)),1],...state.changes?.[symbol]});
   function reply(url){
     log.push(url);
     const {version}=state;
@@ -120,6 +120,49 @@ function fixture(n=1){
   }
   return {el,errors,log,run,state,ready,key,settle};
 }
+
+test('a missing session and a disputed zero stay blank in the screen and CSV, with a separate zero filter',async()=>{
+  const {el,state,ready,run,settle}=fixture(3);
+  const pending={status:'review',hits:[],marketCap:null};
+  state.changes={
+    QA000:{...pending,volume:0,issues:['无有效成交量','零成交记录与同日成交证据不符，等待日线复核']},
+    QA001:{...pending,last:'2026-11-25',close:789,volume:9999,issues:['缺当日日线']},
+    QA002:{...pending,close:45,volume:194,issues:['有效成交历史不足 279 根']}
+  };
+  await ready();el('screenOpen').click();await settle();
+  const group=value=>el('screenGroups').onclick({target:{closest:()=>({dataset:{group:value}})}});
+  group('review');
+  assert.match(el('screenDetail').innerHTML,/收盘价<\/small><strong>—<\/strong>.*成交量<\/small><strong>—/);
+  assert.doesNotMatch(el('screenList').innerHTML,/789\.00|12\.00/);
+  assert.match(el('screenList').innerHTML,/45\.00/);
+  for(const reason of ['conflict','zero']){
+    el('screenReason').value=reason;el('screenReason').onchange();
+    assert.match(el('screenList').innerHTML,/QA000/);
+    assert.doesNotMatch(el('screenList').innerHTML,/QA001|QA002/);
+  }
+  el('screenReason').value='';el('screenReason').onchange();
+  el('screenCols').onclick({target:{closest:()=>({dataset:{sort:'close'}})}});
+  assert.ok(el('screenList').innerHTML.indexOf('QA002')<el('screenList').innerHTML.indexOf('QA000'));
+  run(`let output;const URL={createObjectURL:parts=>{output=parts.join('');return 'memory'}};
+    const Blob=class{constructor(parts){return parts}};
+    document.createElement=()=>({click(){}})`);
+  el('screenSave').click();
+  const rows=run('output').split('\r\n').slice(1).map(line=>line.slice(1,-1).split('","'));
+  assert.deepEqual(rows.map(row=>[row[1],row[4],row[10]]),[
+    ['QA002','45','0.0194'],['QA000','',''],['QA001','','']
+  ]);
+});
+
+test('a verified day explains its repaired volume only on the correct daily candle',async()=>{
+  const {el,state,ready,run}=fixture();
+  state.repairedDay='2026-11-27';await ready();
+  assert.match(el('quote').innerHTML,/原零成交记录已订正/);
+  const show=i=>run('chart.describe({active:'+i+',enabled:[5],hasVol:true,split:270,x:80,H:410,W:620,cursor:true,fmt:String})');
+  show(1);assert.match(el('hover').innerHTML,/零成交记录已订正/);
+  show(0);assert.doesNotMatch(el('hover').innerHTML,/零成交记录已订正/);
+  el('eventsOpen').click();
+  assert.match(el('actionBody').innerHTML,/2026-11-27.*同日未复权日线.*Nasdaq/);
+});
 
 test('drawdown comparison stays local and expires together with the primary screen',async()=>{
   const {el,state,ready,run,settle}=fixture(2);

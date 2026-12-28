@@ -279,7 +279,9 @@ function drawQuote(t){
     capBatch.version===catalogVersion && capBatch.identityRevision===identityRevision?hold[1]:'';
   const cap=isIndex(t)?'':metric('市值 · 美元',note?'待核':view.capText(amount),'',
     escapeHTML(note||view.capTitle(amount,t.last,capBatch?.asOf)));
-  const volumeNote=chart.cycle==='day'&&t.volumeDay===r[0]?' · Nasdaq 逐股成交量':'';
+  const volumeNote=chart.cycle!=='day'?'':t.repairedZeroDay===r[0]?
+    ' · 原零成交记录已订正，收盘价和成交股数已与 Nasdaq 核对':
+    t.volumeDay===r[0]?' · Nasdaq 逐股成交量':'';
   const name=escapeHTML(t.short),desc=escapeHTML(t.name);
   $('quote').innerHTML='<div class="identity" title="'+desc+'">'+companyMark(t)+'<div class="assetName"><div class="miniTitle">'+t.symbol+starButton(t.id)+'</div><small class="ellipsis">'+name+(t.exchange?' · '+t.exchange:' · 指数')+'</small></div></div>'+
     '<div class="value '+cl+'" title="'+barDates(r)+' · '+cycle.unit+'涨跌幅 · '+(isIndex(t)?'点':'USD')+'"><strong>'+price(c)+'</strong><span>'+priceDiff(c,pc)+'<br>'+percent(diff)+'</span></div>'+
