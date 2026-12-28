@@ -4,6 +4,27 @@ const {join} = require('node:path');
 const {test} = require('node:test');
 const vm = require('node:vm');
 
+test('the standalone terminal restricts resources before loading its first asset', () => {
+  const html=readFileSync(join(__dirname,'web','index.html'),'utf8');
+  const head=html.slice(0,html.search(/<(?:link|style|script)\b/i));
+  assert.match(head,/<meta name="referrer" content="no-referrer">/i);
+  const policy=head.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)">/i);
+  assert.ok(policy);
+  const rules=new Map(policy[1].split(';').map(s=>{
+    const [directive,...values]=s.trim().split(/\s+/);
+    return [directive,values];
+  }));
+  for (const key of ['default-src','base-uri']) assert.deepEqual(rules.get(key),["'none'"],key);
+  for (const key of ['script-src','connect-src','font-src','form-action']) {
+    assert.deepEqual(rules.get(key),["'self'"],key);
+  }
+  assert.deepEqual(rules.get('img-src'),["'self'",'blob:','data:']);
+  assert.deepEqual(rules.get('style-src'),["'self'","'unsafe-inline'"]);
+  for (const [tag] of html.matchAll(/<script\b[^>]*>/gi)) {
+    assert.match(tag,/\bsrc="[\w.-]+\.js"/,tag);
+  }
+});
+
 function fixture(n=1){
   const parts = new Map(), documentListeners = {}, windowListeners={};
   class Node {

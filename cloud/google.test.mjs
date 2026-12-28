@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { readAuthJson } from "./google.mjs";
 
 const epoch = 1800000000;
 const sha = value => createHash("sha256").update(value).digest("hex");
@@ -140,6 +141,40 @@ test("a key set marked no-store is usable only for the current check", async t =
   assert.equal(await verify(issue(), options), true);
   assert.equal(await verify(issue(), options), true);
   assert.equal(calls.length, 2);
+});
+
+test("login JSON is decoded as strict UTF-8 within the supplied byte budget", async () => {
+  const data = {credential:"fixture", label:"测试"};
+  const bytes = Buffer.from(JSON.stringify(data));
+  const request = () => new Request("https://example.invalid/", {method:"POST", body:bytes});
+  assert.deepEqual(await readAuthJson(request(), bytes.length), data);
+  await assert.rejects(readAuthJson(request(), bytes.length - 1), RangeError);
+  await assert.rejects(readAuthJson(new Response(Uint8Array.of(34, 255, 34)), 3), TypeError);
+});
+
+test("public keys must have a JSON media type and respect the declared and streamed limits", async t => {
+  const limit = 128 * 1024;
+  const keys = Buffer.from(JSON.stringify({keys:[a.jwk]}));
+  let cancelled = false;
+  const cases = [
+    () => answer([a.jwk], {"Content-Type":"text/plain"}),
+    () => answer([a.jwk], {"Content-Length":String(limit + 1)}),
+    () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(keys);
+        controller.enqueue(Buffer.alloc(limit - keys.length + 1, 32));
+      },
+      cancel() { cancelled = true; }
+    }), {headers:{"Content-Type":"application/json"}}),
+    () => new Response(Buffer.concat([keys, Buffer.alloc(limit - keys.length, 32)]),
+      {headers:{"Content-Type":"application/jwk-set+json; charset=utf-8"}})
+  ];
+  const { verify, calls } = await harness(t, n => cases[n-1]());
+  const token = issue();
+  for (let i=0; i<3; i++) assert.equal(await verify(token, options), false);
+  assert.equal(cancelled, true);
+  assert.equal(await verify(token, options), true);
+  assert.equal(calls.length, cases.length);
 });
 
 test("HTTP errors, certificate failures, duplicate key IDs and malformed JWKS deny access", async t => {

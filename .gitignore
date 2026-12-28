@@ -18,10 +18,15 @@
 # Secrets and local configuration
 .env
 .env.*
+.dev.vars
+.dev.vars.*
+.wrangler/
 *.pem
 *.key
 *.pfx
+*.p12
 *.token
+client_secret*.json
 credentials*.json
 secrets*.json
 config.local.*

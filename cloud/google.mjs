@@ -2,6 +2,7 @@
 // https://developers.google.com/identity/gsi/web/guides/verify-google-id-token
 // https://developers.google.com/identity/openid-connect/openid-connect
 const JWKS = "https://www.googleapis.com/oauth2/v3/certs";
+const MAX_KEY_SET_BYTES = 128 * 1024;
 const RSA = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
 const enc = new TextEncoder();
 const dec = new TextDecoder("utf-8", { fatal: true });
@@ -32,6 +33,29 @@ function expiresAt(headers, now) {
   return now + Math.max(0, Math.min(3600000, Number(match[1]) * 1000 - elapsed));
 }
 
+// Count actual bytes before decoding. A public key response may be compressed
+// or streamed without a Content-Length, unlike the same-origin login POST.
+export async function readAuthJson(message, limit) {
+  const reader = message.body.getReader();
+  try {
+    const bytes = new Uint8Array(limit);
+    let size = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength > limit - size) {
+        await reader.cancel();
+        throw new RangeError("Authentication message too large");
+      }
+      bytes.set(value, size);
+      size += value.byteLength;
+    }
+    return JSON.parse(dec.decode(bytes.subarray(0, size)));
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 async function loadKeys() {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 6000);
@@ -39,8 +63,14 @@ async function loadKeys() {
     const response = await fetch(JWKS, {
       redirect: "error", signal: controller.signal, headers: { Accept: "application/json" }
     });
-    if (response.status !== 200 || response.redirected) throw Error();
-    const { keys } = await response.json();
+    const type = response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+    if (response.status !== 200 || response.redirected ||
+        (type !== "application/json" && type !== "application/jwk-set+json") ||
+        Number(response.headers.get("Content-Length")) > MAX_KEY_SET_BYTES) {
+      await response.body?.cancel();
+      throw Error();
+    }
+    const { keys } = await readAuthJson(response, MAX_KEY_SET_BYTES);
     if (!Array.isArray(keys) || !keys.length || keys.length > 32) throw Error();
     const byId = new Map();
     for (const jwk of keys) {

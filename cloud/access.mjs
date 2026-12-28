@@ -1,4 +1,4 @@
-import { verifyGoogleIdToken } from "./google.mjs";
+import { readAuthJson, verifyGoogleIdToken } from "./google.mjs";
 import login from "./login.html";
 
 const CHALLENGE = "__Host-dream-challenge";
@@ -59,7 +59,7 @@ export async function signIn(req, env, store, defaults) {
   const value = token(req, CHALLENGE);
   if (!value) return failure(409);
   let body;
-  try { body = await req.json(); } catch { return failure(400); }
+  try { body = await readAuthJson(req, n); } catch { return failure(400); }
   const nonce = await digest(enc.encode("login:" + value));
   const ok = await verifyGoogleIdToken(body?.credential, {
     clientId: env.GOOGLE_CLIENT_ID, subjectHash: env.GOOGLE_SUB_HASH,
