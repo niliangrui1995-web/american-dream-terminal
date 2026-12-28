@@ -92,6 +92,7 @@ function updateReturns(reset=false){
     '源行情日涨跌 · 仅比较实际成交日':'复权日涨跌 · 现金分红和拆股按主图口径处理';
 }
 const screenBadges=new Map(),screenLists=new Map();
+let pickNotice='等待最新选股结果';
 let pickGroup='pass',priceMode=get('priceMode','forward');
 if(!['source','forward','backward'].includes(priceMode))priceMode='forward';
 let tab='watch',watch=account?[]:get('watch',DEFAULTS.slice()),recent=account?[]:get('recent',[]),sortBy='',direction=1,editing=false;
@@ -173,7 +174,7 @@ function filteredPicks(){
     const key=button.dataset.group, active=key===pickGroup;
     const ids=screenLists.get(key);
     if(key.startsWith('path:'))button.title=$('onlySingle').checked?'仅单强，已排除双强股':'包含双强股';
-    button.querySelector('b').textContent=qty(ids?.size??0);
+    button.querySelector('b').textContent=pickNotice?'—':qty(ids?.size??0);
     button.setAttribute('aria-pressed',String(active));
     if(active&&ids)visible=Array.from(ids);
   }
@@ -262,13 +263,14 @@ function drawList(){
   updateBrowse();
   const limited=tab==='screen'&&$('screenCap').dataset.active==='true';
   if(tab==='screen'&&!ids.length){
-    const message=pickGroup!=='pass'?'当前筛选条件下暂无入选股票':limited?'当前市值范围内暂无入选股票':'暂无入选股票';
+    const message=pickNotice||(pickGroup!=='pass'?'当前筛选条件下暂无入选股票':limited?'当前市值范围内暂无入选股票':'暂无入选股票');
     $('instruments').innerHTML='<div class="blank">'+message+
       '<br><button id="screenEmptyOpen">'+(limited?'调整市值范围':'打开选股')+'</button></div>';
     $('screenEmptyOpen').onclick=()=>$('screenOpen').click();
   }
   const pickLabel=$('screenOpen').dataset.preview==='true'?' 只初选':' 只入选';
-  $('listCount').textContent=ids.length+(tab==='index'?' 个指数':tab==='screen'?pickLabel:' 个标的');
+  $('listCount').textContent=tab==='screen'&&pickNotice?pickNotice:
+    ids.length+(tab==='index'?' 个指数':tab==='screen'?pickLabel:' 个标的');
   if(account)renderProfileStatus();
   $('editList').hidden=tab==='index'||!ids.length;
   $('editList').innerHTML=tab==='history'?'清空记录':editing?'完成':icon('edit',15)+'编辑自选';

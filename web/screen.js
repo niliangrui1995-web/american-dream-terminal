@@ -5,6 +5,7 @@
   const columns=[['symbol','股票'],['close','收盘'],['marketCap','市值（亿美元）'],['rps50','RPS 50'],
     ['rps120','RPS 120'],['rps250','RPS 250'],['hits','入选路径']];
   const names={pass:'入选',review:'待核查',fail:'未入选',departed:'已离池'};
+  const capsWaiting='等待当日市值核验';
   // Keep the engine's branch IDs for rule lookups. The overlap is a view, not a new signal.
   const pathNames=new Map([['MRGC','强势股'],['SXHCG','趋势股']]);
   const pathName=k=>pathNames.get(k)??k;
@@ -55,7 +56,7 @@
     compare.setAttribute('aria-pressed',String(report!==primary));
     if(comparison){
       compare.textContent=report===primary?'对照'+modeText(comparison.meta.drawdownMode):'返回主策略';
-      compare.title='对照模式只影响本窗口。新增 '+(comparison.added.join('、')||'无')+
+      compare.title=primary.pendingCaps?'当日市值待核验，仅对照技术条件':'对照模式只影响本窗口。新增 '+(comparison.added.join('、')||'无')+
         '。移出 '+(comparison.removed.join('、')||'无');
     }
   }
@@ -149,7 +150,7 @@
   }
   function changes(){
     const host=$('screenChanges'),audit=primary?.review;
-    host.hidden=!fresh||!audit||report!==primary;
+    host.hidden=!fresh||!audit||report!==primary||!!primary.pendingCaps;
     if(host.hidden){host.textContent='';return}
     const day=esc(audit.priorDay||'上一交易日');
     const header=report.preliminary?'初选变化':'名单变化';
@@ -166,6 +167,7 @@
           (enabled?'':' disabled')+'>'+label+'<b>'+(enabled?qty(n):'—')+'</b></button>';
       }).join('');
   }
+  const pendingGroup=id=>report.pendingCaps&&id!=='review'&&id!=='all';
   function refreshGroups(){
     const branches=Object.keys(report.meta.branches);
     const paired=branches.includes('MRGC')&&branches.includes('SXHCG');
@@ -181,7 +183,7 @@
     screenOnlySingle.parentElement.hidden=!paired;
     $('screenGroupButtons').innerHTML=sets.map(([k,title,n,tip])=>'<button data-group="'+esc(k)+'"'+
       (tip?' title="'+esc(tip)+'"':'')+' aria-pressed="'+
-      (k===group)+'">'+esc(title)+' <b>'+qty(n)+'</b></button>').join('');
+      (k===group)+'">'+esc(title)+' <b>'+(pendingGroup(k)?'—':qty(n))+'</b></button>').join('');
   }
   // Apply market cap after the full-market ranks and signals are published.
   // Keep the list used by chart navigation in the same range as the dialog.
@@ -289,9 +291,11 @@
     $('screenScroll').scrollTop=0;
     const pages=Math.ceil(rows.length/pageSize);
     $('screenEmpty').hidden=!!rows.length;
-    $('screenEmpty').textContent=range.error?'请调整市值范围':range.active&&missingCaps.length===report.rows.length?
+    $('screenEmpty').textContent=range.error?'请调整市值范围':pendingGroup(group)?
+      '等待当日市值核验，暂不统计入选和退出。可查看待核查或股票池。':range.active&&missingCaps.length===report.rows.length?
       '暂无可核实的当日市值，清空范围可查看股票':'没有找到相符的股票';
-    $('screenCount').textContent='共 '+qty(rows.length)+' 只'+(missingCount?' · 缺市值 '+qty(missingCount)+' 只':'');
+    $('screenCount').textContent=pendingGroup(group)?capsWaiting:
+      '共 '+qty(rows.length)+' 只'+(missingCount?' · 缺市值 '+qty(missingCount)+' 只':'');
     $('screenCount').title=missingCount?'缺少当日可核实市值的股票已排除，清空范围可查看':'';
     $('screenPage').textContent=(pages?page+1:0)+' / '+pages;
     $('screenPrev').disabled=page===0;
@@ -424,7 +428,7 @@
     $('screenInfo').textContent='有成交 '+qty(report.covered)+' / '+qty(report.total)+
       '　RPS 样本 50 日 '+qty(report.samples[50])+' · 120 日 '+qty(report.samples[120])+' · 250 日 '+qty(report.samples[250])+
       '　公司行动截至 '+report.eventsThrough+
-      (report.comparison?'　主策略 '+qty(primary.counts.pass||0)+' 只 · 对照 '+qty(report.comparison.counts.pass||0)+' 只':'')+
+      (report.comparison&&!report.pendingCaps?'　主策略 '+qty(primary.counts.pass||0)+' 只 · 对照 '+qty(report.comparison.counts.pass||0)+' 只':'')+
       (report.preliminary?'　初选不写入历史排名':report.history?'　归档股票池 '+(report.history.membershipVerified?'已核验':'待核验')+
         (report.history.pendingListings?.length?' · '+qty(report.history.pendingListings.length)+' 只等候首笔成交':''):'')+
       (report.history?'　此前股票池快照 '+qty(report.history.priorDays)+
@@ -435,6 +439,7 @@
   }
   function invalidate(){
     endScreenSequence();fresh=false;screenLists.clear();screenBadges.clear();
+    pickNotice='等待最新选股结果';
     reviewUI.setReport(null);
     $('screenChanges').hidden=$('screenReview').hidden=true;
     $('screenSave').disabled=true;
@@ -491,7 +496,12 @@
           notice('行情与选股正在切换，稍后自动核对。');
           return 5000;
         }
-        primary=reply;switchReport(false);
+        // A missing whole-market batch cannot establish a zero-pick day or
+        // exits. Preserve the historical signal series and per-row evidence.
+        const pending=reply.preliminary&&reply.meta.minMarketCap>0&&
+          reply.waitingFor?.includes(capsWaiting);
+        primary=pending?{...reply,pendingCaps:true,review:reply.review&&{...reply.review,comparable:false}}:reply;
+        switchReport(false);
         $('screenOpen').dataset.preview=String(!!report.preliminary);
       }
       // Every poll must enforce identity checks, even when the report is cached.
@@ -506,6 +516,7 @@
         notice('证券身份或行情版本已变化，请重新选股。');
       }
       if(fresh&&(changed||!wasFresh||catalogChanged)){
+        pickNotice=primary.pendingCaps?capsWaiting:'';
         reviewUI.setReport(primary);
         screenBadges.clear();
         for(const row of primary.rows){

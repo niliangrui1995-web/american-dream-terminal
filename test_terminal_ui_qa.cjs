@@ -81,6 +81,7 @@ function fixture(n=1,dreamProfile,published=false){
     const basis={version,revision:'events',identityRevision:'issuer',through:day};
     const signature='sig'+state.generation, generated=state.generation;
     const screening={version,day,generated,signature,ready:state.status,step:state.step,preliminary:state.preliminary,
+      waitingFor:state.waitingFor,
       reportVersion:state.reportVersion??version,running:false,stale:!!state.stale,cloud:{revision:state.revision}};
     switch(url.split('?')[0]){
       case '/api/instruments':{
@@ -105,7 +106,7 @@ function fixture(n=1,dreamProfile,published=false){
           cloud:published?{revision:state.revision,saved:123,signedIn:true}:null};
       case '/api/screen/status':return screening;
       case '/api/screen':return {version,day,generated:state.moved?generated+1:generated,signature,rows:all.map(row),samples:{50:n,120:n,250:n},
-        step:state.step,preliminary:state.preliminary,review:state.review,
+        step:state.step,preliminary:state.preliminary,review:state.review,waitingFor:state.waitingFor,
         history:state.review?{membershipVerified:!state.preliminary,priorDays:1}:undefined,audit:{day,signature},
         comparison:state.comparison,counts:{pass:n},covered:n,total:n,eventsThrough:day,meta:{title:'QA',rules:['MRGC','SXHCG',''].map(name=>({name,expr:'C>0'})),
           branches:{MRGC:[],SXHCG:[]},percent:[],minMarketCap:1e10}};
@@ -470,6 +471,47 @@ function addReview(state){
     series:{IDQA000:[['2026-11-25',1,920,994,912,state.generation-1],
       ['2026-11-24',2,980,950,960,state.generation-1],['2026-11-26',2,999,999,999,state.generation+1]]}};
 }
+test('a missing cap batch cannot turn the last official list into apparent exits',async()=>{
+  const {state,el,ready,settle,run}=fixture(4);addReview(state);
+  const recover=state.changes;
+  state.step=3;state.preliminary=true;
+  state.waitingFor=['等待开盘前终核','等待当日市值核验'];
+  state.changes=Object.fromEntries([0,1,2,3].map(i=>['QA00'+i,
+    {status:'review',marketCap:null,hits:[],issues:['缺少已核实的当日市值']}]));
+  await ready();
+  run("tab='screen';drawList()");
+  assert.equal(el('listCount').textContent,'等待当日市值核验');
+  assert.equal(el('grouppassb').textContent,'—');
+  el('screenOpen').click();await settle();
+  assert.equal(el('screenChanges').hidden,true);
+  assert.match(el('screenGroupButtons').innerHTML,/全部入选 <b>—.*待核查 <b>4.*股票池 <b>4/);
+  assert.match(el('screenEmpty').textContent,/市值核验/);
+  assert.equal(el('screenSave').disabled,true);
+  const group=value=>el('screenGroups').onclick({target:{closest:()=>({dataset:{group:value}})}});
+  group('review');
+  assert.match(el('screenList').innerHTML,/QA000.*QA003/);
+  assert.doesNotMatch(el('screenList').innerHTML,/退出 ·/);
+  assert.doesNotMatch(el('screenDetail').innerHTML,/退出 ·/);
+  group('pass');
+  state.waitingFor=['等待开盘前终核'];state.changes=recover;state.generation++;
+  await run('marketSync.check()');
+  assert.equal(el('listCount').textContent,'3 只初选');
+  assert.equal(el('screenChanges').hidden,false);
+  assert.match(el('screenChanges').innerHTML,/今日入选<b>3.*今日退出<b>2/);
+  assert.equal(el('screenSave').disabled,false);
+  state.changes=Object.fromEntries([0,1,2,3].map(i=>['QA00'+i,
+    {status:'fail',hits:[],values:[0,0,0]}]));
+  state.generation++;
+  await run('marketSync.check()');
+  assert.equal(el('listCount').textContent,'0 只初选');
+  assert.match(el('screenGroupButtons').innerHTML,/全部入选 <b>0/);
+  assert.match(el('screenChanges').innerHTML,/今日入选<b>0.*今日退出<b>4/);
+  state.stale=true;
+  await run('marketSync.check()');
+  assert.equal(el('listCount').textContent,'等待最新选股结果');
+  assert.equal(el('screenChanges').hidden,true);
+});
+
 test('verified deltas filter and sort independently, including old tickers with no current chart',async()=>{
   const {state,el,ready,settle,run}=fixture(4);addReview(state);
   await ready();el('screenOpen').click();await settle();
