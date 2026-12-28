@@ -17,8 +17,7 @@ function reply(rows,extra={},feed='yahoo',received=s.end+1800){
 }
 const decode=(r,stock=t,day=s,daily)=>model.decode(r,stock,day,7,daily);
 
-function minuteCache(provider){
-  let now=s.end+1900;
+function minuteCache(provider,active=s,now=active.end+1900){
   const context={window:{marketSessions:model,addEventListener(){}},Date:{now:()=>now*1000},
     document:{hidden:false,addEventListener(){}},$:()=>({addEventListener(){}}),
     ResizeObserver:class{observe(){}}};
@@ -30,13 +29,141 @@ function minuteCache(provider){
   const view=api({load:async url=>{
     const feed=url.split('&feed=')[1];
     calls.push(feed);
-    return reply(provider(feed),{},feed,now);
+    const value=provider(feed,now);
+    return Array.isArray(value)?reply(value,{},feed,now):value;
   }});
-  view.setup(s);
-  return {calls,advance:seconds=>{now+=seconds},async read(mode,d=s,force=false){
+  view.setup(active);
+  return {calls,advance:seconds=>{now+=seconds},async read(mode,d=active,force=false){
     await view.ensure(t,d,force,mode);return view.entry(t,d,mode);
   }};
 }
+
+// Monday after a Thursday early close. On Monday morning both chart feeds
+// can still report Wednesday's price in their undated previousClose field.
+function stalePre(now){
+  return reply([[next.wall*1000+14400000,'4:00 AM ET',10],
+    [(next.wall+14700)*1000,'4:05 AM ET',14]],{previous:'$12.00'},'nasdaq',now);
+}
+function datedPre(now,extra={},rows=[[next.start+60,14.9],[next.start+310,15.3]]){
+  return reply(rows,{previous:12,regularTime:s.close+1,regular:15,...extra},'yahoo',now);
+}
+
+test('a verified early close selects one complete pre-market feed and reuses both responses',async()=>{
+  const {calls,read}=minuteCache((feed,now)=>feed==='nasdaq'?stalePre(now):datedPre(now),next,next.start+320);
+  for(const mode of ['all','pre']){
+    const {data}=await read(mode);
+    assert.equal(data.feed,'yahoo');
+    assert.equal(data.verifiedAlternate,true);
+    assert.equal(data.base.previous,15);
+    assert.equal(data.base.conflict,false);
+    assert.deepEqual(Array.from(data.points.pre,p=>p.value),[14.9,15.3]);
+    assert.ok(Math.abs(data.summaries.pre.pct-2)<1e-9);
+    assert.equal(data.summaries.post.pct,null);
+    assert.equal(model.regularPrice(t,next,data),null);
+  }
+  assert.deepEqual(calls,['nasdaq','yahoo']);
+});
+
+test('a slower quote can confirm both prior closes while retaining every newer Nasdaq point',async()=>{
+  const slow=now=>datedPre(now,{},[[next.start+240,11]]);
+  const {read}=minuteCache((feed,now)=>feed==='nasdaq'?stalePre(now):slow(now),next,next.start+320);
+  const {data}=await read('all');
+  assert.equal(data.feed,'nasdaq');
+  assert.equal(data.verifiedAlternate,true);
+  assert.equal(data.base.previous,15);
+  assert.equal(data.base.conflict,false);
+  assert.deepEqual(Array.from(data.points.pre,p=>p.value),[10,14]);
+  assert.equal(data.summaries.pre.last.ts,next.start+300);
+  assert.ok(Math.abs(data.summaries.pre.pct+100/15)<1e-9);
+  assert.equal(model.regularPrice(t,next,data),null);
+});
+
+test('the pre-market cross-check rejects older prices from another issue, day, batch or adjusted pair',()=>{
+  const now=next.start+320;
+  const nas=stalePre(now),ya=datedPre(now),primary=decode(nas,t,next),other=decode(ya,t,next);
+  const verify=(p,q)=>model.confirmPreMarket(p,q);
+  for(const patch of [{s},{id:'s:OTHER'},{securityId:'issue3'},{version:8},{feed:'recent'}]){
+    assert.equal(verify(primary,{...other,...patch}),null);
+  }
+  for(const stock of [{...t,pair:[s.day,15,11.8,12,'']},{...t,pair:[s.day,15,12,12,'有分歧']},
+    {...t,pair:undefined},{...t,quoteNote:'待核'},{...t,pair:[s.day,16,12,12,'']}]){
+    assert.equal(verify(decode(nas,stock,next),decode(ya,stock,next)),null);
+  }
+  assert.equal(verify(decode({...nas,received:next.open},t,next),other),null);
+  assert.equal(verify(primary,decode({...ya,received:next.open},t,next)),null);
+  assert.equal(verify(primary,decode(datedPre(now,{previous:13}),t,next)),null);
+  assert.equal(verify(primary,decode(datedPre(now,{regularTime:s.close-1}),t,next)),null);
+  assert.equal(verify(primary,decode(datedPre(now,{},[]),t,next)),null);
+  assert.equal(primary.base.previous,null);
+});
+
+test('an undated, mismatched or failed alternative never clears a disputed pre-market base',async()=>{
+  for(const fallback of [
+    now=>datedPre(now,{regularTime:s.close-1}),now=>datedPre(now,{regularTime:s.close+1801}),
+    now=>datedPre(now,{regularTime:undefined}),now=>datedPre(now,{regularTime:now+1}),
+    now=>datedPre(now,{regular:12}),now=>datedPre(now,{regular:null}),
+    now=>datedPre(now,{previous:11},[[next.start+240,11]]),now=>datedPre(now,{},[[now+5,12]]),
+    now=>({...datedPre(now),securityId:'other'}),now=>({...datedPre(now),version:8}),
+    ()=>{throw Error('unavailable')}
+  ]){
+    const {read,calls}=minuteCache((feed,now)=>feed==='nasdaq'?stalePre(now):fallback(now),next,next.start+320);
+    const {data}=await read('all');
+    assert.deepEqual(calls,['nasdaq','yahoo']);
+    assert.equal(data.feed,'nasdaq');
+    assert.equal(data.base.conflict,true);
+    assert.equal(data.summaries.pre.last.value,14);
+    assert.equal(data.summaries.pre.pct,null);
+    assert.equal(data.base.previous,null);
+  }
+});
+
+test('renewed disagreement withdraws the percentage without losing the latest price',async()=>{
+  let prior=15;
+  const {read,advance}=minuteCache((feed,now)=>feed==='nasdaq'?stalePre(now):
+    datedPre(now,{regular:prior},[[next.start+240,11]]),next,next.start+320);
+  assert.equal((await read('pre')).data.summaries.pre.ref,15);
+  prior=20;advance(61);
+  const nextCheck=await read('pre');
+  assert.equal(nextCheck.failed,false);
+  assert.equal(nextCheck.data.summaries.pre.pct,null);
+  assert.equal(nextCheck.data.summaries.pre.last.value,14);
+  prior=15;advance(61);
+  assert.equal((await read('pre')).data.summaries.pre.ref,15);
+});
+
+test('a clear reference or a post-only view does not issue an unnecessary second request',async()=>{
+  const ok=minuteCache((feed,now)=>{
+    const chart=stalePre(now);chart.series.previous=15;return chart;
+  },next,next.start+320);
+  assert.equal((await ok.read('pre')).data.base.previous,15);
+  assert.deepEqual(ok.calls,['nasdaq']);
+  const post=minuteCache((feed,now)=>reply([[(s.wall+14*3600)*1000,'2:00 PM ET',16]],
+    {previous:11},feed,now));
+  assert.equal((await post.read('post')).data.summaries.post.ref,t.close);
+  assert.deepEqual(post.calls,['nasdaq']);
+});
+
+test('the fallback must cover each requested session and have a checked regular reference',async()=>{
+  const select=async keepPre=>{
+    const {read}=minuteCache((feed,now)=>{
+      if(feed==='nasdaq'){
+        const chart=stalePre(now);
+        chart.series.rows.push([(next.wall+34200)*1000,'9:30 AM ET',15.5]);
+        return chart;
+      }
+      const rows=[[next.open+35,16]];
+      if(keepPre)rows.unshift([next.open-60,15.2]);
+      return datedPre(now,{regularTime:next.open+35,previous:15,regular:16},rows);
+    },next,next.open+60);
+    return (await read('all')).data;
+  };
+  const incomplete=await select(false),checked=await select(true);
+  assert.equal(incomplete.feed,'nasdaq');
+  assert.equal(model.regularPrice(t,next,incomplete),null);
+  assert.equal(checked.feed,'yahoo');
+  assert.equal(model.regularPrice(t,next,checked).price,16);
+  assert.equal(checked.summaries.regular.ref,15);
+});
 
 test('after hours the selected pre-market phase gets its own complete source without stitching',async()=>{
   const post=[[(s.wall+14*3600)*1000,'2:00 PM ET',16]];
@@ -213,6 +340,18 @@ function minuteView(load,start){
     date(d){el('minuteDate').value=d.day;el('minuteDate').onchange()},
     tick(stamp,hidden=false){time=stamp;document.hidden=hidden;events.visibilitychange()}};
 }
+test('the minute header and source explanation follow the verified pre-market series',async()=>{
+  for(const [stamp,source,price] of [[310,'Yahoo Finance','15.30'],[240,'Nasdaq','14.00']]){
+    const ui=minuteView((params,time)=>params.get('feed')==='nasdaq'?stalePre(time):
+      datedPre(time,{},[[next.start+stamp,15.3]]),next.start+320);
+    ui.open(t);await settle();
+    assert.ok(ui.el('minuteFoot').textContent.includes(source));
+    assert.match(ui.el('minuteRefresh').title,/已用日线与 Yahoo Finance 核对前收/);
+    assert.doesNotMatch(ui.el('minuteFoot').textContent,/前收待核/);
+    assert.ok(ui.view.header(t).includes(price));
+    assert.match(ui.view.header(t),/前收.*15\.00/);
+  }
+});
 test('theme changes recolor all three intraday traces without requesting new data',async()=>{
   let requests=0;
   const ui=minuteView((query,now)=>{

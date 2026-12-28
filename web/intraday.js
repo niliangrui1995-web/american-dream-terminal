@@ -71,32 +71,55 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   function complete(data,d,mode){
     return data?.count&&needed(d,mode).every(p=>data.summaries[p].last&&(p!=='post'||data.base.close));
   }
-  function prefer(a,b,d,mode){
+  function prefer(a,b,d,mode,refresh=false){
     if(!b?.count)return true;
     if(!a?.count)return false;
     const target=needed(d,mode),focus=mode==='all'?model.activity(d,now()):mode;
+    // If a new check disputes the same trade again, withdraw the old
+    // percentage. A stale response still cannot replace a newer trade.
+    const withdraw=refresh&&a.base.conflict&&b.base.confirmedPrevious;
     const score=data=>[
       target.filter(p=>data.summaries[p].last).length,
       Number(!!data.summaries[focus]?.last),
       Number(!!complete(data,d,mode)),
       Math.max(0,...target.map(p=>data.summaries[p].last?.ts||0)),
+      Number(mode!=='post'&&(withdraw?data===a:!!data.base.confirmedPrevious)),
       target.reduce((n,p)=>n+data.points[p].length,0),data.count,data.received
     ];
     const left=score(a),right=score(b);
     const i=left.findIndex((v,i)=>v!==right[i]);
     return i<0||left[i]>right[i];
   }
+  // A pre-market chart can still name the close from two sessions ago.
+  // Use a whole alternate series only if it independently matches our prior
+  // exchange close and preserves the latest print in every requested phase.
+  function confirmsPrior(candidate,primary,d,mode){
+    return candidate.feed==='yahoo'&&candidate.base.confirmedPrevious&&needed(d,mode).every(p=>{
+      const last=primary.summaries[p].last,other=candidate.summaries[p];
+      return !last||other.last?.ts>=last.ts&&(!primary.summaries[p].ref||other.ref);
+    });
+  }
   async function fetchDay(t,d,seq,force,mode){
     const feeds=d===latest?(t.symbol.includes('.')?['yahoo']:['nasdaq','yahoo']):[];
     if(d!==latest||now()>=d.end+1800)feeds.push('recent');
-    let best,error;
+    let best,error,checkPrior=false;
     for(const feed of feeds){
       if(seq!==generation)return;
+      if(checkPrior&&feed!=='yahoo')break;
       try{
         const result=await request(t,d,feed,seq,force);
+        if(checkPrior){
+          if(confirmsPrior(result,best,d,mode))best={...result,verifiedAlternate:true};
+          else best=model.confirmPreMarket(best,result)??best;
+          break;
+        }
         if(prefer(result,best,d,mode))best=result;
         const current=model.activity(d,now());
-        if(complete(best,d,mode)||mode==='all'&&current&&complete(best,d,current))break;
+        if(complete(best,d,mode)||mode==='all'&&current&&complete(best,d,current)){
+          checkPrior=feed==='nasdaq'&&best.base.conflict&&
+            needed(d,mode).some(p=>p!=='post'&&best.summaries[p].last);
+          if(!checkPrior)break;
+        }
       }catch(e){error=e}
     }
     if(!best)throw error||Error('未取得分时');
@@ -121,7 +144,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     catch{failed=true}
     if(seq!==generation)return;
     pending.delete(k);
-    if(old?.data?.count&&!prefer(data,old.data,d,mode)){failed=true;data=old.data}
+    if(old?.data?.count&&!prefer(data,old.data,d,mode,true)){failed=true;data=old.data}
     put(records,k,{data,failed,checked:now(),until:nextLoad(d,failed,data,mode)},96);
     if(t===item&&day()===d)render();
     if(showWatch&&watchMode!=='daily'&&d===latest){
@@ -303,6 +326,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     const source=data?.source||'';
     const stamp=data?.points&&phases.flatMap(p=>data.points[p]).at(-1);
     const note=[d.day+' 美东',source,'1 分钟 · 未复权','报价可能延迟',warning,
+      data?.verifiedAlternate&&'Nasdaq 图表前收有分歧，已用日线与 Yahoo Finance 核对前收',
       stamp&&('末点 '+clock(stamp.m)), '盘前较前收，盘后较当日收盘','不合并隔夜和收盘整点原始记录'].filter(Boolean).join(' · ');
     refresh.title=note+' · 点击刷新';
     refresh.dataset.error=String(!!warning);

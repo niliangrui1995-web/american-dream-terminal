@@ -93,8 +93,38 @@ window.marketSessions=(()=>{
       else if(stamp>=s.open&&stamp<=s.close+1800)feedPrev=money(series.previous);
     }
     const previous=cleanPrice(at(s.previous)??(last===s.day&&!t.quoteNote?(t.pair?t.pair[2]:t.prev):null));
-    const conflict=!!(positive(previous)&&feedPrev&&!agree(previous,feedPrev));
-    return {close,previous:conflict?null:previous??cleanPrice(feedPrev),conflict};
+    const compared=positive(previous)&&positive(feedPrev);
+    const conflict=compared&&!agree(previous,feedPrev);
+    // During pre-market an undated "previousClose" may describe the day
+    // preceding the last regular quote. Check both raw traded closes in order.
+    const pair=t.pair,undated=money(series.previous);
+    const matchesOlder=received<s.open&&compared&&last===s.previous&&pair?.[0]===s.previous&&
+      !t.quoteNote&&!pair[4]&&positive(pair[1])&&agree(previous,pair[1])&&positive(pair[2])&&
+      positive(undated)&&agree(undated,pair[2])&&!agree(undated,previous);
+    return {close,previous:conflict?null:previous??cleanPrice(feedPrev),conflict,
+      confirmedPrevious:compared&&!conflict,matchesOlder};
+  }
+  function summarize(points,base){
+    const summaries={};
+    for(const name of phases){
+      const last=points[name].at(-1),ref=name==='post'?base.close:base.previous;
+      summaries[name]={last,ref,pct:last&&ref?(last.value-ref)/ref*100:null};
+    }
+    return summaries;
+  }
+  // Called only for two decoded replies to the same security, day and snapshot.
+  // A slower pre-market series can confirm yesterday's close, never replace
+  // a newer trade. Do not carry this exception into regular-session valuations.
+  function confirmPreMarket(primary,other){
+    if(primary.feed!=='nasdaq'||other.feed!=='yahoo'||primary.s!==other.s||
+        primary.id!==other.id||primary.securityId!==other.securityId||primary.version!==other.version||
+        !primary.base.conflict||!other.base.confirmedPrevious||
+        !primary.base.matchesOlder||!other.base.matchesOlder||
+        !primary.points.pre.length||!other.points.pre.length)return null;
+    const base={...primary.base,previous:other.base.previous,conflict:false,confirmedPrevious:true};
+    const points={...primary.points,pre:primary.points.pre.map(p=>({...p}))};
+    markReturns(points.pre,base.previous);
+    return {...primary,points,base,summaries:summarize(points,base),verifiedAlternate:true};
   }
   function decode(reply,t,s,version,dayRows){
     if(!usable(t)||reply.id!==t.id||reply.securityId!==t.securityId||reply.version!==version)
@@ -142,12 +172,8 @@ window.marketSessions=(()=>{
     if(count && base.close && points.regular.length)points.regular.push({
       ts:s.close,m:s.spans.regular[1],value:base.close,phase:'regular',official:true
     });
-    const summaries={};
-    for(const name of phases){
-      const last=points[name].at(-1),ref=name==='post'?base.close:base.previous;
-      summaries[name]={last,ref,pct:last&&ref?(last.value-ref)/ref*100:null};
-    }
-    return {s,points,summaries,count,feed,received,base,source:nasdaq?'Nasdaq':'Yahoo Finance'};
+    return {id:t.id,securityId:t.securityId,version,s,points,summaries:summarize(points,base),
+      count,feed,received,base,source:nasdaq?'Nasdaq':'Yahoo Finance'};
   }
   // A current regular-session price is usable for valuation only if its
   // previous close is on the same basis as the last published daily quote.
@@ -170,5 +196,5 @@ window.marketSessions=(()=>{
     }
     return lo===points.length||lo>0&&minute-points[lo-1].m<points[lo].m-minute?lo-1:lo;
   }
-  return {usable,calendar,latest,activity,decode,regularPrice,nearest,phases,labels,clock};
+  return {usable,calendar,latest,activity,decode,confirmPreMarket,regularPrice,nearest,phases,labels,clock};
 })();
