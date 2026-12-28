@@ -46,7 +46,9 @@
 | `GOOGLE_SUB_HASH`、`GOOGLE_EMAIL_HASH` | 以 Secret 绑定保存唯一账号的 Google subject 和已验证的小写邮箱各自的 SHA-256 小写十六进制摘要。两项必须同时匹配。不得用首次来访者自动登记。 |
 | `PUBLISH_HASH` | 以 Secret 绑定保存受信任发布端生成的随机密钥摘要。在独立工作区用 `python cloud_once.py --init-key` 生成。密钥文件仅保留在受信任的发布端。 |
 
-登录页使用 [Google 官方按钮和 ID 令牌](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)。服务端校验签名、签发者、客户端、时效、一次性随机值和身份，成功后只存会话摘要。会话最长七天。关闭不需要的公开预览地址。更换 Google 客户端或账号白名单后，旧会话不能继续登录。切勿将身份或密钥写入代码、网页或仓库。
+登录页使用 [Google 官方按钮和 ID 令牌](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)。每次打开首页、`/login` 或 `/index.html` 都先登录。每个页面的验证信息相互独立。服务端校验签名、签发者、客户端、时效、一次性随机值和身份。验证成功后，`/market` 仅在 30 秒内允许当前会话打开一次行情页面。刷新整页、复制网址或恢复浏览器历史页都要重新登录。股票和指数代码留在网址片段中。
+
+服务器存储摘要和过期时间。浏览器使用仅限会话的 HttpOnly Cookie，已打开页面读取行情的会话最长七天。「刷新网页行情」直接核对发布版本。退出登录会撤销当前会话和未使用的进入权限。关闭不需要的公开预览地址。更换 Google 客户端或账号白名单后，旧会话不能继续登录。切勿将身份或密钥写入代码、网页或仓库。
 
 顶栏时钟随 Worker 一起支持已登录用户访问 `GET /api/timezone`，只返回请求对应的 Cloudflare 时区名，无有效时区时返回空值。禁止缓存，接口不接受查询参数。插件发布 Worker 后，再随网页快照同时提供 `clocks.js`、`zone-map.js` 和 `timezones.json`。登录页不申请位置权限，只有登录后的终端页允许同源定位。进入终端后自动请求位置权限，前台页面获准后使用浏览器的位置监听。停用、撤权或切至后台时取消监听。坐标只在浏览器内用于查找时区，发布端和行情库不保存定位结果。已有快照仍可使用，无需新增绑定。
 
@@ -58,4 +60,4 @@
 node --test cloud/google.test.mjs cloud/worker.test.mjs cloud/intraday.test.mjs cloud/valuation.test.mjs cloud/logos.test.mjs
 ```
 
-上线后用未登录的浏览器检查首页只显示登录页，直接请求 `/api/screen` 和 `/api/bars?id=s:SPCX` 应返回 401。再用指定账号登录，核对行情日期、上市首日和初选或正式标记。退出后再检查接口已拒绝访问。实际容量受 [免费方案限额](https://developers.cloudflare.com/durable-objects/platform/pricing/) 约束。
+上线后用未登录的浏览器检查首页只显示登录页，直接请求 `/api/screen` 和 `/api/bars?id=s:SPCX` 应返回 401。再用指定账号登录，核对行情日期、上市首日和初选或正式标记。验证「刷新网页行情」保留当前行情页，另开首页、打开同一行情链接和刷新整页均先显示登录页。再次验证后仍能查看目标标的。退出后再检查接口已拒绝访问。实际容量受 [免费方案限额](https://developers.cloudflare.com/durable-objects/platform/pricing/) 约束。

@@ -3,9 +3,9 @@ import login from "./login.html";
 
 const CHALLENGE = "__Host-dream-challenge";
 const AUTH = "__Host-dream-google";
-const ENTRY = "__Host-dream-entry";
 const LOGIN_SECONDS = 15 * 60;
 export const SESSION_SECONDS = 7 * 24 * 60 * 60;
+export const ENTRY_SECONDS = 30;
 const MAX_CREDENTIAL_BODY = 18 * 1024;
 const enc = new TextEncoder();
 
@@ -23,7 +23,8 @@ export function matchesHash(value, expected) {
 }
 
 function cookie(name, value, seconds) {
-  return name + "=" + value + "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=" + seconds;
+  return name + "=" + value + "; Path=/; Secure; HttpOnly; SameSite=Lax" +
+    (seconds === undefined ? "" : "; Max-Age=" + seconds);
 }
 function token(req, name) {
   const prefix = name + "=";
@@ -32,6 +33,15 @@ function token(req, name) {
   if (entries.length !== 1) return "";
   const t = entries[0].slice(prefix.length);
   return /^[A-Za-z0-9_-]{43}$/.test(t) ? t : "";
+}
+// Every login page gets its own challenge, including pages opened in parallel.
+// Bound the number of unfinished sign-ins without touching active sessions.
+function clearChallenges(req, headers, keep = 0) {
+  const names = (req.headers.get("Cookie") || "").split(";")
+    .map(item => item.trim().split("=")[0])
+    .filter(name => /^__Host-dream-challenge(?:-[a-f0-9]{16})?$/.test(name));
+  for (const name of names.slice(0, Math.max(0, names.length - keep)))
+    headers.append("Set-Cookie", cookie(name, "", 0));
 }
 function sessionDigest(value, env) {
   // A change of client or allowed account invalidates all previously issued sessions.
@@ -56,11 +66,14 @@ export async function signIn(req, env, store, defaults) {
   if (req.headers.get("Content-Type")?.split(";")[0].trim() !== "application/json") return failure(415);
   const n = Number(req.headers.get("Content-Length"));
   if (!Number.isSafeInteger(n) || n < 1 || n > MAX_CREDENTIAL_BODY) return failure(413);
-  const value = token(req, CHALLENGE);
-  if (!value) return failure(409);
   let body;
   try { body = await readAuthJson(req, n); } catch { return failure(400); }
+  if (typeof body?.slot !== "string" || !/^[a-f0-9]{16}$/.test(body.slot)) return failure(409);
+  const name = CHALLENGE + "-" + body.slot;
+  const value = token(req, name);
+  if (!value) return failure(409);
   const nonce = await digest(enc.encode("login:" + value));
+  if (!nonce.startsWith(body.slot)) return failure(409);
   const ok = await verifyGoogleIdToken(body?.credential, {
     clientId: env.GOOGLE_CLIENT_ID, subjectHash: env.GOOGLE_SUB_HASH,
     emailHash: env.GOOGLE_EMAIL_HASH, nonce,
@@ -68,19 +81,12 @@ export async function signIn(req, env, store, defaults) {
   if (!ok) return failure(403);
   const key = randomToken();
   const session = await sessionDigest(key, env);
-  if (!await store.openSession(nonce, session)) return failure(409);
-  headers.append("Set-Cookie", cookie(CHALLENGE, "", 0));
-  headers.append("Set-Cookie", cookie(AUTH, key, SESSION_SECONDS));
-  if (body.transition === true) headers.append("Set-Cookie", cookie(ENTRY, "1", 15));
+  if (!await store.openSession(nonce, session, body.transition === true)) return failure(409);
+  headers.append("Set-Cookie", cookie(name, "", 0));
+  // The browser session keeps a running tab working. Only a fresh Google
+  // exchange grants one navigation to the terminal, enforced by the store.
+  headers.append("Set-Cookie", cookie(AUTH, key));
   return new Response(null, {status:204, headers});
-}
-
-// A one-navigation visual hint, independent of the authenticated session.
-export function arriving(req) {
-  return (req.headers.get("Cookie") || "").split(";").some(c => c.trim() === ENTRY + "=1");
-}
-export function consumeEntry(headers) {
-  headers.append("Set-Cookie", cookie(ENTRY, "", 0));
 }
 
 export async function signOut(req, env, store, defaults) {
@@ -89,8 +95,7 @@ export async function signOut(req, env, store, defaults) {
   if (session) await store.closeSession(session);
   const headers = new Headers(defaults);
   headers.append("Set-Cookie", cookie(AUTH, "", 0));
-  headers.append("Set-Cookie", cookie(CHALLENGE, "", 0));
-  consumeEntry(headers);
+  clearChallenges(req, headers);
   return new Response(null, {status:204, headers});
 }
 
@@ -101,10 +106,17 @@ const client = String.raw`
   const status = document.getElementById("login-status");
   const show = message => { status.textContent = message; };
   let waiting = false;
+  function symbolHash() {
+    try {
+      const id = decodeURIComponent(location.hash.slice(1));
+      if (/^[si]:[A-Z0-9.$_^-]{1,25}$/.test(id)) return "#" + encodeURIComponent(id);
+    } catch {}
+    return "";
+  }
   function retry(message) {
     show(message + " ");
     const link = document.createElement("a");
-    link.href = "/login";
+    link.href = "/login" + symbolHash();
     link.textContent = "刷新重试";
     status.append(link);
   }
@@ -118,7 +130,7 @@ const client = String.raw`
       const res = await fetch("/auth/google", {
         method:"POST", credentials:"same-origin", redirect:"error", cache:"no-store",
         headers:{"Content-Type":"application/json","X-Atlas-Request":"google"},
-        body:JSON.stringify({credential,transition})
+        body:JSON.stringify({credential,transition,slot:node.dataset.challenge.slice(0,16)})
       });
       if (res.status === 204) {
         show(transition ? "" : "正在打开终端…");
@@ -128,7 +140,7 @@ const client = String.raw`
             await Promise.race([window.dreamDeparture(), new Promise(done => setTimeout(done, 1100))]);
           } catch {}
         }
-        location.replace("/");
+        location.replace("/market" + symbolHash());
         return;
       }
       if (res.status === 409) retry("登录已超时。");
@@ -165,7 +177,7 @@ const client = String.raw`
 })();
 `;
 
-export async function loginPage(env, defaults) {
+export async function loginPage(req, env, defaults) {
   if (!/^[\w.-]+\.apps\.googleusercontent\.com$/.test(env.GOOGLE_CLIENT_ID) ||
       !login.includes("</body>")) return new Response(null, {status:503, headers:defaults});
   const value = randomToken();
@@ -176,7 +188,8 @@ export async function loginPage(env, defaults) {
     challenge + '">' + client + '</script>';
   const html = login.replaceAll("<script>", tag + ">").replace("</body>", () => boot + "</body>");
   const headers = new Headers(defaults);
-  headers.set("Set-Cookie", cookie(CHALLENGE, value, LOGIN_SECONDS));
+  clearChallenges(req, headers, 7);
+  headers.append("Set-Cookie", cookie(CHALLENGE + "-" + challenge.slice(0,16), value, LOGIN_SECONDS));
   headers.set("Content-Type", "text/html; charset=utf-8");
   headers.set("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
   headers.set("Referrer-Policy", "strict-origin-when-cross-origin");

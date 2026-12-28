@@ -121,6 +121,33 @@ function fixture(n=1){
   return {el,errors,log,run,state,ready,key,settle,documentListeners};
 }
 
+test('the cloud refresh button checks the current snapshot in place without reopening the page',async()=>{
+  const source=readFileSync(join(__dirname,'web/app.js'),'utf8');
+  const code=source.slice(source.indexOf('async function pollUpdates('),
+    source.indexOf("document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollUpdates()"));
+  const button={}, applied=[], requests=[], notices=[];
+  let revision='current';
+  const ui={
+    publishedTerminal:true,document:{hidden:false},location:{reload(){assert.fail('unexpected reload')}},
+    syncTimer:0,syncRequest:0,catalogVersion:3,catalogRevision:'current',
+    $:id=>id==='checkNow'?button:{hidden:true,dataset:{}},
+    clearTimeout(){},setTimeout(){return 1},
+    load:async path=>{requests.push(path);return {version:3,cloud:{revision}}},
+    refreshCatalog:async()=>{applied.push(revision)},
+    renderUpdate:()=>{button.disabled=false},notify:message=>notices.push(message)
+  };
+  vm.runInNewContext(code,ui);
+  await button.onclick();
+  assert.deepEqual(applied,[]);
+  assert.equal(button.disabled,false);
+  assert.match(notices.pop(),/最新发布/);
+  revision='new';
+  await button.onclick();
+  assert.deepEqual(applied,['new']);
+  assert.deepEqual(requests,['/api/update/status','/api/update/status']);
+  assert.match(notices.pop(),/已加载/);
+});
+
 test('zero stays neutral while genuine small moves retain their direction',async()=>{
   const {run}=fixture();
   for(const [close,previous,amount,pct,cls] of [

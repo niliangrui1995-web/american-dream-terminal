@@ -2,8 +2,8 @@ import { DurableObject } from "cloudflare:workers";
 import { minutes, validMinuteQuery } from "./intraday.mjs";
 import { valuations, validValuationQuery } from "./valuation.mjs";
 import { companyLogo } from "./logos.mjs";
-import { SESSION_SECONDS, digest, matchesHash, sessionId, loginPage, signIn, signOut,
-  arriving, consumeEntry } from "./access.mjs";
+import { ENTRY_SECONDS, SESSION_SECONDS, digest, matchesHash, sessionId, loginPage,
+  signIn, signOut } from "./access.mjs";
 
 const MAX_BLOCK = 4 * 1024 * 1024;
 const enc = new TextEncoder(), dec = new TextDecoder("utf-8", { fatal: true });
@@ -197,6 +197,7 @@ export class TerminalStore extends DurableObject {
     this.db=ctx.storage.sql;
     ctx.blockConcurrencyWhile(async()=>{
       this.db.exec("CREATE TABLE IF NOT EXISTS google_sessions (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
+      this.db.exec("CREATE TABLE IF NOT EXISTS terminal_entries (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL, animate INTEGER NOT NULL)");
       this.db.exec("CREATE TABLE IF NOT EXISTS used_challenges (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
       this.db.exec("CREATE TABLE IF NOT EXISTS control (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
       this.db.exec("CREATE TABLE IF NOT EXISTS blocks (slot TEXT NOT NULL, digest TEXT NOT NULL, stamp TEXT NOT NULL, entries INTEGER NOT NULL, idx TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY(slot,digest))");
@@ -209,7 +210,7 @@ export class TerminalStore extends DurableObject {
   #write(key,value) {
     this.db.exec("INSERT INTO control(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",key,JSON.stringify(value));
   }
-  openSession(nonce, session) {
+  openSession(nonce, session, animate) {
     if (!hashPattern.test(session) || !hashPattern.test(nonce)) return false;
     const now = Math.floor(Date.now() / 1000);
     return this.ctx.storage.transactionSync(() => {
@@ -219,6 +220,8 @@ export class TerminalStore extends DurableObject {
       this.db.exec("INSERT INTO used_challenges VALUES (?,?)", nonce, now+3601);
       this.db.exec("DELETE FROM google_sessions WHERE expires<=?", now);
       this.db.exec("INSERT INTO google_sessions VALUES (?,?)", session, now+SESSION_SECONDS);
+      this.db.exec("DELETE FROM terminal_entries WHERE expires<=?", now);
+      this.db.exec("INSERT INTO terminal_entries VALUES (?,?,?)", session, now+ENTRY_SECONDS, animate ? 1 : 0);
       return true;
     });
   }
@@ -227,8 +230,26 @@ export class TerminalStore extends DurableObject {
     return this.db.exec("SELECT 1 FROM google_sessions WHERE digest=? AND expires>?",
       session, Math.floor(Date.now()/1000)).toArray().length===1;
   }
+  enter(session) {
+    if (!hashPattern.test(session)) return null;
+    const now = Math.floor(Date.now()/1000);
+    return this.ctx.storage.transactionSync(() => {
+      // A session can load data, but never grant a second document, even when
+      // two navigations arrive together or the browser restores its cookies.
+      const row=this.db.exec(`SELECT e.animate FROM terminal_entries e
+        JOIN google_sessions s ON e.digest=s.digest
+        WHERE e.digest=? AND e.expires>? AND s.expires>?`,session,now,now).toArray()[0];
+      if (!row) return null;
+      this.db.exec("DELETE FROM terminal_entries WHERE digest=?", session);
+      return {animate:row.animate===1};
+    });
+  }
   closeSession(session) {
-    if (hashPattern.test(session)) this.db.exec("DELETE FROM google_sessions WHERE digest=?", session);
+    if (!hashPattern.test(session)) return;
+    this.ctx.storage.transactionSync(() => {
+      this.db.exec("DELETE FROM terminal_entries WHERE digest=?", session);
+      this.db.exec("DELETE FROM google_sessions WHERE digest=?", session);
+    });
   }
   state() {
     const m=this.#value("snapshot");
@@ -409,14 +430,26 @@ async function handle(request,env) {
     return path==="/auth/google" ? signIn(request, env, stub, headers) : signOut(request, env, stub, headers);
   }
   if (request.method!=="GET") return error(405);
-  if (path==="/login" && !url.search) return loginPage(env, headers);
+  if (path==="/" || path==="/login" || path==="/index.html") return loginPage(request, env, headers);
   const session=await sessionId(request,env);
-  const signedIn=Boolean(session && await stub.signedIn(session));
-  if (!signedIn) {
-    if ((path==="/" || path==="/index.html") && !url.search) return loginPage(env, headers);
-    return error(401);
+  if (path==="/market") {
+    const site=request.headers.get("Sec-Fetch-Site"), mode=request.headers.get("Sec-Fetch-Mode");
+    const entry=session && !url.search && (!site || site==="same-origin") &&
+      (!mode || mode==="navigate") && await stub.enter(session);
+    // The redirect preserves a stock fragment without sending it to the server.
+    if (!entry) return new Response(null,{status:303,headers:{...headers,Location:"/"}});
+    const reply=await stub.read("/", "index.html");
+    if (reply.code) return error(reply.code);
+    let html=await inflate(reply.bytes).text();
+    if (entry.animate) html=html.replace("<html data-published ", '<html data-published data-arriving="true" ');
+    return new Response(html,{headers:{...terminalHeaders,"Content-Type":types.html,
+      "X-Dream-Revision":reply.revision}});
   }
-  let key=path==="/"?"index.html":path.slice(1), type=types.json;
+  // Pasting a resource URL into the address bar must not open a data feed.
+  if (request.headers.get("Sec-Fetch-Mode")==="navigate") return error(401);
+  const signedIn=Boolean(session && await stub.signedIn(session));
+  if (!signedIn) return error(401);
+  let key=path.slice(1), type=types.json;
   if (path==="/api/timezone") {
     if (url.search) return error(400);
     // Use this request's Cloudflare metadata only. No forwarding headers, IP
@@ -465,17 +498,7 @@ async function handle(request,env) {
     if (reply.value.screening?.cloud) reply.value.screening.cloud.signedIn=signedIn;
     return json(reply.value,200,reply.revision);
   }
-  const pageHeaders=key==="index.html"?terminalHeaders:headers;
-  if (key==="index.html" && signedIn && arriving(request)) {
-    // The very first paint must match the last sign-in frame, even on a slow connection.
-    const html = await inflate(reply.bytes).text();
-    const next = new Headers(pageHeaders);
-    next.set("Content-Type",types.html);
-    consumeEntry(next);
-    return new Response(html.replace("<html data-published ", '<html data-published data-arriving="true" '),
-      {headers:next});
-  }
-  return new Response(reply.bytes,{headers:{...pageHeaders,"Content-Type":type,"Content-Encoding":"gzip",
+  return new Response(reply.bytes,{headers:{...headers,"Content-Type":type,"Content-Encoding":"gzip",
       "X-Dream-Revision":reply.revision},
     encodeBody:"manual"});
 }

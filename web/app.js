@@ -721,7 +721,11 @@ function renderStages(u){
 const publishedTerminal=document.documentElement.hasAttribute('data-published');
 let sessionChannel;
 if(publishedTerminal){
+  // A restored history entry must not flash the previous chart before re-login.
+  addEventListener('pagehide',event=>{if(event.persisted)document.documentElement.hidden=true});
   addEventListener('pageshow',event=>{if(event.persisted)location.reload()});
+  // In-app stock selection uses replaceState and never emits hashchange.
+  addEventListener('hashchange',()=>location.replace('/'+location.hash));
   if('BroadcastChannel' in window){
     sessionChannel=new BroadcastChannel('dream-session');
     sessionChannel.onmessage=event=>{if(event.data==='signed-out')location.replace('/')};
@@ -782,7 +786,7 @@ function renderUpdate(u){
     notify(u.added?'已新增 '+qty(u.added)+' 条日线':u.error?'部分数据源暂不可用，稍后自动重试':'已检查，没有新增日线');
   }
 }
-async function pollUpdates(){
+async function pollUpdates(manual=false){
   const token=++syncRequest;
   clearTimeout(syncTimer);
   if(publishedTerminal&&document.hidden)return;
@@ -794,9 +798,10 @@ async function pollUpdates(){
     if(u.cloud)delay=90000;
     if(u.running||u.queued||(u.screening?.running&&!$('updateMenu').hidden))delay=1800;
     else if(!$('updateMenu').hidden)delay=8000;
-    if(catalogVersion>=0&&(u.version!==catalogVersion||(catalogRevision&&u.cloud?.revision!==catalogRevision)||
+    const changed=catalogVersion>=0&&(u.version!==catalogVersion||(catalogRevision&&u.cloud?.revision!==catalogRevision)||
         (u.basisRevision&&u.basisRevision!==basisRevision)||
-        (u.identityRevision&&u.identityRevision!==identityRevision)))await refreshCatalog();
+        (u.identityRevision&&u.identityRevision!==identityRevision));
+    if(changed)await refreshCatalog();
     else if(catalogVersion>=0&&!u.running&&u.capRevision!=null&&
         (capBatch?.revision!==u.capRevision||capBatch?.version!==catalogVersion||
          capBatch?.identityRevision!==identityRevision)){
@@ -810,6 +815,8 @@ async function pollUpdates(){
         window.dispatchEvent(new CustomEvent('caps-ready'));
       }
     }
+    if(manual&&u.cloud&&token===syncRequest&&!u.error)
+      notify(changed?'已加载新发布的行情':'已是最新发布的行情');
   }catch{
     if(token!==syncRequest)return;
     $('updates').dataset.phase='error';$('updateState').textContent='服务离线';
@@ -821,7 +828,10 @@ async function pollUpdates(){
   }
 }
 $('checkNow').onclick=async()=>{
-  if($('updates').dataset.cloud==='true'){location.reload();return}
+  if(publishedTerminal){
+    $('checkNow').disabled=true;
+    return pollUpdates(true);
+  }
   $('checkNow').disabled=true;userChecking=true;
   try{
     const r=await fetch('/api/update/check',{method:'POST',headers:{'X-Atlas-Request':'update'}});

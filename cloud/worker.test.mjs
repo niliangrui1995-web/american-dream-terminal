@@ -87,7 +87,8 @@ function setup(t) {
   const post = (p,body,headers={})=>worker.fetch(new Request(origin+p,{
     method:"POST", body, headers:{"Content-Length":String(Buffer.byteLength(body)),...headers}
   }),env);
-  const auth = (cookie,credential,fields={},transition=false) => post("/auth/google",JSON.stringify({credential,transition}),{
+  const auth = (cookie,credential,fields={},transition=false,slot=cookie.match(/dream-challenge-([a-f0-9]+)/)?.[1]) =>
+    post("/auth/google",JSON.stringify({credential,transition,slot}),{
     origin,cookie,"Content-Type":"application/json","X-Atlas-Request":"google",...fields
   });
   const bridge = (path,body,fields={})=>post("/bridge/"+path,body,{Authorization:"Bearer "+publisher,...fields});
@@ -153,7 +154,7 @@ async function challenge(get) {
   checkAccessHeaders(page,true);
   assert.equal(page.status,200);
   const raw = page.headers.get("Set-Cookie");
-  assert.match(raw,/^__Host-dream-challenge=.{43}; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=900$/);
+  assert.match(raw,/^__Host-dream-challenge-[a-f0-9]{16}=.{43}; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=900$/);
   const html = await page.text();
   assert.equal((html.match(/id="google-login"/g)||[]).length,1);
   assert.equal((html.match(/id="login-status"/g)||[]).length,1);
@@ -165,19 +166,18 @@ async function challenge(get) {
     new Script(script[2]);
   }
   assert.ok(!html.includes(raw.split(";")[0].split("=")[1]));
-  return {nonce,cookie:raw.split(";")[0],token:issue(nonce)};
+  const slot=nonce.slice(0,16);
+  assert.ok(raw.startsWith("__Host-dream-challenge-"+slot+"="));
+  return {nonce,slot,cookie:raw.split(";")[0],token:issue(nonce)};
 }
 async function signIn(app,transition=false) {
   const {cookie, token} = await challenge(app.get);
   const res = await app.auth(cookie,token,{},transition);
   checkAccessHeaders(res);
-  assert.ok(res.headers.getSetCookie().includes("__Host-dream-challenge=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0"));
+  assert.ok(res.headers.getSetCookie().includes(cookie.split("=")[0]+"=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0"));
   assert.equal(res.status,204);
-  const entry = res.headers.getSetCookie().find(v=>v.startsWith("__Host-dream-entry=1;"));
-  assert.equal(Boolean(entry),transition);
-  if (entry) assert.match(entry,/; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=15$/);
   const auth = res.headers.getSetCookie().find(v=>v.startsWith("__Host-dream-google="));
-  assert.match(auth,/; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=604800$/);
+  assert.match(auth,/; Path=\/; Secure; HttpOnly; SameSite=Lax$/);
   return auth.split(";")[0];
 }
 
@@ -197,15 +197,15 @@ test("only a successful Google exchange animates, a failed animation never block
   const {get}=setup(t);
   const html=await (await get("/login")).text();
   const script=html.match(/<script [^>]*data-challenge="[^"]+">([\s\S]*?)<\/script>/)[1];
-  async function run({status=204,reduce=false,broken=false,stalled=false}={}) {
+  async function run({status=204,reduce=false,broken=false,stalled=false,hash=""}={}) {
     const calls=[], notice={}, timers=new Map();
     let callback,body;
     const page={
       google:{accounts:{id:{
-        initialize:opts=>{callback=opts.callback;},renderButton:()=>{}
+        initialize:opts=>{assert.equal(opts.auto_select,false);callback=opts.callback;},renderButton:()=>{}
       }}},
       document:{
-        currentScript:{dataset:{}}, getElementById:()=>notice, createElement:()=>({}),
+        currentScript:{dataset:{challenge:"abcd".repeat(16)}}, getElementById:()=>notice, createElement:()=>({}),
         head:{append:js=>js.onload()}
       },
       window:{
@@ -218,7 +218,7 @@ test("only a successful Google exchange animates, a failed animation never block
           calls.push("finished");
         }
       },
-      matchMedia:()=>({matches:reduce}), location:{replace:url=>calls.push(url)},
+      matchMedia:()=>({matches:reduce}), location:{hash,replace:url=>calls.push(url)},
       fetch:async(path,opts)=>{
         assert.equal(path,"/auth/google");
         body=JSON.parse(opts.body);
@@ -228,6 +228,8 @@ test("only a successful Google exchange animates, a failed animation never block
       clearTimeout(delay){timers.delete(delay);}
     };
     new Script(script).runInNewContext(page);
+    assert.equal(body,undefined);
+    assert.deepEqual(calls,[]);
     const work=callback({credential:"test-only"});
     if (stalled) {
       await new Promise(done=>setImmediate(done));
@@ -236,13 +238,18 @@ test("only a successful Google exchange animates, a failed animation never block
     }
     await work;
     assert.equal(body.transition,!reduce);
+    assert.equal(body.slot,"abcd".repeat(4));
     return calls;
   }
-  assert.deepEqual(await run(),["out","finished","/"]);
-  assert.deepEqual(await run({reduce:true}),["/"]);
+  assert.deepEqual(await run(),["out","finished","/market"]);
+  assert.deepEqual(await run({reduce:true}),["/market"]);
+  assert.deepEqual(await run({reduce:true,hash:"#s%3ABRK.B"}),["/market#s%3ABRK.B"]);
+  assert.deepEqual(await run({reduce:true,hash:"#i:SPX"}),["/market#i%3ASPX"]);
+  for(const hash of ["#%","https://other.example","#//other.example","#s%3AAAPL%26next=elsewhere"])
+    assert.deepEqual(await run({reduce:true,hash}),["/market"]);
   assert.deepEqual(await run({status:403}),[]);
-  assert.deepEqual(await run({broken:true}),["out","/"]);
-  assert.deepEqual(await run({stalled:true}),["out","/"]);
+  assert.deepEqual(await run({broken:true}),["out","/market"]);
+  assert.deepEqual(await run({stalled:true}),["out","/market"]);
 });
 
 test("only the login page is public and publishing is independently authenticated", async t => {
@@ -255,7 +262,7 @@ test("only the login page is public and publishing is independently authenticate
     "/api/timezone","/clocks.js","/zone-map.js","/timezones.json",
     forecastPath,"/api/valuation?id=s:SPCX&feed=reported","/valuation.js",
     "/api/actions?id=s:SPCX","/api/market-caps","/api/logo?id=s:SPCX&v="+logoTag,"/api/update/status","/api/screen/status",
-    "/api/health","/api/sparks","/app.js","/company-names.local.json","/index.html?x"]) {
+    "/api/health","/api/sparks","/app.js","/company-names.local.json"]) {
     assert.equal((await get(path)).status,401,path);
   }
   assert.equal((await post("/login","")).status,405);
@@ -311,6 +318,73 @@ test("origin, physical browser challenge, verified Google account and one-time e
   assert.match(rows[0].digest,/^[0-9a-f]{64}$/);
 });
 
+test("login tabs use independent challenges and keep only a bounded set of pending cookies",async t=>{
+  const {get,auth}=setup(t);
+  const a=await challenge(get), b=await challenge(get);
+  const cookie=a.cookie+"; "+b.cookie;
+  assert.notEqual(a.slot,b.slot);
+  assert.equal((await auth(cookie,a.token,{},false,b.slot)).status,403);
+  assert.equal((await auth(b.cookie,a.token,{},false,a.slot)).status,409);
+  assert.equal((await auth(cookie,a.token,{},false,a.slot)).status,204);
+  assert.equal((await auth(b.cookie,b.token,{},false,b.slot)).status,204);
+  const many=Array.from({length:9},(_,n)=>"__Host-dream-challenge-"+n.toString().padStart(16,"0")+"=c");
+  const next=await get("/",{cookie:[...many,"other=value"].join("; ")});
+  const expired=next.headers.getSetCookie().filter(c=>c.endsWith("Max-Age=0"));
+  assert.equal(expired.length,2);
+  for (const c of expired) assert.match(c,/^__Host-dream-challenge-[a-f0-9]{16}=/);
+});
+
+test("one document per login, even for rapid reopens, with no automatic return to the market",async t=>{
+  const app=setup(t);
+  const body=gzipSync('<html data-published lang="zh-CN">quotes</html>');
+  const reads=[];
+  t.mock.method(app.store,"read",(path,key)=>{
+    reads.push([path,key]);
+    return {bytes:body,revision:"test"};
+  });
+  const login=async path=>{
+    const result=await app.get(path,{cookie});
+    checkAccessHeaders(result,true);
+    assert.match(await result.text(),/id="google-login"/);
+  };
+  const cookie=await signIn(app,true);
+  const navigation={cookie,"Sec-Fetch-Site":"same-origin","Sec-Fetch-Mode":"navigate"};
+  await login("/");
+  await login("/index.html");
+  for (const headers of [{},{...navigation,"Sec-Fetch-Site":"none"},
+    {...navigation,"Sec-Fetch-Site":"cross-site"},{...navigation,"Sec-Fetch-Mode":"cors"}]) {
+    const response=await app.get("/market",headers);
+    assert.equal(response.status,303);
+    assert.equal(response.headers.get("Location"),"/");
+    assert.equal(await response.text(),"");
+  }
+  assert.equal((await app.get("/market?x",navigation)).status,303);
+  assert.equal(reads.length,0);
+  const results=await Promise.all([app.get("/market",navigation),app.get("/market",navigation)]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,303]);
+  assert.deepEqual(reads,[["/","index.html"]]);
+  for(const path of ["/","/login","/index.html"]) await login(path);
+  assert.equal((await app.get("/market",{cookie:cookie+"; __Host-dream-entry=1"})).status,303);
+  for(const path of ["/api/instruments","/api/bars?id=s:SPCX","/api/screen","/api/timezone"])
+    assert.equal((await app.get(path,navigation)).status,401);
+  assert.equal(reads.length,1);
+  assert.equal((await app.get("/api/timezone",{cookie})).status,200);
+});
+
+test("the navigation window closes at thirty seconds and expires independently of market access",async t=>{
+  const app=setup(t);
+  let now=Date.now();
+  t.mock.method(Date,"now",()=>now);
+  const cookie=await signIn(app);
+  now+=30000;
+  assert.equal((await app.get("/market",{cookie})).status,303);
+  const fresh=await signIn(app);
+  assert.equal(app.db.prepare("SELECT COUNT(*) AS n FROM terminal_entries").get().n,1);
+  assert.notEqual(fresh,cookie);
+  app.db.exec("UPDATE google_sessions SET expires=0");
+  assert.equal((await app.get("/market",{cookie:fresh})).status,303);
+});
+
 test("sessions are bound to the approved account and client", async t => {
   const app=setup(t);
   const cookie=await signIn(app);
@@ -318,6 +392,7 @@ test("sessions are bound to the approved account and client", async t => {
     const expected=app.env[name];
     app.env[name]=sha("changed");
     assert.equal((await app.get("/api/health",{cookie})).status,401);
+    assert.equal((await app.get("/market",{cookie})).status,303);
     app.env[name]=expected;
   }
 });
@@ -401,14 +476,23 @@ test("publication verifies complete slots and version, allows only signed-in rea
   for (const path of ["/app.js","/api/instruments","/api/market-caps","/api/screen","/api/screen/status"]) {
     assert.equal((await read(path)).status,200,path);
   }
-  const first=await get("/",{cookie:cookie+"; __Host-dream-entry=1"});
+  const first=await get("/market",{cookie,"Sec-Fetch-Site":"same-origin","Sec-Fetch-Mode":"navigate"});
   checkAccessHeaders(first,false,true);
   assert.equal(first.status,200);
-  assert.match(first.headers.get("Set-Cookie"),/^__Host-dream-entry=;.*Max-Age=0$/);
+  assert.equal(first.headers.get("X-Dream-Revision"),change.revision);
   assert.match(await first.text(),/<html data-published data-arriving="true" lang="zh-CN">/);
-  const refresh=await read("/");
-  assert.equal(gunzipSync(await refresh.arrayBuffer()).toString(),homepage);
-  assert.equal((await read("/index.html")).status,200);
+  for(const path of ["/","/login","/index.html","/?from=bookmark","/index.html?x"]){
+    const revisit=await get(path,{cookie});
+    checkAccessHeaders(revisit,true);
+    const content=await revisit.text();
+    assert.match(content,/id="google-login"/);
+    assert.doesNotMatch(content,/data-published|src="app\.js"/);
+  }
+  const refresh=await get("/market",{cookie});
+  assert.equal(refresh.status,303);
+  assert.equal(refresh.headers.get("Location"),"/");
+  const quiet=await signIn(app,false);
+  assert.equal(await (await get("/market",{cookie:quiet})).text(),homepage);
   assert.equal((await read("/clocks.js")).status,404);
   const data=await (await read("/api/bars?id=s%3ASPCX")).json();
   assert.deepEqual(data.rows,[row,last]);
@@ -590,16 +674,19 @@ function checkAccessHeaders(res, login = false, terminal = false) {
   }
 }
 
-test("owner sign-out expires the three host-only cookies and revokes only this browser session", async t=>{
+test("owner sign-out clears browser cookies and revokes only this browser session and its pending entry", async t=>{
   const app=setup(t);
   const cookie=await signIn(app,true);
   const other=await signIn(app);
-  const out=await app.post("/logout","",{cookie,origin,"X-Atlas-Request":"update"});
+  const pending=await challenge(app.get);
+  const out=await app.post("/logout","",{cookie:cookie+"; "+pending.cookie,origin,"X-Atlas-Request":"update"});
   assert.equal(out.status,204);
   checkAccessHeaders(out);
   const removed=out.headers.getSetCookie().sort();
-  assert.deepEqual(removed,["challenge","entry","google"].map(name=>
+  assert.deepEqual(removed,["challenge-"+pending.slot,"google"].map(name=>
     "__Host-dream-"+name+"=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0"));
+  assert.equal((await app.get("/market",{cookie})).status,303);
+  assert.equal(app.db.prepare("SELECT COUNT(*) AS n FROM terminal_entries").get().n,1);
   for (const path of ["/app.js","/api/quotes","/api/screen","/api/intraday?id=s:SPCX&feed=nasdaq",
                      "/valuation.js",forecastPath]) {
     const denied=await app.get(path,{cookie});
@@ -641,12 +728,13 @@ test("published tabs recheck restored pages and sync logout only after confirmat
     constructor(name){assert.equal(name,"dream-session");bus=this;}
     postMessage(x){sent.push(x);}
   }
+  const root={hasAttribute:key=>key==="data-published"};
   new Script(code).runInNewContext({
-    document:{documentElement:{hasAttribute:key=>key==="data-published"}},
+    document:{documentElement:root},
     window:{BroadcastChannel:Channel},BroadcastChannel:Channel,
     addEventListener:(key,cb)=>{events[key]=cb;},
     $:id=>{assert.equal(id,"cloudLogout");return logout;},
-    location:{reload:()=>navigation.push("reload"),replace:x=>navigation.push(x)},
+    location:{hash:"#s%3AAAPL",reload:()=>navigation.push("reload"),replace:x=>navigation.push(x)},
     notify:x=>notice.push(x),
     fetch:async(path,opts)=>{
       assert.equal(path,"/logout");
@@ -657,6 +745,8 @@ test("published tabs recheck restored pages and sync logout only after confirmat
   });
   events.pageshow({persisted:false});
   assert.deepEqual(navigation,[]);
+  events.pagehide({persisted:true});
+  assert.equal(root.hidden,true);
   events.pageshow({persisted:true});
   assert.deepEqual(navigation,["reload"]);
   status=503;
@@ -670,4 +760,6 @@ test("published tabs recheck restored pages and sync logout only after confirmat
   assert.deepEqual(navigation,["reload","/"]);
   bus.onmessage({data:"signed-out"});
   assert.deepEqual(navigation,["reload","/","/"]);
+  events.hashchange();
+  assert.equal(navigation.at(-1),"/#s%3AAAPL");
 });
