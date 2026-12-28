@@ -183,6 +183,120 @@ async function signIn(app,transition=false) {
   return auth.split(";")[0];
 }
 
+// Exercise the actual login scripts with a controllable frame clock. Canvas
+// appearance is checked in a browser. This fixture checks access and timing.
+function opening({reduced=false,noCanvas=false,theme="light",width=1280,height=720}={}) {
+  const html=readFileSync(new URL("./login.html",import.meta.url),"utf8");
+  let now=0,serial=0,draws=0;
+  const frames=new Map(),timers=new Map(),nodes=new Map();
+  const noop=()=>{},gradient=()=>({addColorStop:noop});
+  const point=(...args)=>{
+    if(!args.every(Number.isFinite))throw Error("non-finite canvas geometry");
+  };
+  const ctx=new Proxy({createLinearGradient:gradient,createRadialGradient:gradient,
+    setTransform:point,translate:point,rotate:point,scale:point,moveTo:point,lineTo:point,fillRect:point,
+    createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),
+    clearRect:()=>draws++},{get:(obj,key)=>obj[key]??noop});
+  const size={width,height,left:0,top:0,right:width,bottom:height};
+  function node(id){
+    if(!nodes.has(id)){
+      const listeners=new Map(),attributes=new Map();
+      nodes.set(id,{dataset:{},classList:{toggle:noop},style:{setProperty:noop},
+        offsetTop:Math.round(.51*height),offsetWidth:Math.min(335,height*.36),
+        hidden:false,inert:false,getContext:()=>noCanvas?null:ctx,
+        getBoundingClientRect:()=>id===".masthead"?{bottom:height*.05+29}:node(id).hidden?{width:0,height:0}:size,
+        setAttribute:(k,v)=>attributes.set(k,v),
+        getAttribute:k=>attributes.get(k),removeAttribute:k=>attributes.delete(k),
+        addEventListener:(k,fn)=>listeners.set(k,fn),removeEventListener:k=>listeners.delete(k),
+        fire:(k,event={})=>listeners.get(k)?.(event),focus:()=>{document.activeElement=node(id)}});
+    }
+    return nodes.get(id);
+  }
+  const root=node("html"),access=node(".access"),window=node("window");
+  root.dataset.theme=theme;
+  const document=Object.assign(node("document"),{documentElement:root,body:node("body"),
+    querySelector:node,getElementById:key=>node("#"+key),createElement:node});
+  const scope={document,window,innerWidth:width,innerHeight:height,devicePixelRatio:1,
+    matchMedia:()=>Object.assign(node("media"),{matches:reduced}),performance:{now:()=>now},
+    Path2D:class{},requestAnimationFrame:fn=>{frames.set(++serial,fn);return serial;},
+    cancelAnimationFrame:id=>frames.delete(id),clearTimeout:id=>timers.delete(id),
+    setTimeout:(fn,delay)=>{timers.set(++serial,{fn,until:now+delay});return serial;}};
+  const scripts=Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g),m=>new Script(m[1]));
+  assert.ok(scripts.length);
+  for(const script of scripts) script.runInNewContext(scope);
+  function advance(ms){
+    const end=now+ms;
+    while(now<end){
+      now=Math.min(end,now+40);
+      for(const [id,t] of [...timers])if(t.until<=now){timers.delete(id);t.fn();}
+      for(const [id,fn] of [...frames]){frames.delete(id);fn(now);}
+    }
+  }
+  return {root,document,window,access,node,advance,ctx,draws:()=>draws};
+}
+
+test("the full-width opening precedes the wordmark and Google button in both palettes",()=>{
+  for(const config of [{theme:"light"},{theme:"dark",width:1920,height:1080}]){
+    const f=opening(config);
+    assert.equal(f.root.dataset.scene,"film");
+    assert.equal(f.access.inert,true);
+    f.advance(4000);
+    assert.equal(f.root.dataset.scene,"film");
+    assert.ok(f.draws()>1);
+    f.root.dataset.theme=config.theme==="dark"?"light":"dark";
+    f.window.fire("dreamthemechange");
+    assert.equal(f.root.dataset.scene,"film");
+    f.advance(1000);
+    assert.equal(f.root.dataset.scene,"reveal");
+    assert.equal(f.access.inert,true);
+    f.advance(1300);
+    assert.equal(f.root.dataset.scene,"ready");
+    assert.equal(f.access.inert,false);
+    f.node(".replay").fire("click");
+    assert.equal(f.access.inert,true);
+    f.node(".skip").fire("click");
+    assert.equal(f.root.dataset.scene,"ready");
+    assert.equal(f.access.inert,false);
+    assert.equal(f.document.activeElement,f.node("#brand"));
+  }
+});
+
+test("reduced motion, unavailable canvas and skipping never strand a user outside sign-in",()=>{
+  for(const opt of [{noCanvas:true},{reduced:true}]){
+    const f=opening(opt);
+    assert.notEqual(f.root.dataset.scene,"film");
+    assert.equal(f.access.inert,false);
+  }
+  const f=opening();
+  f.node(".motion").fire("click");
+  f.advance(6500);
+  assert.equal(f.root.dataset.scene,"film");
+  f.document.fire("keydown",{key:"Escape",preventDefault(){}});
+  assert.equal(f.root.dataset.scene,"ready");
+  assert.equal(f.access.inert,false);
+  const broken=opening();
+  broken.ctx.clearRect=()=>{throw Error("graphics context lost")};
+  broken.advance(50);
+  assert.equal(broken.root.dataset.scene,"ready");
+  assert.equal(broken.access.inert,false);
+});
+
+test("leaving the full-screen title restores the original trace for the market handoff",async()=>{
+  const f=opening({width:2560,height:960});
+  const curve=f.node(".seal path");
+  curve.setAttribute("d","entry-curve");
+  f.node(".skip").fire("click");
+  const departure=f.window.dreamDeparture();
+  assert.equal(f.window.dreamDeparture(),departure);
+  assert.equal(f.document.body.inert,true);
+  f.advance(260);
+  assert.match(curve.getAttribute("d"),/^M[-.0-9]+ [-.0-9]+(?:L[-.0-9]+ [-.0-9]+){6}$/);
+  f.advance(500);
+  await departure;
+  assert.equal(curve.getAttribute("d"),"entry-curve");
+  assert.equal(f.root.dataset.departing,"settled");
+});
+
 test("login and terminal share the exit curve and honor reduced motion",()=>{
   const login=readFileSync(new URL("./login.html",import.meta.url),"utf8");
   const terminal=readFileSync(new URL("../web/index.html",import.meta.url),"utf8");
