@@ -90,6 +90,58 @@ test('visible times are derived from one instant, with the date and offset relat
   assert.equal(f.el('clockOpen').hidden,false);
 });
 
+test('a network gateway in a different domestic time zone is corrected without a location prompt',async()=>{
+  const f=fixture({ip:'Asia/Jakarta',device:'Asia/Singapore'});
+  await f.start();
+  assert.equal(f.text('localZone'),'UTC+8 · Asia/Makassar');
+  assert.equal(f.text('localTime'),f.text('bjTime'));
+  assert.match(f.text('clockSource'),/设备和 IP 校正/);
+  assert.match(f.text('clockSummary'),/当地/);
+  assert.equal(f.positions.length,0);
+  f.state.device='Asia/Jayapura';
+  await f.runTimer(300000);
+  assert.equal(f.text('localOffset'),'UTC+9');
+  f.state.device='Asia/Shanghai';
+  await f.fire('online');
+  assert.equal(f.text('localZone'),'UTC+8 · Asia/Makassar');
+  f.state.ip='America/New_York';
+  await f.fire('online');
+  assert.equal(f.text('localZone'),'UTC−5 · America/New_York');
+  f.state.ip='Asia/Jakarta';
+  f.state.device='Asia/Jakarta';
+  await f.fire('online');
+  assert.equal(f.text('localZone'),'UTC+7 · Asia/Jakarta');
+  assert.doesNotMatch(f.text('clockSource'),/校正/);
+  assert.equal(f.positions.length,0);
+});
+test('an authorized position wins over a calibrated zone and fallback never reuses another network',async()=>{
+  const f=fixture({ip:'Asia/Pontianak',device:'Asia/Singapore',permission:'granted'});
+  await f.start();
+  assert.equal(f.text('localOffset'),'UTC+8');
+  f.state.zone='Asia/Jayapura';
+  await f.positions[0].success({coords:{latitude:-2.54,longitude:140.72}});
+  assert.equal(f.text('localOffset'),'UTC+9');
+  assert.match(f.text('clockSource'),/定位/);
+  await f.click('clockLocate');
+  assert.equal(f.text('localOffset'),'UTC+8');
+  f.state.ip=null;
+  await f.fire('online');
+  assert.equal(f.text('localZone'),'UTC+8 · Asia/Singapore');
+  assert.match(f.text('clockSource'),/设备时区/);
+});
+test('avoid guesses based on a coincidental seasonal offset or several plausible time zones',async()=>{
+  const f=fixture({ip:'Asia/Jakarta',device:'Australia/Perth'});
+  await f.start();
+  assert.equal(f.text('localOffset'),'UTC+8');
+  f.state.device='Asia/Bangkok';
+  f.state.ip='Asia/Makassar';
+  await f.fire('online');
+  assert.equal(f.text('localZone'),'UTC+8 · Asia/Makassar');
+  f.state.device='Africa/Abidjan';
+  f.state.ip='Atlantic/Azores';
+  await f.fire('online');
+  assert.equal(f.text('localZone'),'UTC−1 · Atlantic/Azores');
+});
 test('both US DST boundaries update the local and exchange offsets without reloading',async()=>{
   for(const [start,before,after,offset] of [
     ['2026-03-08T06:59:59Z','01:59:59','03:00:00','UTC−4'],

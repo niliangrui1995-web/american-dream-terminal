@@ -18,7 +18,7 @@
 
 ## 顶栏时钟
 
-同时查看纽约、北京和所在地时间。点顶栏时钟可查看日期、UTC 偏移和时区来源。云端默认按连接 IP 判断时区，可选用浏览器定位，无法识别时使用设备时区。行情和更新日历仍以美东交易日为准。操作方法见[查看各地时间](终端使用说明.md#查看各地时间)。
+同时查看纽约、北京和当地时间。点顶栏时钟可查看日期、UTC 偏移和时区来源。已授权的浏览器定位优先。云端默认根据 IP 判断时区，在多时区国家和地区用设备时钟辅助校正，网络时区不可用时回到设备时区。分区依据为 [IANA 时区表](https://data.iana.org/time-zones/tzdb/zone.tab)。行情和更新日历仍以美东交易日为准。操作方法见[查看各地时间](终端使用说明.md#查看各地时间)。
 
 获准定位后，网页按需读取同站静态边界文件，在本机换算时区。仓库中的 [简化边界数据](web/timezones.json) 取自 [Timezone Boundary Builder 2026f](https://github.com/evansiroky/timezone-boundary-builder/releases/tag/2026f)，© [OpenStreetMap 贡献者](https://www.openstreetmap.org/copyright)，该衍生数据库按 [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) 提供。维护者可单独安装 `ijson==3.6.0` 和 `shapely==2.2.0`，从该版本下载 `timezones.geojson.zip`，用 `python build_timezones.py timezones.geojson.zip` 校验并重建。启动和发布无需安装这两个包。
 
