@@ -38,9 +38,87 @@ const marks={
  PLTR:['#eceef4','<circle cx="15" cy="12.5" r="6" fill="none" stroke="#13171f" stroke-width="2.5"/><path d="M7 20l8 4 8-4" fill="none" stroke="#13171f" stroke-width="2.5"/>']
 };
 marks.GOOG=marks.GOOGL;
-function logo(item) {
- const [bg,content]=marks[item.symbol]||[];
- if(content) return '<span class="logo" style="background:'+bg+'"><svg viewBox="0 0 30 30" aria-hidden="true">'+content+'</svg></span>';
- const tint=(Array.from(item.symbol).reduce((n,ch)=>n*7+ch.charCodeAt(0),0)%335);
- return '<span class="logo fallback" style="--h:'+tint+'">'+(item.category==='index'?icon('trend',18):item.symbol[0])+'</span>';
+const logoFinishes=new Set(['paper','dark','wide','full','frame','ink']);
+function logo(item,amount,ref) {
+ const symbol=item.symbol, index=item.category==='index';
+ const initial=index?icon('trend',18):(/^[A-Z0-9]/.test(symbol)?symbol[0]:'·');
+ const eligible=!index && !item.identityIssue && item.securityId && Array.isArray(ref) &&
+   ref[0]===item.securityId && item.id==='s:'+symbol && /^[A-Z0-9.]+$/.test(symbol) &&
+   Number.isSafeInteger(amount) && amount>=10_000_000_000;
+ if(eligible && ref[1]==='inline' && Object.hasOwn(marks,symbol)){
+   const [bg,content]=marks[symbol];
+   return '<span class="logo" aria-hidden="true" style="background:'+bg+'"><svg viewBox="0 0 30 30">'+content+'</svg></span>';
+ }
+ if(eligible && logoFinishes.has(ref[1]) && typeof ref[2]==='string' && /^[A-Za-z0-9_-]{43}$/.test(ref[2])){
+   return '<company-logo class="logo fallback" aria-hidden="true" data-ticker="'+symbol+
+     '" data-finish="'+ref[1]+'" data-hash="'+ref[2]+'">'+initial+'</company-logo>';
+ }
+ return '<span class="logo fallback" aria-hidden="true">'+initial+'</span>';
+}
+
+// Load only visible marks, sharing each image across the list, search and quote.
+// Keep the letter in place until a reviewed image has actually decoded.
+if(typeof customElements!=='undefined' && typeof IntersectionObserver!=='undefined'){
+ const cache=new Map(), active=new Map(), queue=new Set();
+ const observer=new IntersectionObserver(changes=>{
+   for(const {target,isIntersecting} of changes){
+     if(isIntersecting && target.isConnected)queue.add(target);
+     else queue.delete(target);
+   }
+   drain();
+ });
+ function show(el,hash,image){
+   if(!el.isConnected || el.dataset.hash!==hash)return;
+   observer.unobserve(el);
+   if(!image)return;
+   el.replaceChildren(image.cloneNode(false));
+   el.classList.remove('fallback');
+   el.classList.add('branded');
+ }
+ async function picture(ticker,hash){
+   try{
+     const response=await fetch('/api/logo?id='+encodeURIComponent('s:'+ticker)+'&v='+encodeURIComponent(hash),
+       {mode:'same-origin',redirect:'error',credentials:'same-origin'});
+     if(!response.ok)return null;
+     const {image}=await response.json();
+     if(typeof image!=='string' || image.length>262200 ||
+         !/^data:image\/(?:png|webp|jpeg|x-icon|gif);base64,[A-Za-z0-9+/]+=*$/.test(image))return null;
+     const img=new Image();
+     img.alt='';img.draggable=false;img.src=image;
+     await img.decode();
+     return img;
+   }catch{return null}
+ }
+ function drain(){
+   for(const el of queue){
+     if(!el.isConnected){queue.delete(el);continue}
+     const {hash,ticker}=el.dataset;
+     const hit=cache.get(hash);
+     if(hit && hit.until>Date.now()){
+       queue.delete(el);show(el,hash,hit.image);continue;
+     }
+     if(!active.has(hash)){
+       if(active.size>=4)continue;
+       const task=picture(ticker,hash).then(image=>{
+         cache.delete(hash);
+         if(cache.size>=192)cache.delete(cache.keys().next().value);
+         cache.set(hash,{image,until:Date.now()+(image?3600000:90000)});
+         active.delete(hash);
+         drain();
+         return image;
+       });
+       active.set(hash,task);
+     }
+     queue.delete(el);
+     active.get(hash).then(image=>show(el,hash,image));
+   }
+ }
+ customElements.define('company-logo',class extends HTMLElement{
+   connectedCallback(){
+     const hash=this.dataset.hash,hit=cache.get(hash);
+     if(hit && hit.until>Date.now())queueMicrotask(()=>show(this,hash,hit.image));
+     else observer.observe(this);
+   }
+   disconnectedCallback(){observer.unobserve(this);queue.delete(this)}
+ });
 }

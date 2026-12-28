@@ -33,6 +33,33 @@ MIN_UNDATED_MATCHES = 1000
 MAX_ATTEMPTS = 3  # Ordinary attempts. Reserve one more for the pre-open check.
 RETRY_SECONDS = 30 * 60
 MAX_USD = 2**53 - 1
+LISTING_RULES = 2
+# Dated data-quality exceptions, not permanent ticker exclusions. The published
+# dollar value crosses the screener boundary on a different share basis than
+# the issuer disclosure. Keep the original feed; never use estimated shares
+# as an audited closing capitalization. See the filing links in README.md.
+REVIEW_BASIS = {
+    "2026-12-24": {
+        "s:KLAR": (2003292, "普通股与无经济权益股类"),
+        "s:ONON": (1858985, "A、B 类股的换算比例"),
+        "s:SMDS": (2145470, "存托股与基础普通股的换算比例"),
+        "s:XP": (1787425, "流通在外股份与库存股"),
+    },
+}
+
+
+def basis_review(item, day):
+    record = REVIEW_BASIS.get(day, {}).get(item.get("id"))
+    if (record and item.get("issuerCik") == record[0] and item.get("last") == day
+            and item.get("securityId") and not item.get("identityIssue")):
+        return f"{day} 市值待核 · {record[1]}口径存在分歧，本批次不用于市值筛选"
+
+
+# An LP common unit is an equity interest. Packaged units, preferred units
+# and securities representing a basket of shares remain excluded.
+LP_EQUITY = re.compile(
+    r"\bL\.?P\.?\s+(?:-\s+)?Common Units?(?: representing limited partner(?:ship)? interests?)?$", re.I
+)
 NON_STOCK = re.compile(
     r"\b(?:warrants?|wts?|adw|units?|rights?(?!\s+to\s+receive)|preferred|preference|"
     r"debentures?|notes?|bonds?|etfs?|etns?|funds?|closed[- ]end|subscription receipts?|"
@@ -58,8 +85,14 @@ def _issuer(name):
     return re.sub(r"\W+", "", value)
 
 
+def _non_stock(name):
+    return NON_STOCK.search(LP_EQUITY.sub("", name)) is not None
+
+
 def _same_listing(local, remote):
-    if not remote or NON_STOCK.search(remote) or NON_STOCK.search(local):
+    if not remote or _non_stock(remote) or _non_stock(local):
+        return False
+    if bool(LP_EQUITY.search(local)) != bool(LP_EQUITY.search(remote)):
         return False
     if bool(screen_data.US_DEPOSITARY.search(local)) != bool(screen_data.US_DEPOSITARY.search(remote)):
         return False
@@ -165,7 +198,7 @@ def _eligible(item, day):
             and item["category"] in ("equity_candidate", "other")
             and "$" not in item["symbol"] and not item["symbol"].endswith((".U", ".W", ".R"))
             and item.get("securityId") and not item.get("identityIssue")
-            and item.get("issueStart", "0001-01-01") <= day and not NON_STOCK.search(item["name"]))
+            and item.get("issueStart", "0001-01-01") <= day and not _non_stock(item["name"]))
 
 
 def _daily(snapshot, day):
@@ -220,7 +253,9 @@ def _validate(snapshot, day, payload, *, captured=None):
                     volumes[key] = [item["securityId"], bar[0], int(bar[1]), int(volume)]
                 cap = _amount(quote["marketCap"])
                 amount = int(cap.to_integral_value(rounding=ROUND_HALF_UP)) if cap else 0
-                if not amount:
+                if basis_review(item, day):
+                    skipped[key] = "share_basis"
+                elif not amount:
                     skipped[key] = "no_market_cap"
                 else:
                     values[key] = [item["securityId"], item["close"], amount]
@@ -235,7 +270,7 @@ def _validate(snapshot, day, payload, *, captured=None):
         batch = screen_data.read_json(_folder(snapshot) / "source.json", {})
         if batch.get("day") == day and batch.get("sha256") == digest:
             captured = batch["captured"]
-    return dict(day=day, version=snapshot.version, identityRevision=str(snapshot.issue_stamp),
+    return dict(day=day, version=snapshot.version, identityRevision=str(snapshot.issue_stamp), listingRules=LISTING_RULES,
                 files=_stamp(snapshot), source="Nasdaq", asOf=asof, sourceURL=URL,
                 sourceSHA256=digest, counts=dict(counts), captured=captured, volumes=volumes,
                 checked=comparable, skipped=skipped, entries=values)
@@ -270,7 +305,7 @@ def _cache_read(snapshot, day):
     except (ValueError, OSError):
         return None
     if (isinstance(data, dict) and isinstance(data.get("entries"), dict) and data["entries"]
-            and _session_matches(data, day)
+            and data.get("listingRules") == LISTING_RULES and _session_matches(data, day)
             and data.get("version") == snapshot.version and data.get("files") == _stamp(snapshot)
             and data.get("identityRevision") == str(snapshot.issue_stamp)
             and all(_entry_valid(k, v) for k, v in data["entries"].items())):
@@ -496,6 +531,13 @@ def catalog(snapshot):
                   source="Nasdaq", caps=caps)
     if caps:
         result["asOf"] = asof
+        notes = {}
+        for key in REVIEW_BASIS.get(day, {}):
+            item = snapshot.items.get(key)
+            if item and key not in caps and (note := basis_review(item, day)):
+                notes[key] = [item["securityId"], note]
+        if notes:
+            result["capReview"] = notes
     volumes = base_volumes(snapshot)
     if volumes:
         result.update(volumeDay=snapshot.baseline["s"], volumes=volumes)

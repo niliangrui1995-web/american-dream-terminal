@@ -168,6 +168,12 @@ aside{width:var(--side);flex:none;background:var(--pane);border-right:1px solid 
 .logo svg{width:100%;height:100%}
 .logo.fallback{color:var(--label);background:#2b3139;font-weight:600}
 .logo.fallback svg{width:60%;height:60%}
+.logo.branded{background:#fafbfe}
+.logo.branded img{display:block;object-fit:contain;width:100%;height:100%;pointer-events:none;user-select:none}
+.logo.branded:is([data-finish=ink],[data-finish=dark]){background:#050509}
+.logo.branded:is([data-finish=paper],[data-finish=dark]) img{width:76%;height:76%}
+.logo.branded[data-finish=wide] img{width:92%;height:92%}
+.logo.branded[data-finish=frame] img{width:97%;height:97%}
 .sideFoot,#chartFoot{border-top:1px solid var(--stroke);height:var(--foot);flex:none;justify-content:space-between;font-size:12px;color:var(--muted);background:var(--pane);padding:0 17px}
 .sideFoot button{color:var(--label);line-height:26px}
 .sideFoot button:hover{color:var(--main)}
@@ -250,6 +256,11 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
 
 /* The chart owns the axis and legend content. Keep all controls outside the plot. */
 .toolbar{container:chart-tools / inline-size;height:clamp(40px,5.3vh,50px);border-bottom:1px solid var(--line);flex:none;padding:0 15px 0 18px;font-size:13px;gap:12px;position:relative;z-index:5}
+/* Keep the quote and market sessions visible while giving desktop charts more room. */
+@media(min-width:926px){
+ :root{--top:clamp(46px,5.4vh,54px);--strip:clamp(32px,4vh,39px);--quote:clamp(60px,7.2vh,72px);--foot:clamp(30px,3.4vh,33px)}
+ .toolbar{height:clamp(36px,4.2vh,42px)}
+}
 #cycles,#ranges,.actions,#indicators,#adjustTools,.basisChoice{display:flex;align-items:center}
 #cycles{flex:none;gap:3px}
 #cycles button{min-width:42px;border-radius:4px;line-height:26px;font-size:13px;font-weight:500;color:var(--label)}
@@ -276,6 +287,12 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
 #indicatorMenu{right:102px;max-height:calc(100dvh - var(--top) - var(--strip) - var(--quote) - 66px);overflow-y:auto}
 #chartPanel{min-height:0;flex:1;overflow:hidden;position:relative;isolation:isolate;user-select:none}
 #plot{cursor:crosshair;display:block;touch-action:none;width:100%;height:100%}
+#chartDivider{position:absolute;left:0;right:0;height:10px;transform:translateY(-50%);cursor:row-resize;touch-action:none;outline:0}
+#chartDivider::before,#chartDivider::after{content:'';position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);pointer-events:none}
+#chartDivider::before{height:1px;width:100%}
+#chartDivider::after{height:3px;width:34px;border-radius:2px;background:#525a66}
+#chartDivider:is(:hover,:focus-visible,.dragging)::before{background:#aebddc70}
+#chartDivider:is(:hover,:focus-visible,.dragging)::after{background:var(--accent)}
 .legend{font:12px/20px var(--ui);font-variant-numeric:tabular-nums;pointer-events:none;position:absolute;left:22px;right:82px;top:6px;gap:0 19px;flex-wrap:wrap;color:var(--muted)}
 .legend span{display:inline-flex;gap:6px;align-items:center;white-space:nowrap}
 .legend b{font-weight:600}

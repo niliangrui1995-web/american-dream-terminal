@@ -35,6 +35,12 @@ py -3.12 -m venv .venv
 
 按 `/` 搜索代码、英文名或常用中文名。支持自选、最近浏览、按价格及涨跌幅排序、区间缩放、逐日查看和导出 PNG。
 
+拖动 K 线与成交量之间的横线可改变主图高度，双击横线恢复默认比例。股票主图默认占两张图合计高度的 82%，窄小窗口会给成交量和日期轴留出最低高度。调整后在当前浏览器中跨周期保存。按 `Shift+Enter` 可临时放大图表。
+
+自选、报价、搜索和选股使用同一套公司图标。只有证券身份与已审核图标一致、同日已核实市值达到 **100 亿美元（含）** 才可使用。市场数据更新后会重新判断。代码换发行人、缺少市值、图片缺失或图案变化时保留首字母。不同股类逐个核对，图标不参与排名。
+
+图标来自公司官网、[LogoAPI](https://logoapi.sh/docs) 和 [Icon Horse](https://icon.horse/docs.html)，商标归各自权利人所有。仅用于个人终端识别公司。浏览器只向终端请求可见标志。服务端按登记域名取图，校验文件长度和 SHA-256。仓库内的 `company_logos.json` 只记录标识符、样式、来源和文件指纹，不含第三方图片。新增或更换图标时应先核对证券、域名与原图，再更新清单。新官网域名还需同步检查本机和 Worker 的允许列表。
+
 - 直接切换日 K、周 K、月 K、季 K 和年 K。以美东交易日期分组，周一为每周起点，月、季、年按自然周期。先合并全部日线，再选择画面范围。上市首期、数据截点和未结束的周期只使用已有交易日。
 - 默认红涨绿跌。主图上方的涨跌相对上一根同周期 K 线的收盘价，K 线和量柱颜色由本周期开盘价与收盘价决定。自选列表与顶部行情条仍显示日涨跌。
 - 主图支持 5、10、20、60、120、200、250 周期均线。成交量副图只有一条 MA20，按截至光标位置最近 20 根 K 线的成交量取算术平均。日 K 显示 20 日均量，周 K 显示 20 周均量。不足 20 根时显示「—」。
@@ -62,6 +68,10 @@ py -3.12 -m venv .venv
 **美国存托股及存托凭证（ADS、ADR）不参与选股。** 根据当日交易所证券名称，在计算 50、120、250 日 RPS 前排除。行情搜索、K 线和市值查询继续保留。境外公司直接上市的普通股仍可入选。已归档的历史排名保留原有口径。
 
 Nasdaq 未标明市值日期时，核对采集时间是否在对应收盘可用时段，并要求至少 1,000 只且不低于可比证券的 90% 通过收盘价量匹配。页面市值提示和 CSV 标明日期依据。来源明确标注其他日期时拒绝使用。
+
+证券分类保留原身份标识。按[丰业银行年报](https://www.sec.gov/Archives/edgar/data/9631/000119312526484375/d168818d40f.htm)确认的 NYSE 普通股不会因目录名称含 Pfd 被排除。有限合伙企业普通份额要在目录和来源中同时核对，组合单位、优先单位仍排除。分类规则更新时先复核原有收盘批次。
+
+价量一致不能保证不同来源的股本口径一致。2026-12-24 批次有四个跨过筛选门槛的分歧，按当日证券和发行人标记市值待核。依据包括 [Klarna 多股类经济权益](https://www.sec.gov/Archives/edgar/data/2003292/000162828026038366/annualreport2025.htm)及[股本](https://www.sec.gov/Archives/edgar/data/2003292/000162828026074554/exhibitno991klarnagroupp.htm)、[On 股类换算](https://www.sec.gov/Archives/edgar/data/1858985/000185898526000018/R45.htm)、[DS Smith 存托比例](https://www.sec.gov/Archives/edgar/data/2145470/000162828026079064/xslSCHEDULE_13D_X01/primary_doc.xml)和 [XP 股权结构](https://investors.xpinc.com/en/corporate-governanace/corporate-structure/)。披露日股数只用于核对，未据此换算并回填当日市值。后续日期重新按当期来源核对。
 
 **入选股票的当日市值必须达到 100 亿美元（含）。** 引擎先计算全市场 RPS 和技术公式，再按 [Nasdaq 股票筛选器](https://www.nasdaq.com/market-activity/stocks/screener) 报告的美元市值判断是否入选。该条件适用于强势股、趋势股、双强股及导出的入选名单。市值低于门槛的股票仍可搜索和查看 K 线。技术条件通过但缺少同日已核实市值的股票进入「待核查」。
 
@@ -101,7 +111,7 @@ Nasdaq 未标明市值日期时，核对采集时间是否在对应收盘可用�
 
 ```powershell
 .\.venv\Scripts\python.exe -B -X utf8 -m unittest -v
-node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_sessions.cjs test_terminal_ui_qa.cjs
+node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_sessions.cjs test_terminal_ui_qa.cjs test_logos.cjs
 ```
 
 更新与选股测试使用临时数据库和模拟行情。依赖已有基础行情的接口测试在缺少本地文件时跳过。Node.js 只用于前端测试。

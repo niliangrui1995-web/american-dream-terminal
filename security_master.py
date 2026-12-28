@@ -63,6 +63,18 @@ def clean(s):
     return " ".join(unicodedata.normalize("NFKC", s).casefold().split())
 
 
+def trading_category(issue):
+    """Resolve display and eligibility without re-keying historical prices."""
+    # The directory says "Pfd 3 Ordinary Shares". The issuer's 40-F identifies
+    # NYSE:BNS as Common Shares. Keep the original record for identity matching.
+    # https://www.sec.gov/Archives/edgar/data/9631/000119312526484375/d168818d40f.htm
+    if (issue.category == "preferred" and issue.ticker == "s:BNS" and issue.exchange_code == "N"
+            and issue.cik == 9631 and not issue.status
+            and clean(issue.name) == "bank nova scotia halifax pfd 3 ordinary shares"):
+        return "equity_candidate"
+    return issue.category
+
+
 def issue_id(ticker, name, category, exchange, start):
     # A CIK may cover multiple classes, securities of different types, and even
     # canceled and reissued shares. A rolling history's first bar is not an IPO.
@@ -299,7 +311,7 @@ def identify(items, book):
         issue = book.get(key)
         if issue:
             items[key] = dict(row, name=issue.name, exchange=EXCHANGES.get(issue.exchange_code, ""),
-                              category=issue.category, securityId=issue.sid, issuerCik=issue.cik,
+                              category=trading_category(issue), securityId=issue.sid, issuerCik=issue.cik,
                               identityIssue=issue.status, issueStart=issue.start)
         else:
             start = first_trade(key[2:])

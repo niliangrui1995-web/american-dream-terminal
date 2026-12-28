@@ -26,12 +26,13 @@
 const TICKERS=['i:SPX','i:IXIC','i:DJI','i:NDX','i:VIX'];
 const DEFAULTS=['AAPL','NVDA','TSLA','MSFT','AMZN','GOOGL','AMD','META','NFLX','AVGO','PLTR','INTC'].map(t=>'s:'+t);
 const PRIORITY=[...DEFAULTS,...TICKERS,'i:RUT','i:SOX','i:MID','i:RUA','i:RUI','i:SP600'];
-const initialPrefs={grid:true,tooltip:true,extremes:true,upColor:'red',ma:[5,10,20],volume:true};
+const initialPrefs={grid:true,tooltip:true,extremes:true,upColor:'red',ma:[5,10,20],volume:true,priceShare:DEFAULT_PRICE_SHARE};
 function get(key,fallback){
   try{return JSON.parse(localStorage['atlas.'+key])??fallback}catch{return fallback}
 }
 function put(key,value){try{localStorage['atlas.'+key]=JSON.stringify(value)}catch{}}
 const prefs={...initialPrefs,...get('prefs',{})},chart=new DailyChart(prefs,get('chartScale',{}));
+chart.saveLayout=()=>put('prefs',prefs);
 // Migrate only the legacy palette. Watchlists and indicator choices are preserved.
 delete prefs.red;
 const byId=new Map(),cache=new Map();
@@ -44,6 +45,9 @@ function showConflict(){
 }
 function capValue(item,day=item?.last,securityId){
   return view.marketCap(item,capBatch,catalogVersion,identityRevision,day,securityId);
+}
+function companyMark(item){
+  return logo(item,capValue(item),capBatch?.logos?.[item.id]);
 }
 function quoteMode(){return typeof priceMode==='undefined'?'source':priceMode}
 function saveIssues(){
@@ -229,7 +233,7 @@ function drawList(){
     const badge=tab==='screen'&&screenBadges.get(id);
     const code='<strong class="ellipsis">'+escapeHTML(t.symbol)+'</strong>';
     const heading=badge?'<span class="pickCode">'+code+badge+'</span>':code;
-    return '<button class="listRow '+(id===selected?'selected':'')+'" aria-current="'+(id===selected)+'" data-id="'+id+'" title="'+title+'"><div class="name">'+logo(t)+'<div class="labels">'+heading+'<small class="ellipsis">'+name+'</small></div></div><span class="price">'+price(row.close)+'</span>'+last+'</button>';
+    return '<button class="listRow '+(id===selected?'selected':'')+'" aria-current="'+(id===selected)+'" data-id="'+id+'" title="'+title+'"><div class="name">'+companyMark(t)+'<div class="labels">'+heading+'<small class="ellipsis">'+name+'</small></div></div><span class="price">'+price(row.close)+'</span>'+last+'</button>';
   }).join('')||'<div class="blank">'+(tab==='watch'?'还没有自选标的':'暂无浏览记录')+'<br><button data-search>搜索股票或指数</button></div>';
   refreshWatchOrder(tab==='watch',editing,!!sortBy);
   if(focused)$('instruments').querySelector('.selected')?.focus({preventScroll:true});
@@ -252,13 +256,13 @@ function drawQuote(t){
   $('quote').classList.toggle('longPrices',!!r&&r.slice(1,5).some(value=>value>=1000));
   const detail=minutes?.header(t);
   if(detail){
-    $('quote').innerHTML='<div class="identity" title="'+escapeHTML(t.name)+'">'+logo(t)+'<div class="assetName"><div class="miniTitle">'+t.symbol+starButton(t.id)+'</div><small class="ellipsis">'+escapeHTML(t.short)+' · '+escapeHTML(t.exchange)+'</small></div></div>'+detail;
+    $('quote').innerHTML='<div class="identity" title="'+escapeHTML(t.name)+'">'+companyMark(t)+'<div class="assetName"><div class="miniTitle">'+t.symbol+starButton(t.id)+'</div><small class="ellipsis">'+escapeHTML(t.short)+' · '+escapeHTML(t.exchange)+'</small></div></div>'+detail;
     $('quote').title='分时原始报价 · 美东时间 · 美元 · 可能延迟';
     document.title=t.symbol+' '+t.short+' · 分时 · 美国梦';
     return;
   }
   if(!r){
-    $('quote').innerHTML='<div class="identity">'+logo(t)+'<div class="assetName"><div class="miniTitle">'+
+    $('quote').innerHTML='<div class="identity">'+companyMark(t)+'<div class="assetName"><div class="miniTitle">'+
       escapeHTML(t.symbol)+starButton(t.id)+'</div><small>'+escapeHTML(t.short)+'</small></div></div>';
     document.title=t.symbol+' '+t.short+' · 美国梦';
     return;
@@ -270,10 +274,14 @@ function drawQuote(t){
   const metric=(label,value,color='',tip='')=>'<div class="metric" title="'+tip+'"><small>'+label+'</small><b class="'+color+'">'+value+'</b></div>';
   const cmp=n=>pc==null?'':trend(n-pc);
   const amount=capValue(t);
-  const cap=isIndex(t)?'':metric('市值 · 美元',view.capText(amount),'',escapeHTML(view.capTitle(amount,t.last,capBatch?.asOf)));
+  const hold=capBatch?.capReview?.[t.id];
+  const note=amount==null && hold?.[0] && hold[0]===t.securityId && capBatch.day===t.last &&
+    capBatch.version===catalogVersion && capBatch.identityRevision===identityRevision?hold[1]:'';
+  const cap=isIndex(t)?'':metric('市值 · 美元',note?'待核':view.capText(amount),'',
+    escapeHTML(note||view.capTitle(amount,t.last,capBatch?.asOf)));
   const volumeNote=chart.cycle==='day'&&t.volumeDay===r[0]?' · Nasdaq 逐股成交量':'';
   const name=escapeHTML(t.short),desc=escapeHTML(t.name);
-  $('quote').innerHTML='<div class="identity" title="'+desc+'">'+logo(t)+'<div class="assetName"><div class="miniTitle">'+t.symbol+starButton(t.id)+'</div><small class="ellipsis">'+name+(t.exchange?' · '+t.exchange:' · 指数')+'</small></div></div>'+
+  $('quote').innerHTML='<div class="identity" title="'+desc+'">'+companyMark(t)+'<div class="assetName"><div class="miniTitle">'+t.symbol+starButton(t.id)+'</div><small class="ellipsis">'+name+(t.exchange?' · '+t.exchange:' · 指数')+'</small></div></div>'+
     '<div class="value '+cl+'" title="'+barDates(r)+' · '+cycle.unit+'涨跌幅 · '+(isIndex(t)?'点':'USD')+'"><strong>'+price(c)+'</strong><span>'+priceDiff(c,pc)+'<br>'+percent(diff)+'</span></div>'+
     '<div class="stats">'+metric(prefix+'开盘',field(o),cmp(o))+metric(prefix+'最高',field(h),cmp(h))+metric(prefix+'最低',field(l),cmp(l))+metric(cycle.previous,price(pc),'','前一根'+cycle.unit+'K收盘价')+
     metric(prefix+'成交量',volume(v),'',v==null?'指数不提供成交量':volume(v)+'股'+volumeNote)+cap+'</div>';
@@ -399,7 +407,7 @@ function renderResults(reset=true){
   focusRow=Math.max(0,Math.min(focusRow,found.length-1));
   $('resultTitle').textContent=term?(matches.length>100?'前 100 条匹配 · 可输入更多字符':'找到 '+matches.length+' 个标的'):(filter==='index'?'主要指数':'常用标的');
   $('results').innerHTML=found.map((t,i)=>
-    '<div role="option" id="result'+i+'" class="result '+(i===focusRow?'focused':'')+'" data-k="'+i+'" data-id="'+t.id+'" aria-selected="'+(i===focusRow)+'">'+logo(t)+
+    '<div role="option" id="result'+i+'" class="result '+(i===focusRow?'focused':'')+'" data-k="'+i+'" data-id="'+t.id+'" aria-selected="'+(i===focusRow)+'">'+companyMark(t)+
     '<div class="labels"><strong class="ellipsis">'+escapeHTML(t.symbol)+'<span>'+escapeHTML(view.subtitle(t,window.asof))+'</span></strong><small class="ellipsis">'+escapeHTML(t.name)+'</small></div>'+
     '<span class="type">'+(cats[t.category]||'证券')+'</span><span class="resultQuote" title="'+escapeHTML(view.title(t,quoteMode()))+'">'+
     price(t.close)+'<small class="'+trend(t.pct)+'">'+percent(t.pct)+'</small></span>'+starButton(t.id)+'</div>').join('')||'<div class="blank">没有匹配的标的<br>可试试代码、英文名、中文名或拼音首字母</div>';
@@ -792,6 +800,8 @@ async function pollUpdates(){
       if(token===syncRequest&&next&&next.version===catalogVersion&&next.identityRevision===identityRevision&&
          next.revision===u.capRevision&&(!catalogRevision||next.cloudRevision===catalogRevision)){
         capBatch=next;
+        drawList();
+        if(!$('dropdown').hidden)renderResults(false);
         if(chart.item?.id===selected&&byId.has(selected))await select(selected,false,true);
         window.dispatchEvent(new CustomEvent('caps-ready'));
       }

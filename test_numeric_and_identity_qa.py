@@ -16,6 +16,20 @@ from verify_screen import rank_by_sort
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_nyse_common_shares_with_misleading_directory_abbreviation(self):
+        from dataclasses import replace
+        row = dict(name="Bank Nova Scotia Halifax Pfd 3 Ordinary Shares",
+                   category="preferred", exchange_code="N")
+        issue = master.make_issue("s:BNS", row, cik=9631)
+        items = {"s:BNS": {"symbol": "BNS", "id": "s:BNS"}}
+        master.identify(items, {"s:BNS": issue})
+        self.assertEqual(items["s:BNS"]["category"], "equity_candidate")
+        self.assertEqual(items["s:BNS"]["securityId"], issue.sid)
+        self.assertTrue(issue.matches(row))
+        for change in (dict(cik=None), dict(cik=12345), dict(ticker="s:BNSX"), dict(exchange_code="Q"),
+                       dict(status=master.DIFFERENT), dict(name="Bank Nova Scotia Pfd Shares")):
+            self.assertEqual(master.trading_category(replace(issue, **change)), "preferred")
+
     def test_reject_weekend_and_exchange_holiday_at_storage_boundary(self):
         import daily_store
         with tempfile.TemporaryDirectory() as folder:

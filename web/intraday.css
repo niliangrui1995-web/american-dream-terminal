@@ -1,5 +1,6 @@
 /* The regular close and the three intraday windows always keep separate labels. */
 :root{--hour-row:clamp(36px,4.7vh,46px);--dawn:#f2bf7d;--dusk:#a8abff;--noon:#85c9f6}
+@media(min-width:926px){:root{--hour-row:clamp(31px,3.85vh,37px)}}
 #watchHours,#sessionStrip{display:flex;align-items:center;flex:none;height:var(--hour-row);border-bottom:1px solid var(--stroke);font-size:12px}
 #watchHours{gap:4px;padding:0 15px}
 #watchHours button,#minuteRanges button,#minuteTab{padding:0 10px;border-radius:4px;line-height:25px;color:var(--label)}

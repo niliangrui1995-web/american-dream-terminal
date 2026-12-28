@@ -116,7 +116,7 @@ class OfflineTests(unittest.TestCase):
         entries = {k: [item["securityId"], item["close"], amount] for k, item in self.items.items()}
         save_json(market_cap.cache_path(self.snapshot, day), dict(
             day=day, asOf=day, version=self.snapshot.version, source="Nasdaq", identityRevision="0",
-            files=market_cap._stamp(self.snapshot), entries=entries))
+            listingRules=market_cap.LISTING_RULES, files=market_cap._stamp(self.snapshot), entries=entries))
 
     def run_case(self):
         return screener.execute(self.snapshot, root=self.root, source=self.src, online=False, progress=str)

@@ -8,7 +8,8 @@ const vm = require('node:vm');
 const code = readFileSync(join(__dirname, 'web', 'chart.js'), 'utf8');
 const parts = new Map();
 const getElementById = (id) => {
-  if (!parts.has(id)) parts.set(id, { style:{}, classList:{ toggle() {} } });
+  if (!parts.has(id)) parts.set(id, { style:{}, hidden:false, classList:{ toggle(){},add(){},remove(){} },
+    setPointerCapture(){},setAttribute(k,v){this[k]=String(v)} });
   return parts.get(id);
 };
 const {Chart,groupSessions,periodKey,adjustedDaily,onlyClose,average,volume,volumeInWan} = vm.runInNewContext(
@@ -228,6 +229,64 @@ function plot(width=1000,height=410,isIndex=false){
   }
   return {chart,box,palette,events,text,rects,chips,paint};
 }
+
+test('desktop price panel grows for every cycle, preserving volume, labels and date axis',()=>{
+  const {chart,box,paint}=plot(1100,485);
+  const handle=getElementById('chartDivider');
+  for(const cycle of ['day','week','month','quarter','year']){
+    chart.changeCycle(cycle);
+    for(const h of [485,535,655,803]){
+      box.height=h;
+      const {split,vTop}=paint();
+      assert.equal(split,Math.round(.82*(h-28)));
+      assert.ok(split>Math.round(.735*(h-28)));
+      assert.ok(vTop>=split+20&&h-28-vTop>=54);
+      assert.equal(handle.hidden,false);
+      assert.equal(handle['aria-valuenow'],'82');
+    }
+  }
+  chart.prefs.volume=false;
+  assert.equal(paint().split,box.height-28);
+  assert.equal(handle.hidden,true);
+  chart.prefs.volume=true;box.height=200;
+  assert.ok(paint().vTop<=box.height-40);
+  box.height=199;paint();assert.equal(handle.hidden,true);
+  box.height=485;assert.equal(paint().split,375);
+  chart.install(chart.item,[]);assert.equal(handle.hidden,true);
+});
+
+test('divider drag, keyboard and reset change only the height, with sensible limits on resize',()=>{
+  const {chart,box,paint}=plot(900,528);
+  const divider=getElementById('chartDivider');
+  const {split}=paint(),rows=chart.rows,n=chart.n,start=chart.start;
+  const e={pointerId:2,button:0,clientY:split+100};
+  const saved=[];chart.saveLayout=()=>saved.push(chart.prefs.priceShare);
+  divider.onpointerdown(e);
+  divider.onpointermove({...e,clientY:e.clientY-40});
+  assert.equal(paint().split,split-40);
+  divider.onpointerup({...e,type:'pointerup'});
+  assert.deepEqual(saved,[74]);
+  divider.onpointerdown(e);
+  divider.onpointermove({...e,clientY:e.clientY+500});
+  assert.ok(paint().split<=500-64);
+  divider.onpointercancel({...e,type:'pointercancel'});
+  assert.equal(paint().split,370);
+  assert.deepEqual(saved,[74]);
+  const change=key=>{
+    let stopped=false;
+    divider.onkeydown({key,preventDefault(){},stopPropagation(){stopped=true}});
+    assert.ok(stopped);return paint().split;
+  };
+  assert.equal(change('ArrowDown'),375);
+  assert.equal(change('ArrowUp'),370);
+  assert.equal(change('Home'),300);
+  assert.equal(change('End'),435);
+  box.height=300;assert.ok(paint().split<=272-64);
+  box.height=528;assert.equal(paint().split,435);
+  divider.ondblclick();assert.equal(paint().split,410);
+  assert.equal(saved.at(-1),82);
+  assert.equal(chart.rows,rows);assert.equal(chart.start,start);assert.equal(chart.n,n);
+});
 
 test('fractional display scaling keeps candles and volume pixel-aligned in either palette',()=>{
   const {chart,palette,rects,chips,paint}=plot();

@@ -19,6 +19,7 @@ import requests
 
 import cloud_blocks as blocks
 import close_review
+import company_logos
 import daily_store as store
 from daily_update import DailyUpdater, calendar, checkpoints
 import market_cap
@@ -115,6 +116,7 @@ def display(snapshot, pricing, update, screen):
             raise ValueError("选股样本与当前证券身份不一致")
     quotes = pricing.quotes(snapshot)
     caps = market_cap.catalog(snapshot)
+    logos = company_logos.attach(snapshot, caps)
     if not report.get("preliminary") and not caps.get("caps"):
         raise ValueError("没有已核实的当日市值，保留上一版正式选股结果")
     if not report.get("preliminary") and (not screen_publication.verified(report)
@@ -138,7 +140,11 @@ def display(snapshot, pricing, update, screen):
         "screen": terminal.encode(report),
         "sparks": terminal.encode({key: snapshot.sparks[key] for key in blocks.TAPE if key in snapshot.sparks}),
     }
-    block = blocks.frame({name: blocks.pack(data) for name, data in api.items()})
+    fields = {name: blocks.pack(data) for name, data in api.items()}
+    for key, (_, style, src, digest, mime) in logos.items():
+        if style != "inline":
+            fields["l:" + key] = terminal.encode([company_logos.source_url(src), digest, mime])
+    block = blocks.frame(fields)
     details = dict(update, version=snapshot.version, identityRevision=identity,
                    capRevision=caps["revision"], basisRevision=quotes["revision"])
     info = dict(asof=snapshot.asof, version=snapshot.version, count=len(snapshot.items),

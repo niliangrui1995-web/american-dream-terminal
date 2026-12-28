@@ -92,7 +92,7 @@ def check_membership(snapshot, day, pool, *, preview=False, pending=()):
 
 def unrepresented(snapshot, root):
     """An IPO may be in today's exchange file before it prints its very first bar."""
-    pending = {k: dict(id=k, symbol=k[2:], name=issue.name, category=issue.category)
+    pending = {k: dict(id=k, symbol=k[2:], name=issue.name, category=ids.trading_category(issue))
                for k, issue in getattr(snapshot, "issues", {}).items()
                if not issue.status and k not in snapshot.items}
     if not pending:

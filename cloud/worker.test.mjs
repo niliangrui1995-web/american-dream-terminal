@@ -31,14 +31,21 @@ const sha = data => createHash("sha256").update(data).digest("hex");
 const encode = data => Buffer.from(JSON.stringify(data)).toString("base64url");
 const origin = "https://private.example";
 const publisher = randomBytes(32).toString("base64url");
+const logoData = Buffer.from("offline issuer artwork");
+const logoTag = createHash("sha256").update(logoData).digest("base64url");
+const logoSource = "https://logoapi.sh/icon/example.com.png?size=128";
 const {privateKey, publicKey} = generateKeyPairSync("rsa", {modulusLength:2048});
 const jwk = {...publicKey.export({format:"jwk"}), kid:"test", use:"sig", alg:"RS256"};
 
 function setup(t) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  const charts=[];
+  const charts=[],logos=[];
   t.mock.method(globalThis, "fetch", async (url,options) => {
+    if(url===logoSource){
+      logos.push({url,options});
+      return new Response(logoData, {headers:{"Content-Type":"image/png"}});
+    }
     if (url==="https://api.nasdaq.com/api/quote/SPCX/chart?assetclass=stocks") {
       charts.push({url,options});
       return Response.json({data:{symbol:"SPCX",previousClose:"$81.00",
@@ -77,7 +84,7 @@ function setup(t) {
     origin,cookie,"Content-Type":"application/json","X-Atlas-Request":"google",...fields
   });
   const bridge = (path,body,fields={})=>post("/bridge/"+path,body,{Authorization:"Bearer "+publisher,...fields});
-  return {get,post,auth,bridge,store,db,env,charts};
+  return {get,post,auth,bridge,store,db,env,charts,logos};
 }
 
 function issue(nonce,fields={}) {
@@ -193,7 +200,7 @@ test("only the login page is public and publishing is independently authenticate
   assert.equal(landing.headers.get("Cache-Control"), "no-store");
   assert.match(await landing.text(), /accounts\.google\.com\/gsi\/client/);
   for (const path of ["/api/screen", "/api/instruments", "/api/quotes","/api/bars?id=s:SPCX",
-    "/api/actions?id=s:SPCX","/api/market-caps","/api/update/status","/api/screen/status",
+    "/api/actions?id=s:SPCX","/api/market-caps","/api/logo?id=s:SPCX&v="+logoTag,"/api/update/status","/api/screen/status",
     "/api/health","/api/sparks","/app.js","/company-names.local.json","/index.html?x"]) {
     assert.equal((await get(path)).status,401,path);
   }
@@ -277,7 +284,7 @@ test("publication verifies complete slots and version, allows only signed-in rea
   }
   const homepage = '<html data-published lang="zh-CN"><body>Terminal</body></html>';
   await upload("site",{...fixture(site),"index.html":gzipSync(homepage)});
-  await upload("api",fixture(api));
+  await upload("api",{...fixture(api),"l:s:SPCX":Buffer.from(JSON.stringify([logoSource,logoTag,"image/png"]))});
   const history=Array.from({length:256},()=>({})), recent=Array.from({length:16},()=>({}));
   const bucket=(s,n)=>[...s].reduce((b,c)=>(b*31+c.charCodeAt(0))%n,0);
   const row=["2026-06-12",80,90,78,85,99], last=["2026-06-15",85,86,77,81,98];
@@ -335,6 +342,21 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal((await read("/api/actions?id=i:SPX")).status,400);
   assert.equal((await read("/api/bars?id=s:MISSING")).status,404);
   assert.equal((await get("/api/quotes")).status,401);
+  const logoPath="/api/logo?id=s%3ASPCX&v="+logoTag;
+  assert.equal((await get(logoPath)).status,401);
+  assert.equal((await read(logoPath+"&extra=y")).status,400);
+  assert.equal((await read("/api/logo?id=s:SPCX&v="+"0".repeat(43))).status,404);
+  assert.equal((await read("/api/logo?id=s:UNKNOWN&v="+logoTag)).status,404);
+  assert.equal(app.logos.length,0);
+  const mark=await read(logoPath);
+  assert.equal(mark.status,200);
+  assert.equal(mark.headers.get("X-Dream-Revision"),change.revision);
+  assert.deepEqual(await mark.json(),{image:"data:image/png;base64,"+logoData.toString("base64")});
+  assert.equal((await read(logoPath)).status,200);
+  assert.equal((await get(logoPath)).status,401);
+  assert.equal(app.logos.length,1);
+  assert.equal(app.logos[0].options.redirect,"error");
+  assert.deepEqual(Object.keys(app.logos[0].options.headers).sort(),["Accept","User-Agent"]);
   const quotePath="/api/intraday?id=s:SPCX&feed=nasdaq";
   assert.equal((await get(quotePath)).status,401);
   assert.equal((await read(quotePath)).status,404); // older directory has no intraday flag

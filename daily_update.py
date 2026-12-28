@@ -85,9 +85,14 @@ class SessionPlan:
             and not self.owner.blocked(key, self.day)
         }
 
+    def equity_candidate(self, key):
+        observed = getattr(self.owner, "identities", {}).get(key)
+        category = identities.trading_category(observed) if observed else self.owner.directory[key]["category"]
+        return category == "equity_candidate"
+
     def priority_gap(self, key):
         return (self.finalizing and not self.owner.blocked(key, self.day) and
-                (key.startswith("i:") or self.owner.directory[key]["category"] == "equity_candidate")
+                (key.startswith("i:") or self.equity_candidate(key))
                 and self.checked.get((key, "quote"), ("",))[0] != "empty")
 
     def record(self, keys, source, result, seconds):
@@ -167,7 +172,7 @@ class SessionPlan:
             ):
                 continue
             eligible.append(key)
-        eligible.sort(key=lambda k: (self.owner.directory[k]["category"] != "equity_candidate", k))
+        eligible.sort(key=lambda k: (not self.equity_candidate(k), k))
         for key in eligible:
             if "腾讯日线" in client.blocked:
                 break

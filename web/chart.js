@@ -5,6 +5,14 @@ const CHART_FONT='"Segoe UI","Microsoft YaHei UI","PingFang SC",Arial,sans-serif
 const MA_PERIODS=[5,10,20,60,120,200,250];
 const VOLUME_PERIOD=20;
 const VOLUME_COLOR=MA_COLORS[VOLUME_PERIOD];
+const DEFAULT_PRICE_SHARE=82,MIN_PRICE_SHARE=60;
+function panelHeights(tickY,share){
+  // Retain room for the volume legend and bars on short screens.
+  const minVolume=Math.min(64,Math.round(tickY*.265));
+  const max=Math.min(88,Math.floor((tickY-minVolume)*100/tickY));
+  const percent=Math.max(MIN_PRICE_SHARE,Math.min(max,Number.isFinite(share)?Math.round(share):DEFAULT_PRICE_SHARE));
+  return {split:Math.round(tickY*percent/100),percent,max};
+}
 const CYCLES={
   day:     {unit:'日',previous:'昨收',  code:'1D',span:6, min:1},
   week:    {unit:'周',previous:'上周收',code:'1W',span:36,min:3},
@@ -177,6 +185,7 @@ class DailyChart{
     if(!rows.length){
       this.start=this.n=0;this.defaultStart=0;this.pointer=null;
       this.lastLayout=null;
+      $('chartDivider').hidden=true;
       this.ctx?.clearRect(0,0,this.canvas.width,this.canvas.height);
       for(const id of ['dateWindow','flags','maLegend','volLegend'])$(id).textContent='';
       $('hover').hidden=true;$('flags').title='';
@@ -233,7 +242,46 @@ class DailyChart{
     if(n===this.n)return;
     this.setWindow(this.start+anchor*(this.n-n),n);
   }
+  bindDivider(){
+    const divider=$('chartDivider');
+    let drag=null;
+    const change=percent=>{
+      const layout=this.lastLayout;
+      if(!layout||divider.hidden)return;
+      this.prefs.priceShare=panelHeights(layout.H-28,percent).percent;
+      this.pointer=null;
+      this.paintSoon();
+    };
+    divider.onpointerdown=e=>{
+      if(drag||!this.lastLayout||e.button!==0)return;
+      divider.setPointerCapture(e.pointerId);
+      drag={id:e.pointerId,y:e.clientY,split:this.lastLayout.split,previous:this.prefs.priceShare};
+      divider.classList.add('dragging');
+    };
+    divider.onpointermove=e=>{
+      if(drag?.id!==e.pointerId||!this.lastLayout)return;
+      change((drag.split+e.clientY-drag.y)*100/(this.lastLayout.H-28));
+    };
+    divider.onpointerup=divider.onpointercancel=divider.onlostpointercapture=e=>{
+      if(drag?.id!==e.pointerId)return;
+      divider.classList.remove('dragging');
+      if(e.type==='pointercancel'){this.prefs.priceShare=drag.previous;this.paintSoon()}
+      else this.saveLayout?.();
+      drag=null;
+    };
+    divider.ondblclick=()=>{this.prefs.priceShare=DEFAULT_PRICE_SHARE;this.paintSoon();this.saveLayout?.()};
+    divider.onkeydown=e=>{
+      if(!this.lastLayout||e.altKey||e.ctrlKey||e.metaKey)return;
+      const {percent,max}=panelHeights(this.lastLayout.H-28,this.prefs.priceShare);
+      const choices={ArrowUp:percent-1,ArrowDown:percent+1,Home:MIN_PRICE_SHARE,End:max,Enter:DEFAULT_PRICE_SHARE};
+      if(!Object.hasOwn(choices,e.key)||e.shiftKey)return;
+      e.preventDefault();e.stopPropagation();
+      if(e.key==='Enter')divider.ondblclick();
+      else{change(choices[e.key]);this.saveLayout?.()}
+    };
+  }
   bind(){
+    this.bindDivider();
     const c=this.canvas;
     const point=e=>{const r=c.getBoundingClientRect();return {x:e.clientX-r.left,y:e.clientY-r.top}};
     const span=()=>{let [a,b]=[...this.contacts.values()];return Math.max(10,Math.abs(a.x-b.x))};
@@ -316,7 +364,7 @@ class DailyChart{
     if(!this.rows.length)return;
     const c=this.canvas,ctx=this.ctx,r=c.getBoundingClientRect();
     const W=Math.round(r.width),H=Math.round(r.height);
-    if(W<110||H<80){this.geom=this.lastLayout=null;return}
+    if(W<110||H<80){this.geom=this.lastLayout=null;$('chartDivider').hidden=true;return}
     const d=Math.min(3,window.devicePixelRatio||1);
     if(c.width!==Math.round(W*d)||c.height!==Math.round(H*d)){c.width=Math.round(W*d);c.height=Math.round(H*d)}
     ctx.setTransform(d,0,0,d,0,0);
@@ -346,7 +394,16 @@ class DailyChart{
     const {rows,prefs,start,n}=this,end=start+n-1;
     const enabled=MA_PERIODS.filter(p=>prefs.ma.includes(p));
     const hasVol=!this.index&&prefs.volume&&H>=200;
-    const tickY=H-28,split=hasVol?Math.round(tickY*.735):tickY;
+    const tickY=H-28,panels=panelHeights(tickY,prefs.priceShare),split=hasVol?panels.split:tickY;
+    const dividerControl=$('chartDivider');
+    if(dividerControl.hidden===hasVol)dividerControl.hidden=!hasVol;
+    if(hasVol && (this.lastLayout?.H!==H || dividerControl.style.top!==split+'px')){
+      dividerControl.style.top=split+'px';
+      dividerControl.setAttribute('aria-valuemin',MIN_PRICE_SHARE);
+      dividerControl.setAttribute('aria-valuemax',panels.max);
+      dividerControl.setAttribute('aria-valuenow',panels.percent);
+      dividerControl.setAttribute('aria-valuetext',panels.percent+'%');
+    }
     const left=small?10:22;
     let hi=-Infinity,lo=Infinity,hiI=start,loI=start,vMax=0;
     for(let i=start;i<=end;i++){

@@ -189,10 +189,11 @@
        (field!==key?'none':order===1?'ascending':'descending')+'"><button data-sort="'+field+'">'+title+
        (field===key?(order<0?' ↓':' ↑'):'')+'</button></th>').join('');
     $('screenList').innerHTML=part.map(r=>{
-      const t=sec(r.symbol), code=esc(r.symbol), cap=amount(r);
+      const t=chartItem(r), code=esc(r.symbol), cap=amount(r);
       const hits=pathLabels(r).map(x=>routeTag(x)).join('')||
         '<span class="condition '+r.status+'">'+names[r.status]+'</span>';
-      return '<tr data-symbol="'+code+'"><td><button class="screenTicker" aria-label="查看 '+code+' 的选股依据"><strong>'+
+      return '<tr data-symbol="'+code+'"><td><button class="screenTicker" aria-label="查看 '+code+' 的选股依据">'+
+        (t && cap!=null?companyMark(t):'')+'<strong>'+
         code+'</strong><small>'+esc(t?.short||t?.name||'')+'</small></button></td><td>'+price(r.close)+'</td>'+
         '<td title="'+esc(capTip(cap))+'">'+capText(cap)+'</td>'+
         [50,120,250].map(n=>'<td class="'+(r['rps'+n]>=95?'leading':'')+'">'+num(r['rps'+n])+'</td>').join('')+
@@ -248,7 +249,8 @@
       '</b><span>'+ruleValue(row,i,r)+'</span></div><code>'+esc(r.expr)+'</code></div>').join('');
     const issues=row.issues.concat(row.notes.map(n=>'历史提示 · '+n));
     const paths=pathLabels(row);
-    host.innerHTML='<div class="detailHeading"><div><div class="detailCode"><b>'+esc(current)+'</b>'+
+    host.innerHTML='<div class="detailHeading"><div><div class="detailCode">'+
+      (t && cap!=null?companyMark(t):'')+'<b>'+esc(current)+'</b>'+
       (t?starButton(t.id):'')+'</div><small>'+esc(t?.short||'')+'</small></div>'+
       '<button id="screenChart"'+(t?'':' disabled')+'>看 K 线 <i>'+icon('candle',15)+'</i></button></div>'+
       '<div class="detailStatus '+row.status+(both(row)?' both':'')+'">'+names[row.status]+(paths.length?' · '+paths.map(esc).join(' + '):'')+

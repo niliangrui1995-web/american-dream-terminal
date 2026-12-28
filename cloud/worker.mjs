@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { minutes, validMinuteQuery } from "./intraday.mjs";
+import { companyLogo } from "./logos.mjs";
 import { SESSION_SECONDS, digest, matchesHash, sessionId, loginPage, signIn, signOut,
   arriving, consumeEntry } from "./access.mjs";
 
@@ -52,7 +53,7 @@ function json(value, status=200, revision) {
 }
 function identifySlot(slot, key) {
   if (slot==="site") return resources.has(key);
-  if (slot==="api") return Object.values(paths).includes(key);
+  if (slot==="api") return Object.values(paths).includes(key) || (key.startsWith("l:s:") && idPattern.test(key.slice(2)));
   if (slot.startsWith("h")) return idPattern.test(key)&&"h"+bucket(key,256)===slot;
   if (slot.startsWith("q")) return idPattern.test(key)&&bucket(key,16)===Number(slot.slice(7));
   if (key==="@parts") return true;
@@ -248,6 +249,10 @@ export class TerminalStore extends DurableObject {
       const update={...m.info.update,cloud,screening:screen,queued:false,running:false};
       return {value:route==="/api/screen/status"?screen:update,revision:m.revision};
     }
+    if (route==="/api/logo") {
+      const logo=this.#part(m,"api","l:"+key);
+      return logo ? {asset:JSON.parse(dec.decode(logo)),revision:m.revision} : {code:404};
+    }
     if (route==="/api/bars" || route==="/api/intraday") {
       const fields=this.#part(m,"d"+bucket(key,16),"r:"+key);
       if (!fields) return {code:404};
@@ -351,6 +356,15 @@ async function handle(request,env) {
     return error(401);
   }
   let key=path==="/"?"index.html":path.slice(1), type=types.json;
+  if (path==="/api/logo") {
+    const id=url.searchParams.get("id"), tag=url.searchParams.get("v");
+    if (url.searchParams.size!==2 || !id?.startsWith("s:") || !idPattern.test(id) ||
+        !/^[A-Za-z0-9_-]{43}$/.test(tag)) return error(400);
+    const record=await stub.read(path,id);
+    if (!Array.isArray(record.asset) || record.asset[1]!==tag) return error(404);
+    const image=await companyLogo(record.asset);
+    return image?json({image},200,record.revision):error(404);
+  }
   if (path==="/api/intraday") {
     const id=url.searchParams.get("id"), feed=url.searchParams.get("feed");
     if (url.searchParams.size!==2||!validMinuteQuery(id,feed)) return error(400);

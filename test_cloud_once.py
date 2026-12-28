@@ -268,6 +268,23 @@ class OneShotTests(unittest.TestCase):
     def display(self):
         return once.display(self.snap, self.pricing, dict(day=self.day), self.screen)
 
+    def test_issuer_marks_are_optional_and_publish_only_eligible_references(self):
+        tag = once.company_logos.fingerprint(b"artwork")
+        record = ["abc", "paper", "example.com", tag, "image/png"]
+        self.caps.update(source="Nasdaq", caps={"s:A": 10_000_000_000})
+        with patch.object(once.company_logos, "registry", return_value={"A": record}):
+            info, blob = self.display()
+            caps = json.loads(gzip.decompress(blocks.extract(blob, "market-caps")))
+            self.assertEqual(info["count"], 1)
+            self.assertEqual(caps["logos"], {"s:A": ["abc", "paper", tag]})
+            self.assertNotIn(b"example.com", gzip.decompress(blocks.extract(blob, "market-caps")))
+            self.assertEqual(json.loads(blocks.extract(blob, "l:s:A")),
+                             ["https://logoapi.sh/icon/example.com.png?size=128", tag, "image/png"])
+            self.caps["caps"]["s:A"] -= 1
+            _, blob = self.display()
+            self.assertNotIn(b"l:s:A", blob)
+            self.assertNotIn("logos", json.loads(gzip.decompress(blocks.extract(blob, "market-caps"))))
+
     def test_missing_or_conflicting_identity_cannot_publish(self):
         self.display()
         for sid in ("", None, "retired"):

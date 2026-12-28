@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import webbrowser
 
 import duckdb
+import company_logos
 import daily_store as store
 import intraday
 import market_cap
@@ -240,6 +241,7 @@ class LocalServer(ThreadingHTTPServer):
 
         self.snapshot = snapshot
         self.minutes = intraday.MinuteQuotes()
+        self.logos = company_logos.CompanyLogos((getattr(snapshot, "data_dir", None) or DATA) / "company-logos")
         self.pricing = QuoteBasis((getattr(snapshot, "data_dir", None) or DATA) / "screening")
         self.updater = None
         self.screen = ScreenService(self.pricing.root)
@@ -287,8 +289,17 @@ class Handler(BaseHTTPRequestHandler):
             if query:
                 return self.problem(400, "市值不接受查询参数")
             revision = market_cap.revision(data)
-            payload = encode(dict(market_cap.catalog(data), revision=revision))
+            batch = market_cap.catalog(data)
+            self.server.logos.install(data, batch, revision)
+            payload = encode(dict(batch, revision=revision))
             return self.respond(payload, compressed(payload))
+        if route == "/api/logo":
+            if set(query) != {"id", "v"} or any(len(v) != 1 for v in query.values()):
+                return self.problem(400, "请选择一只股票和图标版本")
+            asset = self.server.logos.read(data, market_cap.revision(data), query["id"][0], query["v"][0])
+            if not asset:
+                return self.problem(404, "无可核实的公司图标")
+            return self.respond(encode(asset))
         if route == "/api/quotes":
             if query:
                 return self.problem(400, "报价不接受查询参数")

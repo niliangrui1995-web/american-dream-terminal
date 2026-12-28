@@ -152,6 +152,43 @@ class MarketCapTests(unittest.TestCase):
         self.assertEqual(self.caps(), {"s:XY.A": 21000, "s:XY.B": 40000, "s:DEPO": 4500})
         self.assertFalse(market._same_listing("Acme Class A Common Stock", "Acme Class B Common Stock"))
 
+    def test_market_cap_review_is_dated_and_bound_to_the_issuer(self):
+        item = self.item("SMDS", "Sample American Depositary Shares", issuerCik=2145470)
+        self.bars([("ABC", DAY, 10.25, 2500), ("SMDS", DAY, 10.25, 2500)])
+        self.request.return_value = feed(quote(), quote("SMDS", item["name"], cap="12000000000"))
+        market.refresh(self.snap)
+        batch = market.catalog(self.snap)
+        self.assertEqual(set(batch["caps"]), {"s:ABC"})
+        self.assertNotIn("s:SMDS", market.screen_caps(self.snap, DAY))
+        self.assertEqual(batch["capReview"]["s:SMDS"][0], item["securityId"])
+        self.assertIn("存托股", batch["capReview"]["s:SMDS"][1])
+        self.assertIsNone(market.basis_review(dict(item, issuerCik=9191), DAY))
+        self.assertIsNone(market.basis_review(dict(item, last="2026-12-28"), "2026-12-28"))
+
+    def test_lp_equity_units_require_matching_descriptions_and_same_day_prices(self):
+        for symbol, name in (("LP1", "Example Energy, LP Common Units"),
+                             ("LP2", "Alpha L.P. - Common Units representing Limited Partner Interests"),
+                             ("PU", "Another LP Preferred Common Units"),
+                             ("PAC", "Company LP Common Units and Warrants"),
+                             ("BASK", "Issuer American Depositary Shares representing one unit"),
+                             ("XX", "Holding Company Corporate Units")):
+            self.item(symbol, name)
+        self.bars([(key[2:], DAY, 10.25, 2500) for key in self.snap.items])
+        self.request.return_value = feed(*(quote(t["symbol"], t["name"].replace(",", ""))
+                                          for t in self.snap.items.values()))
+        market.refresh(self.snap)
+        self.assertEqual(set(self.caps()), {"s:ABC", "s:LP1", "s:LP2"})
+        self.assertFalse(market._same_listing("Alpha LP Common Units", "Alpha LP Common Shares"))
+        self.assertFalse(market._same_listing("Alpha LP Common Units", "Alpha LP Preferred Units"))
+        path = market.cache_path(self.snap, DAY)
+        old = json.loads(path.read_bytes())
+        old.pop("listingRules")
+        path.write_text(json.dumps(old), encoding="utf-8")
+        self.assertFalse(self.caps())
+        self.assertEqual(market.refresh(self.snap), 3)
+        self.assertEqual(set(self.caps()), {"s:ABC", "s:LP1", "s:LP2"})
+        self.request.assert_called_once()
+
     def test_nonstocks_identity_conflicts_and_known_funds_are_rejected(self):
         self.item("ETF", "Blue Harbor ETF")
         self.item("W", "Harbor Warrants")

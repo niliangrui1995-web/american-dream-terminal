@@ -72,6 +72,9 @@
 #screenList tr.on{background:var(--select)}
 #screenList tr.on td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
 .screenTicker{display:flex;align-items:flex-start;flex-direction:column;gap:3px;max-width:clamp(90px,10vw,165px);text-align:left}
+.screenTicker:has(.logo){position:relative;padding-left:30px}
+.screenTicker .logo{position:absolute;left:0;top:50%;transform:translateY(-50%);width:23px;height:23px;pointer-events:none}
+.detailCode .logo{width:26px;height:26px}
 .screenTicker strong,.detailCode b{font-size:14px;letter-spacing:.2px}
 .screenTicker small,.detailHeading small{white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;color:var(--muted);font-size:11px}
 .leading{color:#dfc79b;font-weight:600!important}

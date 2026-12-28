@@ -232,6 +232,8 @@
       <section id="chartPanel">
         <canvas id="plot" tabindex="0" aria-label="日K线图，滚轮缩放，拖动平移，左右方向键逐日查看"></canvas>
         <div class="legend" id="maLegend"></div><div class="legend" id="volLegend"></div>
+        <div id="chartDivider" role="separator" tabindex="0" aria-orientation="horizontal" aria-controls="plot"
+             aria-label="K 线主图高度" title="上下拖动调整 K 线主图高度，双击还原" hidden></div>
         <div id="hover" hidden></div>
         <div id="zoom"><button class="icon" data-zoom="-1" aria-label="缩小" data-icon="minus"></button><button class="icon" data-zoom="1" aria-label="放大" data-icon="plus"></button><button class="icon" data-zoom="0" data-icon="last" aria-label="回到最新K线" title="回到最新K线"></button></div>
         <div id="notice">正在读取日线…</div>
@@ -257,6 +259,7 @@
             <dt>切换放大视图</dt><dd><kbd>Shift</kbd> <kbd>Enter</kbd></dd>
             <dt>逐根查看 K 线</dt><dd>点击图表后 <kbd>←</kbd> <kbd>→</kbd></dd>
             <dt>缩放与平移</dt><dd>滚轮与拖动</dd>
+            <dt>主图高度</dt><dd>拖动量图分隔线，双击还原</dd>
             <dt>重置视图</dt><dd>双击图表</dd>
             <dt>自选排序</dt><dd>拖动或右键</dd>
             <dt>关闭或返回</dt><dd><kbd>Esc</kbd></dd>
