@@ -131,6 +131,38 @@ test('renewed disagreement withdraws the percentage without losing the latest pr
   assert.equal((await read('pre')).data.summaries.pre.ref,15);
 });
 
+test('a more recent dispute in one view withdraws the cached percentage in the other view',async()=>{
+  let prior=15;
+  const c=minuteCache((feed,now)=>feed==='nasdaq'?stalePre(now):
+    datedPre(now,{regular:prior},[[next.start+240,11]]),next,next.start+320);
+  assert.equal((await c.read('all')).data.summaries.pre.ref,15);
+  c.advance(48);prior=18;
+  assert.equal((await c.read('pre')).data.base.conflict,true);
+  assert.equal((await c.read('all')).data.summaries.pre.pct,null);
+  c.advance(48);prior=15;
+  assert.equal((await c.read('all')).data.summaries.pre.ref,15);
+  assert.equal((await c.read('pre')).data.base.conflict,false);
+  assert.equal(c.calls.length,6);
+});
+
+test('a failed first refresh in another tab keeps the last visible quote with a warning',async()=>{
+  let offline=false;
+  const c=minuteCache((_feed,now)=>{
+    if(offline)throw Error('offline');
+    return morning(now,1);
+  },next,next.open+65);
+  const initial=await c.read('all');
+  offline=true;c.advance(50);
+  const held=await c.read('regular');
+  assert.equal(held.data.summaries.regular.last.ts,initial.data.summaries.regular.last.ts);
+  assert.equal(held.failed,true);
+  assert.equal(held.retained,false);
+  offline=false;c.advance(5);
+  const updated=await c.read('regular',next,true);
+  assert.equal(updated.failed,false);
+  assert.equal(updated.retained,false);
+});
+
 test('a clear reference or a post-only view does not issue an unnecessary second request',async()=>{
   const ok=minuteCache((feed,now)=>{
     const chart=stalePre(now);chart.series.previous=15;return chart;
@@ -208,6 +240,19 @@ test('a later print without a comparable reference or all requested phases canno
     assert.equal(data.summaries.regular.last.value,16);
     assert.equal(failed,false);
   }
+});
+
+test('an alternative selected for one quote cannot shorten an existing full-day chart',async()=>{
+  const c=minuteCache((feed,now)=>feed==='nasdaq'?morning(now):
+    morningAlt(now,now-1,{},[[next.open-120,13],[now-1,17]]),next,next.open+180);
+  const main=await c.read('all');
+  assert.equal(main.data.feed,'nasdaq');
+  const live=await c.read('regular');
+  assert.equal(live.data.feed,'yahoo');
+  assert.equal(live.data.summaries.regular.last.value,17);
+  assert.equal((await c.read('pre')).data.summaries.pre.last.ts,next.open-60);
+  assert.equal((await c.read('all')).data,main.data);
+  assert.deepEqual(c.calls,['nasdaq','yahoo']);
 });
 
 test('a timestamp regression checks the alternative before two minutes and preserves the fresher trade',async()=>{
@@ -408,13 +453,16 @@ test('reject contradictory exact timestamps regardless of order, keep latest per
 // Exercise the same visibility and date-change events as a long-running tab.
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 function minuteView(load,start){
-  const nodes=new Map(),events={},frames=[];
+  const nodes=new Map(),events={},frames=[],regular=[];
   const el=id=>{
     if(!nodes.has(id))nodes.set(id,{id,children:[],dataset:{},classList:{toggle(){},contains(){return false}},
-      querySelector:q=>el(id+q),querySelectorAll:()=>[],addEventListener(){},setAttribute(){},
+      querySelector:q=>el(id+q),querySelectorAll:()=>[],addEventListener(name,fn){this['on'+name]=fn},setAttribute(){},
       replaceChildren(){},getContext:()=>null,getBoundingClientRect:()=>({width:0,height:0})});
     return nodes.get(id);
   };
+  el('sessionStrip').querySelectorAll=q=>q==='.sessionQuote'?['pre','regular','post'].map(phase=>{
+    const button=el(phase);button.dataset.phase=phase;return button;
+  }):[];
   let time=start;
   const document={getElementById:el,querySelector:el,querySelectorAll:()=>[],hidden:false,
     addEventListener:(key,fn)=>events[key]=fn};
@@ -424,13 +472,76 @@ function minuteView(load,start){
     Date:class extends Date{static now(){return time*1000}},setTimeout(){},clearTimeout(){}});
   for(const f of ['chart','sessions','intraday'])vm.runInContext(readFileSync(join(__dirname,'web',f+'.js'),'utf8'),ctx);
   const view=ctx.window.createMinuteView({load:url=>load(new URL(url,'https://example.invalid').searchParams,time),
+    regularQuote(_t,p){if(p)regular.push(p)},
     redrawList(){},redrawQuote(){},closeMenus(){},chart:{paintSoon(){}}});
   view.reset(dates.map(d=>[d.day,d.open,d.close]),7,'');
-  return {el,view,open(stock){view.loading(stock);view.install(stock,[]);el('minuteTab').onclick()},
+  return {el,view,regular,open(stock){view.loading(stock);view.install(stock,[]);el('minuteTab').onclick()},
+    range(phase){el('minuteRanges').onclick({target:{closest:()=>({dataset:{phase}})}})},
     theme(){events.dreamthemechange();for(const draw of frames.splice(0))draw()},
     date(d){el('minuteDate').value=d.day;el('minuteDate').onchange()},
     tick(stamp,hidden=false){time=stamp;document.hidden=hidden;events.visibilitychange()}};
 }
+test('switching back to a cached pre-market chart never rolls a newer regular quote or valuation back',async()=>{
+  const calls=[];
+  const ui=minuteView((params,now)=>{
+    const feed=params.get('feed');calls.push(feed);
+    return feed==='nasdaq'?morning(now,14):morningAlt(now,next.open+16*60);
+  },next.open+14*60+20);
+  ui.open(t);await settle();ui.range('pre');await settle();ui.view.leave();
+  assert.match(ui.el('regular').title,/09:44/);
+  ui.tick(next.open+16*60+10);await settle();
+  assert.match(ui.el('regular').title,/09:46/);
+  const priorCalls=calls.length;
+  for(const phase of ['pre','regular','all','pre']){
+    ui.range(phase);await settle();
+    assert.match(ui.el('regular').title,/09:46.*17\.20.*Yahoo Finance/);
+    assert.match(ui.el('pre').title,/09:29/);
+    assert.equal(ui.regular.at(-1).price,17.2);
+    assert.equal(ui.el('regularb').textContent,'17.20');
+    assert.match(ui.el('minuteFoot').title,phase==='pre'?/末点 09:29/:/末点 09:46/);
+  }
+  assert.equal(calls.length,priorCalls);
+});
+
+test('a completed pre-market chart keeps the current session live without refetching historical days',async()=>{
+  const calls=[];
+  const start=next.open+22*60;
+  const ui=minuteView((params,now)=>{
+    calls.push(params.get('feed'));
+    if(params.get('feed')==='recent')return reply([[s.start,13]],{},'recent',now);
+    return morning(now,Math.floor((now-next.open)/60));
+  },start);
+  ui.open(t);await settle();ui.range('pre');await settle();
+  ui.tick(start+62,true);await settle();
+  assert.deepEqual(calls,['nasdaq']);
+  ui.tick(start+62);await settle();
+  assert.deepEqual(calls,['nasdaq','nasdaq']);
+  assert.match(ui.el('regular').title,/09:53/);
+  assert.match(ui.view.header(t),/盘前 09:29/);
+  assert.equal(ui.regular.at(-1).ts,start+60);
+  ui.date(s);await settle();
+  assert.equal(calls.at(-1),'recent');
+  assert.doesNotMatch(ui.el('regular').title,/09:53/);
+  ui.tick(start+170);await settle();
+  assert.deepEqual(calls,['nasdaq','nasdaq','recent']);
+});
+
+test('separate quotes can have different sources without ever joining them into one chart',async()=>{
+  const ui=minuteView((params,now)=>{
+    if(params.get('feed')==='yahoo')return morningAlt(now,now-10,{},[[now-10,17.2]]);
+    const n=morning(now);n.series.rows.pop();return n;
+  },next.open+75);
+  ui.open(t);await settle();ui.range('pre');await settle();
+  assert.match(ui.el('pre').title,/09:29.*Nasdaq/);
+  assert.match(ui.el('regular').title,/09:31.*Yahoo Finance/);
+  assert.match(ui.view.header(t),/盘前 09:29/);
+  assert.equal(ui.regular.at(-1).price,17.2);
+  ui.range('all');await settle();
+  assert.match(ui.view.header(t),/盘中 09:31/);
+  assert.doesNotMatch(ui.view.header(t),/14\.00/);
+  assert.match(ui.el('minuteFoot').title,/Yahoo Finance/);
+});
+
 test('the minute header and source explanation follow the verified pre-market series',async()=>{
   for(const [stamp,source,price] of [[310,'Yahoo Finance','15.30'],[240,'Nasdaq','14.00']]){
     const ui=minuteView((params,time)=>params.get('feed')==='nasdaq'?stalePre(time):

@@ -4,6 +4,7 @@
 window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQuote,closeMenus,chart})=>{
   const model=window.marketSessions;
   const {clock,labels,phases}=model;
+  const modes=['all',...phases];
   const tones={pre:'dawn',regular:'noon',post:'dusk'};
   const strip=$('sessionStrip'), panel=$('minutePanel'), tab=$('minuteTab'), picker=$('minuteDate');
   const plot=$('minutePlot'), refresh=$('minuteRefresh'), watchBox=$('watchHours');
@@ -21,7 +22,17 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   const key=(t,d,mode=requested())=>t.securityId+'|'+t.id+'|'+d.day+'|'+mode;
   function entry(t,d,mode=requested()){
     if(!t||!d)return null;
-    return records.get(key(t,d,mode))||records.get(key(t,d,'all'));
+    // The four requests cache full replies, not just the selected range.
+    // Pick one intact series for a plot or a quote, regardless of which tab
+    // obtained it. The key and reset() isolate issue, day and publication.
+    let saved=records.get(key(t,d,mode))||records.get(key(t,d,'all'));
+    for(const other of modes){
+      if(other===mode)continue;
+      const record=records.get(key(t,d,other)),data=record?.data;
+      if(!data?.count||data===saved?.data||mode!=='all'&&!data.summaries[mode].last)continue;
+      if(prefer(data,saved?.data,d,mode,'cache'))saved=record;
+    }
+    return saved;
   }
   function put(map,k,value,limit){
     map.delete(k);map.set(k,value);
@@ -71,24 +82,34 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   function complete(data,d,mode){
     return data?.count&&needed(d,mode).every(p=>data.summaries[p].last&&(p!=='post'||data.base.close));
   }
-  function prefer(a,b,d,mode,refresh=false){
+  function coversTimes(candidate,prior,target){
+    return target.every(p=>{
+      const last=prior.summaries[p].last;
+      return !last||candidate.summaries[p].last?.ts>=last.ts;
+    });
+  }
+  function prefer(a,b,d,mode,operation='fetch'){
     if(!b?.count)return true;
     if(!a?.count)return false;
     const target=needed(d,mode),focus=mode==='all'?model.activity(d,now()):mode;
+    // A fallback accepted for one phase may be missing the end of another.
+    if(operation==='cache'&&mode==='all'&&!coversTimes(a,b,target))return false;
     // If a new check disputes the same trade again, withdraw the old
     // percentage. A stale response still cannot replace a newer trade.
-    const withdraw=refresh&&a.base.conflict&&b.base.confirmedPrevious;
+    const withdraw=operation==='refresh'&&a.base.conflict&&b.base.confirmedPrevious;
+    const dispute=operation==='cache'&&mode!=='post'&&(a.base.conflict||b.base.conflict);
     const score=data=>[
       target.filter(p=>data.summaries[p].last).length,
       Number(!!data.summaries[focus]?.last),
       Number(!!complete(data,d,mode)),
       Math.max(0,...target.map(p=>data.summaries[p].last?.ts||0)),
+      dispute?data.received:0,
       Number(mode!=='post'&&(withdraw?data===a:!!data.base.confirmedPrevious)),
       target.reduce((n,p)=>n+data.points[p].length,0),data.count,data.received
     ];
     const left=score(a),right=score(b);
     const i=left.findIndex((v,i)=>v!==right[i]);
-    return i<0||left[i]>right[i];
+    return i<0?operation!=='cache':left[i]>right[i];
   }
   // Use server receipt time for the two-minute threshold. An inactive phase,
   // an archived chart or an inaccurate device clock must not force a retry.
@@ -106,10 +127,9 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   function selectBackup(candidate,primary,d,mode,reason){
     const checked=candidate.feed==='yahoo'&&!candidate.base.conflict&&
       (mode==='post'?candidate.base.close:candidate.base.confirmedPrevious);
-    const covers=checked&&needed(d,mode).every(p=>{
-      const last=primary.summaries[p].last,other=candidate.summaries[p];
-      return !last||other.last?.ts>=last.ts&&(!primary.summaries[p].ref||other.ref);
-    });
+    const target=needed(d,mode);
+    const covers=checked&&coversTimes(candidate,primary,target)&&target.every(p=>
+      !primary.summaries[p].last||!primary.summaries[p].ref||candidate.summaries[p].ref);
     if(reason==='prior')return covers?{...candidate,verifiedAlternate:true}:
       model.confirmPreMarket(primary,candidate)??primary;
     return covers&&candidate.summaries[reason].last?.ts>primary.summaries[reason].last.ts?
@@ -147,17 +167,19 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     if(!supported(t)||!d||document.hidden)return;
     const k=key(t,d,mode),old=records.get(k);
     if(pending.has(k)||!force&&old?.until>now())return;
-    const seq=generation;
+    const seq=generation,visible=entry(t,d,mode)?.data;
     pending.add(k);
     if(item===t&&day()===d)render();
     let data,failed=false,retained=false;
-    try{data=await fetchDay(t,d,seq,force,mode,old?.data)}
+    try{data=await fetchDay(t,d,seq,force,mode,visible)}
     catch{failed=true}
     if(seq!==generation)return;
     pending.delete(k);
-    if(old?.data?.count&&!prefer(data,old.data,d,mode,true)){
+    // A tab's first refresh may already have a quote from a sibling request.
+    // Keep exactly what was visible and report its age if this attempt fails.
+    if(visible?.count&&(mode==='all'||visible.summaries[mode].last)&&!prefer(data,visible,d,mode,'refresh')){
       retained=!failed;
-      data=old.data;
+      data=visible;
     }
     put(records,k,{data,failed,retained,checked:now(),until:nextLoad(d,failed,data,mode)},96);
     if(t===item&&day()===d)render();
@@ -222,11 +244,19 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   });
   $('instruments').addEventListener('scroll',scheduleWatch,{passive:true});
   new ResizeObserver(scheduleWatch).observe($('instruments'));
+  function loadSelection(force=false){
+    if(!supported(item))return;
+    const d=day(),mode=requested(),live=d===latest&&model.activity(d,now());
+    ensure(item,d,force,mode);
+    // A finished phase can be cached for 30 minutes. Continue updating the
+    // live quote and valuation while it is open. Both requests share inflight.
+    if(live&&mode!=='all'&&mode!==live)ensure(item,d,force,live);
+  }
   function tick(){
     clearTimeout(tickTimer);
     if(document.hidden)return;
     updateClock();
-    if(supported(item))ensure(item,day());
+    loadSelection();
     if(showWatch)scheduleWatch();
     const current=now(),next=dates.find(d=>d.start>current);
     const delay=latest&&current<=latest.end+1800?30:Math.min(300,Math.max(1,(next?.start||current+300)-current));
@@ -264,7 +294,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     updateDates();strip.hidden=false;tab.hidden=false;
     toggle(active);render();
     const d=day();
-    loadTimer=setTimeout(()=>{if(item===t&&day()===d)ensure(t,d)},110);
+    loadTimer=setTimeout(()=>{if(item===t&&day()===d)loadSelection()},110);
   }
   function toggle(on){
     $('main').classList.toggle('minute-mode',on);
@@ -273,9 +303,9 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     for(const button of $('cycles').children)button.setAttribute('aria-pressed',String(!on&&button.classList.contains('on')));
   }
   function enter(which){
-    if(!item||!['all',...phases].includes(which))return;
+    if(!item||!modes.includes(which))return;
     closeMenus();active=true;phase=which;selectedPoint=null;
-    toggle(true);render();ensure(item,day());
+    toggle(true);render();loadSelection();
   }
   function leave(){
     if(!active)return;
@@ -291,9 +321,9 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   tab.onclick=()=>enter('all');
   picker.onchange=()=>{
     historyDay=picker.value===latest.day?'':picker.value;selectedPoint=null;
-    render();ensure(item,day());
+    render();loadSelection();
   };
-  refresh.onclick=()=>{if(item)ensure(item,day(),true)};
+  refresh.onclick=()=>loadSelection(true);
 
   const values=record=>record?.data?scope().flatMap(p=>record.data.points[p]):[];
   const empty=(d,name)=>{
@@ -321,9 +351,11 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     for(const b of document.querySelectorAll('#sessionStrip [data-phase],#minuteRanges [data-phase]')){
       b.setAttribute('aria-pressed',String(active&&phase===b.dataset.phase));
     }
+    const regular=entry(item,d,'regular');
     for(const button of strip.querySelectorAll('.sessionQuote')){
       const name=button.dataset.phase;
-      const sum=data?.summaries[name],p=sum?.last;
+      const quote=name==='regular'?regular:entry(item,d,name);
+      const sum=quote?.data?.summaries[name],p=sum?.last;
       const due=now()>=d.midnight+d.spans[name][0]*60;
       const desc=p?clock(p.m):!due?'未开始':busy?'读取中':'无报价';
       button.querySelector('span').textContent=p?.official?'收盘':labels[name];
@@ -334,12 +366,13 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
       time.textContent=p?desc:'';
       time.dataset.basis=p?(sum.ref?(name==='post'?' · 较收盘':' · 较前收'):' · 基准待核'):'';
       button.title=d.day+' '+labels[name]+' · 美东 '+desc+(p?' · '+detailPrice(p.value)+' 美元'+
-        (sum.ref?' · 相对'+(name==='post'?'收盘':'前收')+' '+detailPrice(sum.ref):' · 比较基准待核对'):'')+' · 点击看分时';
+        (sum.ref?' · 相对'+(name==='post'?'收盘':'前收')+' '+detailPrice(sum.ref):' · 比较基准待核对')+
+        ' · '+quote.data.source+(quote.failed||quote.retained?' · 保留上次报价':''):'')+' · 点击看分时';
     }
     const warning=saved?.failed?(data?'更新失败 · 保留上次':'获取失败'):data?.base.conflict?'前收待核':
       saved?.retained?'暂无新报价 · 保留上次':'';
     const source=data?.source||'';
-    const stamp=data?.points&&phases.flatMap(p=>data.points[p]).at(-1);
+    const stamp=data?.points&&(active?scope():phases).flatMap(p=>data.points[p]).at(-1);
     const note=[d.day+' 美东',source,'1 分钟 · 未复权','报价可能延迟',warning,
       data?.verifiedAlternate&&'Nasdaq 图表前收有分歧，已用日线与 Yahoo Finance 核对前收',
       data?.fresherAlternate&&'本时段 Yahoo Finance 报价较新，已采用整段分时',
@@ -349,7 +382,8 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     refresh.dataset.error=String(!!(saved?.failed||data?.base.conflict));
     refresh.setAttribute('aria-busy',String(busy));
     refresh.querySelector('span').textContent=warning||(source?source+' · 可能延迟':busy?'读取中':'分时');
-    if(d===latest&&!warning)regularQuote?.(item,model.regularPrice(item,d,data));
+    if(d===latest&&regular?.data&&!regular.failed&&!regular.retained)
+      regularQuote?.(item,model.regularPrice(item,d,regular.data));
     if(!active)return;
     redrawQuote();
     const foot=$('minuteFoot');
