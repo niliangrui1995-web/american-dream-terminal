@@ -26,6 +26,33 @@ def feed(*rows, asof=DAY):
     return json.dumps(dict(status={"rCode": 200}, data={"asOf": asof, "rows": list(rows)})).encode()
 
 
+class MarketCapFeedTests(unittest.TestCase):
+    @patch.object(market.requests, "get")
+    def test_http_failure_reports_status_without_following_or_reading_body(self, get):
+        response = get.return_value.__enter__.return_value
+        response.status_code = 503
+        with self.assertRaisesRegex(ValueError, r"^Nasdaq 市值抓取失败，HTTP 503$"):
+            market._download()
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        self.assertTrue(get.call_args.kwargs["stream"])
+        response.iter_content.assert_not_called()
+        get.return_value.__exit__.assert_called_once()
+
+    @patch.object(market, "MAX_FEED_BYTES", 6)
+    @patch.object(market.requests, "get")
+    def test_limit_applies_to_decoded_bytes_and_stops_at_first_excess(self, get):
+        response = get.return_value.__enter__.return_value
+        response.status_code = 200
+        response.iter_content.return_value = [b"abc", b"def"]
+        self.assertEqual(market._download(), b"abcdef")
+        chunks = iter([b"abc", b"defg", b"unread"])
+        response.iter_content.return_value = chunks
+        with self.assertRaisesRegex(ValueError, "Nasdaq 市值响应超过 6 字节"):
+            market._download()
+        self.assertEqual(list(chunks), [b"unread"])
+        self.assertEqual(get.return_value.__exit__.call_count, 2)
+
+
 class MarketCapTests(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
@@ -76,7 +103,7 @@ class MarketCapTests(unittest.TestCase):
 
     def test_empty_date_requires_both_coverage_and_a_large_matching_batch(self):
         raw = feed(quote(), asof=None)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "匹配 1/1，可用市值 1"):
             market._validate(self.snap, DAY, raw)
         with patch.object(market, "MIN_UNDATED_MATCHES", 1):
             self.assertEqual(market._validate(self.snap, DAY, raw)["counts"]["matched"], 1)

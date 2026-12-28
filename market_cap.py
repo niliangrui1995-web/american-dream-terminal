@@ -27,6 +27,7 @@ import security_master
 
 
 URL = "https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=25&offset=0&download=true"
+MAX_FEED_BYTES = 25_000_000
 LOG = logging.getLogger("market_cap")
 _LOCK = threading.Lock()
 MIN_UNDATED_MATCHES = 1000
@@ -264,7 +265,8 @@ def _validate(snapshot, day, payload, *, captured=None):
     counts.update(skipped.values())
     comparable = len(skipped) + len(values) - counts["inactive_or_ineligible"] - counts["missing_or_invalid_session"]
     if not values or (not asof and counts["matched"] < max(comparable * .9, MIN_UNDATED_MATCHES)):
-        raise ValueError("Nasdaq 同日价量匹配不足，保留原有市值缓存")
+        raise ValueError(f"Nasdaq 同日价量匹配不足（匹配 {counts['matched']}/{comparable}，"
+                         f"可用市值 {len(values)}），保留原有市值缓存")
     digest = hashlib.sha256(payload).hexdigest()
     if not asof and captured is None:
         # Revalidating a stored response after late bars must use its original
@@ -279,11 +281,17 @@ def _validate(snapshot, day, payload, *, captured=None):
 
 
 def _download():
-    response = requests.get(URL, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
-                            timeout=(5, 20), allow_redirects=False)
-    if response.status_code != 200 or len(response.content) > 25000000:
-        raise ValueError("Nasdaq 市值抓取失败")
-    return response.content
+    headers = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
+    with requests.get(URL, headers=headers, timeout=(5, 20), allow_redirects=False, stream=True) as response:
+        if response.status_code != 200:
+            raise ValueError(f"Nasdaq 市值抓取失败，HTTP {response.status_code}")
+        # Limit decoded bytes as they arrive. Never log a provider's response body.
+        body = bytearray()
+        for chunk in response.iter_content(65536):
+            if len(body) + len(chunk) > MAX_FEED_BYTES:
+                raise ValueError(f"Nasdaq 市值响应超过 {MAX_FEED_BYTES} 字节")
+            body.extend(chunk)
+    return bytes(body)
 
 
 def _session_matches(data, day):

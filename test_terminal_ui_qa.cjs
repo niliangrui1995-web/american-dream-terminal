@@ -101,6 +101,7 @@ function fixture(n=1,dreamProfile,published=false){
       case '/api/update/status':
         if(state.failStatus)throw Error('update service unavailable');
         return {version,day,screening,stocks:n,stockTotal:n,indices:0,indexTotal:0,running:false,queued:false,
+          overdue:state.overdue,error:state.overdue?'云端行情未按时发布':'',
           cloud:published?{revision:state.revision,saved:123,signedIn:true}:null};
       case '/api/screen/status':return screening;
       case '/api/screen':return {version,day,generated:state.moved?generated+1:generated,signature,rows:all.map(row),samples:{50:n,120:n,250:n},
@@ -197,6 +198,49 @@ test('the cloud refresh button reuses one status and refreshes a changed catalog
   assert.equal(el('updated').textContent,'11-27 美东 · 待核验');
   assert.equal(run('[...screenLists.values()].every(group=>group.size===0)'),true);
   assert.equal(el('screenSave').disabled,true);
+});
+
+test('quote date follows status changes and recovery without refetching daily bars',async()=>{
+  const {ready,el,state,run,log}=publishedFixture();
+  await ready();
+  const stamp=el('barStamp'),requests=()=>log.filter(p=>p.startsWith('/api/bars')).length;
+  assert.match(el('quote').innerHTML,/<time id="barStamp">/);
+  assert.equal(stamp.dateTime,'2026-11-27');
+  assert.equal(stamp.textContent,'11/27 日K');
+  const before=requests();
+  for(const [reason,label] of [['market','待更新'],['review','待核验'],['final','待核验']]){
+    state.overdue=reason;
+    await run('marketSync.check()');
+    assert.equal(stamp.textContent,'11/27 '+label);
+    assert.equal(stamp.classList.contains('pending'),true);
+  }
+  state.failStatus=true;
+  await run('marketSync.check()');
+  assert.equal(stamp.textContent,'11/27 离线');
+  state.overdue=null;state.failStatus=false;
+  await run('marketSync.check()');
+  assert.equal(stamp.textContent,'11/27 日K');
+  assert.equal(stamp.classList.contains('pending'),false);
+  assert.equal(requests(),before);
+});
+
+test('quotes use the last traded day for every cycle, even after a zero-volume session',async()=>{
+  const {ready,el,run}=publishedFixture();
+  await ready();
+  const stamp=el('barStamp');
+  run('chart.dailyRows.at(-1)[5]=0;chart.install(chart.item,chart.dailyRows)');
+  for(const [cycle,unit] of [['day','日'],['week','周'],['month','月'],['quarter','季'],['year','年']]){
+    run('chart.changeCycle("'+cycle+'");drawQuote(chart.item)');
+    assert.equal(stamp.dateTime,'2026-11-25');
+    assert.equal(stamp.textContent,'11/25 末次');
+    assert.ok(stamp.title.startsWith(unit+'K 最新有效交易日 2026-11-25 美东'));
+    assert.match(stamp.title,/行情截至 2026-11-27/);
+  }
+  run('window.asof="2027-01-04";drawQuote(chart.item)');
+  assert.equal(stamp.textContent,'2026/11/25 末次');
+  run('chart.install(chart.item,[]);drawQuote(chart.item)');
+  assert.doesNotMatch(el('quote').innerHTML,/barStamp/);
+  assert.equal(el('quote').title,'暂无有效 K 线');
 });
 
 test('the desktop screener still works without an updater, but cloud failures disable export',async()=>{

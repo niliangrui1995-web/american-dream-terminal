@@ -280,6 +280,14 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
 .assetName small{display:block;font-size:12px;color:var(--muted);line-height:20px;max-width:175px}
 .value{gap:13px;white-space:nowrap}
 .value strong{font:650 clamp(33px,2.85vw,46px)/1.1 var(--numbers);font-variant-numeric:tabular-nums;letter-spacing:-1px}
+.barPrice{display:grid;justify-items:center}
+.barPrice strong{line-height:1}
+#barStamp{font:500 11px/14px var(--numbers);font-variant-numeric:tabular-nums;color:var(--muted)}
+#barStamp.pending{color:var(--warm);font-weight:600}
+@media(min-width:926px){
+ .quoteBand>.quote:has(.barPrice){padding-block:4px}
+ .barPrice strong{font-size:min(clamp(33px,2.85vw,46px),calc(var(--quote) - 23px))}
+}
 .quoteUnit{margin-right:4px;color:var(--muted);font-size:11px;font-weight:500}
 .value span{line-height:20px;font-size:14px;font-weight:600}
 .stats{margin-left:auto;display:flex;align-items:center;gap:clamp(22px,2.55vw,54px)}
@@ -295,7 +303,7 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
  .identity{gap:9px}
  .identity .logo{width:33px;height:33px}
 }
-@container quote (max-width:965px){
+@container quote (max-width:1240px){
  .longPrices .stats{display:grid;grid-template-columns:repeat(3,max-content);gap:3px 20px}
  .longPrices .metric{display:flex;gap:7px;justify-content:space-between}
  .longPrices .metric small,.longPrices .metric b{line-height:20px}
@@ -404,6 +412,7 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
 #updates time{padding:0;border:0}
 #updates i{width:16px;height:16px}
 #updates[data-phase=error] em{background:#ffb65a}
+#updates[data-verdict="已过期"] i{color:var(--warm)}
 #updates[data-phase=loading] em{background:var(--accent)}
 #updates[data-phase=loading] i,#checkNow:disabled i{animation:spin 1.4s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}

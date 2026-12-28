@@ -274,6 +274,24 @@ function drawList(){
   $('editList').innerHTML=tab==='history'?'清空记录':editing?'完成':icon('edit',15)+'编辑自选';
   if(tab==='screen')$('editList').textContent=limited?'调整市值范围':'查看规则与结果';
 }
+// The last traded bar can precede both the market snapshot and the live quote.
+// A deadline can also pass without the catalog or the selected symbol changing.
+let barNotice='';
+function stampQuote(notice){
+  if(notice===barNotice)return;
+  if(notice!==undefined)barNotice=notice;
+  const stamp=$('barStamp'),day=chart.rows?.at(-1)?.[0];
+  if(!stamp||!day)return;
+  const behind=day<window.asof,unit=CYCLES[chart.cycle].unit+'K';
+  const status=barNotice||(behind?'末次':'');
+  const date=day.slice(0,4)===window.asof?.slice(0,4)?day.slice(5):day;
+  const caption=date.replaceAll('-','/')+' '+(status||unit);
+  stamp.dateTime=day;
+  stamp.textContent=caption;
+  stamp.classList.toggle('pending',!!status);
+  stamp.title=unit+' 最新有效交易日 '+day+' 美东'+(behind?' · 行情截至 '+window.asof:'')+
+    (barNotice?' · '+barNotice:'');
+}
 function drawQuote(t){
   const cycle=CYCLES[chart.cycle],r=chart.rows.at(-1);
   $('quote').classList.toggle('longPrices',!!r&&r.slice(1,5).some(value=>value>=1000));
@@ -285,6 +303,7 @@ function drawQuote(t){
     return;
   }
   if(!r){
+    $('quote').title='暂无有效 K 线';
     $('quote').innerHTML='<div class="identity">'+companyMark(t)+'<div class="assetName"><div class="miniTitle">'+
       escapeHTML(t.symbol)+starButton(t.id)+'</div><small>'+escapeHTML(t.short)+'</small></div></div>';
     document.title=t.symbol+' '+t.short+' · 美国梦';
@@ -307,10 +326,13 @@ function drawQuote(t){
     t.volumeDay===r[0]?' · Nasdaq 逐股成交量':'';
   const name=escapeHTML(t.short),desc=escapeHTML(t.name);
   $('quote').innerHTML='<div class="identity" title="'+desc+'">'+companyMark(t)+'<div class="assetName"><div class="miniTitle">'+t.symbol+starButton(t.id)+'</div><small class="ellipsis">'+name+(t.exchange?' · '+t.exchange:' · 指数')+'</small></div></div>'+
-    '<div class="value '+cl+'" title="'+barDates(r)+' · '+cycle.unit+'涨跌幅 · '+(isIndex(t)?'点':'USD')+'"><strong>'+price(c)+'</strong><span>'+priceDiff(c,pc)+'<br><small class="quoteUnit">'+cycle.unit+'</small>'+percent(diff)+'</span></div>'+
+    '<div class="value '+cl+'" title="'+barDates(r)+' · '+cycle.unit+'涨跌幅 · '+(isIndex(t)?'点':'USD')+'">'+
+    '<div class="barPrice"><strong>'+price(c)+'</strong><time id="barStamp"></time></div>'+
+    '<span>'+priceDiff(c,pc)+'<br><small class="quoteUnit">'+cycle.unit+'</small>'+percent(diff)+'</span></div>'+
     '<div class="stats">'+metric(prefix+'开盘',field(o),cmp(o))+metric(prefix+'最高',field(h),cmp(h))+metric(prefix+'最低',field(l),cmp(l))+metric(cycle.previous,price(pc),'','前一根'+cycle.unit+'K收盘价')+
     metric(prefix+'成交量',volume(v),'',v==null?'指数不提供成交量':volume(v)+'股'+volumeNote)+cap+'</div>';
   $('quote').title='最新'+cycle.unit+'线 '+barDates(r)+(isIndex(t)?'':' · 美元');
+  stampQuote();
   document.title=t.symbol+' '+t.short+' · 美国梦';
 }
 function errorNotice(text,fn){
@@ -833,12 +855,13 @@ async function applyMarketUpdate(u,live,options){
       window.dispatchEvent(new CustomEvent('caps-ready'));
     }
   }
+  if(live())stampQuote(u.overdue==='market'?'待更新':u.overdue?'待核验':'');
   return changed;
 }
 const marketSync=createMarketSync({
   load,published:publishedTerminal,visible:()=>!document.hidden,
   menuOpen:()=>!$('updateMenu').hidden,screenOpen:()=>$('screenDlg').open,
-  apply:applyMarketUpdate,offline:updatePanel.offline,
+  apply:applyMarketUpdate,offline(){updatePanel.offline();stampQuote('离线')},
   confirm:changed=>notify(changed?'已加载新发布的行情':'已是最新发布的行情')
 });
 window.addEventListener('market-ready',()=>marketSync.check({catalog:true}));
