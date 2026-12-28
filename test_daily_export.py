@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import duckdb
@@ -12,6 +14,7 @@ import numpy as np
 
 from export_daily import export_actions
 from read_daily import bars
+from screen_data import save_json
 from test_screen_data import DAY, DAYS, save_events
 
 
@@ -62,6 +65,23 @@ class DailyExportTests(unittest.TestCase):
         self.assertEqual([r["type"] for r in steps], ["cash", "split"])
         np.testing.assert_allclose([float(r["price_multiplier"]) for r in steps], [.98, .5])
         self.assertEqual([r["effective_bar"] for r in steps], DAYS[1:3])
+
+    def test_adjusted_queries_only_apply_validated_volume_for_same_issue_and_raw_close(self):
+        with duckdb.connect() as db:
+            db.execute("CREATE TABLE prices AS SELECT *, 'ayush' AS source FROM read_parquet(?)",
+                       [str(self.file)])
+            db.execute("COPY prices TO ? (FORMAT PARQUET)",[str(self.file)])
+        issue = SimpleNamespace(sid="one", start=DAYS[0], status="")
+        stamp = self.file.stat()
+        save_json(self.data/"market_caps"/(DAY+".json"),
+                  dict(source="Nasdaq",day=DAY,asOf=DAY,files=[[stamp.st_size,stamp.st_mtime_ns]],
+                       volumes={"s:ZZ":["one",50,4000,4016]}))
+        with patch("security_master.directory", return_value=(DAY,{"s:ZZ":issue})):
+            self.assertEqual(self.read()[-1]["volume"],4000)
+            for basis in ("forward","backward"):
+                self.assertEqual(self.read(basis=basis)[-1]["volume"],4016)
+            issue.sid="other"
+            self.assertEqual(self.read(basis="forward")[-1]["volume"],4000)
 
     def test_zip_blocks_cash_with_untraded_reference(self):
         # A non-traded day differs from the previous traded close.

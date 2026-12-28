@@ -15,11 +15,12 @@ import tempfile
 import duckdb
 
 import daily_store as store
-from daily_update import sessions
+from market_sessions import sessions
 from export_daily import catalog
 from listing_history import install_boundaries, valid_identity
 from screen_data import HOME, save_json
-from terminal import DATA, Snapshot
+from market_paths import DATA
+from market_snapshot import Snapshot
 from corporate_actions import read_table
 
 
@@ -61,9 +62,10 @@ def validate(stage, dbfile=store.DB):
            if days[0] <= d <= days[-1]], "交易日历不一致")
     expected = {r["symbol"]: r for r in read_table(stage / "reports/index_audit.csv")}
     off_market = {(r["symbol"], r["date_et"]) for r in read_table(stage / "reports/index_non_xnys.csv")}
-    additions = []
+    additions, replacements = [], set()
     if dbfile.is_file():
         with store.connect(dbfile) as extra:
+            replacements = set(store.replacements(extra))
             additions = [(key, d) for key, d in extra.execute("SELECT ticker,day FROM bars")
                          if valid_identity(key, d)]
     result = dict(start=days[0], end=days[-1], sessions=len(days), increments=len(additions))
@@ -110,13 +112,19 @@ def validate(stage, dbfile=store.DB):
                     ensure(int(r["zero_volume"]) == zero, f"{symbol} 零成交记录数不符")
             for key, day in additions:
                 if key.startswith(prefix + ":") and key[2:] in names:
-                    ensure(day > names[key[2:]]["last_day"], f"增量库与基础库重叠 {key} {day}")
+                    end = names[key[2:]]["last_day"]
+                    if (key, day) in replacements:
+                        ensure(not index and day == end == days[-1], f"零成交订正日期错误 {key} {day}")
+                    else:
+                        ensure(day > end, f"增量库与基础库重叠 {key} {day}")
             result[report] = dict(symbols=len(names), rows=sum(r[3] for r in totals), sha256=sha(stage / file))
     catalog_rows = read_table(stage / "代码覆盖表.csv")
     ensure(all(r["证券名称"] for r in catalog_rows), "存在缺少名称的证券")
     snapshot = Snapshot(dbfile, data_dir=stage)
+    ensure(snapshot.repaired == replacements, "订正日线与当前证券身份不一致")
     total = sum(t["count"] for t in snapshot.items.values())
-    ensure(total == sum(result[k]["rows"] for k in ("stocks", "indices")) + len(additions),
+    result["replacedZeroes"] = len(replacements)
+    ensure(total == sum(result[k]["rows"] for k in ("stocks", "indices")) + len(additions) - len(replacements),
            "终端合并条数与基础库、增量库数量总和不符")
     for key in ("s:SPCX", "s:AAPL", "s:NVDA", "s:BRK.B", "s:SUPN", "s:STRR", "i:SPX", "i:VIX"):
         if key in snapshot.items:

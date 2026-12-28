@@ -16,6 +16,15 @@ import cloud_once as once
 
 
 class BlockTests(unittest.TestCase):
+    def test_intraday_eligibility_invalidates_market_builder_revision(self):
+        original = Path.read_bytes
+        before = blocks.builder_revision()
+        for name in ("intraday.py", "quote_feed.py", "market_sessions.py"):
+            def changed(p):
+                return original(p) + (b"\n# simulated update" if p.name == name else b"")
+            with self.subTest(name=name), patch.object(Path, "read_bytes", changed):
+                self.assertNotEqual(blocks.builder_revision(), before)
+
     def test_private_labels_are_optional_but_other_assets_are_required(self):
         with TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -259,6 +268,9 @@ class OneShotTests(unittest.TestCase):
                                       volume=10, issues=[])])
         self.screen = SimpleNamespace(root=self.folder / "screening", result=self.report,
                                       state=lambda *_: dict(self.status))
+        self.screen.root.mkdir()
+        (self.screen.root / "strategy.tdx").write_text("C>0;", encoding="utf-8")
+        (self.screen.root / "strategy.json").write_text("{}", encoding="utf-8")
         self.pricing = Mock(error="")
         self.pricing.quotes.return_value = dict(version=10, identityRevision="123",
                                                  through=self.day, revision="basis")
@@ -267,6 +279,29 @@ class OneShotTests(unittest.TestCase):
 
     def display(self):
         return once.display(self.snap, self.pricing, dict(day=self.day), self.screen)
+
+    def test_published_schedule_starts_at_next_real_close_plus_thirty_minutes(self):
+        info, _ = self.display()
+        deadlines = info["update"]["deadlines"]
+        self.assertEqual(deadlines[0], ["2026-12-28", int(datetime.fromisoformat(
+            "2026-12-28T16:30:00-05:00").timestamp())])
+        self.assertEqual(deadlines, sorted(deadlines))
+        self.assertGreater(len(deadlines), 45)
+        with self.assertRaisesRegex(ValueError,"收盘计划"):
+            once.display(self.snap, self.pricing, dict(day=self.day,next=1), self.screen)
+
+    def test_missing_private_strategy_stops_before_market_or_upload(self):
+        with patch.object(once, "update_once") as run:
+            sender = Mock()
+            for name in ("strategy.json", "strategy.tdx"):
+                (self.screen.root / name).unlink()
+                with self.assertRaisesRegex(ValueError, "私有策略"):
+                    once.publish_once(sender, now=self.now, offline=True)
+            run.assert_not_called()
+            sender.state.assert_not_called()
+        progress = once.read_json(self.folder / "updates/cloud-progress.json")
+        self.assertEqual(progress["lastFailure"]["stage"],"strategy")
+        self.assertNotIn("lastSuccess",progress)
 
     def test_issuer_marks_are_optional_and_publish_only_eligible_references(self):
         tag = once.company_logos.fingerprint(b"artwork")
@@ -371,6 +406,7 @@ class OneShotTests(unittest.TestCase):
         saved = once.read_json(path)
         self.assertNotIn("pendingPublish", saved)
         self.assertEqual(saved["published"], dict(day=self.day, revision="new"))
+        self.assertEqual(saved["lastSuccess"]["revision"],"new")
         _, info, active = sender.publish.call_args.args
         self.assertEqual(info["source"], "a"*40)
         history = [dict(slot="h"+str(i), digest="digest", stamp=mark)

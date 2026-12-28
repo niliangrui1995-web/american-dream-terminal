@@ -17,7 +17,7 @@ def require(ok, message):
 
 
 def audit(snapshot, root, source):
-    from screener import calendar_index, market_rows, stock_day, validate_rows
+    from screen_inputs import calendar_index, market_rows, stock_day, validate_rows
     pool = {item["symbol"]: item for item in snapshot.items.values() if item["id"].startswith("s:")}
     sids = {t["securityId"] for t in pool.values()}
     require(len(sids) == len(pool), "证券 ID 重复")
@@ -110,7 +110,8 @@ def audit(snapshot, root, source):
 
 if __name__ == "__main__":
     import argparse
-    from terminal import Snapshot, DATA
+    from market_paths import DATA
+    from market_snapshot import Snapshot
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=DATA)
     parser.add_argument("--output", type=Path)

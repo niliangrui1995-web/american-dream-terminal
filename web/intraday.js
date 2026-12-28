@@ -16,10 +16,14 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   let generation=0,version,revision,dates=[],latest,item,raw,active=false,phase='all',historyDay='';
   let watchMode='daily',showWatch=false,watchTimer,renderTimer,tickTimer,loadTimer;
   let offset=null,frame=0,selectedPoint=null;
-  const records=new Map(),pending=new Set(),archive=new Map();
+  const records=new Map(),pending=new Set(),archive=new Map(),inflight=new Map();
+  const requested=()=>active?phase:'all';
   const day=()=>historyDay&&active?dates.find(s=>s.day===historyDay):latest;
-  const key=(t,d)=>t.securityId+'|'+t.id+'|'+d.day;
-  const entry=(t,d)=>t&&d?records.get(key(t,d)):null;
+  const key=(t,d,mode=requested())=>t.securityId+'|'+t.id+'|'+d.day+'|'+mode;
+  function entry(t,d,mode=requested()){
+    if(!t||!d)return null;
+    return records.get(key(t,d,mode))||records.get(key(t,d,'all'));
+  }
   function put(map,k,value,limit){
     map.delete(k);map.set(k,value);
     while(map.size>limit)map.delete(map.keys().next().value);
@@ -42,70 +46,84 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     picker.value=(historyDay||latest?.day||'');
   }
   async function request(t,d,feed,seq,force){
-    let reply;
-    if(feed==='recent'&&!force){
-      const cached=archive.get(t.id);
-      if(cached?.received>=d.end+1800)reply=cached;
-    }
-    if(!reply){
-      reply=await load('/api/intraday?id='+encodeURIComponent(t.id)+'&feed='+feed);
+    const cacheKey=t.securityId+'|'+t.id+'|'+feed;
+    const ttl=feed==='recent'?300:45;
+    let reply=archive.get(cacheKey);
+    if(force||!reply||reply.received+ttl<=now()){
+      let work=inflight.get(cacheKey);
+      if(!work){
+        work=load('/api/intraday?id='+encodeURIComponent(t.id)+'&feed='+feed);
+        inflight.set(cacheKey,work);
+      }
+      try{reply=await work}
+      finally{if(inflight.get(cacheKey)===work)inflight.delete(cacheKey)}
       if(seq!==generation||reply.feed!==feed||revision&&reply.cloudRevision!==revision)
         throw Error('行情批次已更新，请刷新');
     }
     const result=model.decode(reply,t,d,version,item?.id===t.id?raw:null);
-    if(feed==='recent'&&seq===generation)put(archive,t.id,reply,5);
+    if(seq===generation)put(archive,cacheKey,reply,feed==='recent'?12:36);
     return result;
   }
-  async function fetchDay(t,d,seq,force){
-    if(d!==latest)return request(t,d,'recent',seq,force);
-    const feeds=t.symbol.includes('.')?['yahoo']:['nasdaq','yahoo'];
-    // A delayed venue may not have started an extended session yet. Select a
-    // single complete series for this day. Never splice points from two feeds.
+  // Score one unmodified series at a time. The requested phase takes priority
+  // over the last timestamp of another session, e.g. a post-only quote at night.
+  function needed(d,mode){
+    return (mode==='all'?phases:[mode]).filter(p=>now()>=d.midnight+d.spans[p][0]*60);
+  }
+  function complete(data,d,mode){
+    return data?.count&&needed(d,mode).every(p=>data.summaries[p].last&&(p!=='post'||data.base.close));
+  }
+  function prefer(a,b,d,mode){
+    if(!b?.count)return true;
+    if(!a?.count)return false;
+    const target=needed(d,mode),focus=mode==='all'?model.activity(d,now()):mode;
+    const score=data=>[
+      target.filter(p=>data.summaries[p].last).length,
+      Number(!!data.summaries[focus]?.last),
+      Number(!!complete(data,d,mode)),
+      Math.max(0,...target.map(p=>data.summaries[p].last?.ts||0)),
+      target.reduce((n,p)=>n+data.points[p].length,0),data.count,data.received
+    ];
+    const left=score(a),right=score(b);
+    const i=left.findIndex((v,i)=>v!==right[i]);
+    return i<0||left[i]>right[i];
+  }
+  async function fetchDay(t,d,seq,force,mode){
+    const feeds=d===latest?(t.symbol.includes('.')?['yahoo']:['nasdaq','yahoo']):[];
+    if(d!==latest||now()>=d.end+1800)feeds.push('recent');
     let best,error;
-    const current=model.activity(d,now());
-    const focus=current||(now()>=d.end?'post':null);
     for(const feed of feeds){
       if(seq!==generation)return;
       try{
         const result=await request(t,d,feed,seq,force);
-        if(!best||!best.count||result.summaries[focus]?.last&&!best.summaries[focus]?.last||
-           result.summaries[focus]?.last&&!best.base.close&&result.base.close)best=result;
-        if(result.count&&(!focus||result.summaries[focus]?.last)&&
-           (focus!=='post'||result.base.close))break;
+        if(prefer(result,best,d,mode))best=result;
+        const current=model.activity(d,now());
+        if(complete(best,d,mode)||mode==='all'&&current&&complete(best,d,current))break;
       }catch(e){error=e}
-    }
-    // During the overnight rollover a one-day response may already have dropped
-    // the previous trading day. Look for that exact date in the five-day feed.
-    if(!best?.count&&now()>=d.end+1800&&seq===generation){
-      try{return await request(t,d,'recent',seq,force)}catch(e){error=e}
     }
     if(!best)throw error||Error('未取得分时');
     return best;
   }
-  function nextLoad(s,failed,data){
+  function nextLoad(s,failed,data,mode){
     const n=now();
     if(failed)return n+(n>s.end+1800?600:90);
-    if(n>s.end+1800)return data?.count&&data.received>=s.end+1800?Infinity:n+300;
+    if(n>s.end+1800)return n+(complete(data,s,'all')&&data.received>=s.end+1800?3600:s===latest?300:900);
+    if(mode!=='all'&&n>s.midnight+s.spans[mode][1]*60+1200&&complete(data,s,mode))return n+1800;
     return n+60;
   }
-  async function ensure(t,d,force=false){
+  async function ensure(t,d,force=false,mode=requested()){
     if(!supported(t)||!d||document.hidden)return;
-    const k=key(t,d),old=records.get(k);
+    const k=key(t,d,mode),old=records.get(k);
     if(pending.has(k)||!force&&old?.until>now())return;
     const seq=generation;
     pending.add(k);
     if(item===t&&day()===d)render();
     let data,failed=false;
-    try{data=await fetchDay(t,d,seq,force)}
+    try{data=await fetchDay(t,d,seq,force,mode)}
     catch{failed=true}
     if(seq!==generation)return;
     pending.delete(k);
-    if(!data?.count&&old?.data?.count){failed=true;data=old.data}
-    if(old?.data?.count&&data?.count){
-      const last=a=>Math.max(...phases.map(p=>a.summaries[p].last?.ts||0));
-      if(last(data)<last(old.data)){failed=true;data=old.data}
-    }
-    put(records,k,{data,failed,checked:now(),until:nextLoad(d,failed,data)},96);
+    if(old?.data?.count&&!prefer(data,old.data,d,mode)){failed=true;data=old.data}
+    put(records,k,{data,failed,checked:now(),until:nextLoad(d,failed,data,mode)},96);
     if(t===item&&day()===d)render();
     if(showWatch&&watchMode!=='daily'&&d===latest){
       clearTimeout(renderTimer);
@@ -123,18 +141,16 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     if(document.hidden||!latest||!showWatch||watchMode==='daily'||watchBox.hidden)return;
     const box=$('instruments').getBoundingClientRect();
     if(box.width<=0||box.right<=0||box.height<=0)return;
-    // Only request visible rows, with bounded fan-out and no refresh loops for
-    // a segment which has already finished.
+    // Only request visible rows. Completed and missing segments have distinct retry intervals.
     for(const row of $('instruments').querySelectorAll('.listRow')){
       if(pending.size>=3)break;
       const rect=row.getBoundingClientRect();
       if(rect.bottom<=box.top||rect.top>=box.bottom)continue;
       const t=lookup(row.dataset.id);
       if(!supported(t))continue;
-      const saved=entry(t,latest),bounds=latest.spans[watchMode];
+      const bounds=latest.spans[watchMode];
       const minute=(now()-latest.midnight)/60;
-      if(minute<bounds[0]||minute>=bounds[1]+20&&saved?.checked>=latest.midnight+(bounds[1]+20)*60&&!saved.failed)continue;
-      ensure(t,latest);
+      if(minute>=bounds[0])ensure(t,latest,false,watchMode);
     }
   }
   function list(visible){
@@ -154,7 +170,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   }
   function watch(t){
     if(!showWatch||watchMode==='daily')return null;
-    const saved=entry(t,latest),sum=saved?.data?.summaries[watchMode],p=sum?.last;
+    const saved=entry(t,latest,watchMode),sum=saved?.data?.summaries[watchMode],p=sum?.last;
     const notYet=now()<latest.midnight+latest.spans[watchMode][0]*60;
     const stamp=p?cursorTime(p):!supported(t)?'不适用':notYet?'未开始':
       saved?.failed?'暂不可用':saved?'暂无报价':'…';
@@ -177,7 +193,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     if(supported(item))ensure(item,day());
     if(showWatch)scheduleWatch();
     const current=now(),next=dates.find(d=>d.start>current);
-    const delay=latest&&current<=latest.end+1800?30:Math.min(1800,Math.max(1,(next?.start||current+1800)-current));
+    const delay=latest&&current<=latest.end+1800?30:Math.min(300,Math.max(1,(next?.start||current+300)-current));
     tickTimer=setTimeout(tick,(delay+.2)*1000);
   }
   document.addEventListener('visibilitychange',()=>{
@@ -185,7 +201,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     else {tick();render()}
   });
   function reset(hours,v,r){
-    generation++;records.clear();archive.clear();pending.clear();clearTimeout(loadTimer);
+    generation++;records.clear();archive.clear();inflight.clear();pending.clear();clearTimeout(loadTimer);
     version=v;revision=r;latest=null;historyDay='';item=null;raw=null;
     try{dates=model.calendar(hours)}catch{dates=[]}
     latest=model.latest(dates,now());tick();

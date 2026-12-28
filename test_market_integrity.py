@@ -138,13 +138,14 @@ class FutureUpdate(unittest.TestCase):
     def test_delayed_or_future_directory_never_relabeled_as_the_trading_day(self):
         from daily_update import DailyUpdater
         from test_updates import FakeFeeds, fixture, utc
+        import market_snapshot
         import terminal
         import threading
         for directory_day in ("2026-12-24","2026-12-29"):
             with self.subTest(directory_day=directory_day), tempfile.TemporaryDirectory() as temp:
                 folder=Path(temp)
                 path=folder/"updates/daily.sqlite3"
-                with patch.multiple(terminal,DATA=folder,FILES=fixture(folder)):
+                with patch.multiple(market_snapshot,DATA=folder,FILES=fixture(folder)):
                     original={"s:AAPL":dict(name="Apple Inc.",category="equity_candidate",exchange_code="Q"),
                               "s:ABR$D":dict(name="Example D",category="preferred",exchange_code="N")}
                     master.observe(path,"2026-12-24",original)
@@ -162,12 +163,13 @@ class FutureUpdate(unittest.TestCase):
         import threading
         from daily_update import DailyUpdater
         from test_updates import FakeFeeds, fixture, utc
+        import market_snapshot
         import terminal
         with tempfile.TemporaryDirectory() as temp:
             folder=Path(temp)
             path=folder/"updates/daily.sqlite3"
             files=fixture(folder)
-            with patch.multiple(terminal,DATA=folder,FILES=files):
+            with patch.multiple(market_snapshot,DATA=folder,FILES=files):
                 original={"s:AAPL":dict(name="Apple Inc.",category="equity_candidate",exchange_code="Q"),
                           "s:ABR$D":dict(name="Example D",category="preferred",exchange_code="N")}
                 changed={**original, "s:AAPL":dict(original["s:AAPL"],name="A different company")}
@@ -324,6 +326,10 @@ class VintageTests(unittest.TestCase):
         def fill(item):
             return history.load_inputs(self.root,{"X":item},[row],dates,np.arange(3),[0,3],x,ranks)
         self.assertEqual(fill(self.pool["X"])["priorDays"],1)
+        span = fill(self.pool["X"])
+        self.assertEqual((span["possiblePrior"],span["gapsSinceFirst"],span["lastGap"]), (2,1,"2025-04-02"))
+        self.assertEqual(history.history_span(dates, ["2025-04-02"])["gapsSinceFirst"], 0)
+        self.assertIsNone(history.history_span(dates, [])["firstPrior"])
         self.assertEqual(set(x),{"v"})
         self.assertEqual(ranks[50][0,0],456)
         self.assertEqual(ranks[120][0,0],990)

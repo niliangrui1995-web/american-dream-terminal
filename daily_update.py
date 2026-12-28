@@ -9,14 +9,15 @@ import time
 import duckdb
 
 import close_review
-from daily_sources import CBOE, CNYES, KAGGLE, ET, Feeds, Paused, Unavailable
+import market_cap
+from daily_sources import CBOE, CNYES, KAGGLE, ET, Feeds, Paused, Unavailable, fetch_ciks
 import daily_store as store
 from listing_history import LISTINGS
-from market_sessions import session_hours, sessions
+from market_sessions import DELAY, calendar, session_hours, sessions
 import security_master as identities
+import zero_review
 
 UTC = timezone.utc
-DELAY = timedelta(minutes=30)
 LOG = logging.getLogger("daily")
 RETRIES = (20 * 60, 45 * 60, 90 * 60, 3 * 3600, 6 * 3600, 12 * 3600, 24 * 3600)
 ISSUES = (Unavailable, KeyError, ValueError, TypeError, IndexError, OverflowError, duckdb.Error)
@@ -26,22 +27,6 @@ def checkpoints(first, now, last_close, next_due):
     opening = next(opening for _, opening, close in session_hours(first, now.astimezone(ET).year)
                    if close + DELAY == next_due)
     return close_review.timetable(last_close, opening)
-
-
-def calendar(first, now):
-    """Use the exchange session close, including early closes, holidays and DST."""
-    if not now.tzinfo:
-        raise ValueError("时区缺失")
-    schedule = sessions(first, now.astimezone(ET).year)
-    eligible = {}
-    latest = None
-    for day, close in schedule:
-        if close + DELAY > now:
-            return eligible, latest, close + DELAY
-        latest = day
-        if day >= first:
-            eligible[day] = close
-    raise ValueError("交易日历范围不足")
 
 
 def metadata(db, name, default=""):
@@ -261,17 +246,20 @@ def index_files(plans, client, db, latest):
 class DailyUpdater:
     """A single in-process worker. The web server never waits for an upstream provider."""
 
-    def __init__(self, snapshot, on_change, *, feeds=Feeds, directory=None, after_close=None):
+    def __init__(self, snapshot, on_change, *, feeds=Feeds, directory=None,
+                 after_close=None, prepare_closes=None):
         self.path = snapshot.dbfile
         self.base_file = getattr(snapshot, "files", {}).get("s", (None,))[0]
         self.on_change = on_change
         self.after_close = after_close
+        self.prepare_closes = prepare_closes
         self.baseline = snapshot.baseline
         self.universe = {p: {k for k in snapshot.original if k.startswith(p + ":")} for p in ("s", "i")}
         self.covered = {
             p: {k for k in keys if snapshot.original[k]["last"] == self.baseline[p]}
             for p, keys in self.universe.items()
         }
+        self.universe["s"].update(k for k, _ in getattr(snapshot, "repaired", ()))
         self.data_root = getattr(snapshot, "data_dir", None) or self.path.parent.parent
         if directory is None:
             with (self.data_root / "reports/stocks.csv").open(encoding="utf-8-sig", newline="") as f:
@@ -359,7 +347,7 @@ class DailyUpdater:
             if self.full_directory:
                 if not self.identities:
                     self.identity_day, self.identities = identities.seed(self.path, self.data_root)
-                refs = identities.fetch_ciks(client) if hasattr(client, "get") else {}
+                refs = fetch_ciks(client) if hasattr(client, "get") else {}
                 self.identities = identities.observe(self.path, asof, items, refs, installed=self.directory)
                 self.identity_day, self.identity_missing = asof, False
             new = items.keys() - self.universe["s"]
@@ -490,6 +478,7 @@ class DailyUpdater:
                     audit = review.get("market") not in ("ready", "installed")
                     if audit:
                         plan.stocks(client, latest, audit=True)
+                    zero_review.reconcile(self, db, day, review, client, int(now.timestamp()))
                     self.review_day(db, day, 4, review, int(now.timestamp()), audit, plan, client)
                 finally:
                     client.close()
@@ -578,6 +567,12 @@ class DailyUpdater:
                         p.stock_history(client, latest)
                         p.finish()
                     self.fill_one(db, client, schedule, now)
+                    if times:
+                        repaired = zero_review.reconcile(self, db, latest, review, client, stamp,
+                                                         prepare=self.prepare_closes)
+                        repaired += zero_review.retry_previous(self, db, latest, client, stamp)
+                        if repaired:
+                            self.show(added=self.info["added"] + repaired)
                     self.refresh(True)
                     if times:
                         self.review_day(db, latest, step, review, stamp, audit, current_plan, client)
@@ -659,7 +654,9 @@ class DailyUpdater:
             if not refs and not audit:
                 refs = close_review.references(self, client, day, self.universe["s"], download=False)
             if refs:
-                review.update(close_review.compare(self, db, day, refs), market="ready", retry=0)
+                secondary = market_cap.cached_closes(self.path.parent / "market_caps", day, self.directory)
+                review.update(close_review.compare(self, db, day, refs, secondary=secondary),
+                              market="ready", retry=0)
             elif day <= self.baseline["s"]:
                 # An installed historical day is never re-fetched. Its original
                 # and any saved closing prints are checked by the screen.
@@ -691,7 +688,10 @@ class DailyUpdater:
                 "SELECT ticker FROM checked WHERE day=? AND source='quote' AND result='empty'", (latest,)
             )
         }
-        open_keys = missing - empty
+        review = review or {}
+        disputed = set(review.get("zeroPending", {}))
+        empty -= disputed
+        open_keys = (missing - empty) | disputed
         held = sorted(k for k in open_keys if self.blocked(k, latest))
         inactive = {k for k, rec in self.identities.items() if rec.status == identities.ABSENT
                     and self.identity_day == latest}
@@ -713,9 +713,10 @@ class DailyUpdater:
             preview = max(stamp + 1, int(metadata(db, "next_preview", "0")))
             retry = min(retry or preview, preview)
         next_time = int(next_close.timestamp())
-        review = review or {}
-        if review.get("retry"):
-            retry = min(retry or review["retry"], review["retry"])
+        for at in (review.get("retry"), review.get("zeroNext")):
+            if at:
+                at = max(at, stamp + 60)
+                retry = min(retry or at, at)
         upcoming = next((t for t in times if t > stamp), next_time)
         self.next_tick = min(upcoming, retry or next_time)
         if not latest:
@@ -728,6 +729,8 @@ class DailyUpdater:
             message = "日线已更新至最近收盘"
         if held:
             message += f" · 其中 {len(held):,} 个证券身份待核实，已暂停写入"
+        if disputed:
+            message += f" · 零成交待核 {len(disputed):,} 个"
         self.show(
             day=latest,
             checked=stamp,
@@ -737,7 +740,7 @@ class DailyUpdater:
             message=message,
             empty=len(empty),
             missing=len(open_keys),
-            stocks=len(self.universe["s"] - missing - inactive),
+            stocks=len(self.universe["s"] - missing - inactive - disputed),
             stockTotal=len(self.universe["s"] - inactive),
             indices=len(self.universe["i"] - missing),
             missingSymbols=sorted(open_keys),
@@ -748,5 +751,6 @@ class DailyUpdater:
             step=review.get("step", 0),
             review=dict(market=review.get("market"), compared=review.get("compared", 0),
                         combined=review.get("combined", []), primary=review.get("primary", 0),
-                        conflicts=sorted(review.get("conflicts", {})), checked=review.get("checked")),
+                        zeroPending=sorted(disputed), conflicts=sorted(close_review.conflicts(review)),
+                        checked=review.get("checked")),
         )

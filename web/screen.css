@@ -14,7 +14,9 @@
 .researchTitle .icon,.screenActions button,#screenChart{justify-content:center;border-radius:7px;gap:5px;line-height:30px}
 .researchTitle .icon{flex:none}
 .screenActions{gap:10px}
-#screenSave,#screenRun,#screenChart{border:1px solid var(--stroke);padding:0 12px;color:var(--label);font-size:13px}
+#screenCompare,#screenSave,#screenRun,#screenChart{border:1px solid var(--stroke);padding:0 12px;color:var(--label);font-size:13px;white-space:nowrap}
+#screenCompare[hidden]{display:none}
+#screenCompare:hover,#screenCompare[aria-pressed=true]{background:var(--raise);color:var(--warm)}
 #screenSave span{margin-left:-2px}
 #screenSave:hover{background:var(--raise)}
 #screenRun,#screenChart{background:var(--main);border:1px solid var(--main);color:var(--base);font-weight:600}

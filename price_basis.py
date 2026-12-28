@@ -121,16 +121,17 @@ def histories(snapshot, keys):
     rows = defaultdict(list)
     if not keys:
         return rows
-    from terminal import FILES
+    from market_paths import FILES
     path = getattr(snapshot, "files", FILES)["s"][0]
     names = [k[2:] for k in keys]
     first = [snapshot.items[k]["first"] for k in keys]
     with duckdb.connect(config={"threads": 3}) as db:
+        store.base_view(db, path, getattr(snapshot, "repaired", ()))
         bars = db.execute("""
             WITH wanted AS (SELECT unnest(?) AS symbol, unnest(?)::DATE AS floor_day)
-            SELECT symbol,date_et::VARCHAR,open,close,volume FROM read_parquet(?)
+            SELECT symbol,date_et::VARCHAR,open,close,volume FROM daily_base
             INNER JOIN wanted USING(symbol) WHERE date_et >= floor_day
-            ORDER BY symbol,date_et""", [names, first, str(path)]).fetchall()
+            ORDER BY symbol,date_et""", [names, first]).fetchall()
     for sym, day, o, c, v in bars:
         rows["s:"+sym].append((day, o, None, None, c, v))
     if snapshot.version and snapshot.dbfile.is_file():

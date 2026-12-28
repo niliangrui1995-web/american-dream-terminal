@@ -204,7 +204,7 @@ def publish(root, snapshot, pool, quotes, payload, *, before_commit=None):
             raise ValueError("选股与档案的证券身份不一致")
         valid = (r["last"] == day and r["volume"] > 0 and not item.get("identityIssue")
                  and not r.get("identityIssue") and item.get("issueStart", "") <= day)
-        if quote and (quote.get("asof") != day or quote.get("securityId", sid) != sid):
+        if quote and (quote.get("asof") != day or quote.get("securityId") != sid):
             if valid:
                 raise ValueError("对照行情日期或证券身份与当期档案冲突")
             quote = {}
@@ -275,13 +275,23 @@ def replay(root, day, *, known_at=None):
         return {**dict(edition), "rows": rows}
 
 
+def history_span(dates, available):
+    """Missing pre-archive sessions are not failed jobs or reconstructed constituents."""
+    prior = list(dates[:-1])
+    recorded = set(available)
+    gaps = [d for d in prior if available and d >= available[0] and d not in recorded]
+    return dict(priorDays=len(available), possiblePrior=len(prior),
+                firstPrior=available[0] if available else None, lastPrior=available[-1] if available else None,
+                gapsSinceFirst=len(gaps), lastGap=gaps[-1] if gaps else None)
+
+
 def load_inputs(root, pool, rows, dates, t, cuts, x, ranks):
     """Use only historical ranks from the same security and comparable traded volume."""
     day = dates[-1]
     mapping = {sid_of(a): j for j, a in enumerate(pool.values())}
-    days = 0
+    days = []
     if not path(root).is_file():
-        return dict(priorDays=0)
+        return history_span(dates, days)
     positions = {d: i for i, d in enumerate(dates)}
     with closing(read(root)) as db:
         archived = [r[0] for r in db.execute("""SELECT DISTINCT day FROM editions
@@ -293,7 +303,7 @@ def load_inputs(root, pool, rows, dates, t, cuts, x, ranks):
         section = replay(root, d, known_at=end_of(day))
         if not section:
             continue
-        days += 1
+        days.append(d)
         when = positions[d]
         for r in section["rows"]:
             j = mapping.get(r["sid"])
@@ -316,7 +326,7 @@ def load_inputs(root, pool, rows, dates, t, cuts, x, ranks):
                 v = r["rps"+str(n)]
                 if v is not None:
                     ranks[n][when, j] = round(v*10)
-    return dict(priorDays=days)
+    return history_span(dates, days)
 
 
 def coverage(root):
@@ -331,7 +341,7 @@ def coverage(root):
 
 def main():
     import argparse
-    from daily_store import ROOT
+    from market_paths import ROOT
     parser = argparse.ArgumentParser(description="回看各日已经留存的股票池、日线和排名")
     parser.add_argument("--day", type=date.fromisoformat, help="美东交易日期 YYYY-MM-DD")
     parser.add_argument("--known-at", type=datetime.fromisoformat, help="决策时间，带时区的 ISO 8601")

@@ -21,7 +21,7 @@ import requests
 import close_review
 import daily_store as store
 from daily_sources import ET
-from daily_update import calendar
+from market_sessions import calendar
 import screen_data
 import security_master
 
@@ -33,26 +33,27 @@ MIN_UNDATED_MATCHES = 1000
 MAX_ATTEMPTS = 3  # Ordinary attempts. Reserve one more for the pre-open check.
 RETRY_SECONDS = 30 * 60
 MAX_USD = 2**53 - 1
-LISTING_RULES = 2
-# Dated data-quality exceptions, not permanent ticker exclusions. The published
-# dollar value crosses the screener boundary on a different share basis than
-# the issuer disclosure. Keep the original feed; never use estimated shares
-# as an audited closing capitalization. See the filing links in README.md.
+LISTING_RULES = 3
+# A review stays open for this issuer until a documented resolution. Set
+# the exclusive end date only after verifying the new basis against filings.
 REVIEW_BASIS = {
-    "2026-12-24": {
-        "s:KLAR": (2003292, "普通股与无经济权益股类"),
-        "s:ONON": (1858985, "A、B 类股的换算比例"),
-        "s:SMDS": (2145470, "存托股与基础普通股的换算比例"),
-        "s:XP": (1787425, "流通在外股份与库存股"),
-    },
+    "s:KLAR": (2003292, "2026-12-24", None, "普通股与无经济权益股类"),
+    "s:ONON": (1858985, "2026-12-24", None, "A、B 类股的换算比例"),
+    "s:SMDS": (2145470, "2026-12-24", None, "存托股与基础普通股的换算比例"),
+    "s:XP": (1787425, "2026-12-24", None, "流通在外股份与库存股"),
 }
 
 
 def basis_review(item, day):
-    record = REVIEW_BASIS.get(day, {}).get(item.get("id"))
-    if (record and item.get("issuerCik") == record[0] and item.get("last") == day
-            and item.get("securityId") and not item.get("identityIssue")):
-        return f"{day} 市值待核 · {record[1]}口径存在分歧，本批次不用于市值筛选"
+    issuer = item.get("issuerCik")
+    record = (next((r for r in REVIEW_BASIS.values() if r[0] == issuer), None)
+              if issuer else REVIEW_BASIS.get(item.get("id")))
+    if not record:
+        return None
+    _, start, end, reason = record
+    if (item.get("last") == day and start <= day
+            and (not end or day < end) and item.get("securityId") and not item.get("identityIssue")):
+        return f"{day} 市值待核 · {reason}口径存在分歧，自 {start} 起暂停用于市值筛选"
 
 
 # An LP common unit is an equity interest. Packaged units, preferred units
@@ -201,13 +202,14 @@ def _eligible(item, day):
             and item.get("issueStart", "0001-01-01") <= day and not _non_stock(item["name"]))
 
 
-def _daily(snapshot, day):
+def daily_observations(snapshot, day):
     """Use the same base and SQLite sequence cutoff as the quote API."""
     with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
         path = str(snapshot.files["s"][0])
-        source = "source" if "source" in db.read_parquet(path).columns else "NULL"
-        rows = db.execute(f"""SELECT 's:' || symbol, close, volume, {source} FROM read_parquet(?)
-                              WHERE date_et=?::DATE""", [path, day]).fetchall()
+        store.base_view(db, path, getattr(snapshot, "repaired", ()))
+        source = "source" if "source" in db.table("daily_base").columns else "NULL"
+        rows = db.execute(f"""SELECT 's:' || symbol, close, volume, {source} FROM daily_base
+                              WHERE date_et=?::DATE""", [day]).fetchall()
     if snapshot.version and Path(snapshot.dbfile).is_file():
         with store.connect(snapshot.dbfile) as db:
             rows.extend(db.execute("""SELECT ticker,close,volume,NULL FROM bars
@@ -220,7 +222,7 @@ def _daily(snapshot, day):
 
 def _validate(snapshot, day, payload, *, captured=None):
     asof, quotes = _feed(payload, day)
-    daily = _daily(snapshot, day)
+    daily = daily_observations(snapshot, day)
     counts, skipped, values = Counter(), {}, {}
     volumes = {}
     for symbol, item in screen_data.stock_listings(snapshot, _root(snapshot)).items():
@@ -484,7 +486,7 @@ def screen_batch(snapshot, day, *, live=False):
         for key, (sid, close, amount) in cache["entries"].items():
             item = snapshot.items.get(key)
             if (item and item["id"] == key and _eligible(item, day) and item["securityId"] == sid
-                    and item["close"] == close):
+                    and item["close"] == close and not basis_review(item, day)):
                 valid[key] = amount
         return valid, cache.get("asOf") if valid else None
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -507,7 +509,7 @@ def base_volumes(snapshot):
         if (not _session_matches(data, day) or not data.get("volumes")
                 or data["files"][0] != _stamp(snapshot)[0]):
             return {}
-        conflicts = close_review.current(snapshot, day).get("conflicts", {})
+        conflicts = close_review.conflicts(close_review.current(snapshot, day))
         result = {}
         for key, entry in data["volumes"].items():
             sid, _, original, exact = entry
@@ -532,9 +534,8 @@ def catalog(snapshot):
     if caps:
         result["asOf"] = asof
         notes = {}
-        for key in REVIEW_BASIS.get(day, {}):
-            item = snapshot.items.get(key)
-            if item and key not in caps and (note := basis_review(item, day)):
+        for key, item in snapshot.items.items():
+            if key not in caps and (note := basis_review(item, day)):
                 notes[key] = [item["securityId"], note]
         if notes:
             result["capReview"] = notes

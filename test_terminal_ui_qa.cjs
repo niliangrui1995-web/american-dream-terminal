@@ -93,7 +93,7 @@ function fixture(n=1){
       case '/api/screen/status':return {version,day,generated,signature,ready:state.status,
         reportVersion:state.reportVersion??version,running:false,stale:!!state.stale,cloud:{revision:state.revision}};
       case '/api/screen':return {version,day,generated:state.moved?generated+1:generated,signature,rows:all.map(row),samples:{50:n,120:n,250:n},
-        covered:n,total:n,eventsThrough:day,meta:{title:'QA',rules:['MRGC','SXHCG',''].map(name=>({name,expr:'C>0'})),
+        comparison:state.comparison,counts:{pass:n},covered:n,total:n,eventsThrough:day,meta:{title:'QA',rules:['MRGC','SXHCG',''].map(name=>({name,expr:'C>0'})),
           branches:{MRGC:[],SXHCG:[]},percent:[],minMarketCap:1e10}};
       default: throw Error(url)
     }
@@ -120,6 +120,28 @@ function fixture(n=1){
   }
   return {el,errors,log,run,state,ready,key,settle};
 }
+
+test('drawdown comparison stays local and expires together with the primary screen',async()=>{
+  const {el,state,ready,run,settle}=fixture(2);
+  state.comparison={meta:{title:'QA',drawdownMode:'tdx',strategyId:'other',percent:[],
+    rules:['MRGC','SXHCG',''].map(name=>({name,expr:'C>1'})),branches:{MRGC:[],SXHCG:[]}},
+    added:[],removed:['QA000'],counts:{pass:1,fail:1},
+    changes:{QA000:{columns:[[2,0]],hits:[],status:'fail'}}};
+  await ready();
+  el('screenOpen').click();await settle();
+  assert.equal(el('screenCompare').hidden,false);
+  el('screenCompare').click();
+  assert.match(el('screenSub').textContent,/仅对照.*通达信/);
+  assert.equal(run("screenLists.get('pass').size"),2);
+  assert.doesNotMatch(el('screenList').innerHTML,/QA000/);
+  el('screenCompare').click();
+  assert.match(el('screenList').innerHTML,/QA000/);
+  state.stale=true;
+  run("window.dispatchEvent(new CustomEvent('market-ready'))");await settle();
+  assert.equal(el('screenCompare').hidden,true);
+  assert.equal(el('screenList').textContent,'');
+  assert.equal(el('screenSave').disabled,true);
+});
 
 test('keyboard navigation follows the filtered screen across a page boundary; numeric inputs and IME keep control', async()=>{
  const {el,run,key,ready,settle}=fixture(84);await ready();el('screenOpen').click();await settle();

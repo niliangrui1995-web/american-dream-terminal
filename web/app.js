@@ -742,7 +742,7 @@ function showCloudSync(cloud){
   $('updateMenu').querySelector('h3').textContent='云端日线';
   $('updates').setAttribute('aria-label','查看云端日线更新');
   $('updates').dataset.cloud='true';
-  $('nextClose').parentElement.hidden=true;
+  $('nextClose').parentElement.hidden=false;
   $('retryRow').hidden=true;
   $('updateState').textContent='云端日线';
   $('syncHint').textContent='显示已发布的行情和选股结果。计划时间为本机时间，市场日期按美东时间显示。';
@@ -775,6 +775,12 @@ function renderUpdate(u){
   $('checkNow').lastElementChild.textContent=busy?'正在检查…':'检查更新';
   if(u.cloud){
     showCloudSync(u.cloud);
+    if(u.overdue){
+      $('updateState').textContent=u.overdue==='market'?'行情过期':'核验超时';
+      $('updates').setAttribute('aria-label',u.error);
+      $('nextClose').parentElement.hidden=!u.next;
+      if(u.screening?.stale)window.dispatchEvent(new CustomEvent('screen-overdue',{detail:u.error}));
+    }
     userChecking=false;
     return;
   }

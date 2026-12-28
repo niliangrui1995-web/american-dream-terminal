@@ -94,6 +94,51 @@ function setup(t) {
   return {get,post,auth,bridge,store,db,env,charts,logos,forecasts};
 }
 
+test("live deadline invalidates missed closing jobs without changing the published snapshot",t=>{
+  const {db,store}=setup(t);
+  const at=s=>Date.parse(s)/1000;
+  const day="2026-12-24", next=at("2026-12-28T21:30:00Z"), later=at("2026-12-29T21:30:00Z");
+  const final=at("2026-12-28T13:30:00Z");
+  let clock=final;
+  t.mock.method(Date,"now",()=>clock*1000);
+  const info={asof:day,screen:{day,ready:true,stale:false,preliminary:true,step:3},
+    update:{day,next,stages:[{},{},{},{at:final,name:"开盘前终核"}],
+      deadlines:[["2026-12-28",next],["2026-12-29",later]]}};
+  function save(){
+    db.prepare("INSERT OR REPLACE INTO control VALUES(?,?)").run("snapshot",
+      JSON.stringify({revision:"active",saved:100,info,active:{}}));
+  }
+  save();
+  const screen=()=>store.read("/api/screen/status").value;
+  const update=()=>store.read("/api/update/status").value;
+  assert.equal(screen().ready,true);
+  clock+=899;
+  assert.equal(screen().stale,false);
+  clock++;
+  assert.equal(update().overdue,"final");
+  assert.equal(screen().ready,false);
+  assert.equal(screen().waiting,false);
+  assert.equal(store.read("/api/screen").code,409);
+  Object.assign(info.screen,{step:4,preliminary:false});
+  save();
+  clock=next-1;
+  assert.equal(screen().stale,false);
+  clock++;
+  assert.equal(screen().expectedDay,"2026-12-28");
+  assert.equal(screen().waiting,true);
+  assert.equal(update().screening.ready,false);
+  assert.equal(update().next,later);
+  assert.equal(update().overdue,"market");
+  assert.equal(update().cloud.saved,100);
+  assert.equal(store.state().info.screen.ready,true);
+  clock=later;
+  assert.equal(screen().expectedDay,"2026-12-29");
+  delete info.update.deadlines;
+  save();
+  assert.equal(screen().expectedDay,"2026-12-28");
+  assert.equal(screen().stale,true);
+});
+
 function issue(nonce,fields={}) {
   const now=Math.floor(Date.now()/1000);
   const body = encode({

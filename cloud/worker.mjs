@@ -117,6 +117,50 @@ function split(slot, bytes) {
   return {header,offset:n+4,stamp,keys:Object.keys(fields).filter(k=>!k.startsWith("a:")&&k!=="@parts").length};
 }
 
+function validSchedule(update,day) {
+  // Already published snapshots predate the forward schedule.
+  if(update?.deadlines===undefined)return true;
+  const list=update.deadlines;
+  return Array.isArray(list)&&list.length>0&&list.length<=100&&
+    (!update.next||update.next===list[0]?.[1])&&
+    list.every((r,i)=>Array.isArray(r)&&r.length===2&&/^\d{4}-\d\d-\d\d$/.test(r[0])&&
+      r[0]>(i?list[i-1][0]:day)&&Number.isSafeInteger(r[1])&&r[1]>0&&
+      new Date(r[1]*1000).toJSON()?.slice(0,10)===r[0]);
+}
+
+function currentStatus(m) {
+  const now=Math.floor(Date.now()/1000),{asof,update:stored}=m.info;
+  const {deadlines=[],...fields}=stored;
+  const cloud={saved:m.saved,revision:m.revision,source:m.info.source||""};
+  const screen={...m.info.screen,cloud,running:false,retryIn:null};
+  const update={...fields,cloud,screening:screen,queued:false,running:false};
+  // US regular close + 30 min is always on the same UTC calendar day.
+  const due=deadlines.filter(r=>r[1]<=now).at(-1);
+  const next=deadlines.find(r=>r[1]>now);
+  const legacy=!deadlines.length&&Number.isSafeInteger(fields.next)&&fields.next>0&&fields.next<=now;
+  const day=due?.[0]||(legacy?new Date(fields.next*1000).toJSON()?.slice(0,10):null);
+  const stages=Array.isArray(fields.stages)?fields.stages:[];
+  const step=screen.step??fields.step??0;
+  const missed=stages.slice(step).filter(s=>s.at+900<=now).at(-1);
+  const lateFinal=screen.preliminary&&step<4&&stages[3]?.at+900<=now;
+  const overdue=day>asof;
+  if(overdue||missed) {
+    const message=overdue?'云端日线未更新，仍为 '+asof+'，应至少更新至 '+day:
+      '云端未收到 '+asof+' '+missed.name+' 的核验结果';
+    update.phase='error';
+    update.overdue=overdue?'market':lateFinal?'final':'review';
+    update.error=[message,fields.error].filter(Boolean).join(' · ');
+    update.message='请检查云端更新任务或发布记录';
+    update.retry=null;
+    if(overdue)update.next=next?.[1]||null;
+    screen.notice=message;
+    if(overdue||lateFinal)Object.assign(screen,{
+      ready:false,stale:true,waiting:overdue,expectedDay:overdue?day:asof,error:message
+    });
+  }
+  return update;
+}
+
 function validInfo(info) {
   return info&&Number.isSafeInteger(info.count)&&info.count>0&&
     Number.isSafeInteger(info.version)&&info.version>=0&&/^\d{4}-\d\d-\d\d$/.test(info.asof)&&
@@ -128,7 +172,7 @@ function validInfo(info) {
       info.screen.reportVersion===info.version&&typeof info.screen.preliminary==="boolean"&&
       (info.screen.preliminary||info.screen.step===4&&info.hasCaps===true)&&
       /^\d{4}-\d\d-\d\d$/.test(info.ledgerThrough)&&info.ledgerThrough>=info.asof))&&
-    !info.update.running&&!info.screen.running;
+    validSchedule(info.update,info.asof)&&!info.update.running&&!info.screen.running;
 }
 
 // One SQLite object per private terminal. All related rows and the active pointer
@@ -247,11 +291,10 @@ export class TerminalStore extends DurableObject {
     const m=this.#value("snapshot");
     if (!m) return {code:503};
     if (route==="/api/update/status"||route==="/api/screen/status") {
-      const cloud={saved:m.saved,revision:m.revision,source:m.info.source||""};
-      const screen={...m.info.screen,cloud,running:false,retryIn:null};
-      const update={...m.info.update,cloud,screening:screen,queued:false,running:false};
-      return {value:route==="/api/screen/status"?screen:update,revision:m.revision};
+      const update=currentStatus(m);
+      return {value:route==="/api/screen/status"?update.screening:update,revision:m.revision};
     }
+    if(route==="/api/screen"&&currentStatus(m).screening.stale)return {code:409};
     if (route==="/api/logo") {
       const logo=this.#part(m,"api","l:"+key);
       return logo ? {asset:JSON.parse(dec.decode(logo)),revision:m.revision} : {code:404};

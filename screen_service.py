@@ -10,7 +10,8 @@ import point_in_time as history
 import screen_publication
 from daily_sources import ET, Paused
 from screen_data import HOME, market_close, read_json
-from screener import INPUT, execute, fingerprint, quote_gaps, stock_day
+from screen_inputs import INPUT, fingerprint, stock_day
+from screener import execute, quote_gaps
 
 LOG = logging.getLogger("screen")
 QUOTE_RETRIES = (1800, 5400)

@@ -4,6 +4,7 @@ from contextlib import contextmanager, closing
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
+import json
 from math import isfinite
 from pathlib import Path
 import os
@@ -12,9 +13,7 @@ from listing_history import valid_identity
 from market_sessions import session_close
 import security_master as identities
 
-ROOT = Path(__file__).resolve().parent
-UPDATES = ROOT / "data" / "updates"
-DB = UPDATES / "daily.sqlite3"
+from market_paths import DB, ROOT
 
 
 @lru_cache(maxsize=48)
@@ -121,6 +120,92 @@ def connect(path=DB, *, write=False):
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
         yield db
+
+
+def replacements(db, version=None):
+    """Only evidence-backed replacements may mask immutable zero placeholders."""
+    row = db.execute("SELECT value FROM metadata WHERE name='zero_replacements'").fetchone()
+    records = json.loads(row[0]) if row else {}
+    return {(key, rec["day"]): rec for key, rec in records.items()
+            if version is None or rec["seq"] <= version}
+
+
+def replacement_keys(path, version, book, *, base=None):
+    if not path.is_file() or version == 0:
+        return frozenset()
+    with connect(path) as db:
+        masked = set()
+        digest = None
+        for (key, day), evidence in replacements(db, version).items():
+            issue = book.get(key)
+            if issue and issue.start > day:
+                continue
+            if not issue or issue.sid != evidence["securityId"]:
+                raise ValueError(f"{key} 零成交订正与证券身份不一致")
+            if base is not None:
+                digest = digest or file_hash(Path(base))
+                if evidence.get("baseSHA256") != digest:
+                    raise ValueError(f"{key} 零成交订正对应的基础行情已变化")
+            bar = db.execute("SELECT ticker,day,open,high,low,close,volume,source FROM bars WHERE seq=?",
+                             (evidence["seq"],)).fetchone()
+            if (not bar or list(bar) != evidence["bar"] or (bar[0], bar[1]) != (key, day)
+                    or not DailyBar(*bar).valid() or bar[6] <= 0):
+                raise ValueError(f"{key} 零成交订正缺少对应日线")
+            validate_replacement(DailyBar(*bar), evidence)
+            masked.add((key, day))
+    return frozenset(masked)
+
+
+def base_view(db, path, masked=()):
+    """A correction takes the place of exactly one zero slot, never a traded bar."""
+    db.read_parquet(str(path)).create_view("raw_base", replace=True)
+    if not masked:
+        db.execute("CREATE OR REPLACE TEMP VIEW daily_base AS SELECT * FROM raw_base")
+        return
+    pairs = sorted(masked)
+    db.execute("""CREATE OR REPLACE TEMP TABLE replaced AS
+                  SELECT unnest(?) AS symbol, unnest(?)::DATE AS date_et, 0::DOUBLE AS volume""",
+               [[key[2:] for key, _ in pairs], [day for _, day in pairs]])
+    db.execute("""CREATE OR REPLACE TEMP VIEW daily_base AS
+                  SELECT * FROM raw_base ANTI JOIN replaced USING(symbol,date_et,volume)""")
+
+
+def validate_replacement(bar, evidence):
+    price, volume = evidence["nasdaq"]
+    old = DailyBar(bar.ticker, bar.day, *evidence["original"])
+    if (not bar.ticker.startswith("s:") or bar.ticker != evidence["ticker"]
+            or not valid_identity(bar.ticker, bar.day) or not evidence["securityId"]
+            or bar.day != evidence["day"] or not old.valid() or old.volume != 0
+            or not bar.valid() or bar.source == old.source or not bar.volume
+            or not isfinite(price) or price <= 0 or type(volume) is not int or volume != bar.volume
+            or max(abs(price - bar.close), abs(old.close - bar.close)) > .0101):
+        raise ValueError("零成交订正缺少相符的证券、日期或价量证据")
+
+
+def repair_zeroes(db, candidates):
+    """Commit the new bars, sequence cutoffs and independent evidence together."""
+    if not candidates:
+        return 0
+    ledger = {k: value for (k, _), value in replacements(db).items()}
+    with db:
+        for bar, evidence in candidates:
+            validate_replacement(bar, evidence)
+            digest = evidence.get("baseSHA256")
+            if (not isinstance(digest, str) or len(digest) != 64
+                    or any(ch not in "0123456789abcdef" for ch in digest)):
+                raise ValueError("零成交订正缺少基础行情摘要")
+            if bar.ticker in ledger:
+                raise ValueError("零成交订正重复")
+            session_close(bar.day)
+            values = [bar.ticker, bar.day, bar.open, bar.high, bar.low, bar.close, bar.volume, bar.source]
+            cursor = db.execute("""INSERT INTO bars(ticker,day,open,high,low,close,volume,source)
+                                   VALUES(?,?,?,?,?,?,?,?)""", values)
+            ledger[bar.ticker] = dict(evidence, seq=cursor.lastrowid, bar=values)
+            ledger[bar.ticker].pop("retry", None)
+            db.execute("DELETE FROM checked WHERE ticker=? AND day=?", (bar.ticker, bar.day))
+        db.execute("INSERT OR REPLACE INTO metadata VALUES('zero_replacements',?)",
+                   (json.dumps(ledger, ensure_ascii=False, allow_nan=False, sort_keys=True),))
+    return len(candidates)
 
 
 def append(db, target, candidates, missing, *, book=None):

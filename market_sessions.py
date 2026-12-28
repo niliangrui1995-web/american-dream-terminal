@@ -1,6 +1,10 @@
 """Trading sessions shared by the updater, bar writer, identity review and screen."""
 from datetime import date, timedelta
 from functools import lru_cache
+from zoneinfo import ZoneInfo
+
+ET = ZoneInfo("America/New_York")
+DELAY = timedelta(minutes=30)
 
 
 @lru_cache(maxsize=8)
@@ -31,3 +35,19 @@ def session_close(day):
     if end is None:
         raise ValueError(day + " 非美股交易日")
     return end
+
+
+def calendar(first, now):
+    """Use the exchange session close, including early closes, holidays and DST."""
+    if not now.tzinfo:
+        raise ValueError("时区缺失")
+    schedule = sessions(first, now.astimezone(ET).year)
+    eligible = {}
+    latest = None
+    for day, close in schedule:
+        if close + DELAY > now:
+            return eligible, latest, close + DELAY
+        latest = day
+        if day >= first:
+            eligible[day] = close
+    raise ValueError("交易日历范围不足")

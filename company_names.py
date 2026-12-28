@@ -68,7 +68,7 @@ def write_directory(path, directory):
 
 
 def main():
-    from terminal import Snapshot
+    from market_snapshot import Snapshot
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path, nargs="?", default=DIRECTORY / "approved.csv")

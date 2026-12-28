@@ -4,6 +4,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 import json
 from math import floor
+import time
 
 import duckdb
 import numpy as np
@@ -14,8 +15,10 @@ from corporate_actions import Actions, read_table
 from price_basis import checked_plan
 from point_in_time import sid_of
 from screen_data import HOME, read_json, save_json, stocks
-from screener import (INPUT, MIN_MARKET_CAP_USD, PERIODS, calendar_index, fingerprint, market_rows, quality,
-                      validate_rows)
+from screen_inputs import (INPUT, MIN_MARKET_CAP_USD, PERIODS, calendar_index, fingerprint, market_rows, quality,
+                           validate_rows)
+from strategy_modes import strategies
+import verify_rules
 
 
 def check(flag, message):
@@ -47,10 +50,16 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     check(report["meta"].get("excludeUSDepositary") is True, "未执行美国存托股排除规则")
     caps, asof = market_cap.screen_batch(snapshot, day)
     check(report["meta"].get("capAsOf") == asof, "市值日期依据不一致")
+    (rules, meta), alternate = strategies(root)
+    check(report["meta"] == dict(meta, capAsOf=asof), "策略版本或规则定义不一致")
+    comparison = report.get("comparison")
+    check(bool(alternate) == bool(comparison), "缺少回撤对照或出现多余模式")
+    if alternate:
+        check(comparison["meta"] == dict(alternate[1], capAsOf=asof), "对照模式版本不一致")
     if output is None:
         output = root / "preview" if report.get("preliminary") else root
     review = close_review.current(snapshot, day)
-    conflicts = review.get("conflicts", {})
+    conflicts = close_review.conflicts(review)
     pool = dict(sorted(stocks(snapshot, root).items()))
     rows = {r["symbol"]: r for r in report["rows"]}
     check(len(rows) == len(pool) == len(report["rows"]) and set(rows) == set(pool), "股票池不一致")
@@ -63,6 +72,8 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     check(dates[-1] == day <= book.through, "公司行动或交易日历未覆盖截点")
     returns = {n: {} for n in PERIODS.values()}
     selected = set()
+    scalar_checks = 0
+    other_status = {}
     for j, (sym, item) in enumerate(pool.items()):
         r = rows[sym]
         lo, hi = cuts[j:j+2]
@@ -82,7 +93,52 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         ref = quotes.get(sym, {})
         bad = quality(ref, prices[-1], volumes[-1], day) or conflicts.get(item["id"])
         eligible = (not bad and ts[-1] == day and volumes[-1] > 0 and not item.get("identityIssue")
-                    and ref.get("securityId", sid_of(item)) == sid_of(item))
+                    and (not ref or ref.get("securityId") == sid_of(item)))
+        check((r["status"] == "review") == bool(r["issues"]), f"{sym} 待核状态不一致")
+        check(r["status"] in ("pass","review","fail"), f"{sym} 状态无效")
+        changed = comparison["changes"].get(sym, {}) if comparison else {}
+        alt_status = changed.get("status", r["status"])
+        if alternate:
+            other_status[sym] = alt_status
+        if not r["issues"] or alt_status == "pass":
+            check(eligible, f"{sym} 不满足当日行情核验条件")
+            floor_day = max([plan.usable_from, *(d for d, _ in plan.issues)])
+            start = bisect_left(ts, floor_day)
+            data, valid = verify_rules.adjusted_inputs(
+                {k:v[lo:hi] for k,v in x.items()}, start, len(ts), plan.events)
+            prior = None
+
+            def external(channel, i):
+                nonlocal prior
+                n = PERIODS.get(channel)
+                if not n:
+                    return None
+                if i == len(data["C"]) - 1:
+                    value = r["rps"+str(n)]
+                elif report["history"].get("priorDays"):
+                    if prior is None:
+                        with duckdb.connect() as db:
+                            old = db.execute("""SELECT date_et::VARCHAR,rps50,rps120,rps250
+                                FROM read_parquet(?) WHERE symbol=? AND date_et<?::DATE""",
+                                [str(output/"rps.parquet"), sym, day]).fetchall()
+                        by_day = {d: dict(zip((50,120,250), values)) for d, *values in old}
+                        prior = [by_day.get(d,{}) for d, keep in zip(ts[start:],valid,strict=True) if keep]
+                    value = prior[i].get(n)
+                else:
+                    return None
+                return None if value is None else round(value*10)
+
+            if not r["issues"]:
+                scalar_checks += verify_rules.compare(rules,r["values"],data,external,sym)
+                check(r["status"] == ("pass" if r["values"][-1] == 1 and cap is not None
+                                       and cap >= MIN_MARKET_CAP_USD else "fail"), f"{sym} 选股状态不一致")
+            if alternate and (alt_status == "pass" or r["status"] == "pass"):
+                alt = r["values"].copy()
+                for pos, value in changed.get("columns", ()):
+                    alt[pos] = value
+                scalar_checks += verify_rules.compare(alternate[0],alt,data,external,sym)
+                check((alt_status == "pass") == (not changed.get("issues", r["issues"]) and alt[-1] == 1
+                        and cap is not None and cap >= MIN_MARKET_CAP_USD), f"{sym} 对照模式信号不符")
         if r["status"] == "pass":
             floor = max([plan.usable_from, *(d for d, _ in plan.issues)])
             traded = int((volumes[bisect_left(ts, floor):] > 0).sum())
@@ -100,7 +156,7 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
                       and plan.usable_from <= ts[start] and all(d < ts[start] for d, _ in plan.issues),
                       f"{sym} 入选窗口存在缺口、零成交或公司行动疑点")
             selected.add(sym)
-        if r.get("identityIssue") or ts[-1] != day or not volumes[-1] or bad:
+        if not eligible:
             continue
         # Only the four endpoints and action steps between them are needed.
         # Reconstruct price multipliers independently, in reverse date order.
@@ -133,10 +189,19 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         check(not mismatch, f"{n}日排名不一致 {len(mismatch)} 个，示例 {mismatch[:8]}")
         samples[str(n)] = len(ranks)
     check(samples == report["samples"], "排名样本数不一致")
+    if alternate:
+        other = {s for s,status in other_status.items() if status == "pass"}
+        check(Counter(other_status.values()) == comparison["counts"] and
+              sorted(other-selected) == comparison["added"] and sorted(selected-other) == comparison["removed"],
+              "对照模式证券数量或差异不符")
     csv_rows = read_table(output / "selected.csv")
     check(len(selected) == len(csv_rows) and {r["代码"] for r in csv_rows} == selected,
           "入选 CSV 与终端名单不一致")
     check(all(r["美东日期"] == day == r["末日"] and
+              r["批次"] == report["signature"] and r["策略版本"] == meta["strategyId"] and
+              r["回撤模式"] == meta["drawdownMode"] and
+              r["核验状态"] == ("初选" if report.get("preliminary") else "终核") and
+              r["生成时间（UTC）"] == time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(report["generated"])) and
               r["证券 ID"] == rows[r["代码"]]["securityId"] and
               float(r["成交股数"]) == rows[r["代码"]]["volume"] and
               r["市值日期依据"] == ("Nasdaq 标注" if report["meta"]["capAsOf"] else "收盘价量匹配") and
@@ -145,13 +210,14 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
           "入选 CSV 日期、证券身份、成交量或市值与当日快照不一致")
     check(report["signature"] == fingerprint(snapshot, root, source), "校验时行情或公式发生变化")
     details = dict(day=day, symbols=len(rows), ranked=samples, checked=len(rows)*len(returns),
-                   selected=len(selected), rules=len(report["meta"]["rules"]), signature=report["signature"])
+                   selected=len(selected), rules=len(rules), scalarChecks=scalar_checks,
+                   strategyId=meta["strategyId"], signature=report["signature"])
     save_json(output / "audit" / "results.json", details)
     return details
 
 
 if __name__ == "__main__":
-    from terminal import Snapshot
+    from market_snapshot import Snapshot
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
     print(json.dumps(verify(Snapshot()), ensure_ascii=False, indent=2))

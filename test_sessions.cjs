@@ -17,6 +17,60 @@ function reply(rows,extra={},feed='yahoo',received=s.end+1800){
 }
 const decode=(r,stock=t,day=s,daily)=>model.decode(r,stock,day,7,daily);
 
+function minuteCache(provider){
+  let now=s.end+1900;
+  const context={window:{marketSessions:model},Date:{now:()=>now*1000},
+    document:{hidden:false,addEventListener(){}},$:()=>({addEventListener(){}}),
+    ResizeObserver:class{observe(){}}};
+  const src=readFileSync(join(__dirname,'web','intraday.js'),'utf8');
+  const api=vm.runInNewContext(src.replace('return {reset,loading,install,',
+    'return {ensure,entry,setup:d=>{latest=d;version=7},reset,loading,install,')+
+    '\nwindow.createMinuteView',context);
+  const calls=[];
+  const view=api({load:async url=>{
+    const feed=url.split('&feed=')[1];
+    calls.push(feed);
+    return reply(provider(feed),{},feed,now);
+  }});
+  view.setup(s);
+  return {calls,advance:seconds=>{now+=seconds},async read(mode,d=s,force=false){
+    await view.ensure(t,d,force,mode);return view.entry(t,d,mode);
+  }};
+}
+
+test('after hours the selected pre-market phase gets its own complete source without stitching',async()=>{
+  const post=[[(s.wall+14*3600)*1000,'2:00 PM ET',16]];
+  const {read,calls}=minuteCache(feed=>feed==='nasdaq'?post:[[s.start+60,12]]);
+  assert.equal((await read('post')).data.feed,'nasdaq');
+  const pre=await read('pre');
+  assert.equal(pre.data.feed,'yahoo');
+  assert.equal(pre.data.points.post.length,0);
+  assert.equal(pre.data.points.pre[0].value,12);
+  assert.equal((await read('post')).data.feed,'nasdaq');
+  assert.deepEqual(calls,['nasdaq','yahoo']);
+});
+
+test('a late or missing segment expires, recent is retried and late replies cannot regress it',async()=>{
+  let available=false;
+  const {read,calls,advance}=minuteCache(feed=>{
+    if(feed==='nasdaq')return [];
+    if(feed==='recent'&&available)return [[s.start,12],[s.open,13],[s.close+60,14]];
+    return [[s.close+120,15]];
+  });
+  const first=await read('pre');
+  assert.equal(first.data.points.pre.length,0);
+  assert.ok(Number.isFinite(first.until));
+  assert.deepEqual(calls,['nasdaq','yahoo','recent']);
+  available=true;
+  advance(301);
+  const next=await read('pre');
+  assert.equal(next.data.feed,'recent');
+  assert.equal(next.data.points.pre.length,1);
+  available=false;
+  assert.equal((await read('pre',s,true)).data.points.pre.length,1);
+  assert.equal((await read('pre',dates[0])).data.count,0);
+});
+
 test('half days, closed holidays, clock rollover and stale calendars',()=>{
   assert.equal(model.latest(dates,next.start-1),s);
   assert.equal(model.latest(dates,next.start),next);

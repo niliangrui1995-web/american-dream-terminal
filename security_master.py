@@ -7,7 +7,7 @@ dated listing evidence can release a known identity change automatically.
 from contextlib import closing
 import csv
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 import hashlib
 import json
 from pathlib import Path
@@ -278,9 +278,36 @@ def resolve(dbfile, ticker, *, expected_id, expected_name, effective, new_issue,
             return result
 
 
+def parse_listings(data):
+    from universe import security_class
+
+    lines = data.decode("utf-8-sig").splitlines()
+    if not lines or not lines[-1].startswith("File Creation Time:"):
+        raise ValueError("缺少目录发布日期")
+    dt = datetime.strptime(lines[-1].split("|")[0].split(": ", 1)[1], "%m%d%Y%H:%M")
+    result = {}
+    for r in csv.DictReader(lines[:-1], delimiter="|"):
+        symbol = r["Symbol"]
+        name = r["Security Name"].strip()
+        if r["Test Issue"] != "N" or r["ETF"] != "N":
+            continue
+        if not name or not re.fullmatch(r"[A-Z0-9][A-Z0-9.$-]{0,19}", symbol):
+            continue
+        if "s:" + symbol in result:
+            raise ValueError("交易所目录存在重复证券代码")
+        result["s:" + symbol] = dict(
+            symbol=symbol,
+            name=name,
+            exchange_code=r["Listing Exchange"],
+            category=security_class(symbol, name, "N"),
+        )
+    if len(result) < 3000:
+        raise ValueError("交易所目录数量异常")
+    return dt.date().isoformat(), result
+
+
 def seed(dbfile, root, refs=None):
     """Only seed from a dated raw directory that agrees with the installed catalog."""
-    from daily_sources import parse_listings
     raw = root / "raw" / "nasdaqtraded.txt"
     report = root / "reports" / "stocks.csv"
     if not raw.is_file() or not report.is_file():
@@ -333,22 +360,9 @@ def effective_start(key, book):
     return max(first_trade(key[2:]), rec.start if rec else "0001-01-01")
 
 
-def fetch_ciks(client):
-    # One bounded public directory request, never a per-issuer crawl.
-    from daily_sources import Unavailable
-    try:
-        blob, _ = client.get("SEC 发行人目录", SEC, limit=3_000_000, delay=1.1,
-                             headers={"User-Agent": "AmericanDreamTerminal/1.0 "
-                                      "(https://github.com/niliangrui1995-web/american-dream-terminal)"})
-        values = parse_sec(blob)
-        return values if len(values) > 3000 else {}
-    except (Unavailable, ValueError, KeyError, TypeError):
-        return {}
-
-
 def main():
     import argparse
-    from daily_store import DB, ROOT
+    from market_paths import DB, ROOT
     parser = argparse.ArgumentParser(description="按原始交易所目录建立证券档案并核对 SEC 发行人")
     parser.add_argument("--sec", type=Path, help="SEC company_tickers_exchange.json")
     parser.add_argument("--review", type=Path, help="按已复核的 JSON 记录解除一项身份隔离")

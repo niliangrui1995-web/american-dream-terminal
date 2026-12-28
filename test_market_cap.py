@@ -119,7 +119,7 @@ class MarketCapTests(unittest.TestCase):
         self.snap.items["s:ABC"]["first"] = DAY
         for raw, actual, source, expected in [(2500, 2450, "ayush", True), (2500, 2551, "ayush", False),
                                               (2501, 2525, "ayush", False), (2500, 2512, "other", False)]:
-            with patch.object(market, "_daily", return_value={"s:ABC": (10.25, raw, source)}):
+            with patch.object(market, "daily_observations", return_value={"s:ABC": (10.25, raw, source)}):
                 batch = market._validate(self.snap, DAY, feed(quote(volume=actual)))
                 self.assertEqual(bool(batch["volumes"]), expected)
                 if expected:
@@ -163,7 +163,12 @@ class MarketCapTests(unittest.TestCase):
         self.assertEqual(batch["capReview"]["s:SMDS"][0], item["securityId"])
         self.assertIn("存托股", batch["capReview"]["s:SMDS"][1])
         self.assertIsNone(market.basis_review(dict(item, issuerCik=9191), DAY))
-        self.assertIsNone(market.basis_review(dict(item, last="2026-12-28"), "2026-12-28"))
+        self.assertIn("存托股", market.basis_review(dict(item, id="s:RENAMED"), DAY))
+        self.assertIn("存托股", market.basis_review(dict(item, issuerCik=None), DAY))
+        self.assertIn("存托股", market.basis_review(dict(item, last="2026-12-28"), "2026-12-28"))
+        self.assertIsNone(market.basis_review(dict(item, last="2026-12-23"), "2026-12-23"))
+        with patch.dict(market.REVIEW_BASIS, {"s:SMDS":(2145470, DAY, "2026-12-28", "存托股")}):
+            self.assertIsNone(market.basis_review(dict(item, last="2026-12-28"), "2026-12-28"))
 
     def test_lp_equity_units_require_matching_descriptions_and_same_day_prices(self):
         for symbol, name in (("LP1", "Example Energy, LP Common Units"),

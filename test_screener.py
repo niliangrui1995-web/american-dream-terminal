@@ -105,6 +105,7 @@ class OfflineTests(unittest.TestCase):
                                         files={"s": (self.src, None)}, issue_stamp=0)
         for item in self.items.values():
             item["securityId"] = sid_of(item)
+            self.quotes[item["symbol"]]["securityId"] = item["securityId"]
         self.save_caps(self.day)
         save_events(self.root, cash=[("ZZXA", self.days[10], 2.)], end=self.day)
         self.strategy = self.root / "strategy.tdx"
@@ -307,6 +308,14 @@ class OfflineTests(unittest.TestCase):
         self.assertIn("身份不一致", row["identityIssue"])
         self.assertEqual(row["status"], "review")
         self.assertIsNone(row["rps120"])
+
+    def test_old_quote_without_a_dated_directory_does_not_inherit_a_current_id(self):
+        del self.quotes["ZZXC"]["securityId"]
+        save_json(self.root/"closing_quotes"/(self.day+".json"), self.quotes)
+        row = self.run_case()["rows"][2]
+        self.assertEqual(row["status"], "review")
+        self.assertIn("身份不一致", row["identityIssue"])
+        self.assertIsNone(row["rps250"])
 
     def test_stale_inputs_and_insufficient_coverage(self):
         book = self.root / "sources/events.json"

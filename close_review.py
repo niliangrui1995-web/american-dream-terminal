@@ -40,7 +40,13 @@ def save(db, day, review):
 def inputs(review):
     """Ignore clock and retry counters. A new verdict matters even without a new bar."""
     return (review.get("step", 0), review.get("market"), review.get("empty", []),
-            review.get("conflicts", {}))
+            review.get("conflicts", {}), sorted(review.get("zeroPending", {})))
+
+
+def conflicts(review):
+    return {**review.get("conflicts", {}), **{
+        key: "零成交记录与同日成交证据不符，等待日线复核"
+        for key in review.get("zeroPending", {})}}
 
 
 def references(owner, client, day, keys, *, download):
@@ -65,9 +71,9 @@ def local_day(owner, db, day):
     rows = {}
     if day == owner.baseline["s"] and owner.base_file:
         with duckdb.connect(config={"threads": 2, "memory_limit": "384MB"}) as con:
+            store.base_view(con, owner.base_file, store.replacements(db))
             base = con.execute("""SELECT 's:' || symbol,open,high,low,close,volume,source
-                                  FROM read_parquet(?) WHERE date_et=?::DATE""",
-                               [str(owner.base_file), day]).fetchall()
+                                  FROM daily_base WHERE date_et=?::DATE""", [day]).fetchall()
         rows.update((r[0], r[1:]) for r in base if r[0] in owner.covered["s"])
     for item in db.execute("""SELECT ticker,open,high,low,close,volume,source FROM bars
                               WHERE day=? AND ticker LIKE 's:%'""", (day,)):
@@ -93,11 +99,11 @@ def difference(bar, ref):
     return "日文件与本地" + "、".join(reasons) + "不符" if reasons else ""
 
 
-def compare(owner, db, day, refs):
+def compare(owner, db, day, refs, *, secondary=None):
     local = local_day(owner, db, day)
     conflicts = {}
     compared = primary = 0
-    secondary = None
+    secondary = secondary or {}
     seen = set()
     for ref in refs:
         key = ref.ticker
@@ -112,9 +118,6 @@ def compare(owner, db, day, refs):
             primary += 1
             # Never count a comparison against the source of the original bar.
             # The cached Nasdaq snapshot can independently verify close and volume.
-            if secondary is None:
-                from market_cap import cached_closes
-                secondary = cached_closes(owner.path.parent / "market_caps", day, owner.directory)
             if key in secondary:
                 price, volume = secondary[key]
                 compared += 1

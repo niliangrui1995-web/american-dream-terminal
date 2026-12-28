@@ -15,6 +15,7 @@ import daily_sources as src
 import daily_store as dbs
 from daily_update import DailyUpdater, calendar
 from read_daily import bars
+import market_snapshot
 import terminal
 
 UTC = timezone.utc
@@ -171,7 +172,7 @@ class TestUpdates(unittest.TestCase):
         self.folder = Path(temp.name)
         self.path = self.folder / "updates/daily.sqlite3"
         files = fixture(self.folder)
-        self.enterContext(patch.multiple(terminal, DATA=self.folder, FILES=files))
+        self.enterContext(patch.multiple(market_snapshot, DATA=self.folder, FILES=files))
         self.ss = terminal.Snapshot(self.path)
         self.feed = FakeFeeds(threading.Event(), self.path.parent)
         self.job = self.worker()
@@ -344,7 +345,7 @@ class TestSources(unittest.TestCase):
                 "s": (folder / "美股日线.parquet", "zero_volume"),
                 "i": (folder / "指数日线.parquet", "review_close"),
             }
-            with patch.multiple(terminal, DATA=folder, FILES=files):
+            with patch.multiple(market_snapshot, DATA=folder, FILES=files):
                 ss = terminal.Snapshot(folder / "updates/daily.sqlite3")
                 self.assertEqual(ss.items["i:SPX"]["count"], 3)
                 self.assertEqual(ss.items["s:AAPL"]["last"], BASE)

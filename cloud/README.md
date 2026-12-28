@@ -18,6 +18,14 @@
 - 从旧分块格式升级时，先更新兼容旧快照的 Worker，再执行云端发布。切换后禁止回退到旧格式。如需回滚前端，请用当前发布程序重新打包网页。
 - GitHub 和网页均不保存发布密钥。发布进程有权替换行情和网页资源，须将其视为可信代码，限制主分支写权限。修改边缘端程序或登录页时还要单独更新 Worker。常规行情发布没有修改 Worker 或登录白名单的权限。
 
+### 交易日和漏跑检查
+
+云端运行需要私有的 `data/screening/strategy.tdx` 与 `strategy.json`。缺失时暂停发布。首次启用零成交复核时执行一次联网更新，以便补查已保存的争议记录。后续无行情变动的网页发布仍可使用 `--offline`。
+
+发布内容包含后续交易日的收盘检查时间，按交易所日历处理节假日和提前收盘。Worker 在读取状态时按当前时间核对。错过中间核验超过 15 分钟时显示提醒。下一次日线应到仍无更新或开盘前终核逾时 15 分钟时，页面隐藏过期入选名单并停用导出，选股详情接口返回 409。原行情仍保留，最后交易日可查。提醒不会自行触发下载。
+
+私有工作区的 `data/updates/cloud-progress.json` 记录最近一次成功批次，失败时记录阶段、时间和异常类型。检查任务运行记录和实际发布版本后，再使用原入口补跑。该文件不随网页打包。
+
 ## 配置边缘服务
 
 使用自己的 HTTPS 域名。按 [Cloudflare 的 Worker 部署格式](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) 上传 `worker.mjs`、`access.mjs`、`google.mjs`、`quote-feed.mjs`、`intraday.mjs`、`valuation.mjs`、`logos.mjs` 七个 ES 模块和一个文本模块 `login.html`。入口为 `worker.mjs`，使用兼容日期 `2026-12-27`。绑定 `STATE` 至导出的 `TerminalStore`。首次创建用 SQLite 迁移 `new_sqlite_classes: ["TerminalStore"]`，升级时保留原命名空间和同一个工作区标识。

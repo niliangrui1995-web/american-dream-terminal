@@ -12,7 +12,7 @@ import threading
 import time
 
 from daily_sources import ET, Unavailable, qq_code
-from daily_store import ROOT
+from market_paths import ROOT
 from market_sessions import session_close
 
 HOME = ROOT / "data" / "screening"
@@ -89,7 +89,7 @@ def market_close(day):
     return session_close(day).astimezone(ET).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def parse_closing_quotes(body, day, wanted):
+def parse_closing_quotes(body, day, wanted, *, with_listing=False):
     """Keep just the closing trade and volume used for independent bar checks."""
     close = market_close(day)
     conflicted = set()
@@ -113,6 +113,8 @@ def parse_closing_quotes(body, day, wanted):
         except (ValueError, OverflowError):
             continue
         row = dict(asof=day, time=x[30], price=price, volume=volume, source="tencent_us")
+        if with_listing:
+            row.update(name=x[1], suffix=suffix)
         symbol = wanted[code]
         if symbol in result and result[symbol] != row:
             conflicted.add(symbol)

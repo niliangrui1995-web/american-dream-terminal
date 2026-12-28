@@ -12,7 +12,7 @@ import re
 from types import SimpleNamespace
 
 from daily_store import DB, ROOT, writer_lock
-from daily_update import sessions
+from market_sessions import sessions
 import point_in_time as history
 from screen_data import stocks
 import security_master as ids

@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import re
 import secrets
 import sys
@@ -22,7 +23,9 @@ import close_review
 import company_logos
 import daily_store as store
 from daily_update import DailyUpdater, calendar, checkpoints
+from intraday import schedule as market_hours
 import market_cap
+from market_sessions import DELAY
 from point_in_time import archived
 from price_basis import QuoteBasis
 import screener
@@ -147,6 +150,11 @@ def display(snapshot, pricing, update, screen):
     block = blocks.frame(fields)
     details = dict(update, version=snapshot.version, identityRevision=identity,
                    capRevision=caps["revision"], basisRevision=quotes["revision"])
+    # The edge must detect a missed run without relying on another publication.
+    details["deadlines"] = [[day, end + int(DELAY.total_seconds())]
+                            for day, _, end in market_hours(snapshot.asof) if day > snapshot.asof]
+    if not details["deadlines"] or (details.get("next") and details["next"] != details["deadlines"][0][1]):
+        raise ValueError("发布日与下一交易日收盘计划不一致")
     info = dict(asof=snapshot.asof, version=snapshot.version, count=len(snapshot.items),
                 layout=2, ledgerThrough=quotes["through"],
                 hasCaps=bool(caps.get("caps")),
@@ -266,7 +274,8 @@ def update_once(snapshot, now, *, offline=False):
             nonlocal snapshot
             snapshot = snapshot.refreshed()
 
-        updater = DailyUpdater(snapshot, reload_catalog, after_close=batches.extend)
+        updater = DailyUpdater(snapshot, reload_catalog, after_close=batches.extend,
+                               prepare_closes=lambda: market_cap.refresh(snapshot))
         try:
             if not updater.run(now):
                 raise RuntimeError("行情库正在使用，未替换网页结果")
@@ -373,14 +382,38 @@ def prior_keys(state):
 
 
 def publish_once(sender, *, offline=False, deploy_site=False, now=None):
+    """Record bounded diagnostics even when no new snapshot can reach the edge."""
+    phase = SimpleNamespace(name="strategy")
+    try:
+        return _publish_once(sender, offline, deploy_site, now, phase)
+    except Exception as exc:
+        path = terminal.DATA / "updates" / "cloud-progress.json"
+        try:
+            progress = read_json(path, {})
+            # An exception's message can include URLs or private filenames.
+            failure = dict(at=int(time.time()), stage=phase.name, type=type(exc).__name__)
+            if isinstance(exc, requests.HTTPError) and exc.response is not None:
+                failure["status"] = exc.response.status_code
+            progress["lastFailure"] = failure
+            save_json(path, progress)
+        except (OSError, ValueError, TypeError):
+            LOG.warning("无法记录本次云端更新失败状态")
+        raise
+
+
+def _publish_once(sender, offline, deploy_site, now, phase):
     source = os.environ.get("DREAM_SOURCE_SHA")
     if source and not re.fullmatch("[0-9a-f]{40}", source):
         raise ValueError("DREAM_SOURCE_SHA 应为 40 位小写十六进制 Git 提交号")
     now = now or datetime.now(timezone.utc)
+    screener.strategies(terminal.DATA / "screening", require_private=True)
     # Download, validate and screen even if the edge is temporarily unreachable.
+    phase.name = "update-and-screen"
     snapshot, status, screen = update_once(terminal.Snapshot(), now, offline=offline)
+    phase.name = "snapshot"
     pricing = QuoteBasis(screen.root)
     info, api = display(snapshot, pricing, status, screen)
+    phase.name = "check-remote"
     state = sender.state()
     if not deploy_site and "site" not in state["active"]:
         raise ValueError("首次发布请使用 --deploy-site 同步网页")
@@ -408,6 +441,7 @@ def publish_once(sender, *, offline=False, deploy_site=False, now=None):
 
     def validate():
         # Wait for every upload before the final read, including the API block.
+        screener.strategies(screen.root, require_private=True)
         current = screen.state(snapshot, status["day"])
         if (snapshot.refreshed() is not snapshot or
                 terminal.basis_version(screen.root) != info["basis"] or
@@ -417,13 +451,17 @@ def publish_once(sender, *, offline=False, deploy_site=False, now=None):
                 marks != blocks.history_keys(snapshot)):
             raise ValueError("发布时行情或复权版本发生变化，保留上一版")
 
+    phase.name = "publish"
     result = upload(sender, state, info, resources(), validate=validate, rebuild_quarters=not same)
+    phase.name = "readback"
     path = terminal.DATA / "updates" / "cloud-progress.json"
     progress = read_json(path, {})
     if progress.get("pendingPublish") == dict(day=status["day"], signature=info["screen"]["signature"]):
         progress.pop("pendingPublish")
         progress["published"] = dict(day=result["day"], revision=result["revision"])
-        save_json(path, progress)
+    progress["lastSuccess"] = dict(at=int(time.time()), day=result["day"], next=status.get("next"),
+                                   revision=result["revision"])
+    save_json(path, progress)
     result["pendingReviews"] = status.get("pendingReviews", {})
     return result
 

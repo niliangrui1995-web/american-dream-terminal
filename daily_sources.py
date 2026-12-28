@@ -9,14 +9,14 @@ from pathlib import Path
 import re
 import time
 from urllib.parse import quote
-from zoneinfo import ZoneInfo
 
 import duckdb
 import requests
 
 from daily_store import DailyBar
+from market_sessions import ET
+from security_master import SEC, parse_listings, parse_sec
 
-ET = ZoneInfo("America/New_York")
 UTC = timezone.utc
 LOG = logging.getLogger("feeds")
 CBOE = set(
@@ -48,6 +48,18 @@ class Paused(Exception):
 
 class Unavailable(Exception):
     pass
+
+
+def fetch_ciks(client):
+    # One bounded public directory request, never a per-issuer crawl.
+    try:
+        blob, _ = client.get("SEC 发行人目录", SEC, limit=3_000_000, delay=1.1,
+                             headers={"User-Agent": "AmericanDreamTerminal/1.0 "
+                                      "(https://github.com/niliangrui1995-web/american-dream-terminal)"})
+        values = parse_sec(blob)
+        return values if len(values) > 3000 else {}
+    except (Unavailable, ValueError, KeyError, TypeError):
+        return {}
 
 
 def make_bar(key, day, o, h, l, c, v, source):
@@ -198,34 +210,6 @@ def mh_code(ticker):
     return symbol.replace("$", ".PR")
 
 
-def parse_listings(data):
-    from universe import security_class
-
-    lines = data.decode("utf-8-sig").splitlines()
-    if not lines or not lines[-1].startswith("File Creation Time:"):
-        raise ValueError("缺少目录发布日期")
-    dt = datetime.strptime(lines[-1].split("|")[0].split(": ", 1)[1], "%m%d%Y%H:%M")
-    result = {}
-    for r in csv.DictReader(lines[:-1], delimiter="|"):
-        symbol = r["Symbol"]
-        name = r["Security Name"].strip()
-        if r["Test Issue"] != "N" or r["ETF"] != "N":
-            continue
-        if not name or not re.fullmatch(r"[A-Z0-9][A-Z0-9.$-]{0,19}", symbol):
-            continue
-        if "s:" + symbol in result:
-            raise ValueError("交易所目录存在重复证券代码")
-        result["s:" + symbol] = dict(
-            symbol=symbol,
-            name=name,
-            exchange_code=r["Listing Exchange"],
-            category=security_class(symbol, name, "N"),
-        )
-    if len(result) < 3000:
-        raise ValueError("交易所目录数量异常")
-    return dt.date().isoformat(), result
-
-
 def parse_mh(data, key, day):
     rows = []
     for line in data.splitlines():
@@ -352,16 +336,16 @@ class Feeds:
         self.closing_batches.append(data)
         return parse_quotes(data, close, mapping)
 
-    def kline(self, key, day, exchange=None):
+    def kline(self, key, day, exchange=None, *, raw=False):
         code = CNYES.get(key[2:]) if key.startswith("i:") else qq_code(key)
         if not code or "+" in code or code.endswith(".U"):
             return []
         if exchange:
             code += "." + SUFFIX[exchange]
-        url = (
-            "https://web.ifzq.gtimg.cn/appstock/app/usfqkline/get?"
-            f"param=us{quote(code)},day,{day},{day},1,qfq"
-        )
+        # A correction must not import an adjusted qfqday as the original trade.
+        route, mode = ("kline/kline", "") if raw else ("usfqkline/get", "qfq")
+        url = (f"https://web.ifzq.gtimg.cn/appstock/app/{route}?"
+               f"param=us{quote(code)},day,{day},{day},1,{mode}")
         data, _ = self.get("腾讯日线", url)
         if not data:
             return []

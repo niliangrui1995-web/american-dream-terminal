@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from datetime import date
+from types import SimpleNamespace
 import argparse
 import sys
 import csv
@@ -11,25 +12,49 @@ import security_master as identities
 
 
 def source_bars(
-    symbol, start="0001-01-01", end=None, index=False, *, dbfile=store.DB, data_dir=store.ROOT / "data"
+    symbol, start="0001-01-01", end=None, index=False, *, dbfile=store.DB, data_dir=store.ROOT / "data",
+    precise=False
 ):
     end = end or date.max
     symbol = symbol.strip().upper()
+    book, masked, version = {}, (), 0
+    if dbfile.is_file():
+        with store.connect(dbfile) as updates:
+            version = updates.execute("SELECT coalesce(max(seq),0) FROM bars").fetchone()[0]
     if not index:
-        start = max(str(start), identities.effective_start("s:" + symbol, identities.directory(dbfile)[1]))
+        book = identities.directory(dbfile)[1]
+        start = max(str(start), identities.effective_start("s:" + symbol, book))
+        masked = store.replacement_keys(dbfile, version, book, base=data_dir / "美股日线.parquet")
     if index:
         symbol = {"GSPC": "SPX", "COMP": "IXIC", "DJIA": "DJI"}.get(
             symbol.lstrip("^"), symbol.lstrip("^")
         )
     path = data_dir / ("指数日线.parquet" if index else "美股日线.parquet")
     with duckdb.connect() as db:
+        store.base_view(db, path, masked)
         cur = db.execute(
-            """select * from read_parquet(?) where symbol=? and date_et between ?::date and ?::date
+            """select * from daily_base where symbol=? and date_et between ?::date and ?::date
                           order by date_et""",
-            [str(path), symbol, start, end],
+            [symbol, start, end],
         )
         columns, rows = [col[0] for col in cur.description], cur.fetchall()
-        extra = store.read_rows(("i:" if index else "s:") + symbol, path=dbfile, start=start, end=end)
+        key = ("i:" if index else "s:") + symbol
+        if precise and key in book and rows and "source" in columns:
+            import market_cap
+            baseline = str(db.execute("SELECT max(date_et) FROM raw_base").fetchone()[0])
+            d, c, v, src = (columns.index(k) for k in ("date_et", "close", "volume", "source"))
+            issue = book[key]
+            item = dict(securityId=issue.sid, identityIssue=issue.status,
+                        first=str(rows[0][d]), last=str(rows[-1][d]))
+            view = SimpleNamespace(dbfile=dbfile, files={"s": (path, None)}, baseline={"s": baseline},
+                                   items={key: item})
+            entry = market_cap.base_volumes(view).get(key)
+            if entry and str(rows[-1][d]) == baseline and rows[-1][src] == "ayush":
+                last = list(rows[-1])
+                if last[c] == entry[1] and last[v] == entry[2]:
+                    last[v] = entry[3]
+                    rows[-1] = tuple(last)
+        extra = store.read_rows(key, path=dbfile, start=start, end=end, version=version, book=book)
         if not extra:
             return columns, rows
         category = "index"
@@ -70,7 +95,7 @@ def bars(symbol, start="0001-01-01", end=None, index=False, *, dbfile=store.DB,
     from corporate_actions import Actions
 
     symbol = symbol.strip().upper()
-    columns, rows = source_bars(symbol, dbfile=dbfile, data_dir=data_dir)
+    columns, rows = source_bars(symbol, dbfile=dbfile, data_dir=data_dir, precise=True)
     if not rows:
         return columns, rows
     with duckdb.connect() as db:

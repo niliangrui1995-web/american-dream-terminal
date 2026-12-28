@@ -21,6 +21,7 @@
   }
   const onlySingle=$('onlySingle'),screenOnlySingle=$('screenOnlySingle');
   function matches(r,group){
+    if(group==='difference')return different.has(r.symbol);
     if(group==='both')return both(r);
     if(group.startsWith('path:')){
       const key=group.slice(5);
@@ -31,6 +32,37 @@
   const pageSize=80;
   let report=null, key='rps120', order=-1, page=0, group='pass', current='', rows=[], timer, token=0;
   let dictionary=new Map(), fresh=false;
+  let primary=null,different=new Set();
+  const modeText=m=>({tdx:'通达信兼容',window:'窗口最大回撤',custom:'自定义'})[m]||'';
+  const compare=$('screenCompare');
+  function switchReport(alternate){
+    const comparison=primary?.comparison;
+    report=primary;
+    if(alternate&&comparison){
+      const rows=primary.rows.map(row=>{
+        const change=comparison.changes[row.symbol];
+        if(!change)return row;
+        const {columns=[],...other}=change,values=row.values.slice();
+        for(const [index,value] of columns)values[index]=value;
+        return {...row,...other,values};
+      });
+      report={...primary,rows,counts:comparison.counts,meta:comparison.meta};
+    }
+    different=new Set(comparison?[...comparison.added,...comparison.removed]:[]);
+    compare.hidden=!comparison;
+    compare.setAttribute('aria-pressed',String(report!==primary));
+    if(comparison){
+      compare.textContent=report===primary?'对照'+modeText(comparison.meta.drawdownMode):'返回主策略';
+      compare.title='对照模式只影响本窗口。新增 '+(comparison.added.join('、')||'无')+
+        '。移出 '+(comparison.removed.join('、')||'无');
+    }
+  }
+  compare.onclick=()=>{
+    if(!fresh||!primary?.comparison)return;
+    endScreenSequence();
+    switchReport(report===primary);
+    updateUniverse();render();
+  };
   const num=(x,n=1)=>x==null?'—':price(x,n);
   const pct=x=>x==null?'—':price(x,2)+'%';
   const notice=s=>{$('screenStatus').hidden=!s;$('screenStatus').textContent=s};
@@ -106,6 +138,7 @@
       ...branches.map(k=>['path:'+k,pathName(k),count('path:'+k),
         paired&&pathNames.has(k)?(onlySingle.checked?'仅单强，已排除双强股':'包含双强股'):'']),
       ...(paired?[['both','双强股',count('both'),'同时满足强势股和趋势股条件']]:[]),
+      ...(different.size?[['difference','入选差异',count('difference'),'主策略与对照模式入选名单的差集']]:[]),
       ['review','待核查',count('review')],['all','股票池',rangedRows.length]];
     if(!sets.some(a=>a[0]===group))group='pass';
     screenOnlySingle.parentElement.hidden=!paired;
@@ -123,7 +156,10 @@
       if(value==null)missingCaps.push(r);
       return view.inCapRange(value,range);
     });
-    const passed=fresh?rangedRows.filter(r=>r.status==='pass')
+    // Local comparisons must not replace the primary list or its chart badges.
+    const mainRows=report===primary?rangedRows:primary.rows.filter(r=>!range.active||
+      (!range.error&&amount(r)!=null&&view.inCapRange(amount(r),range)));
+    const passed=fresh?mainRows.filter(r=>r.status==='pass')
       .sort((a,b)=>b.rps120-a.rps120):[];
     for(const button of $('pickGroups').children){
       const key=button.dataset.group;
@@ -269,12 +305,12 @@
       dialog.close();
       endScreenSequence();
       if(fresh&&report.version===catalogVersion){
-        if(row.status==='pass'){
+        if(row.status==='pass'&&report===primary){
           tab='screen';editing=false;sortBy='';
           pickGroup=screenLists.get(group)?.has(t.id)?group:'pass';
         }
         const label=$('screenGroups').querySelector('[aria-pressed=true]')?.firstChild.textContent.trim();
-        screenSequence={label:'选股 · '+(label||'结果'),ids:rows.map(chartItem).filter(Boolean).map(item=>item.id)};
+        screenSequence={label:(report===primary?'选股':'对照')+' · '+(label||'结果'),ids:rows.map(chartItem).filter(Boolean).map(item=>item.id)};
       }
       minutes?.leave();
       chart.changeCycle('day');syncScale();rememberScale();
@@ -323,19 +359,39 @@
     $('screenSub').textContent=report.meta.title+'  /  '+report.day+' 美东 · 前复权'+
       (report.meta.excludeUSDepositary?' · 选股与排名排除 ADS/ADR':'')+
       (report.meta.minMarketCap?' · 入选须满足'+capRule(report.meta):'')+
-      (report.preliminary?' · 初选':report.step?' · 正式名单':'');
+      (report===primary?(report.preliminary?' · 初选':report.step?' · 正式名单':''):' · 仅对照，不归档')+
+      (report.meta.strategyId?' · '+modeText(report.meta.drawdownMode)+' '+report.meta.strategyId.slice(0,8):'');
     $('screenInfo').textContent='有成交 '+qty(report.covered)+' / '+qty(report.total)+
       '　RPS 样本 50 日 '+qty(report.samples[50])+' · 120 日 '+qty(report.samples[120])+' · 250 日 '+qty(report.samples[250])+
       '　公司行动截至 '+report.eventsThrough+
+      (report.comparison?'　主策略 '+qty(primary.counts.pass||0)+' 只 · 对照 '+qty(report.comparison.counts.pass||0)+' 只':'')+
       (report.preliminary?'　初选不写入历史排名':report.history?'　归档股票池 '+(report.history.membershipVerified?'已核验':'待核验')+
-        (report.history.pendingListings?.length?' · '+qty(report.history.pendingListings.length)+' 只等候首笔成交':'')+
-        ' · 另有 '+qty(report.history.priorDays)+' 日历史快照':'');
+        (report.history.pendingListings?.length?' · '+qty(report.history.pendingListings.length)+' 只等候首笔成交':''):'')+
+      (report.history?'　此前股票池快照 '+qty(report.history.priorDays)+
+        (report.history.possiblePrior!=null?' / '+qty(report.history.possiblePrior):'')+' 日'+
+        (report.history.firstPrior?' · 始于 '+report.history.firstPrior:'')+
+        (report.history.gapsSinceFirst?' · 建档后缺 '+qty(report.history.gapsSinceFirst)+' 日，最近 '+report.history.lastGap:''):'');
     filterList(false);
   }
   function invalidate(){
     endScreenSequence();fresh=false;screenLists.clear();screenBadges.clear();
     $('screenSave').disabled=true;
     if(tab==='screen')drawList();
+  }
+  function expire(message){
+    invalidate();
+    switchReportEmpty();
+    notice(message);
+  }
+  function switchReportEmpty(){
+    primary=report=null;rows=[];rangedRows=[];different.clear();
+    compare.hidden=true;
+    for(const id of ['screenSub','screenGroupButtons','screenList','screenDetail','screenInfo','screenCount','screenPage']){
+      $(id).textContent='';
+    }
+    $('screenOpen').dataset.preview='false';
+    $('screenEmpty').textContent='等待最新行情及选股结果';
+    $('screenEmpty').hidden=false;
   }
   function matchesBatch(data,state){
     return data&&data.signature===state.signature&&data.generated===state.generated&&
@@ -360,7 +416,7 @@
         (catalogRevision&&state.cloud?.revision!==catalogRevision);
       const retry=state.retryIn!=null&&!state.running?'约 '+Math.max(1,Math.ceil(state.retryIn/60))+
         (state.error||state.preliminary?' 分钟后重试。':' 分钟后复查有分歧的收盘价量。'):'';
-      notice([state.running?state.note:'',state.error,state.waiting?'等待 '+state.expectedDay+' 收盘日线。':'',
+      notice([state.running?state.note:'',state.error||state.notice,state.waiting&&!state.error?'等待 '+state.expectedDay+' 收盘日线。':'',
         !obsolete&&state.preliminary&&!state.running?(state.waitingFor||[]).join(' · ')+'，数据更新后自动重算。':'',
         obsolete&&state.ready?'上次结果已过期，请等待新一轮计算。':'',retry,
         !state.ready&&!state.running&&!state.error?'暂无计算结果，点击「重新选股」开始。':''].filter(Boolean).join('　'));
@@ -368,6 +424,7 @@
       const changed=ready&&!matchesBatch(report,state);
       const wasFresh=fresh;
       if(!ready||changed)invalidate();
+      if(obsolete)switchReportEmpty();
       if(changed){
         const reply=await load('/api/screen');
         if(seq!==token)return;
@@ -375,7 +432,7 @@
           notice('行情与选股正在切换，稍后自动核对。');
           wait=5000;return;
         }
-        report=reply;
+        primary=reply;switchReport(false);
         $('screenOpen').dataset.preview=String(!!report.preliminary);
       }
       // Every poll must enforce identity checks, even when the report is cached.
@@ -388,7 +445,7 @@
       if(!fresh&&ready)notice('证券身份或行情版本已变化，请重新选股。');
       if(fresh&&(changed||!wasFresh||catalogChanged)){
         screenBadges.clear();
-        for(const row of report.rows){
+        for(const row of primary.rows){
           if(row.status!=='pass')continue;
           const path=row.hits.find(k=>pathNames.has(k));
           if(path)screenBadges.set('s:'+row.symbol,routeTag(both(row)?'双强股':pathName(path),true));
@@ -456,7 +513,9 @@
   $('screenSave').onclick=()=>{
     if(!fresh||!rows.length)return;
     const head=['美东日期','代码','证券 ID','公司名','收盘价','市值（亿美元）','市值（美元）','RPS50','RPS120','RPS250','成交量（万股）','状态','路径','待核查',
-      '最低市值（美元）',...report.meta.rules.map(r=>pathName(r.name)||'技术公式输出'),'市值日期依据'];
+      '最低市值（美元）',...report.meta.rules.map(r=>pathName(r.name)||'技术公式输出'),'市值日期依据',
+      '策略版本','回撤模式','核验状态','生成时间（UTC）','批次'];
+    const status=(report===primary?'':'对照 · ')+(report.preliminary?'初选':'终核');
     const field=v=>{
       let s=String(v??'');
       if(typeof v==='string'&&/^[\s]*[=+@\x2d]/.test(s))s="'"+s;
@@ -464,10 +523,12 @@
     };
     const lines=[head,...rows.map(r=>[report.day,r.symbol,r.securityId,sec(r.symbol)?.name,r.close,view.capInYi(amount(r)),amount(r),r.rps50,r.rps120,r.rps250,
       volumeInWan(r.volume),names[r.status],pathLabels(r).join(' + '),r.issues.join(' / '),report.meta.minMarketCap,...r.values,
-      amount(r)?(report.meta.capAsOf?'Nasdaq 标注':'收盘价量匹配'):''])];
+      amount(r)?(report.meta.capAsOf?'Nasdaq 标注':'收盘价量匹配'):'',report.meta.strategyId,
+      modeText(report.meta.drawdownMode),status,new Date(report.generated*1000).toISOString(),report.signature])];
     const url=URL.createObjectURL(new Blob(['\ufeff',lines.map(line=>line.map(field).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
     const a=document.createElement('a');
-    a.href=url;a.download='美国梦选股-'+report.day+(report.preliminary?'-初选':'')+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);
+    a.href=url;a.download=['美国梦选股',report.day,status,report.meta.strategyId?.slice(0,8),report.generated].filter(Boolean).join('-')+'.csv';
+    a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);
   };
   $('eventsOpen').onclick=()=>{
     const ledger=cache.get(selected)?.ledger;
@@ -487,7 +548,9 @@
         kind==='segment'?'核验区间修正':(amount>1?'合股 · '+num(amount,3)+' 股合 1 股':'拆股 · 1 股拆 '+num(1/amount,3)+' 股');
       return '<tr><td>'+esc(d)+'</td><td>'+desc+'</td><td>'+(p===1&&kind==='split'?'源价已调整':'× '+Number(p.toPrecision(8)))+'</td></tr>';
     });
-    $('actionBody').innerHTML=issue+comparison+'<p>公司行动截至 '+esc(ledger?.through||'尚未就绪')+
+    const repaired=t?.repairedZeroDay?'<p>'+esc(t.repairedZeroDay)+
+      ' · 原行情为零成交量。已用同日完整日线订正，Nasdaq 已交叉核对收盘价和成交股数。开盘、最高和最低价来自日线源。</p>':'';
+    $('actionBody').innerHTML=issue+comparison+repaired+'<p>公司行动截至 '+esc(ledger?.through||'尚未就绪')+
       '。前复权保留最新收盘价，后复权以首根可核实的成交日源价为基准。源行情可能已经调整过拆股。'+
       '股息按当前股数单位折算，现金分红不改成交量。指数不参与复权。</p>'+
       (notes.length?'<div class="screenWarnings">'+notes.map(([d,n])=>esc(d+' · '+n)).join('<br>')+'</div>':'')+
@@ -505,6 +568,7 @@
   });
   if(publishedTerminal)document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()});
   window.addEventListener('market-changing',()=>{++token;clearTimeout(timer);invalidate()});
+  window.addEventListener('screen-overdue',e=>{expire(e.detail)});
   window.addEventListener('market-ready',()=>poll(true));
   if(catalogVersion>=0)poll();
 })();

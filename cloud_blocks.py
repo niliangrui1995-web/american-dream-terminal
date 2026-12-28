@@ -15,7 +15,9 @@ import duckdb
 
 import daily_store as store
 import quote_feed
-import terminal
+from market_paths import WEB
+from market_snapshot import encode
+import security_master as identities
 
 HISTORY_PARTS = 256
 RECENT_PARTS = 16
@@ -35,9 +37,10 @@ def digest(data):
 def builder_revision():
     """Also cover direct runs outside the Git launcher and same-second commits."""
     root = Path(__file__).resolve().parent
-    return digest(terminal.encode([
+    return digest(encode([
         (name, digest((root / (name + ".py")).read_bytes()))
-        for name in ("cloud_blocks", "terminal", "daily_store", "listing_history",
+        for name in ("cloud_blocks", "market_paths", "market_snapshot", "intraday", "quote_feed", "market_sessions",
+                     "daily_store", "listing_history",
                      "security_master", "price_basis", "corporate_actions", "universe")
     ]))
 
@@ -64,7 +67,7 @@ def frame(items):
             raise ValueError("空的显示数据")
         offsets[name] = [len(body), len(payload)]
         body.extend(payload)
-    head = terminal.encode(offsets)
+    head = encode(offsets)
     blob = struct.pack(">I", len(head)) + head + body
     if len(blob) > BLOCK_LIMIT or len(head) > 128 * 1024:
         raise ValueError("数据分块超出上限")
@@ -94,15 +97,16 @@ def history_keys(snapshot):
     spans = [[] for _ in range(HISTORY_PARTS)]
     for key, item in sorted(snapshot.original.items()):
         spans[bucket(key, HISTORY_PARTS)].append([key, item["first"], item["last"], item["count"]])
-    return [digest(terminal.encode(["us-day-1", stamps, part])) for part in spans]
+    return [digest(encode(["us-day-1", stamps, part])) for part in spans]
 
 
 def _base_rows(snapshot, kind):
     path, flag = snapshot.files[kind]
     with duckdb.connect(config={"threads": 2, "memory_limit": "640MB"}) as db:
+        store.base_view(db, path, getattr(snapshot, "repaired", ()) if kind == "s" else ())
         query = db.execute(
             f"""SELECT symbol, date_et::VARCHAR, open, high, low, close, volume, source, {flag}
-                FROM read_parquet(?) ORDER BY symbol, date_et""", [str(path)])
+                FROM daily_base ORDER BY symbol, date_et""")
         records = itertools.chain.from_iterable(iter(lambda: query.fetchmany(15000), []))
         for symbol, group in itertools.groupby(records, key=lambda row: row[0]):
             key = kind + ":" + symbol
@@ -121,7 +125,7 @@ def _recent_rows(snapshot):
                     continue
                 floor = snapshot.items[key]["first"]
                 if key.startswith("s:"):
-                    floor = max(floor, terminal.identities.effective_start(key, snapshot.issues))
+                    floor = max(floor, identities.effective_start(key, snapshot.issues))
                 yield key, [(*r[1:], key.startswith("s:") and r[6] == 0) for r in group if r[1] >= floor]
 
 
@@ -158,18 +162,18 @@ def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None):
         index = bucket(key, HISTORY_PARTS)
         if old and index in baseline:
             # The edge prepends these unrounded JSON rows when serving /api/bars.
-            baseline[index][key] = pack(terminal.encode(old)[1:-1])
+            baseline[index][key] = pack(encode(old)[1:-1])
         partition = bucket(key, RECENT_PARTS)
         dest = recent[partition]
         segments = []
         for period, group in itertools.groupby(extra, key=_quarter):
             segments.append(period)
-            quarters[period, partition][key] = pack(terminal.encode(list(group))[1:-1])
+            quarters[period, partition][key] = pack(encode(list(group))[1:-1])
         header = dict(id=key, securityId=snapshot.items[key].get("securityId"),
                       base=len(old), segments=segments)
         if quote_feed.eligible(snapshot.items[key]):
             header["intraday"] = True
-        dest["r:" + key] = terminal.encode(header)
+        dest["r:" + key] = encode(header)
         ledger = None
         if key.startswith("s:"):
             ledger = pricing.ledger(snapshot, key, rows=old + extra)
@@ -177,7 +181,7 @@ def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None):
             # to one symbol must not invalidate all other action blocks.
             local = {k: v for k, v in ledger.items()
                      if k not in ("version", "revision", "identityRevision", "through")}
-            dest["a:" + key] = pack(terminal.encode(local))
+            dest["a:" + key] = pack(encode(local))
         if check:
             check(key, old, extra, ledger)
     if len(recent) != RECENT_PARTS:
@@ -192,7 +196,7 @@ def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None):
         links[index][period] = digest(body)
         yield f"q{period}-{index}", body, ""
     for index, values in recent.items():
-        values["@parts"] = terminal.encode(links[index])
+        values["@parts"] = encode(links[index])
         yield f"d{index}", frame(values), ""
 
 
@@ -201,7 +205,7 @@ def _quarter(row):
     return day[:4] + str((int(day[5:7]) - 1) // 3 + 1)
 
 
-def site_block(directory=terminal.WEB):
+def site_block(directory=WEB):
     result = {}
     for name in SITE:
         path = Path(directory) / name

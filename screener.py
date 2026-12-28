@@ -2,11 +2,8 @@
 import argparse
 from collections import Counter
 import csv
-from datetime import datetime
-import hashlib
 import io
 import logging
-from pathlib import Path
 import threading
 import time
 
@@ -14,25 +11,24 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from corporate_actions import Actions, ledger_files
+from corporate_actions import Actions
 import close_review
 import market_cap
 import point_in_time as history
+import quote_identity
 import screen_publication
-import security_master as identities
+import strategy_modes
 from price_basis import checked_plan
 import daily_store as store
 from daily_sources import Feeds, Paused, Unavailable
-from market_sessions import sessions
-from screen_data import HOME, atomic, market_close, read_json, stocks, sync_closing_quotes, sync_events
-from tdx_engine import compile_rules, evaluate, RuleError
+from screen_data import HOME, atomic, read_json, stocks, sync_closing_quotes, sync_events
+from tdx_engine import evaluate
+from strategy_modes import strategies
+
+from screen_inputs import (INPUT, PERIODS, MIN_MARKET_CAP_USD, calendar_index, check_cutoff,
+                           fingerprint, market_rows, quality, stock_day, validate_rows)
 
 LOG = logging.getLogger("screener")
-INPUT = store.ROOT / "data" / "美股日线.parquet"
-PERIODS = {1: 120, 2: 250, 3: 50}
-DEMO = "强度:=EXTDATA_USER(3,0)/10; 趋势:=C>MA(C,30); 趋势 AND 强度>=90;"
-SCHEMA = 7
-MIN_MARKET_CAP_USD = 10_000_000_000
 RECHECK_QUOTES = {"两源收盘价不符", "两源成交量不符"}
 
 
@@ -43,127 +39,6 @@ def quote_gaps(result, day):
     return {r["symbol"] for r in result.get("rows", ())
             if r["last"] == day and r["volume"] > 0 and not r.get("identityIssue")
             and RECHECK_QUOTES.intersection(r["issues"])}
-
-
-def strategy(root):
-    source = root / "strategy.tdx"
-    layout = read_json(root / "strategy.json", {})
-    rules = compile_rules(source.read_text(encoding="utf-8-sig") if source.is_file() else DEMO)
-    names = [r.name for r in rules[:-1]]
-    branches = layout.get("branches", {})
-    if not isinstance(branches, dict) or not all(k in names and isinstance(v, list) and
-           all(i in names for i in v) for k, v in branches.items()):
-        raise RuleError("请核对 strategy.json 中的分组和变量名")
-    labels = layout.get("labels", {})
-    meta = dict(title=layout.get("title", "本地策略" if source.exists() else "示例 · 价格与强度"),
-                branches=branches, percent=layout.get("percent", []),
-                rules=[dict(name=r.name, expr=r.source, label=labels.get(r.name, "")) for r in rules],
-                history=int(layout.get("history", 1)), requireAll=bool(layout.get("requireAll", False)))
-    if not 1 <= meta["history"] <= 10000:
-        raise RuleError("最少日线数不正确")
-    return rules, meta
-
-
-def stock_day(snapshot):
-    return max(t["last"] for t in snapshot.items.values() if t["id"].startswith("s:"))
-
-
-def check_cutoff(snapshot):
-    day = stock_day(snapshot)
-    if getattr(snapshot, "directory_day", "") not in ("", day):
-        raise ValueError("交易所目录与选股交易日不一致，等待同日快照")
-    if getattr(snapshot, "issue_stamp", 0) != identities.stamp(snapshot.dbfile):
-        raise ValueError("证券身份已更新，等待重新载入")
-    if snapshot.dbfile.is_file():
-        with store.connect(snapshot.dbfile) as db:
-            if db.execute("SELECT coalesce(max(seq),0) FROM bars").fetchone()[0] != snapshot.version:
-                raise ValueError("增量日线版本已变化，等待新一轮计算")
-
-
-def fingerprint(snapshot, root=HOME, source=INPUT):
-    day = stock_day(snapshot)
-    files = [source, root / "strategy.tdx", root / "strategy.json", root / "closing_quotes" / (day + ".json"),
-             root / "sources" / "funds.csv", *ledger_files(root), market_cap.cache_path(snapshot, day)]
-    base_day = getattr(snapshot, "baseline", {}).get("s")
-    if base_day and base_day != day:
-        files.append(market_cap.cache_path(snapshot, base_day))
-    files += [Path(__file__).with_name(n + ".py") for n in (
-        "screener", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
-        "security_master", "price_basis", "point_in_time", "close_review", "verify_screen", "universe",
-        "market_sessions", "screen_publication")]
-    # A Git checkout resets mtimes even on a UI-only release. Read editable
-    # rules afresh, including equal-length edits that preserve their timestamps.
-    data = [(f.name, store.file_hash(f) if f.suffix == ".parquet" else hashlib.sha256(f.read_bytes()).hexdigest())
-            for f in files if f.is_file()]
-    key = (SCHEMA, MIN_MARKET_CAP_USD, day, snapshot.version, getattr(snapshot, "issue_stamp", 0),
-           getattr(snapshot, "directory_day", ""),
-           history.signature(root, day), close_review.inputs(close_review.current(snapshot, day)), data)
-    return hashlib.sha256(str(key).encode()).hexdigest()
-
-
-def market_rows(snapshot, pool, source=INPUT):
-    """Read one consistent snapshot, excluding pre-listing bars and future SQLite rows."""
-    lookup = pd.DataFrame(dict(symbol=list(pool), slot=np.arange(len(pool), dtype=np.int32),
-                               start_et=[v["first"] for v in pool.values()]))
-    extra = []
-    if snapshot.dbfile.is_file() and snapshot.version:
-        with store.connect(snapshot.dbfile) as updates:
-            extra = [tuple(row) for row in updates.execute(
-                "SELECT substr(ticker,3),day,open,high,low,close,volume FROM bars "
-                "WHERE ticker LIKE 's:%' AND seq<=?", (snapshot.version,))]
-    with duckdb.connect(config={"threads": 4, "memory_limit": "1300MB"}) as db:
-        db.register("pool", lookup)
-        db.execute("CREATE TEMP TABLE extra(symbol VARCHAR, date_et DATE, open DOUBLE, high DOUBLE,"
-                   "low DOUBLE, close DOUBLE, volume DOUBLE)")
-        if extra:
-            additions = pd.DataFrame(extra, columns=["symbol", "day", "o", "h", "l", "c", "v"])
-            db.register("additions", additions)
-            db.execute("INSERT INTO extra SELECT * FROM additions")
-        found = db.execute("""
-            WITH bars AS (SELECT symbol,date_et,open,high,low,close,volume FROM read_parquet(?)
-                          UNION ALL SELECT * FROM extra)
-            SELECT slot, (date_et-DATE '1970-01-01')::INTEGER AS d,
-                   open AS o,high AS h,low AS l,close AS c,volume AS v
-            FROM bars JOIN pool USING(symbol)
-            WHERE date_et >= CAST(start_et AS DATE)
-            ORDER BY slot,date_et
-        """, [str(source)]).fetchnumpy()
-    if not len(found["d"]):
-        raise ValueError("没有可用的股票日线")
-    # Overlay the same verified share counts as the chart before calculating
-    # volume indicators. Match the actual base bar, not the latest row by slot.
-    corrections = market_cap.base_volumes(snapshot)
-    if corrections:
-        keys = [v["id"] for v in pool.values()]
-        for pos in np.flatnonzero(found["d"] == np.datetime64(snapshot.baseline["s"], "D").astype(int)):
-            entry = corrections.get(keys[found["slot"][pos]])
-            if entry and entry[1] == found["c"][pos] and entry[2] == found["v"][pos]:
-                found["v"][pos] = entry[3]
-    return found
-
-
-def validate_rows(x, count):
-    if (any(np.ma.is_masked(a) or not np.isfinite(a).all() for a in x.values())
-            or np.any(x["l"] <= 0) or np.any(x["v"] < 0)
-            or np.any(x["l"] > np.minimum(x["o"], x["c"]))
-            or np.any(x["h"] < np.maximum(x["o"], x["c"]))):
-        raise ValueError("日线字段无效，已停止计算")
-    if np.any((np.diff(x["d"]) <= 0) & (np.diff(x["slot"]) == 0)):
-        raise ValueError("同一代码存在重复或乱序日期")
-    cuts = np.r_[0, np.cumsum(np.bincount(x["slot"], minlength=count))]
-    if np.any(np.diff(cuts) <= 0):
-        raise ValueError("目录和日线不一致")
-    return cuts
-
-
-def calendar_index(dates, day):
-    lo = str(np.datetime64(int(dates.min()), "D"))
-    days = np.array([d for d, _ in sessions(lo, int(day[:4])) if lo <= d <= day], dtype=object)
-    code = days.astype("datetime64[D]").astype(np.int32)
-    positions = np.searchsorted(code, dates).astype(np.int32)
-    if positions.max() >= len(code) or not np.array_equal(code[positions], dates):
-        raise ValueError("发现非交易日或错误日期")
-    return days, positions
 
 
 def percentiles(returns):
@@ -208,27 +83,6 @@ def write_rps(root, names, dates, t, x, scores):
           FROM scores JOIN refs USING(slot) JOIN labels USING(t)
           ORDER BY slot,t) TO ? (FORMAT PARQUET, COMPRESSION ZSTD)""", [str(tmp)])
     tmp.replace(target)
-
-
-def quality(record, price, vol, day):
-    """Only an independent print from the same close can invalidate a bar."""
-    if not record or record.get("asof") != day:
-        return ""
-    stamp = record.get("time")
-    if stamp or record.get("source") == "tencent_us":
-        try:
-            when = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
-        except (ValueError, TypeError):
-            return ""
-        if when.date().isoformat() != day or stamp < market_close(day):
-            return ""
-    if (type(record.get("price")) not in (float, int) or not np.isfinite(record["price"])
-            or record["price"] <= 0 or close_review.price_conflict(price, record["price"])):
-        return "两源收盘价不符"
-    if (type(record.get("volume")) not in (int, float) or not np.isfinite(record["volume"])
-            or record["volume"] < 0 or abs(record["volume"] - vol) > max(100, .03 * vol)):
-        return "两源成交量不符"
-    return ""
 
 
 def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None):
@@ -289,7 +143,7 @@ def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None):
         bad = quality(ref, c[-1], v[-1], day)
         discrepancy = (conflicts or {}).get(item["id"]) if days[-1] == day else None
         identity_issue = item.get("identityIssue")
-        if ref and ref.get("securityId", history.sid_of(item)) != history.sid_of(item):
+        if ref and ref.get("securityId") != history.sid_of(item):
             identity_issue = "收盘记录与当前证券身份不一致"
         if identity_issue:
             reasons.append(identity_issue)
@@ -313,6 +167,8 @@ def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None):
             prices[times[:usable], j] = np.nan
         if bad or discrepancy:
             prices[times[-1], j] = np.nan
+        if item.get("repairedZeroDay") == day:
+            notes.append(day + " 零成交记录已由完整日线订正，Nasdaq 已核对收盘价和成交量")
         row = dict(symbol=sym, first=days[0], last=days[-1], bars=int(hi-lo),
                    securityId=history.sid_of(item), identityIssue=identity_issue or "",
                    continuityFrom=floor,
@@ -388,6 +244,24 @@ def apply_market_cap(rows, caps):
             row["status"] = "fail"
 
 
+def decide(rules, meta, rows, caps, x, t, cuts, ranks, progress, stop):
+    run_rules(rules, rows, x, t, cuts, ranks, progress, stop)
+    if meta["requireAll"]:
+        for row in rows:
+            if row["cumulativeCount"] and row["historyRisk"] and not row["issues"]:
+                row["issues"].append("累计 COUNT 涉及更早的缺口或待核行情")
+                row["status"] = "review"
+            if None in row["values"] and not row["issues"]:
+                row["issues"].append("规则中存在缺失指标")
+                row["status"] = "review"
+    apply_market_cap(rows, caps)
+    branch_indices = {key: next(i for i, rule in enumerate(rules) if rule.name == key)
+                      for key in meta["branches"]}
+    for row in rows:
+        row["hits"] = [key for key, i in branch_indices.items()
+                       if row["values"][i] == 1 and row["status"] == "pass"]
+
+
 def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     check_cutoff(snapshot)
     signature = fingerprint(snapshot, root, source)
@@ -407,10 +281,9 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
         waiting.append("等待开盘前终核")
     elif pending_actions:
         waiting.append("等待复权清单终核")
-    rules, meta = strategy(root)
-    meta["excludeUSDepositary"] = True
+    (rules, meta), other = strategies(root)
     x, t, cuts, dates, prices, gaps, rows, ledger = prepare(
-        snapshot, pool, quotes, actions, meta, source, review.get("conflicts"))
+        snapshot, pool, quotes, actions, meta, source, close_review.conflicts(review))
     day = dates[-1]
     count = len(rows)
     covered = sum(r["last"] == day and r["volume"] > 0 for r in rows)
@@ -431,21 +304,22 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     previous = history.load_inputs(root, pool, rows, dates, t, cuts, x, ranks)
     for row in rows:
         row.pop("shareSteps")
-    run_rules(rules, rows, x, t, cuts, ranks, progress, stop)
-    if meta["requireAll"]:
-        for row in rows:
-            if row["cumulativeCount"] and row["historyRisk"] and not row["issues"]:
-                row["issues"].append("累计 COUNT 涉及更早的缺口或待核行情")
-                row["status"] = "review"
-            if None in row["values"] and not row["issues"]:
-                row["issues"].append("规则中存在缺失指标")
-                row["status"] = "review"
-    meta["minMarketCap"] = MIN_MARKET_CAP_USD
     caps, meta["capAsOf"] = market_cap.screen_batch(snapshot, day)
     if not caps:
         waiting.append("等待当日市值核验")
     preview = bool(waiting)
-    apply_market_cap(rows, caps)
+    inputs = x, t, cuts, ranks, progress, stop
+    alternate = [dict(r, issues=r["issues"].copy()) for r in rows] if other else None
+    decide(rules, meta, rows, caps, *inputs)
+    comparison = None
+    if other:
+        progress("同一批行情 · 对照回撤模式")
+        alt_rules, alt_meta = other
+        alt_meta["capAsOf"] = meta["capAsOf"]
+        decide(alt_rules, alt_meta, alternate, caps, *inputs)
+        comparison = strategy_modes.differences(rows, alternate, alt_meta)
+        del alternate
+    del inputs
     progress("核对结果并写入本地")
     check_cutoff(snapshot)
     if signature != fingerprint(snapshot, root, source):
@@ -454,11 +328,6 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     output = root / ("preview" if preview else "pending_final")
     output.mkdir(parents=True, exist_ok=True)
     write_rps(output, list(pool), dates, t, x, ranks)
-    branch_indices = {key: next(i for i, rule in enumerate(rules) if rule.name == key)
-                      for key in meta["branches"]}
-    for row in rows:
-        row["hits"] = [key for key, i in branch_indices.items()
-                       if row["values"][i] == 1 and row["status"] == "pass"]
     counts = Counter(r["status"] for r in rows)
     if any(r["status"] == "pass" and (r["last"] != day or r["volume"] <= 0
                                        or (r["marketCap"] or 0) < MIN_MARKET_CAP_USD
@@ -474,6 +343,8 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     history.check_membership(snapshot, day, pool, preview=preview, pending=pending)
     if signature != fingerprint(snapshot, root, source):
         raise ValueError("发布前输入文件发生变化，请重新选股")
+    if comparison:
+        payload["comparison"] = comparison
     payload["history"] = {**previous, "membershipVerified": False, "pendingListings": pending}
     exports(output, payload, ledger)
     if preview:
@@ -507,7 +378,10 @@ def exports(root, payload, ledger):
               "RPS50", "RPS120", "RPS250", "首根日线", "末日", "日线数", "参与计算的成交日", "待核查", "历史提示"]
     header.extend(["证券 ID", "市值（美元）", "最低市值（美元）"])
     header.extend(x["name"] or "技术公式输出" for x in payload["meta"]["rules"])
-    header.append("市值日期依据")
+    header.extend(["市值日期依据", "策略版本", "回撤模式", "核验状态", "生成时间（UTC）", "批次"])
+    run = [payload["meta"]["strategyId"], payload["meta"]["drawdownMode"],
+           "初选" if payload["preliminary"] else "终核",
+           time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(payload["generated"])), payload["signature"]]
 
     def fields(r):
         return [payload["day"], r["symbol"],
@@ -516,12 +390,12 @@ def exports(root, payload, ledger):
                 r["rps50"], r["rps120"], r["rps250"], r["first"], r["last"], r["bars"],
                 r["tradedBars"], " / ".join(r["issues"]), " / ".join(r["notes"]), r["securityId"],
                 r["marketCap"], payload["meta"]["minMarketCap"], *r["values"],
-                ("Nasdaq 标注" if payload["meta"]["capAsOf"] else "收盘价量匹配") if r["marketCap"] else ""]
+                ("Nasdaq 标注" if payload["meta"]["capAsOf"] else "收盘价量匹配") if r["marketCap"] else "", *run]
 
     csvfile("screen.csv", header, map(fields, rows))
     csvfile("selected.csv", header, (fields(r) for r in rows if r["status"] == "pass"))
     csvfile("review.csv", header, (fields(r) for r in rows if r["status"] == "review"))
-    csvfile("price_review.csv", ["代码", "日期", "提示"], ledger)
+    csvfile("price_review.csv", ["代码", "日期", "提示", *header[-5:]], (r + run for r in ledger))
 
 
 def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batches=(),
@@ -544,6 +418,7 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
         # Closing prints are optional corroboration. A delayed manifest must
         # never cause a second download of the whole market.
         recheck = quote_gaps(read_json(root / "latest.json"), day) if retry else set()
+        quote_identity.migrate(snapshot, root, day, feeds)
         quotes = sync_closing_quotes(root, day, pool, feeds, progress, batches, recheck=recheck)
         actions = Actions(root)
         if actions.through < day:
@@ -556,7 +431,7 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
 
 
 def main():
-    from terminal import Snapshot
+    from market_snapshot import Snapshot
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="只使用本地数据")
     parser.add_argument("--refresh", action="store_true", help="重试收盘价或成交量有分歧的记录")
