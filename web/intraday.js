@@ -90,35 +90,46 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     const i=left.findIndex((v,i)=>v!==right[i]);
     return i<0||left[i]>right[i];
   }
-  // A pre-market chart can still name the close from two sessions ago.
-  // Use a whole alternate series only if it independently matches our prior
-  // exchange close and preserves the latest print in every requested phase.
-  function confirmsPrior(candidate,primary,d,mode){
-    return candidate.feed==='yahoo'&&candidate.base.confirmedPrevious&&needed(d,mode).every(p=>{
+  // Use server receipt time for the two-minute threshold. An inactive phase,
+  // an archived chart or an inaccurate device clock must not force a retry.
+  function backupReason(data,d,mode,old){
+    if(data.feed!=='nasdaq')return null;
+    if(data.base.conflict&&needed(d,mode).some(p=>p!=='post'&&data.summaries[p].last))return 'prior';
+    const live=model.activity(d,data.received);
+    if(!live||live!==model.activity(d,now())||mode!=='all'&&mode!==live)return null;
+    const last=data.summaries[live].last;
+    if(last&&(data.received-last.ts>=120||last.ts<old?.summaries[live].last?.ts))return live;
+    return null;
+  }
+  // Switch entire series only if it preserves the requested phase coverage,
+  // timestamps and comparison bases. Never copy prints between feeds.
+  function selectBackup(candidate,primary,d,mode,reason){
+    const checked=candidate.feed==='yahoo'&&!candidate.base.conflict&&
+      (mode==='post'?candidate.base.close:candidate.base.confirmedPrevious);
+    const covers=checked&&needed(d,mode).every(p=>{
       const last=primary.summaries[p].last,other=candidate.summaries[p];
       return !last||other.last?.ts>=last.ts&&(!primary.summaries[p].ref||other.ref);
     });
+    if(reason==='prior')return covers?{...candidate,verifiedAlternate:true}:
+      model.confirmPreMarket(primary,candidate)??primary;
+    return covers&&candidate.summaries[reason].last?.ts>primary.summaries[reason].last.ts?
+      {...candidate,fresherAlternate:true}:primary;
   }
-  async function fetchDay(t,d,seq,force,mode){
+  async function fetchDay(t,d,seq,force,mode,old){
     const feeds=d===latest?(t.symbol.includes('.')?['yahoo']:['nasdaq','yahoo']):[];
     if(d!==latest||now()>=d.end+1800)feeds.push('recent');
-    let best,error,checkPrior=false;
+    let best,error,reason;
     for(const feed of feeds){
       if(seq!==generation)return;
-      if(checkPrior&&feed!=='yahoo')break;
+      if(reason&&feed!=='yahoo')break;
       try{
         const result=await request(t,d,feed,seq,force);
-        if(checkPrior){
-          if(confirmsPrior(result,best,d,mode))best={...result,verifiedAlternate:true};
-          else best=model.confirmPreMarket(best,result)??best;
-          break;
-        }
+        if(reason)return selectBackup(result,best,d,mode,reason);
         if(prefer(result,best,d,mode))best=result;
         const current=model.activity(d,now());
         if(complete(best,d,mode)||mode==='all'&&current&&complete(best,d,current)){
-          checkPrior=feed==='nasdaq'&&best.base.conflict&&
-            needed(d,mode).some(p=>p!=='post'&&best.summaries[p].last);
-          if(!checkPrior)break;
+          reason=backupReason(best,d,mode,old);
+          if(!reason)break;
         }
       }catch(e){error=e}
     }
@@ -139,13 +150,16 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     const seq=generation;
     pending.add(k);
     if(item===t&&day()===d)render();
-    let data,failed=false;
-    try{data=await fetchDay(t,d,seq,force,mode)}
+    let data,failed=false,retained=false;
+    try{data=await fetchDay(t,d,seq,force,mode,old?.data)}
     catch{failed=true}
     if(seq!==generation)return;
     pending.delete(k);
-    if(old?.data?.count&&!prefer(data,old.data,d,mode,true)){failed=true;data=old.data}
-    put(records,k,{data,failed,checked:now(),until:nextLoad(d,failed,data,mode)},96);
+    if(old?.data?.count&&!prefer(data,old.data,d,mode,true)){
+      retained=!failed;
+      data=old.data;
+    }
+    put(records,k,{data,failed,retained,checked:now(),until:nextLoad(d,failed,data,mode)},96);
     if(t===item&&day()===d)render();
     if(showWatch&&watchMode!=='daily'&&d===latest){
       clearTimeout(renderTimer);
@@ -196,7 +210,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     const notYet=now()<latest.midnight+latest.spans[watchMode][0]*60;
     const stamp=p?cursorTime(p):!supported(t)?'不适用':notYet?'未开始':
       saved?.failed?'暂不可用':saved?'暂无报价':'…';
-    const note=(saved?.failed&&p?'上次 ':'')+stamp;
+    const note=((saved?.failed||saved?.retained)&&p?'上次 ':'')+stamp;
     return {close:p?.value??null,pct:sum?.pct??null,name:note+' · '+t.short,
       title:[t.name,latest.day+' 美东 '+note+' '+labels[watchMode],p&&detailPrice(p.value),
         saved?.data?.source,'报价可能延迟'].filter(Boolean).join(' · ')};
@@ -322,14 +336,17 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
       button.title=d.day+' '+labels[name]+' · 美东 '+desc+(p?' · '+detailPrice(p.value)+' 美元'+
         (sum.ref?' · 相对'+(name==='post'?'收盘':'前收')+' '+detailPrice(sum.ref):' · 比较基准待核对'):'')+' · 点击看分时';
     }
-    const warning=saved?.failed?(data?'更新失败 · 保留上次':'获取失败'):data?.base.conflict?'前收待核':'';
+    const warning=saved?.failed?(data?'更新失败 · 保留上次':'获取失败'):data?.base.conflict?'前收待核':
+      saved?.retained?'暂无新报价 · 保留上次':'';
     const source=data?.source||'';
     const stamp=data?.points&&phases.flatMap(p=>data.points[p]).at(-1);
     const note=[d.day+' 美东',source,'1 分钟 · 未复权','报价可能延迟',warning,
       data?.verifiedAlternate&&'Nasdaq 图表前收有分歧，已用日线与 Yahoo Finance 核对前收',
+      data?.fresherAlternate&&'本时段 Yahoo Finance 报价较新，已采用整段分时',
+      saved?.retained&&'本次报价较早或不完整，未覆盖已有记录',
       stamp&&('末点 '+clock(stamp.m)), '盘前较前收，盘后较当日收盘','不合并隔夜和收盘整点原始记录'].filter(Boolean).join(' · ');
     refresh.title=note+' · 点击刷新';
-    refresh.dataset.error=String(!!warning);
+    refresh.dataset.error=String(!!(saved?.failed||data?.base.conflict));
     refresh.setAttribute('aria-busy',String(busy));
     refresh.querySelector('span').textContent=warning||(source?source+' · 可能延迟':busy?'读取中':'分时');
     if(d===latest&&!warning)regularQuote?.(item,model.regularPrice(item,d,data));
