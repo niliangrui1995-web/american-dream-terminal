@@ -1,0 +1,111 @@
+'use strict';
+
+// Rendering and user controls are independent of polling and catalog state.
+function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,publishedTerminal,check}){
+  let userChecking=false;
+  function localDateTime(epoch){
+    if(!epoch)return '—';
+    const d=new Date(epoch*1000),pad=v=>String(v).padStart(2,'0');
+    return [d.getFullYear(),pad(d.getMonth()+1),pad(d.getDate())].join('-')+' '+pad(d.getHours())+':'+pad(d.getMinutes());
+  }
+  function drawGaps(section,title,container,keys,text){
+    $(section).hidden=!keys.length;
+    $(title).textContent=text+' · '+qty(keys.length)+' 个标的';
+    const box=$(container), sig=keys.join(',');
+    if(box.dataset.ids===sig)return;
+    box.dataset.ids=sig;box.replaceChildren();
+    for(const key of keys){
+      const el=document.createElement('button');el.dataset.id=key;el.textContent=key.slice(2);
+      el.disabled=!byId.has(key);
+      el.title=byId.get(key)?.name||'尚无可用日线';box.append(el);
+    }
+  }
+  function renderStages(u){
+    const stages=u.stages||[], step=u.step||0, audit=u.review||{}, s=u.screening||{};
+    $('syncProgress').hidden=!stages.length;
+    $('syncStages').innerHTML=stages.map(({name,at},i)=>{
+      const kind=i<step?'done':i===step?'next':'';
+      const done=audit.combined?.includes(i+1)?'已合并':'已检查';
+      const state=i<step?done:i===step?(u.running&&at<=Date.now()/1000?'检查中':'下一步'):'待检查';
+      return '<li class="'+kind+'"><span>'+escapeHTML(name)+'</span><time title="'+localDateTime(at)+'">'+
+        localDateTime(at).slice(5)+'</time><small>'+state+'</small></li>';
+    }).join('');
+    $('syncVerdict').textContent=audit.market==='ready'?'市场日文件已核对 · 跨源比对 '+qty(audit.compared)+' 只':
+      audit.market==='waiting'?(u.cloud?'全市场日文件待下次核验':'全市场日文件暂未就绪，将自动补查'):
+      audit.market==='installed'?'已复用本地历史日线':'';
+    const fresh=s.ready&&!s.stale&&s.day===u.day;
+    $('syncPicks').dataset.final=String(!!(fresh&&!s.preliminary&&!s.running));
+    $('syncPicks').textContent=s.running?'选股中 · '+(s.note||'正在计算'):s.error||
+      (fresh?(s.preliminary?['初选名单',...(s.waitingFor||[])].join(' · '):'正式名单已更新'):'等待当日选股数据');
+    drawGaps('syncConflicts','conflictTitle','conflictRows',audit.conflicts||[],'日线价量待核查');
+    onConflicts(u.day,audit.conflicts||[]);
+  }
+  function showCloudSync(cloud){
+    $('cloudPanel').hidden=false;
+    $('cloudSaved').textContent='上次发布 '+localDateTime(cloud.saved/1000);
+    $('cloudSaved').title=cloud.source?'GitHub 版本 '+cloud.source.slice(0,12):'';
+    $('cloudLogout').hidden=!cloud.signedIn;
+    $('updateMenu').querySelector('h3').textContent='云端日线';
+    $('updates').setAttribute('aria-label','查看云端日线更新');
+    $('updates').dataset.cloud='true';
+    $('nextClose').parentElement.hidden=false;
+    $('retryRow').hidden=true;
+    $('updateState').textContent='云端日线';
+    $('syncHint').textContent='显示已发布的行情和选股结果。计划时间为本机时间，市场日期按美东时间显示。';
+    $('checkNow').lastElementChild.textContent='刷新网页行情';
+  }
+  function renderUpdate(u){
+    const busy=u.running||u.queued, state=busy?'loading':u.phase;
+    $('updates').dataset.phase=state;
+    $('updateState').textContent=busy?'更新中':u.error?'待重试':'自动更新';
+    $('targetDay').textContent=u.day?u.day+' 美东':'';
+    $('syncNote').textContent=[u.error,u.message,u.backlog?'另有 '+u.backlog+' 个交易日待复查':''].filter(Boolean).join(' · ');
+    $('syncStocks').textContent=qty(u.stocks)+' / '+qty(u.stockTotal);
+    $('syncIndices').textContent=qty(u.indices)+' / '+qty(u.indexTotal);
+    renderStages(u);
+    $('lastCheck').textContent=localDateTime(u.checked);
+    $('nextClose').textContent=localDateTime(u.next);
+    $('nextRetry').textContent=localDateTime(u.retry);
+    $('retryRow').hidden=!u.retry;
+    drawGaps('syncGaps','gapTitle','gapRows',u.missingSymbols||[],'暂无有效日线');
+    drawGaps('syncEmpty','emptyTitle','emptyRows',u.emptySymbols||[],'无成交记录');
+    $('checkNow').disabled=busy;
+    $('checkNow').lastElementChild.textContent=busy?'正在检查…':'检查更新';
+    if(u.cloud){
+      showCloudSync(u.cloud);
+      if(u.overdue){
+        $('updateState').textContent=u.overdue==='market'?'行情过期':'核验超时';
+        $('updates').setAttribute('aria-label',u.error);
+        $('nextClose').parentElement.hidden=!u.next;
+        if(u.screening?.stale)window.dispatchEvent(new CustomEvent('screen-overdue',{detail:u.error}));
+      }
+      userChecking=false;
+      return;
+    }
+    if(!busy&&userChecking){
+      userChecking=false;
+      notify(u.added?'已新增 '+qty(u.added)+' 条日线':u.error?'部分数据源暂不可用，稍后自动重试':'已检查，没有新增日线');
+    }
+  }
+  $('checkNow').onclick=async()=>{
+    if(publishedTerminal){
+      $('checkNow').disabled=true;
+      account.check();
+      try{return await check({manual:true})}
+      finally{$('checkNow').disabled=false}
+    }
+    $('checkNow').disabled=true;userChecking=true;
+    try{
+      const r=await fetch('/api/update/check',{method:'POST',headers:{'X-Atlas-Request':'update'}});
+      if(!r.ok)throw Error();
+    }catch{userChecking=false;notify('检查失败，请稍后重试')}
+    return check({afterWrite:true});
+  };
+  function offline(){
+    $('updates').dataset.phase='error';$('updateState').textContent='服务离线';
+    $('syncNote').textContent='未连上行情服务，请检查连接后重试。';
+    $('checkNow').disabled=false;$('checkNow').lastElementChild.textContent='重新连接';
+    userChecking=false;
+  }
+  return {render:renderUpdate,offline};
+}

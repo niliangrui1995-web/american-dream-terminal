@@ -19,6 +19,7 @@ import uuid
 import requests
 
 import cloud_blocks as blocks
+from cloud_ledger import LedgerCache
 import close_review
 import company_logos
 import daily_store as store
@@ -445,12 +446,14 @@ def _publish_once(sender, offline, deploy_site, now, phase):
     same = (all(info[field] == before.get(field) for field in
                 ("asof", "version", "count", "identity", "basis", "layout", "ledgerThrough"))
             and info["builder"] == before.get("builder") and marks == old)
+    cache = None if same else LedgerCache(DATA / "updates" / "cloud-ledgers-v1.gz", info["builder"],
+                                         snapshot, pricing.book)
 
     def resources():
         if deploy_site:
             yield "site", blocks.site_block(), ""
         if not same:
-            yield from blocks.market_blocks(snapshot, pricing, old, marks=marks)
+            yield from blocks.market_blocks(snapshot, pricing, old, marks=marks, cache=cache)
         yield "api", api, ""
 
     def validate():
@@ -468,6 +471,8 @@ def _publish_once(sender, offline, deploy_site, now, phase):
     phase.name = "publish"
     result = upload(sender, state, info, resources(), validate=validate, rebuild_quarters=not same)
     phase.name = "readback"
+    if cache:
+        cache.save()
     path = DATA / "updates" / "cloud-progress.json"
     progress = read_json(path, {})
     if progress.get("pendingPublish") == dict(day=status["day"], signature=info["screen"]["signature"]):

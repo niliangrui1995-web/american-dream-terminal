@@ -149,14 +149,17 @@ Nasdaq 未标明市值日期时，核对采集时间是否在对应收盘可用�
 
 ```powershell
 .\.venv\Scripts\python.exe -B -X utf8 -m unittest -v
-node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_sessions.cjs test_terminal_ui_qa.cjs test_logos.cjs test_valuation.cjs test_clocks.cjs test_zone_map.cjs
+node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_sessions.cjs test_terminal_ui_qa.cjs test_logos.cjs test_valuation.cjs test_clocks.cjs test_zone_map.cjs test_market_sync.cjs
 ```
 
-更新与选股测试使用临时数据库和模拟行情。依赖已有基础行情的接口测试在缺少本地文件时跳过。Node.js 只用于前端测试。
+更新与选股测试使用临时数据库和模拟行情。依赖已有基础行情的接口测试在缺少本地文件时跳过。前端和 [Worker 测试](cloud/README.md#验收) 使用 Node.js，启动本机终端无需安装 Node.js。
 
 | 文件 | 用途 |
 | --- | --- |
-| `terminal.py`、`web/` | 本机 HTTP 服务、搜索和图表 |
+| `terminal.py`、`web/app.js` | 本机 HTTP 服务、行情目录和终端交互 |
+| `web/names.js`、`web/chart.js`、`web/screen.js` | 名称匹配和搜索排序、K 线图表、选股报告 |
+| `web/market-sync.js`、`web/updates.js`、`web/profile.js` | 行情和选股共用的状态检查、更新面板、独立的账号同步 |
+| `cloud_once.py`、`cloud_blocks.py`、`cloud_ledger.py` | 按次发布、行情分块、复权明细的增量核算 |
 | `intraday.py`、`web/sessions.js`、`web/intraday.js` | 分时来源、开收盘日历、时段校验和交互 |
 | `quote_feed.py`、`valuation.py`、`web/valuation.js` | 按证券隔离的短期缓存、财报和预测、市盈率计算和界面 |
 | `market_paths.py`、`market_sessions.py`、`market_snapshot.py` | 数据路径、交易日历、合并后的证券目录和日线 |

@@ -11,7 +11,13 @@ function createAccountProfile(seed,io){
   let current=seed.fields, fields={...current}, revision=seed.revision;
   let edits=[], batch=null, busy=null, changed=()=>{}, timer=0, stopped=false;
   let retry=1000, needsRead=false, status='saved', basePrefs, baseScale;
-  const state=next=>{status=next;io.status(next)};
+  const label=()=>status==='saved'&&!Object.hasOwn(current,'watch')?'defaults':status;
+  let displayed=label();
+  function state(next){
+    status=next;
+    const value=label();
+    if(displayed!==value){displayed=value;io.status(value)}
+  }
   function project(){
     const before=fields;
     fields={...current};
@@ -99,6 +105,13 @@ function createAccountProfile(seed,io){
   // A focus event, opening the sidebar and switching tabs can arrive together.
   // Reuse the pending read. A newer version notification still forces a recheck.
   function check(){return busy??sync()}
+  // Browsers often dispatch focus, online and visibility in one burst. Never
+  // delay an edit, an explicit refresh or a newer revision notification.
+  function wake(){
+    if(stopped||busy)return;
+    if(edits.length)return check();
+    schedule(75);
+  }
   function get(key,fallback){
     return Object.hasOwn(fields,key)?copy(fields[key]):fallback;
   }
@@ -222,8 +235,8 @@ function createAccountProfile(seed,io){
     edit('recent',(old=[])=>row?[row,...old.filter(r=>r[0]!==id)].slice(0,30):[],180);
     return list('recent');
   }
-  return {tag,get,put,attach,pin,order,visit,list,replaced,sync,check,close,
-    status:()=>status==='saved'&&!Object.hasOwn(current,'watch')?'defaults':status,
+  return {tag,get,put,attach,pin,order,visit,list,replaced,sync,check,wake,close,
+    status:label,
     dirty:()=>!!edits.length,
     event(key,version){
       if(key!==tag)close();
@@ -289,11 +302,9 @@ if(typeof document!=='undefined'&&document.documentElement.hasAttribute('data-pu
     }
   });
   notify(seed.tag,seed.revision);
-  addEventListener('online',profile.check);
-  addEventListener('focus',profile.check);
-  document.addEventListener('visibilitychange',()=>{
-    if(!document.hidden||profile.dirty())profile.check();
-  });
+  addEventListener('online',profile.wake);
+  addEventListener('focus',profile.wake);
+  document.addEventListener('visibilitychange',profile.wake);
   addEventListener('pagehide',()=>{if(profile.dirty())profile.sync()});
   addEventListener('beforeunload',event=>{
     if(profile.dirty()&&profile.status()==='pending'){

@@ -350,9 +350,9 @@ window.securityNames = {
 // The optional local directory contains labels only. A symbol can change hands,
 // so an entry is bound to the exchange and full name in the instrument catalog.
 window.companySearch = {
-  async load() {
+  async load(signal) {
     try {
-      const response = await fetch('/company-names.local.json', {cache:'no-store'});
+      const response = await fetch('/company-names.local.json', {cache:'no-store',signal});
       if (response.ok) {
         const directory = await response.json();
         if (directory?.format === 1 && directory.entries) return directory.entries;
@@ -369,4 +369,38 @@ window.companySearch = {
     const useLocal = entry.labels.length && !/[\u3400-\u9fff]/.test(builtIn[0] || '');
     return [...new Set(useLocal ? [...entry.labels, ...builtIn] : [...builtIn, ...entry.labels])];
   }
+};
+
+window.companySearch.normalize=s=>s.normalize('NFKC').toLowerCase().replace(/[\s.&^,_\-\/·・]/g,'');
+window.companySearch.createLookup=function(byId,defaults=()=>[]){
+  const normal=window.companySearch.normalize,isIndex=t=>t.category==='index';
+  function rank(t,q,raw){
+    if(raw.startsWith('^')&&!isIndex(t))return 99;
+    if(raw===t.symbol.toLowerCase()||raw==='^'+t.symbol.toLowerCase())return 0;
+    if(t.code===q)return 1;
+    if(t.labels.includes(q))return 2;
+    if(t.code.startsWith(q))return 3;
+    if(t.labels.some(x=>x.startsWith(q)))return 4;
+    if(t.en.startsWith(q))return 5;
+    // Short initials should match a name prefix, not the middle of "pingguo".
+    if(!/^[a-z]{1,2}$/.test(q)&&t.labels.some(x=>x.includes(q)))return 6;
+    if(t.code.includes(q))return 7;
+    if(t.en.includes(q))return 8;
+    return 99;
+  }
+  return function lookup(raw,group='all'){
+    const q=normal(raw);
+    const allow=t=>group==='all'||(group==='index')===isIndex(t);
+    if(!q){
+      const ids=defaults(group);
+      return [...new Set(ids)].map(id=>byId.get(id)).filter(t=>t&&allow(t)).slice(0,18);
+    }
+    const results=[],lower=raw.toLowerCase();
+    for(const t of byId.values()){
+      if(!allow(t))continue;
+      const v=rank(t,q,lower);if(v<99)results.push([v,t]);
+    }
+    results.sort((a,b)=>a[0]-b[0]||a[1].rank-b[1].rank||a[1].symbol.localeCompare(b[1].symbol));
+    return results.map(x=>x[1]);
+  };
 };

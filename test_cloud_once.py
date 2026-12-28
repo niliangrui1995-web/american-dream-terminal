@@ -5,6 +5,7 @@ import hashlib
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -18,14 +19,24 @@ import cloud_once as once
 
 
 class BlockTests(unittest.TestCase):
-    def test_intraday_eligibility_invalidates_market_builder_revision(self):
+    def test_market_dependencies_invalidate_market_builder_revision(self):
         original = Path.read_bytes
         before = blocks.builder_revision()
-        for name in ("intraday.py", "quote_feed.py", "market_sessions.py"):
+        for name in ("intraday.py", "quote_feed.py", "market_sessions.py", "cloud_ledger.py", "price_basis.py"):
             def changed(p):
                 return original(p) + (b"\n# simulated update" if p.name == name else b"")
             with self.subTest(name=name), patch.object(Path, "read_bytes", changed):
                 self.assertNotEqual(blocks.builder_revision(), before)
+
+    def test_published_page_loads_all_modules_and_sync_before_the_terminal(self):
+        site = blocks.site_block()
+        page = gzip.decompress(blocks.extract(site, "index.html")).decode()
+        scripts = re.findall(r'<script[^>]+src="([^"]+)"', page)
+        for name in ("market-sync.js", "updates.js", "names.js"):
+            self.assertLess(scripts.index(name), scripts.index("app.js"))
+        self.assertLess(scripts.index("app.js"), scripts.index("screen.js"))
+        for name in scripts:
+            self.assertEqual(gzip.decompress(blocks.extract(site, name)), (blocks.WEB / name).read_bytes())
 
     def test_private_labels_are_optional_but_other_assets_are_required(self):
         with TemporaryDirectory() as temp:
@@ -306,7 +317,7 @@ class OneShotTests(unittest.TestCase):
         self.screen.root.mkdir()
         (self.screen.root / "strategy.tdx").write_text("C>0;", encoding="utf-8")
         (self.screen.root / "strategy.json").write_text("{}", encoding="utf-8")
-        self.pricing = Mock(error="")
+        self.pricing = Mock(error="", book=None)
         self.pricing.quotes.return_value = dict(version=10, identityRevision="123",
                                                  through=self.day, revision="basis")
         self.caps = dict(version=10, identityRevision="123", day=self.day, caps={"s:A": 5})
@@ -491,7 +502,17 @@ class OneShotTests(unittest.TestCase):
         sender.publish.return_value = "new"
         sender.block.side_effect = lambda slot, payload, stamp: blocks.digest(payload)
         market = self.enterContext(patch.object(blocks, "market_blocks", return_value=[]))
+        checkpoint = self.enterContext(patch.object(once, "LedgerCache"))
+        sender.publish.side_effect = ValueError("readback")
+        with self.assertRaisesRegex(ValueError, "readback"):
+            once.publish_once(sender, now=self.now)
+        checkpoint.return_value.save.assert_not_called()
+        sender.publish.side_effect = None
+        sender.reset_mock()
+        market.reset_mock()
         once.publish_once(sender, now=self.now)
+        self.assertIs(market.call_args.kwargs["cache"], checkpoint.return_value)
+        checkpoint.return_value.save.assert_called_once()
         saved = once.read_json(path)
         self.assertNotIn("pendingPublish", saved)
         self.assertEqual(saved["published"], dict(day=self.day, revision="new"))
@@ -512,6 +533,7 @@ class OneShotTests(unittest.TestCase):
         once.publish_once(sender, now=self.now)
         # A UI-only commit publishes its new provenance without a price scan.
         market.assert_called_once()
+        checkpoint.return_value.save.assert_called_once()
         self.assertEqual(once.prior_keys(sender.state.return_value), blocks.history_keys(self.snap))
         self.assertEqual(sender.publish.call_args.args[1]["source"], "b"*40)
         sender.block.assert_called_once()

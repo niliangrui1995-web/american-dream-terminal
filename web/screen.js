@@ -30,7 +30,7 @@
     return group==='all'||group===r.status;
   }
   const pageSize=80;
-  let report=null, key='rps120', order=-1, page=0, group='pass', current='', rows=[], timer, token=0;
+  let report=null, key='rps120', order=-1, page=0, group='pass', current='', rows=[], token=0;
   let dictionary=new Map(), fresh=false;
   let primary=null,different=new Set();
   const modeText=m=>({tdx:'通达信兼容',window:'窗口最大回撤',custom:'自定义'})[m]||'';
@@ -408,19 +408,16 @@
       data.version===(state.reportVersion??state.version)&&data.day===state.day&&
       (!catalogRevision||data.cloudRevision===catalogRevision);
   }
-  async function poll(catalogChanged=false){
-    clearTimeout(timer);
-    if(publishedTerminal&&document.hidden)return;
-    // Wait for market-ready before matching screened caps to the security directory.
-    if(catalogVersion<0)return;
+  async function applyScreen(state,catalogChanged,live,options){
+    if(catalogVersion<0||!live())return;
     const seq=++token;
-    let wait=45000;
     try{
-      const state=await load('/api/screen/status');
-      if(seq!==token)return;
+      if(!state){
+        expire('未连上选股服务，请稍后重试。');
+        $('screenRun').disabled=false;
+        return;
+      }
       $('screenRun').disabled=state.running;
-      if(state.cloud)wait=dialog.open?30000:120000;
-      if(state.running)wait=1800;
       const obsolete=state.stale||state.waiting||state.version!==catalogVersion||
         (state.reportVersion!=null&&state.reportVersion!==catalogVersion)||
         (catalogRevision&&state.cloud?.revision!==catalogRevision);
@@ -436,11 +433,11 @@
       if(!ready||changed)invalidate();
       if(obsolete)switchReportEmpty();
       if(changed){
-        const reply=await load('/api/screen');
-        if(seq!==token)return;
+        const reply=await load('/api/screen',options);
+        if(seq!==token||!live())return;
         if(!matchesBatch(reply,state)){
           notice('行情与选股正在切换，稍后自动核对。');
-          wait=5000;return;
+          return 5000;
         }
         primary=reply;switchReport(false);
         $('screenOpen').dataset.preview=String(!!report.preliminary);
@@ -473,22 +470,23 @@
         if(dialog.open)render();
       }
     }catch{
-      if(seq!==token)return;
+      if(seq!==token||!live())return;
       invalidate();
       $('screenRun').disabled=false;
       notice('未连上选股服务，请稍后重试。');
-    }finally{if(seq===token)timer=setTimeout(poll,wait)}
+      return 30000;
+    }
   }
   $('screenOpen').onclick=()=>{
     closePopups();showList(false);
-    dialog.showModal();render();revealChoice(true);poll();
+    dialog.showModal();render();revealChoice(true);marketSync.check();
   };
   $('screenRun').onclick=async()=>{
     $('screenRun').disabled=true;
     try{
       const res=await fetch('/api/screen/run',{method:'POST',headers:{'X-Atlas-Request':'update'}});
       if(!res.ok)throw Error();
-      poll();
+      marketSync.check({afterWrite:true});
     }catch{$('screenRun').disabled=false;notice('未能发起选股，请稍后重试。')}
   };
   onlySingle.onchange=screenOnlySingle.onchange=e=>{
@@ -576,9 +574,8 @@
     endScreenSequence();updateUniverse();
     if(dialog.open&&report)filterList(false);
   });
-  if(publishedTerminal)document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()});
-  window.addEventListener('market-changing',()=>{++token;clearTimeout(timer);invalidate()});
+  marketSync.connect(applyScreen);
+  window.addEventListener('market-changing',()=>{++token;invalidate()});
   window.addEventListener('screen-overdue',e=>{expire(e.detail)});
-  window.addEventListener('market-ready',()=>poll(true));
-  if(catalogVersion>=0)poll();
+  if(catalogVersion>=0)marketSync.check({catalog:true});
 })();

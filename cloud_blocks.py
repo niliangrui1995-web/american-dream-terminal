@@ -27,7 +27,7 @@ SITE = (
     "app.css", "app.js", "chart.js", "company-names.local.json", "dream.ico",
     "dream.svg", "icons.js", "index.html", "names.js", "quotes.js",
     "screen.css", "screen.js", "watchlist.js", "sessions.js", "intraday.js", "intraday.css", "valuation.js",
-    "clocks.js", "zone-map.js", "timezones.json", "profile.js",
+    "clocks.js", "zone-map.js", "timezones.json", "profile.js", "market-sync.js", "updates.js",
 )
 
 
@@ -40,7 +40,7 @@ def builder_revision():
     root = Path(__file__).resolve().parent
     return digest(encode([
         (name, digest((root / (name + ".py")).read_bytes()))
-        for name in ("cloud_blocks", "market_paths", "market_snapshot", "intraday", "quote_feed", "market_sessions",
+        for name in ("cloud_blocks", "cloud_ledger", "market_paths", "market_snapshot", "intraday", "quote_feed", "market_sessions",
                      "daily_store", "listing_history",
                      "security_master", "price_basis", "corporate_actions", "universe")
     ]))
@@ -101,13 +101,19 @@ def history_keys(snapshot):
     return [digest(encode(["us-day-1", stamps, part])) for part in spans]
 
 
-def _base_rows(snapshot, kind):
+def _base_rows(snapshot, kind, wanted=None):
     path, flag = snapshot.files[kind]
+    where, params = "", []
+    if wanted is not None:
+        names = sorted(k[2:] for k in wanted if k.startswith(kind + ":") and k in snapshot.original)
+        if not names:
+            return
+        where, params = "WHERE symbol IN (SELECT unnest(?))", [names]
     with duckdb.connect(config={"threads": 2, "memory_limit": "640MB"}) as db:
         store.base_view(db, path, getattr(snapshot, "repaired", ()) if kind == "s" else ())
         query = db.execute(
             f"""SELECT symbol, date_et::VARCHAR, open, high, low, close, volume, source, {flag}
-                FROM daily_base ORDER BY symbol, date_et""")
+                FROM daily_base {where} ORDER BY symbol, date_et""", params)
         records = itertools.chain.from_iterable(iter(lambda: query.fetchmany(15000), []))
         for symbol, group in itertools.groupby(records, key=lambda row: row[0]):
             key = kind + ":" + symbol
@@ -116,11 +122,15 @@ def _base_rows(snapshot, kind):
                 yield key, [row[1:] for row in group if row[1] >= floor]
 
 
-def _recent_rows(snapshot):
+def _recent_rows(snapshot, wanted=None):
     if snapshot.version and snapshot.dbfile.is_file():
+        where, params = "", [snapshot.version]
+        if wanted is not None:
+            where = "AND ticker IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(sorted(wanted)))
         with store.connect(snapshot.dbfile) as db:
-            query = db.execute("""SELECT ticker, day, open, high, low, close, volume, source
-                                  FROM bars WHERE seq<=? ORDER BY ticker, day""", (snapshot.version,))
+            query = db.execute(f"""SELECT ticker, day, open, high, low, close, volume, source
+                                   FROM bars WHERE seq<=? {where} ORDER BY ticker, day""", params)
             for key, group in itertools.groupby(query, key=lambda row: row[0]):
                 if key not in snapshot.items:
                     continue
@@ -130,12 +140,13 @@ def _recent_rows(snapshot):
                 yield key, [(*r[1:], key.startswith("s:") and r[6] == 0) for r in group if r[1] >= floor]
 
 
-def histories(snapshot):
+def histories(snapshot, *, wanted=None):
     """Merge the two ordered cursors with the terminal's existing identity filters."""
     seen = set()
-    base = itertools.chain(_base_rows(snapshot, "i"), _base_rows(snapshot, "s"))
+    subset = {"wanted": wanted} if wanted is not None else {}
+    base = itertools.chain(_base_rows(snapshot, "i", **subset), _base_rows(snapshot, "s", **subset))
     ordered = heapq.merge(((k, 0, v) for k, v in base),
-                          ((k, 1, v) for k, v in _recent_rows(snapshot)))
+                          ((k, 1, v) for k, v in _recent_rows(snapshot, **subset)))
     for key, group in itertools.groupby(ordered, key=lambda row: row[0]):
         if key in seen:
             raise ValueError("证券代码排序异常")
@@ -148,18 +159,60 @@ def histories(snapshot):
                 or rows[-1][0] != meta["last"] or any(a[0] >= b[0] for a, b in zip(rows, rows[1:]))):
             raise ValueError(f"{key} 的日线与证券目录不一致")
         yield key, old, new
-    if seen != snapshot.items.keys():
+    if seen != (snapshot.items.keys() if wanted is None else wanted):
         raise ValueError("缺少证券或指数的日线")
 
 
-def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None):
+def _increments(snapshot):
+    """Include instruments without incremental rows, retaining only their keys."""
+    unseen = set(snapshot.items)
+    for key, extra in _recent_rows(snapshot):
+        unseen.remove(key)
+        yield key, extra
+    for key in sorted(unseen):
+        yield key, []
+
+
+def _publication_rows(snapshot, baseline, marks, cache):
+    """Stream the incremental cursor first. Fetch full histories only for misses."""
+    if not cache or not cache.before:
+        yield from ((k, old, extra, None) for k, old, extra in histories(snapshot))
+        return
+
+    pending = set(snapshot.items)
+    for key, extra in _increments(snapshot):
+        index = bucket(key, HISTORY_PARTS)
+        original = snapshot.original.get(key)
+        if index in baseline or not original:
+            continue
+        item = snapshot.items[key]
+        if (original["first"] != item["first"] or original["count"] + len(extra) != item["count"]
+                or (extra[-1][0] if extra else original["last"]) != item["last"]
+                or (extra and original["last"] >= extra[0][0])
+                or any(a[0] >= b[0] for a, b in zip(extra, extra[1:]))):
+            continue
+        ledger = None
+        if key.startswith("s:"):
+            ledger = cache.reuse(key, marks[index], extra)
+            if ledger is None:
+                continue
+        pending.remove(key)
+        yield key, None, extra, ledger
+    if pending:
+        yield from ((k, old, extra, None) for k, old, extra in histories(snapshot, wanted=pending))
+
+
+def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None, cache=None):
     """Only rebuild history buckets whose sources or identity boundaries changed."""
     if marks is None:
         marks = history_keys(snapshot)
     baseline = {i: {} for i, mark in enumerate(marks) if i >= len(old_keys) or old_keys[i] != mark}
     recent = collections.defaultdict(dict)
     quarters = collections.defaultdict(dict)
-    for key, old, extra in histories(snapshot):
+    # Audits always receive complete rows directly from the original sources.
+    if check is not None:
+        cache = None
+    for key, old, extra, ledger in _publication_rows(snapshot, baseline, marks, cache):
         index = bucket(key, HISTORY_PARTS)
         if old and index in baseline:
             # The edge prepends these unrounded JSON rows when serving /api/bars.
@@ -171,17 +224,20 @@ def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None):
             segments.append(period)
             quarters[period, partition][key] = pack(encode(list(group))[1:-1])
         header = dict(id=key, securityId=snapshot.items[key].get("securityId"),
-                      base=len(old), segments=segments)
+                      base=snapshot.original[key]["count"] if old is None else len(old), segments=segments)
         if quote_feed.eligible(snapshot.items[key]):
             header["intraday"] = True
         dest["r:" + key] = encode(header)
-        ledger = None
         if key.startswith("s:"):
-            ledger = pricing.ledger(snapshot, key, rows=old + extra)
-            # The global version belongs to the atomic manifest. A correction
-            # to one symbol must not invalidate all other action blocks.
-            local = {k: v for k, v in ledger.items()
-                     if k not in ("version", "revision", "identityRevision", "through")}
+            local = ledger
+            if old is not None:
+                ledger = pricing.ledger(snapshot, key, rows=old + extra)
+                # The global version belongs to the atomic manifest. A correction
+                # to one symbol must not invalidate all other action blocks.
+                local = {k: v for k, v in ledger.items()
+                         if k not in ("version", "revision", "identityRevision", "through")}
+                if cache:
+                    cache.remember(key, marks[index], extra, (extra or old)[-1], local)
             dest["a:" + key] = pack(encode(local))
         if check:
             check(key, old, extra, ledger)

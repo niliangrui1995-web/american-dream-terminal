@@ -25,12 +25,12 @@ test('the standalone terminal restricts resources before loading its first asset
   }
 });
 
-function fixture(n=1,dreamProfile){
+function fixture(n=1,dreamProfile,published=false){
   const parts = new Map(), documentListeners = {}, windowListeners={};
   class Node {
     constructor(id) {
       this.id=id;this.value='';this.checked=['onlySingle','screenOnlySingle'].includes(id);
-      this.hidden=true;this.dataset={};this.children=[];this.options=[];this.parentElement={};
+      this.hidden=true;this.dataset={};this.children=[];this.options=[];this.parentElement={};this.lastElementChild={};
       this.classes=new Set();this.listeners={};this.style={};
       this.classList={contains:k=>this.classes.has(k),add:k=>this.classes.add(k),
         remove:k=>this.classes.delete(k),toggle:(k,want)=>want?this.classes.add(k):this.classes.delete(k)};
@@ -42,7 +42,8 @@ function fixture(n=1,dreamProfile){
     addEventListener(name,cb){this.listeners[name]=cb}
     getContext(){return {clearRect(){}}}
     querySelectorAll(){return []}
-    querySelector(q){return q==='[data-dismiss]'||q==='button'||q==='b'?el(this.id+q):null}
+    querySelector(q){return q==='[data-dismiss]'||q==='button'||q==='b'||q==='h3'?el(this.id+q):null}
+    remove(){}
     replaceChildren(...a){this.children=a}
     add(a){this.children.push(a)}
     showModal(){this.open=true}
@@ -62,6 +63,7 @@ function fixture(n=1,dreamProfile){
     addEventListener:(name,fn)=>documentListeners[name]=fn,querySelectorAll:()=>[],
     querySelector:q=>q==='dialog[open]'?null:el(q)};
   const errors=[], log=[], state={version:1, status:true, count:n, failBars:false, forReview:false, generation:1};
+  if(published)el('html')['data-published']=true;
   const day='2026-11-27', first='2026-11-25';
   const name=i=>'QA'+String(i).padStart(3,'0');
   const all=Array.from({length:n},(_,i)=>name(i));
@@ -78,8 +80,14 @@ function fixture(n=1,dreamProfile){
     const symbol=id.slice(2),securityId='ID'+symbol;
     const basis={version,revision:'events',identityRevision:'issuer',through:day};
     const signature='sig'+state.generation, generated=state.generation;
+    const screening={version,day,generated,signature,ready:state.status,
+      reportVersion:state.reportVersion??version,running:false,stale:!!state.stale,cloud:{revision:state.revision}};
     switch(url.split('?')[0]){
-      case '/api/instruments':return {version,asof:day,identityRevision:'issuer',items:all.map(stock)};
+      case '/api/instruments':{
+        const reply={version,asof:day,identityRevision:'issuer',items:all.map(stock)};
+        if(state.paused)return new Promise(resolve=>{state.resume=()=>resolve(reply)});
+        return reply;
+      }
       case '/api/quotes':return {...basis,quotes:Object.fromEntries(all.map(s=>['s:'+s,[day,12,
         state.forReview?null:10,state.forReview?null:10,state.forReview?'待核实':'']]))};
       case '/api/market-caps':return {version,identityRevision:'issuer',day,caps:{},revision:'caps'};
@@ -90,8 +98,11 @@ function fixture(n=1,dreamProfile){
       case '/api/actions':
         if(state.failActions)throw Error('mock unavailable action plan');
         return {...basis,id,securityId,first,count:2,issues:[],events:[]};
-      case '/api/screen/status':return {version,day,generated,signature,ready:state.status,
-        reportVersion:state.reportVersion??version,running:false,stale:!!state.stale,cloud:{revision:state.revision}};
+      case '/api/update/status':
+        if(state.failStatus)throw Error('update service unavailable');
+        return {version,day,screening,stocks:n,stockTotal:n,indices:0,indexTotal:0,running:false,queued:false,
+          cloud:published?{revision:state.revision,saved:123,signedIn:true}:null};
+      case '/api/screen/status':return screening;
       case '/api/screen':return {version,day,generated:state.moved?generated+1:generated,signature,rows:all.map(row),samples:{50:n,120:n,250:n},
         comparison:state.comparison,counts:{pass:n},covered:n,total:n,eventsThrough:day,meta:{title:'QA',rules:['MRGC','SXHCG',''].map(name=>({name,expr:'C>0'})),
           branches:{MRGC:[],SXHCG:[]},percent:[],minMarketCap:1e10}};
@@ -103,14 +114,16 @@ function fixture(n=1,dreamProfile){
     dispatchEvent:ev=>windowListeners[ev.type]?.(ev),
     companySearch:{load:()=>({}),labels:t=>[t.name]}}, matchMedia,CustomEvent:class{constructor(type){this.type=type}},
     icon:()=>'',logo:()=>'',setupWatchlist:()=>()=>{}, ResizeObserver:class{observe(){}},
-    requestAnimationFrame:()=>1,setTimeout:()=>1,clearTimeout(){}, Option:class{},
+    requestAnimationFrame:()=>1,setTimeout:()=>1,clearTimeout(){}, Option:class{},AbortController,
+    addEventListener(){},getComputedStyle:()=>({display:'none'}),
     location:{hash:'',protocol:'mock:'},localStorage:{},history:{replaceState(){}},
     console:{error:e=>errors.push(String(e))},fetch:async url=>({ok:true,json:()=>reply(url),
       headers:{get:()=>url==='/api/screen'&&state.nextRevision||state.revision}})});
   const run=code=>vm.runInContext(code,env);
-  for(const name of ['chart.js','quotes.js','app.js','screen.js']){
+  for(const name of ['names.js','chart.js','quotes.js','market-sync.js','updates.js','app.js','screen.js']){
     const source=readFileSync(join(__dirname,'web',name),'utf8');
     run(source.replace(/^boot\(\);$/m,''));
+    if(name==='names.js')env.window.companySearch.load=()=>({});
   }
   const settle=()=>new Promise(resolve=>setImmediate(resolve));
   async function ready(){await run('refreshCatalog(true)');await settle();assert.deepEqual(errors,[])}
@@ -146,33 +159,69 @@ test('opening the list checks the account, replaces defaults, then shows the ver
   assert.equal(el('toast').textContent,'自选和偏好已同步 · 5 个标的');
 });
 
-test('the cloud refresh button checks the current snapshot in place without reopening the page',async()=>{
-  const source=readFileSync(join(__dirname,'web/app.js'),'utf8');
-  const code=source.slice(source.indexOf('async function pollUpdates('),
-    source.indexOf("document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollUpdates()"));
-  const button={}, applied=[], requests=[], notices=[], checks=[];
-  let revision='current';
-  const ui={
-    publishedTerminal:true,document:{hidden:false},location:{reload(){assert.fail('unexpected reload')}},
-    account:{check:()=>checks.push(revision)},
-    syncTimer:0,syncRequest:0,catalogVersion:3,catalogRevision:'current',
-    $:id=>id==='checkNow'?button:{hidden:true,dataset:{}},
-    clearTimeout(){},setTimeout(){return 1},
-    load:async path=>{requests.push(path);return {version:3,cloud:{revision}}},
-    refreshCatalog:async()=>{applied.push(revision)},
-    renderUpdate:()=>{button.disabled=false},notify:message=>notices.push(message)
+function publishedFixture(){
+  let checks=0;
+  const account={
+    attach(){},get:(key,fallback)=>fallback,replaced:()=>[],list:()=>[],status:()=>'saved',
+    async check(){checks++;return true}
   };
-  vm.runInNewContext(code,ui);
+  const app=fixture(2,account,true);
+  app.state.revision='current';
+  return {...app,checks:()=>checks};
+}
+
+test('the cloud refresh button reuses one status and refreshes a changed catalog in place',async()=>{
+  const {ready,el,log,state,run,checks}=publishedFixture();
+  await ready();
+  assert.equal(log.filter(p=>p==='/api/update/status').length,1);
+  const button=el('checkNow');
   await button.onclick();
-  assert.deepEqual(applied,[]);
   assert.equal(button.disabled,false);
-  assert.match(notices.pop(),/最新发布/);
-  revision='new';
+  assert.match(el('toast').textContent,/最新发布/);
+  assert.equal(log.filter(p=>p==='/api/instruments').length,1);
+  state.revision='new';
   await button.onclick();
-  assert.deepEqual(applied,['new']);
-  assert.deepEqual(requests,['/api/update/status','/api/update/status']);
-  assert.deepEqual(checks,['current','new']);
-  assert.match(notices.pop(),/已加载/);
+  assert.equal(run('catalogRevision'),'new');
+  assert.equal(log.filter(p=>p==='/api/instruments').length,2);
+  assert.equal(log.filter(p=>p==='/api/update/status').length,3);
+  assert.equal(log.includes('/api/screen/status'),false);
+  assert.equal(checks(),2);
+  assert.match(el('toast').textContent,/已加载/);
+});
+
+test('the desktop screener still works without an updater, but cloud failures disable export',async()=>{
+  const local=fixture(), cloud=publishedFixture();
+  local.state.failStatus=true;
+  await local.ready();
+  assert.equal(local.log.includes('/api/screen/status'),true);
+  assert.equal(local.run("screenLists.get('pass').size"),1);
+  await cloud.ready();
+  cloud.state.failStatus=true;
+  await cloud.run('marketSync.check()');
+  assert.equal(cloud.log.includes('/api/screen/status'),false);
+  assert.equal(cloud.el('screenSave').disabled,true);
+  assert.equal(cloud.run("screenLists.size"),0);
+  cloud.state.failStatus=false;
+  await cloud.run('marketSync.check()');
+  assert.equal(cloud.run("screenLists.get('pass').size"),2);
+});
+
+test('a delayed catalog arriving after hiding cannot replace the current view',async()=>{
+  const {ready,state,run,settle}=publishedFixture();
+  await ready();
+  state.revision='next';
+  state.paused=true;
+  const pending=run('marketSync.check()');
+  await settle();
+  run('document.hidden=true;resumeMarket()');
+  state.paused=false;
+  state.resume();
+  await pending;
+  assert.equal(run('catalogRevision'),'current');
+  run('document.hidden=false;resumeMarket()');
+  await settle();
+  assert.equal(run('catalogRevision'),'next');
+  assert.equal(run("screenLists.get('pass').size"),2);
 });
 
 test('zero stays neutral while genuine small moves retain their direction',async()=>{

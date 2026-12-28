@@ -68,6 +68,12 @@ def checked_plan(actions, symbol, days, opens, closes, volumes, baseline):
     return plan
 
 
+def checked_rows(book, symbol, rows, baseline):
+    """Apply the same event and gap checks to a series or a verified continuation."""
+    return checked_plan(book, symbol, [r[0] for r in rows], np.asarray([r[1] for r in rows]),
+                        np.asarray([r[4] for r in rows]), np.asarray([r[5] for r in rows]), baseline)
+
+
 def last_pair(rows, plan=None):
     indices = [i for i, row in enumerate(rows) if row[5] is None or row[5] > 0]
     if not indices:
@@ -180,11 +186,7 @@ class QuoteBasis:
         if (not rows or len(rows) != snapshot.items[key]["count"]
                 or rows[-1][0] != snapshot.items[key]["last"]):
             raise ValueError("报价与当前日线不一致")
-        days = [r[0] for r in rows]
-        plan = checked_plan(self.book, key[2:], days, np.asarray([r[1] for r in rows]),
-                            np.asarray([r[4] for r in rows]), np.asarray([r[5] for r in rows]),
-                            snapshot.baseline["s"])
-        return rows, plan
+        return rows, checked_rows(self.book, key[2:], rows, snapshot.baseline["s"])
 
     def ledger(self, snapshot, key, *, rows=None):
         with self.lock:

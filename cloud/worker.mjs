@@ -26,7 +26,8 @@ const baseResources = [
 ];
 // Sites published before the clocks or valuation panel remain readable.
 const clockResources = ["clocks.js", "zone-map.js", "timezones.json"];
-const resources = new Set([...baseResources, "valuation.js", "profile.js", ...clockResources]);
+const updateResources = ["market-sync.js", "updates.js"];
+const resources = new Set([...baseResources, "valuation.js", "profile.js", ...clockResources, ...updateResources]);
 const slots = ["site", "api", ...Array.from({length: 256}, (_, i) => "h"+i),
   ...Array.from({length: 16}, (_, i) => "d"+i)];
 const allow = new Set(slots);
@@ -125,8 +126,9 @@ function split(slot, bytes) {
   }
   if (length+n+4!==bytes.byteLength) throw Error("size");
   if (slot==="site" && baseResources.some(name=>!fields[name])) throw Error("site");
-  if (slot==="site" && clockResources.some(name=>fields[name]) && clockResources.some(name=>!fields[name]))
-    throw Error("incomplete clock resources");
+  if (slot==="site") for (const group of [clockResources,updateResources]) {
+    if (group.some(name=>fields[name]) && group.some(name=>!fields[name]))throw Error("incomplete resources");
+  }
   if (slot==="api" && Object.values(paths).some(name=>!fields[name])) throw Error("api");
   const stamp=slot[0]==="d"?directoryStamp(fields,bytes,n+4):"";
   return {header,offset:n+4,stamp,keys:Object.keys(fields).filter(k=>!k.startsWith("a:")&&k!=="@parts").length};
@@ -268,6 +270,21 @@ export class TerminalStore extends DurableObject {
     return entry && {...entry,reply:this.#read("/", "index.html")};
   }
   syncProfile(session,tag,change,check) {
+    if(!change){
+      // A normal poll needs a single SQLite statement. Check the account
+      // before the version, and leave unchanged profile JSON inside SQLite.
+      const row=this.db.exec(`SELECT CASE
+          WHEN json_extract(c.v,'$.tag') IS NOT ? THEN 412
+          WHEN CAST(json_extract(c.v,'$.revision') AS TEXT)=? THEN 204
+          ELSE c.v END AS result
+        FROM profile_sessions p JOIN google_sessions s ON p.digest=s.digest
+        JOIN control c ON c.k='profile:'||p.account
+        WHERE p.digest=? AND s.expires>?`,tag,check??null,session,Math.floor(Date.now()/1000)).toArray()[0];
+      if(!row)return {code:401};
+      if(typeof row.result==="number")return {code:row.result};
+      const {revision,fields}=JSON.parse(row.result);
+      return {code:200,value:{tag,revision,fields}};
+    }
     return this.ctx.storage.transactionSync(()=>{
       const link=this.db.exec(`SELECT p.account FROM profile_sessions p
         JOIN google_sessions s ON s.digest=p.digest
@@ -277,9 +294,8 @@ export class TerminalStore extends DurableObject {
       // An older tab can now have the cookie of a different account. Never
       // return the new account's data or accept the old document's changes.
       if(profile.tag!==tag)return {code:412};
-      if(!change && check===String(profile.revision))return {code:204};
       let code=200;
-      if(change && !profile.seen.includes(change.request)){
+      if(!profile.seen.includes(change.request)){
         if(change.revision!==profile.revision)code=409;
         else {
           Object.assign(profile.fields,change.fields);

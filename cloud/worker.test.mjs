@@ -523,7 +523,7 @@ test("only the login page is public and publishing is independently authenticate
   assert.equal(landing.headers.get("Cache-Control"), "no-store");
   assert.match(await landing.text(), /accounts\.google\.com\/gsi\/client/);
   for (const path of ["/api/screen", "/api/instruments", "/api/quotes","/api/bars?id=s:SPCX",
-    "/api/timezone","/clocks.js","/zone-map.js","/timezones.json",
+    "/api/timezone","/clocks.js","/zone-map.js","/timezones.json","/market-sync.js","/updates.js",
     forecastPath,"/api/valuation?id=s:SPCX&feed=reported","/valuation.js",
     "/api/actions?id=s:SPCX","/api/market-caps","/api/logo?id=s:SPCX&v="+logoTag,"/api/update/status","/api/screen/status",
     "/api/health","/api/sparks","/app.js","/company-names.local.json"]) {
@@ -769,6 +769,54 @@ function setupProfiles(t){
   }
   return {app,login,client};
 }
+
+test("an unchanged profile takes one statement and never returns the stored document",async t=>{
+  const {app,login}=setupProfiles(t);
+  const owner=await login(), guest=await login(secondary);
+  const sql=t.mock.method(app.store.db,"exec");
+  for(const [user,tag,expected] of [[owner,owner.seed.tag,204],[guest,owner.seed.tag,412],
+    [guest,guest.seed.tag,204],[owner,guest.seed.tag,412]]){
+    sql.mock.resetCalls();
+    const result=await user.get({"X-Dream-Profile":tag,"X-Dream-Version":"0"});
+    assert.equal(result.status,expected);
+    assert.equal(await result.text(),"");
+    assert.equal(sql.mock.callCount(),1);
+    assert.deepEqual(sql.mock.calls[0].result.toArray().map(r=>r.result),[expected]);
+  }
+  const write=await owner.post({revision:0,request:crypto.randomUUID(),fields:{watch:[row("s:SPCX")]}});
+  assert.equal(write.status,200);
+  const changed=await owner.get({"X-Dream-Version":"0"});
+  assert.equal(changed.status,200);
+  assert.deepEqual(await changed.json(),await write.json());
+  app.db.exec("UPDATE google_sessions SET expires=0");
+  assert.equal((await owner.get({"X-Dream-Version":"1"})).status,401);
+});
+
+test("focus and reconnect bursts share one account check, hidden pages still flush edits",async t=>{
+  const user=await setupProfiles(t).client();
+  const {state,account}=user;
+  const next=()=>[...state.timers.values()][0];
+  await account.check();
+  assert.equal(next().ms,10000);
+  assert.deepEqual(state.status,[]);
+  state.hidden=true;
+  account.wake();
+  assert.equal(state.timers.size,0);
+  state.hidden=false;
+  account.wake();account.wake();account.wake();
+  assert.equal(state.timers.size,1);
+  assert.equal(next().ms,75);
+  await next().fn();
+  assert.deepEqual(state.calls,[204,204]);
+  assert.deepEqual(state.status,[]);
+  account.visit("s:SPCX");
+  state.hidden=true;
+  await account.wake();
+  assert.equal(account.dirty(),false);
+  assert.equal(state.timers.size,0);
+  assert.equal(state.calls.at(-1),200);
+  assert.deepEqual((await (await user.get()).json()).fields.recent,[row("s:SPCX")]);
+});
 
 test("only enrolled pairs receive a profile, never a mixed or unverified identity",async t=>{
   const {app,login}=setupProfiles(t);
@@ -1159,6 +1207,7 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal(await (await get("/market",{cookie:quiet})).text(),homepage);
   assert.equal((await read("/clocks.js")).status,404);
   assert.equal((await read("/profile.js")).status,404);
+  assert.equal((await read("/market-sync.js")).status,404);
   const data=await (await read("/api/bars?id=s%3ASPCX")).json();
   assert.deepEqual(data.rows,[row,last]);
   assert.equal(data.securityId,"current-s:SPCX");
@@ -1244,11 +1293,14 @@ test("publication verifies complete slots and version, allows only signed-in rea
   const updatedSite={...fixture(site),"index.html":gzipSync(homepage),"valuation.js":gzipSync(valuationScript)};
   const partial=frame({...updatedSite,"clocks.js":gzipSync("incomplete")});
   assert.equal((await bridge("block",partial,{"X-Block":"site","X-Digest":sha(partial)})).status,422);
-  for(const name of ["clocks.js","zone-map.js","timezones.json","profile.js"])
+  const incomplete=frame({...updatedSite,"updates.js":gzipSync("incomplete")});
+  assert.equal((await bridge("block",incomplete,{"X-Block":"site","X-Digest":sha(incomplete)})).status,422);
+  const additions=["clocks.js","zone-map.js","timezones.json","profile.js","market-sync.js","updates.js"];
+  for(const name of additions)
     updatedSite[name]=gzipSync(readFileSync(new URL("../web/"+name,import.meta.url)));
   await upload("site",updatedSite);
   assert.equal((await publish(migration)).status,200);
-  for(const name of ["clocks.js","zone-map.js","timezones.json","profile.js"]){
+  for(const name of additions){
     const result=await read("/"+name);
     assert.equal(result.status,200);
     assert.ok(result.headers.get("Content-Type").startsWith(name.endsWith(".js")?"text/javascript":"application/json"));
@@ -1408,7 +1460,7 @@ test("seven-day session deadline is fixed and expires on the exact second",async
 
 test("published tabs recheck restored pages and sync logout only after confirmation",async ()=>{
   const source=readFileSync(new URL("../web/app.js",import.meta.url),"utf8");
-  const code=source.slice(source.indexOf("const publishedTerminal="),source.indexOf("function renderUpdate("));
+  const code=source.slice(source.indexOf("const publishedTerminal="),source.indexOf("const updatePanel="));
   const logout={},events={},sent=[],navigation=[],notice=[];
   let bus,status=204;
   class Channel {

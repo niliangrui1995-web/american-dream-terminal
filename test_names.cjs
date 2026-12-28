@@ -6,21 +6,18 @@ const vm = require('node:vm');
 const read = path => fs.readFileSync(__dirname + '/web/' + path, 'utf8');
 
 function search(fetch) {
-  const ctx = { window:{}, fetch, byId:new Map(), isIndex:t=>t.category==='index' };
+  const ctx = { window:{}, fetch, byId:new Map() };
   vm.runInNewContext(read('names.js'), ctx);
-  const app = read('app.js');
-  const normal = app.match(/^const normal=.*$/m)[0];
-  const lookup = app.slice(app.indexOf('function rank('), app.indexOf('function renderResults('));
-  vm.runInNewContext(normal + '\nthis.norm=normal;\n' + lookup, ctx);
-  const {labels, load} = ctx.window.companySearch;
+  const {labels, load, normalize, createLookup} = ctx.window.companySearch;
+  const lookup=createLookup(ctx.byId);
   function add(symbol, name, category='equity_candidate', directory={}) {
     const id = (category==='index' ? 'i:' : 's:') + symbol;
     const item = {id,symbol,name,category,exchange:'NYSE'};
     const aliases = labels(item, directory);
-    ctx.byId.set(id, {...item,labels:aliases.map(ctx.norm),code:ctx.norm(symbol),en:ctx.norm(name),rank:100});
+    ctx.byId.set(id, {...item,labels:aliases.map(normalize),code:normalize(symbol),en:normalize(name),rank:100});
     return aliases;
   }
-  const find = (q,group) => Array.from(ctx.lookup(q,group), x=>x.id);
+  const find = (q,group) => Array.from(lookup(q,group), x=>x.id);
   return {add,find,load};
 }
 

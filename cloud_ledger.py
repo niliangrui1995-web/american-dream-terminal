@@ -1,0 +1,119 @@
+"""Private, disposable checkpoints for the publisher's per-issue action ledgers."""
+from collections import defaultdict
+import gzip
+import hashlib
+import json
+import logging
+import zlib
+
+from market_snapshot import encode
+from price_basis import checked_rows, last_pair
+from screen_data import atomic
+from universe import source_symbol
+
+LOG = logging.getLogger("once")
+MAX_BYTES = 64 * 1024 * 1024
+REQUIRED_FIELDS = {"events", "issues", "blocked", "usableFrom", "pair"}
+
+
+def _read(path, builder):
+    try:
+        with gzip.open(path, "rb") as source:
+            expected = source.read(32)
+            raw = source.read(MAX_BYTES + 1)
+        if len(raw) <= MAX_BYTES and hashlib.sha256(raw).digest() == expected:
+            revision, records = json.loads(raw)
+            if revision == builder and isinstance(records, dict):
+                return records
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, EOFError, zlib.error, TypeError, RecursionError):
+        pass
+    LOG.info("复权缓存失效，本次从历史日线重建")
+    return {}
+
+
+class LedgerCache:
+    """A cache miss always selects the full, verified history path.
+
+    Bind the prefix to the immutable history bucket, security identity, exact
+    incremental rows and *effective* inputs of Actions.factors / checked_plan.
+    A global file timestamp alone would invalidate all stocks every trading day.
+    """
+
+    def __init__(self, path, builder, snapshot, book):
+        self.path, self.builder = path, builder
+        self.snapshot, self.book = snapshot, book
+        self.before = _read(path, builder) if book else {}
+        self.after = {}
+        self.approved = defaultdict(list)
+        if book:
+            for symbol, day in sorted(book.approved):
+                self.approved[symbol].append(day)
+
+    def _stamp(self, key, mark, extra):
+        item, book = self.snapshot.items[key], self.book
+        symbol, end = key[2:], item["last"]
+        name = source_symbol(symbol)
+        splits = [(day, ratio, book.ratios.get((name, day)), (name, day) in book.manual,
+                   (name, day) in book.adjusted)
+                  for day, ratio in book.splits.get(name, {}).items() if day <= end]
+        cash = [(day, amount) for day, amount in book.cash.get(name, {}).items() if day <= end]
+        inputs = [key, mark, self.snapshot.baseline["s"], item["first"], item["securityId"],
+                  item.get("issueStart"), item.get("identityIssue"), extra, splits, cash,
+                  book.segments.get(symbol), book.flags.get(symbol), self.approved.get(symbol)]
+        return hashlib.sha256(encode(inputs)).hexdigest()
+
+    def remember(self, key, mark, extra, tail, local):
+        item = self.snapshot.items[key]
+        if (self.book and self.book.through >= item["last"] and item.get("securityId")
+                and key in self.snapshot.original and local.get("count") == item["count"]):
+            self.after[key] = [self._stamp(key, mark, extra), len(extra), tail, local]
+
+    def reuse(self, key, mark, extra):
+        record = self.before.get(key)
+        item = self.snapshot.items[key]
+        if (not isinstance(record, list) or len(record) != 4 or not item.get("securityId")
+                or self.book.through < item["last"]):
+            return None
+        stamp, n, tail, ledger = record
+        original = self.snapshot.original[key]
+        if (type(n) is not int or not 0 <= n <= len(extra)
+                or not isinstance(tail, list) or len(tail) != 8
+                or tail[0] != (extra[n - 1][0] if n else original["last"])
+                or not isinstance(ledger, dict) or ledger.get("id") != key
+                or ledger.get("securityId") != item["securityId"] or ledger.get("first") != item["first"]
+                or ledger.get("count") != original["count"] + n
+                or not REQUIRED_FIELDS.issubset(ledger)
+                or stamp != self._stamp(key, mark, extra[:n])):
+            return None
+        if n == len(extra):
+            self.after[key] = record
+            return ledger
+
+        # No historical factor can change here: the active split/cash inputs
+        # match exactly. Re-evaluate the join and every new day with the normal
+        # price engine. Any ambiguity, new event or price segment needs a replay.
+        if (item.get("identityIssue") or self.book.segments.get(key[2:]) or ledger["issues"]
+                or ledger["usableFrom"] or tail[5] is None or tail[5] <= 0
+                or not any(r[5] is not None and r[5] > 0 for r in extra[n:])):
+            return None
+        rows = [tail, *extra[n:]]
+        plan = checked_rows(self.book, key[2:], rows, self.snapshot.baseline["s"])
+        if plan.events or plan.issues or plan.warnings or plan.usable_from:
+            return None
+        updated = dict(ledger, count=item["count"], pair=last_pair(rows, plan))
+        self.remember(key, mark, extra, rows[-1], updated)
+        return updated
+
+    def save(self):
+        """Replace the checkpoint only after the caller verified a complete publication."""
+        if not self.after or self.after == self.before:
+            return
+        raw = encode([self.builder, self.after])
+        if len(raw) > MAX_BYTES:
+            return
+        try:
+            atomic(self.path, gzip.compress(hashlib.sha256(raw).digest() + raw, compresslevel=2, mtime=0))
+        except OSError:
+            LOG.warning("未能保存复权缓存，下次按需重新核算")
