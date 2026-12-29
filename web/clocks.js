@@ -97,7 +97,14 @@
     if(previous)window.dispatchEvent(new Event('dreamthemechange'));
   }
   let device=deviceZone(),ip=zone(boot?.zone),adjusted=reconcile(ip,device);
-  theme(reading(adjusted||ip||device,Date.now()));
+  let localZone=adjusted||ip||device;
+  theme(reading(localZone,Date.now()));
+  // Use the displayed zone, but apply the rules on the date of each checkpoint.
+  // A trip can change this zone even when the device stays on its home clock.
+  if(!landing)window.dreamLocalDateTime=ms=>{
+    const item=reading(localZone,ms);
+    return item.date+' '+item.time.slice(0,5);
+  };
 
   const suffix=!landing&&window.dreamProfile?.tag?'.'+window.dreamProfile.tag:'';
   const preference='atlas.clockLocation'+suffix;
@@ -118,6 +125,10 @@
   function paint(){
     const now=Date.now(),bj=reading(beijing,now),exchange=reading(ny,now),local=reading(geo||adjusted||ip||device,now);
     const merged=local.offset===bj.offset;
+    if(localZone.name!==local.place.name){
+      localZone=local.place;
+      if(!landing)window.dispatchEvent(new Event('dreamzonechange'));
+    }
     theme(local);
     el('localClock').hidden=merged;
     function draw(id,item){

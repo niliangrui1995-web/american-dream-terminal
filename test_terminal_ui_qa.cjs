@@ -273,6 +273,32 @@ test('the cloud refresh button reuses one status and refreshes a changed catalog
   assert.equal(el('screenSave').disabled,true);
 });
 
+test('travel updates preview and cloud timestamps without changing the trade date or requesting bars',async()=>{
+  const {ready,el,run,log}=publishedFixture();
+  run("window.dispatchEvent({type:'dreamzonechange'})");
+  await ready();
+  run("window.dreamLocalDateTime=ms=>new Date(ms+8*3600000).toISOString().slice(0,16).replace('T',' ')");
+  const at=Date.parse('2026-12-28T21:30:00Z')/1000;
+  const update={day:'2026-12-24',overdue:'market',cloud:{signedIn:true,saved:(at+120)*1000},
+    preview:{day:'2026-12-28',stocks:45,indices:7,step:1,checked:at+60,next:at+86400,retry:at+1200,
+      stages:[{name:'收盘初选',at},{name:'补查',at:at+5400}]}};
+  run('updatePanel.render('+JSON.stringify(update)+')');
+  assert.match(el('syncStages').innerHTML,/12-29 05:30/);
+  assert.equal(el('cloudSaved').textContent,'上次发布 2026-12-29 05:32');
+  assert.match(el('syncHint').textContent,/当地时间/);
+  const before=log.slice();
+  run("window.dreamLocalDateTime=ms=>new Date(ms+7*3600000).toISOString().slice(0,16).replace('T',' ')");
+  run("window.dispatchEvent({type:'dreamzonechange'})");
+  assert.equal(el('targetDay').textContent,'2026-12-28 美东');
+  assert.equal(el('updated').textContent,'12-28 美东 · 收盘预览');
+  assert.match(el('syncStages').innerHTML,/12-29 04:30.*已检查.*12-29 06:00.*下一步/);
+  assert.equal(el('lastCheck').textContent,'2026-12-29 04:31');
+  assert.equal(el('cloudSaved').textContent,'上次发布 2026-12-29 04:32');
+  assert.equal(el('nextClose').textContent,'2026-12-30 04:30');
+  assert.equal(el('nextRetry').textContent,'2026-12-29 04:50');
+  assert.deepEqual(log,before);
+});
+
 test('a volume-only update invalidates bars exactly once and reports verified changes',async()=>{
   const {ready,el,state,run,log}=publishedFixture();
   await ready();

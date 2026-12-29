@@ -22,7 +22,7 @@ function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=fal
     return nodes.get(id);
   };
   const events={addEventListener(type,fn){listeners[type]=fn}};
-  const root={dataset:{}},themes=[],meta={};
+  const root={dataset:{}},themes=[],zoneChanges=[],meta={};
   const document={...events,getElementById:el,hidden,documentElement:root,
     querySelector(selector){assert.equal(selector,'meta[name="theme-color"]');return meta},
     currentScript:{dataset:{zone:bootZone,...(landing?{login:''}:{})}}};
@@ -37,7 +37,10 @@ function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=fal
     clearWatch(id){cleared.push(id)}
   });
   const window={...events,dreamProfile:profile,async dreamTimeZoneAt(...args){resolved.push(args);return state.zone},
-    dispatchEvent(event){assert.equal(event.type,'dreamthemechange');themes.push(root.dataset.theme)}};
+    dispatchEvent(event){
+      if(event.type==='dreamzonechange')return zoneChanges.push(window.dreamLocalDateTime(state.now));
+      assert.equal(event.type,'dreamthemechange');themes.push(root.dataset.theme);
+    }};
   function DateTimeFormat(locale,options){
     return new Intl.DateTimeFormat(locale,options||{timeZone:state.device});
   }
@@ -75,7 +78,7 @@ function fixture({permission='prompt',initial='2026-12-28T02:03:04.355Z',off=fal
   async function click(id){el(id).onclick();await settle()}
   async function fire(type,event={}){listeners[type](event);await settle()}
   const text=id=>el(id).textContent;
-  return {el,text,start,click,fire,runTimer,navigator,document,status,positions,requests,
+  return {el,text,start,click,fire,runTimer,navigator,document,status,positions,requests,window,zoneChanges,
           stored,resolved,state,timers,cleared,fix,meta,themes,root};
 }
 
@@ -93,6 +96,7 @@ test('login and terminal use the same local day from the first frame, including 
     assert.doesNotMatch(f.el('clockOpen').title,/当地/);
     assert.deepEqual(f.themes,[]);
     if(landing){
+      assert.equal(f.window.dreamLocalDateTime,undefined);
       assert.equal(f.positions.length,0);
       assert.equal(f.requests.length,0);
       assert.equal(f.el('minute').transform,'rotate(18 10 10)');
@@ -166,6 +170,32 @@ test('a change of verified position repaints the theme without a reload or a pri
   await watch.success(f.fix());
   assert.equal(f.el('localClock').hidden,true);
   assert.deepEqual(f.themes,['dark','light']);
+  assert.deepEqual(f.requests.map(r=>r.path),['/api/timezone']);
+});
+
+test('a scheduled instant follows a trip even on a device set to the original zone',async()=>{
+  const f=fixture({permission:'granted',watch:true,device:'Asia/Makassar',ip:'Asia/Makassar'});
+  await f.start();
+  const format=f.window.dreamLocalDateTime;
+  const at=Date.parse('2026-12-28T21:30:00Z'),watch=f.positions[0];
+  assert.equal(format(at),'2026-12-29 05:30');
+  f.state.zone='Asia/Jakarta';
+  await watch.success(f.fix());
+  assert.equal(format(at),'2026-12-29 04:30');
+  assert.equal(f.el('localClock').hidden,false);
+  await watch.success(f.fix());
+  assert.deepEqual(f.zoneChanges,['2026-12-28 09:03']);
+  f.state.zone='Asia/Kathmandu';
+  await watch.success(f.fix());
+  assert.equal(format(at),'2026-12-29 03:15');
+  f.state.zone='America/New_York';
+  await watch.success(f.fix());
+  assert.equal(format(at),'2026-12-28 16:30');
+  assert.equal(format(Date.parse('2027-03-12T21:30:00Z')),'2027-03-12 16:30');
+  assert.equal(format(Date.parse('2027-03-15T12:30:00Z')),'2027-03-15 08:30');
+  assert.equal(format(Date.parse('2027-11-05T20:30:00Z')),'2027-11-05 16:30');
+  assert.equal(format(Date.parse('2027-11-08T13:30:00Z')),'2027-11-08 08:30');
+  assert.equal(f.zoneChanges.length,3);
   assert.deepEqual(f.requests.map(r=>r.path),['/api/timezone']);
 });
 

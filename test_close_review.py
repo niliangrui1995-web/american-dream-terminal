@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import duckdb
 
@@ -37,11 +38,13 @@ class Stages(unittest.TestCase):
         ]:
             with self.subTest(date=date):
                 now = utc(start)
-                days, last, due = calendar(date, now)
-                self.assertEqual(last, date)
-                times = checkpoints(date, now, days[date], due)
-                self.assertEqual(tuple(now.fromtimestamp(i, ET).strftime("%m-%d %H:%M") for i in times), expected)
-                self.assertEqual(times[0], now.timestamp())
+                for name in ("UTC", "Asia/Makassar", "Asia/Jakarta", "Pacific/Kiritimati", "America/Los_Angeles"):
+                    local = now.astimezone(ZoneInfo(name))
+                    days, last, due = calendar(date, local)
+                    self.assertEqual(last, date)
+                    times = checkpoints(date, local, days[date], due)
+                    self.assertEqual(tuple(now.fromtimestamp(i, ET).strftime("%m-%d %H:%M") for i in times), expected)
+                    self.assertEqual(times[0], now.timestamp())
 
 
 class DelayedFeed(FakeFeeds):
@@ -135,6 +138,25 @@ class StagedJob(unittest.TestCase):
         self.job.run(self.final + timedelta(seconds=1), force=True)
         self.assertFalse(self.feed.calls)
         self.assertEqual(self.seen[-1], (5, 4))
+        self.assertEqual(self.job.next_tick, utc("2026-12-29T21:30").timestamp())
+
+    def test_travel_across_a_missed_checkpoint_does_not_repeat_daily_downloads(self):
+        self.job.run(self.start.astimezone(ZoneInfo("Asia/Makassar")))
+        self.assertEqual(self.job.next_tick, self.second.timestamp())
+        self.feed.calls.clear()
+        self.restart()
+        self.feed.market_ready = True
+        self.job.run(self.night.astimezone(ZoneInfo("Asia/Jakarta")))
+        self.assertEqual(self.job.status()["review"]["combined"], [2])
+        self.assertEqual(self.job.next_tick, self.final.timestamp())
+        third = close_review.current(self.snap, NEXT)
+        self.assertEqual(third["step"], 3)
+        self.restart()
+        self.job.run(self.night.astimezone(ZoneInfo("America/Los_Angeles")))
+        self.assertEqual(close_review.current(self.snap, NEXT), third)
+        self.job.run(self.final.astimezone(ZoneInfo("Pacific/Kiritimati")))
+        self.assertEqual(self.seen[-1], (5, 4))
+        self.assertEqual([call[0] for call in self.feed.calls], ["market"])
         self.assertEqual(self.job.next_tick, utc("2026-12-29T21:30").timestamp())
 
     def test_fallback_moves_past_frozen_and_confirmed_empty_symbols(self):

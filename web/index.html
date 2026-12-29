@@ -152,7 +152,7 @@
         <div class="syncHeading"><h3>日线自动更新</h3><span id="targetDay"></span></div>
         <div id="syncNote" role="status">正在核对交易日…</div>
         <div id="syncProgress" hidden>
-          <ol id="syncStages" aria-label="收盘后检查计划，时间为本机时间"></ol>
+          <ol id="syncStages" aria-label="收盘后检查计划，按当地时间显示"></ol>
           <div id="syncVerdict"></div>
           <div id="syncPicks" role="status"></div>
         </div>
@@ -168,7 +168,7 @@
           <div id="retryRow" hidden><span>下次补查</span><b id="nextRetry"></b></div>
           <div><span>下次收盘更新</span><b id="nextClose"></b></div>
         </div>
-        <div class="syncHint" id="syncHint">计划和检查时间均为本机时间。按美东交易日补缺，数据补齐后自动重新选股。</div>
+        <div class="syncHint" id="syncHint">检查时间按当地时间显示。按美东交易日补缺，数据补齐后自动重新选股。</div>
         <div id="cloudPanel" hidden>
           <span id="cloudSaved"></span>
           <button hidden id="cloudLogout" type="button">退出登录</button>

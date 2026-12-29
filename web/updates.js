@@ -2,9 +2,10 @@
 
 // Rendering and user controls are independent of polling and catalog state.
 function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,publishedTerminal,check}){
-  let userChecking=false;
+  let userChecking=false,lastTimes;
   function localDateTime(epoch){
-    if(!epoch)return '—';
+    if(!epoch||!Number.isFinite(new Date(epoch*1000).getTime()))return '—';
+    if(window.dreamLocalDateTime)return window.dreamLocalDateTime(epoch*1000);
     const d=new Date(epoch*1000),pad=v=>String(v).padStart(2,'0');
     return [d.getFullYear(),pad(d.getMonth()+1),pad(d.getDate())].join('-')+' '+pad(d.getHours())+':'+pad(d.getMinutes());
   }
@@ -20,16 +21,29 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
       el.title=byId.get(key)?.name||'尚无可用日线';box.append(el);
     }
   }
-  function renderStages(u){
-    const stages=u.stages||[], step=u.step||0, audit=u.review||{}, s=u.screening||{};
+  function renderTimes(){
+    if(!lastTimes)return;
+    const {stages,step,combined,running,checked,next,retry,saved}=lastTimes;
+    $('lastCheck').textContent=localDateTime(checked);
+    $('nextClose').textContent=localDateTime(next);
+    $('nextRetry').textContent=localDateTime(retry);
+    if(saved!==undefined)$('cloudSaved').textContent='上次发布 '+localDateTime(saved/1000);
     $('syncProgress').hidden=!stages.length;
     $('syncStages').innerHTML=stages.map(({name,at},i)=>{
       const kind=i<step?'done':i===step?'next':'';
-      const done=audit.combined?.includes(i+1)?'已合并':'已检查';
-      const state=i<step?done:i===step?(u.running&&at<=Date.now()/1000?'检查中':'下一步'):'待检查';
-      return '<li class="'+kind+'"><span>'+escapeHTML(name)+'</span><time title="'+localDateTime(at)+'">'+
-        localDateTime(at).slice(5)+'</time><small>'+state+'</small></li>';
+      const done=combined?.includes(i+1)?'已合并':'已检查';
+      const state=i<step?done:i===step?(running&&at<=Date.now()/1000?'检查中':'下一步'):'待检查';
+      const time=localDateTime(at);
+      return '<li class="'+kind+'"><span>'+escapeHTML(name)+'</span><time title="'+time+'">'+
+        (time.slice(5)||time)+'</time><small>'+state+'</small></li>';
     }).join('');
+  }
+  window.addEventListener('dreamzonechange',renderTimes);
+  function renderStages(u){
+    const audit=u.review||{}, s=u.screening||{};
+    lastTimes={stages:u.stages||[],step:u.step||0,combined:audit.combined,running:u.running,
+      checked:u.checked,next:u.next,retry:u.retry,saved:u.cloud?.saved};
+    renderTimes();
     const confirmed=audit.volumeConfirmed>0?' · 成交量订正 '+qty(audit.volumeConfirmed)+' 只':'';
     $('syncVerdict').textContent=audit.market==='ready'?'市场日文件已核对 · 跨源比对 '+qty(audit.compared)+' 只'+confirmed:
       audit.market==='waiting'?(u.cloud?'全市场日文件待下次核验':'全市场日文件暂未就绪，将自动补查'):
@@ -43,7 +57,6 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
   }
   function showCloudSync(cloud){
     $('cloudPanel').hidden=false;
-    $('cloudSaved').textContent='上次发布 '+localDateTime(cloud.saved/1000);
     $('cloudSaved').title=cloud.source?'GitHub 版本 '+cloud.source.slice(0,12):'';
     $('cloudLogout').hidden=!cloud.signedIn;
     $('updateMenu').querySelector('h3').textContent='云端日线';
@@ -52,7 +65,7 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('nextClose').parentElement.hidden=false;
     $('retryRow').hidden=true;
     $('updateState').textContent='云端日线';
-    $('syncHint').textContent='显示已发布的行情和选股结果。计划时间为本机时间，市场日期按美东时间显示。';
+    $('syncHint').textContent='检查与发布时间按当地时间显示，交易日按美东时间显示。';
     $('checkNow').lastElementChild.textContent='刷新网页行情';
   }
   function renderUpdate(u){
@@ -81,9 +94,6 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('syncStocks').textContent=preview?qty(u.stocks)+' 可预览':qty(u.stocks)+' / '+qty(u.stockTotal);
     $('syncIndices').textContent=preview?qty(u.indices)+' 可预览':qty(u.indices)+' / '+qty(u.indexTotal);
     renderStages(u);
-    $('lastCheck').textContent=localDateTime(u.checked);
-    $('nextClose').textContent=localDateTime(u.next);
-    $('nextRetry').textContent=localDateTime(u.retry);
     $('retryRow').hidden=!u.retry;
     drawGaps('syncGaps','gapTitle','gapRows',u.missingSymbols||[],'暂无有效日线');
     drawGaps('syncEmpty','emptyTitle','emptyRows',u.emptySymbols||[],'无成交记录');
@@ -93,7 +103,7 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
       showCloudSync(u.cloud);
       if(u.overdue){
         $('updateState').textContent=preview?'等待复权':u.overdue==='market'?'行情过期':'核验超时';
-        if(preview)$('syncHint').textContent='仅预览日期、证券身份和价量通过检查的日线。复权核验前不计算股票日涨跌，不沿用上一交易日的选股结果。';
+        if(preview)$('syncHint').textContent='检查与发布时间按当地时间显示。仅预览日期、证券身份和价量通过检查的日线。复权核验前不计算股票日涨跌，不沿用上一交易日的选股结果。';
         $('updates').setAttribute('aria-label',u.error);
         $('nextClose').parentElement.hidden=!u.next;
         if(u.screening?.stale)window.dispatchEvent(new CustomEvent('screen-overdue',{detail:u.error}));
