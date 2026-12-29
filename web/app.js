@@ -262,12 +262,14 @@ function drawList(){
     const name=escapeHTML(timedRow?.name||view.subtitle(t,window.asof));
     const title=escapeHTML(timedRow?.title||t.name+' · '+view.title(t,quoteMode()));
     const formatted=percent(row.pct);
-    const last=editing?'<span class="remove" data-pin="'+id+'" title="移出自选">'+icon('minus',16)+'</span>':'<span class="pill '+trend(row.pct)+'">'+formatted+'</span>';
+    const feed=timedRow?.label?' data-feed="'+escapeHTML(timedRow.label)+'"':'';
+    const stamp=feed?' data-stamp="'+escapeHTML(timedRow.stamp)+'"':'';
+    const last=editing?'<span class="remove" data-pin="'+id+'" title="移出自选">'+icon('minus',16)+'</span>':'<span class="pill '+trend(row.pct)+'"'+feed+'>'+formatted+'</span>';
     const badge=tab==='screen'&&screenBadges.get(id);
     const code='<strong class="ellipsis">'+escapeHTML(t.symbol)+'</strong>';
     const seen=badge&&reviewUI?.viewed(id)?'<span class="seenPick" aria-label="已复盘" title="已复盘">✓</span>':'';
     const heading=badge?'<span class="pickCode">'+code+badge+seen+'</span>':code;
-    return '<button class="listRow '+(id===selected?'selected':'')+'" aria-current="'+(id===selected)+'" data-id="'+id+'" title="'+title+'"><div class="name">'+companyMark(t)+'<div class="labels">'+heading+'<small class="ellipsis">'+name+'</small></div></div><span class="price">'+price(row.close)+'</span>'+last+'</button>';
+    return '<button class="listRow '+(id===selected?'selected':'')+'" aria-current="'+(id===selected)+'" data-id="'+id+'" title="'+title+'"><div class="name">'+companyMark(t)+'<div class="labels">'+heading+'<small class="ellipsis">'+name+'</small></div></div><span class="price"'+stamp+'>'+price(row.close)+'</span>'+last+'</button>';
   }).join('')||'<div class="blank">'+(tab==='watch'?'还没有自选标的':'暂无浏览记录')+'<br><button data-search>搜索股票或指数</button></div>';
   refreshWatchOrder(tab==='watch',editing,!!sortBy);
   if(focused)$('instruments').querySelector('.selected')?.focus({preventScroll:true});
@@ -332,6 +334,7 @@ function primary(t){
 }
 function streamPanel(t){
   const q=primary(t),area=$('streamPanel');
+  chart.markMarket(q,priceMode);
   if(!area||!q){
     if(!!area!==!!q)drawQuote(t);
     return;
@@ -370,13 +373,14 @@ function streamList(){
     const row=minutes.watch(t);
     if(!row)continue;
     timed.set(id,row);
-    const value=el.querySelector('.price'),pct=el.querySelector('.pill'),name=el.querySelector('.labels small');
+    const value=el.querySelector('.price'),pct=el.querySelector('.pill');
     const p=price(row.close),ret=percent(row.pct);
     if(value.textContent!==p)value.textContent=p;
     if(pct.textContent!==ret){pct.textContent=ret;pct.className='pill '+trend(row.pct)}
-    if(name.textContent!==row.name)name.textContent=row.name;
-    if(el.title!==row.title)el.title=row.title;
-    el.classList.toggle('receiving',row.live);
+    if(value.dataset.stamp!==row.stamp)value.dataset.stamp=row.stamp;
+    if(pct.dataset.feed!==row.label)pct.dataset.feed=row.label;
+    const title=row.title+' · 拖动排序，右键置顶或置底';
+    if(el.title!==title)el.title=title;
   }
   if((sortBy==='close'||sortBy==='pct')&&!$('instruments').contains(document.activeElement)){
     for(let i=1;i<visibleIds.length;i++){
@@ -396,6 +400,7 @@ function drawQuote(t){
   const cycle=CYCLES[chart.cycle],r=chart.rows.at(-1);
   $('quote').classList.toggle('longPrices',!!r&&r.slice(1,5).some(value=>value>=1000));
   const q=primary(t);
+  if(live)chart.markMarket(q,priceMode);
   $('quote').setAttribute('aria-live',q?'off':'polite');
   if(q){
     streamMarkup=panel(t,q);

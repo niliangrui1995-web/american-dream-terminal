@@ -245,10 +245,9 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     if(!showWatch||watchMode==='daily')return null;
     if(watchMode==='regular'){
       const tick=live?.quote(t);
-      const note=tick?(tick.live?'':tick.label+' ')+tick.stamp:
-        window.liveQuotes.supported(t)?live.status()||'待报价':'不适用';
-      return {close:tick?.price??null,pct:tick?.pct??null,name:note+' · '+t.short,
-        title:t.name+' · '+(tick?.title||note),live:!!tick?.live};
+      const label=tick?.label||(window.liveQuotes.supported(t)?live.status()||'待报价':'不适用');
+      return {close:tick?.price??null,pct:tick?.pct??null,name:t.short,stamp:tick?.stamp||'',label,
+        title:t.name+' · '+(tick?.title||label)};
     }
     const saved=entry(t,latest,watchMode),sum=saved?.data?.summaries[watchMode],p=sum?.last;
     const notYet=now()<latest.midnight+latest.spans[watchMode][0]*60;
@@ -434,7 +433,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     refresh.title=note+' · 点击刷新';
     refresh.dataset.error=String(!!(saved?.failed||data?.base.conflict));
     refresh.setAttribute('aria-busy',String(busy));
-    refresh.querySelector('span').textContent=warning||(source?source+' · 可能延迟':busy?'读取中':'分时');
+    refresh.querySelector('span').textContent=warning||(source?'分钟线 · '+source:busy?'读取中':'分时');
     if(d===latest&&regular?.data&&!regular.failed&&!regular.retained)
       regularQuote?.(item,model.regularPrice(item,d,regular.data));
     if(live)pulse();

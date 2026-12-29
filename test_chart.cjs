@@ -231,6 +231,34 @@ function plot(width=1000,height=410,isIndex=false){
   return {chart,box,palette,events,text,rects,chips,strokes,paint};
 }
 
+test('a trading price guide never changes archived candles, moving averages, volume or older windows',()=>{
+  const {chart,paint,text}=plot();
+  const q={id:chart.item.id,day:'2026-04-01',price:16.75,ref:12,live:true};
+  const before=JSON.stringify([chart.rows,chart.ma[20],chart.volMA]);
+  chart.markMarket(q,'forward');
+  assert.equal(paint().close,'12.00');
+  assert.ok(text.some(p=>p.s==='盘中 16.75'));
+  assert.match(getElementById('volLegend').innerHTML,/03\/31成交量|03\/31 成交量/);
+  chart.setWindow(0,20);paint();
+  assert.ok(!text.some(p=>p.s.startsWith('盘中')));
+  assert.equal(JSON.stringify([chart.rows,chart.ma[20],chart.volMA]),before);
+  chart.setWindow(70,20);
+  chart.markMarket({...q,live:false,label:'快照'},'source');paint();
+  assert.ok(text.some(p=>p.s==='快照 16.75'));
+  chart.markMarket({...q,live:false,delayed:true},'forward');paint();
+  assert.ok(text.some(p=>p.s==='延迟 16.75'));
+  for(const [tick,mode] of [[q,'backward'],[{...q,ref:11},'forward'],[{...q,id:'other'},'source'],
+    [{...q,day:chart.item.last},'source'],[{...q,live:false,label:'末次'},'source'],[null,'source']]){
+    chart.markMarket(q,'source');chart.markMarket(tick,mode);paint();
+    assert.equal(chart.marketMarker,null);
+    assert.ok(!text.some(p=>p.s.includes('16.75')));
+  }
+  chart.markMarket(q,'source');
+  chart.changeCycle('week');paint();
+  assert.equal(chart.marketMarker,null);
+  assert.ok(!text.some(p=>p.s.startsWith('盘中')));
+});
+
 test('only an exact daily session shows the verified path, scores and verification time',()=>{
   const {chart,paint,palette,rects}=plot();
   const hover=getElementById('hover'),day=chart.rows[83][0];

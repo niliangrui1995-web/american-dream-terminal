@@ -157,7 +157,7 @@ window.liveQuotes=(()=>{
         const q=values.get(id),elapsed=time-(checked.get(id)||0);
         if(!ready)return elapsed>=8000;
         if(id===selected&&elapsed>=40000)return true;
-        return elapsed>=(q?.delayed?60000:15000)&&(!q||q.source!=='stream'||now()-q.ts>=25);
+        return elapsed>=(q?.delayed?60000:15000)&&(!q||q.source!=='stream'||now()-q.ts>=12);
       });
       due.sort((a,b)=>Number(b===selected)-Number(a===selected)||(checked.get(a)||0)-(checked.get(b)||0));
       const batch=due.slice(0,6);

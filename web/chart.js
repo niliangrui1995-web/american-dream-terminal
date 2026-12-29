@@ -188,6 +188,7 @@ class DailyChart{
   }
   install(item,dailyRows){
     if(this.item?.securityId!==item.securityId)this.signals=null;
+    this.marketMarker=null;
     this.item=item;this.dailyRows=dailyRows;this.legendKey='';
     this.cycle??='day';
     this.index=item.category==='index';
@@ -213,6 +214,21 @@ class DailyChart{
     }
     this.volMA=this.index?[]:average(rows,5,VOLUME_PERIOD);
     this.range(this.months);
+  }
+  // A guide on the price axis only. Never add a partial bar, rescale a
+  // backward-adjusted quote or place today's marker over an older viewport.
+  markMarket(q,mode){
+    const last=this.rows?.at(-1);
+    let next=null;
+    if(q&&this.item?.id===q.id&&last&&this.cycle==='day'&&!this.item.previewRow&&
+       (this.index||mode!=='backward')&&q.day>last[0]&&last[0]===(this.item.quoteDay||this.item.last)&&
+       q.ref>0&&priceDelta(last[4],q.ref)===0&&Number.isFinite(q.price)&&q.price>0&&
+       (q.live||q.label==='快照'||q.delayed)){
+      next={price:q.price,kind:q.live?'盘中':q.delayed?'延迟':'快照',move:priceDelta(q.price,q.ref)};
+    }
+    if(this.marketMarker?.price===next?.price&&this.marketMarker?.kind===next?.kind)return;
+    this.marketMarker=next;
+    this.paintSoon();
   }
   previousClose(i){
     const prior=this.rows[i-1]?.[4],bar=this.rows[i];
@@ -443,14 +459,17 @@ class DailyChart{
       vMax=Math.max(vMax,rows[i][5]||0,this.volMA[i]||0);
     }
     let highest=hi,lowest=lo;
+    const mark=end===rows.length-1&&this.cycle==='day'?this.marketMarker:null;
+    if(mark){highest=Math.max(highest,mark.price);lowest=Math.min(lowest,mark.price)}
     for(const p of enabled)for(let i=start;i<=end;i++){
       const a=this.ma[p][i];if(a!=null){highest=Math.max(highest,a);lowest=Math.min(lowest,a)}
     }
     const delta=highest-lowest||Math.abs(highest)*.04||.001;
     const fmt=chartFormatter(delta,Math.max(3,split/40));
-    const last=rows[end],lastColor=this.barDirection(end)>=0?up:down;
+    const last=rows[end],lastColor=mark?(mark.move>0?up:mark.move<0?down:axis):this.barDirection(end)>=0?up:down;
+    const priceLabel=mark?mark.kind+' '+price(mark.price):fmt(last[4]);
     ctx.font=face(true);
-    const samples=[fmt(highest),fmt(lowest),fmt(last[4])];
+    const samples=[fmt(highest),fmt(lowest),priceLabel];
     if(hasVol)samples.push(volume(vMax),volume(Math.min(vMax,9999)));
     const gutter=Math.min(Math.floor(W*.44),Math.max(small?57:72,...samples.map(s=>Math.ceil(ctx.measureText(s).width)+16)));
     const right=W-gutter,span=right-left;
@@ -461,7 +480,7 @@ class DailyChart{
     const cursor=!!ptr&&(ptr.index!=null||(ptr.x>=left-5&&ptr.x<=right&&ptr.y>=0&&ptr.y<tickY));
     const active=cursor?(ptr.index??this.hit(ptr.x)):end;
     const current=rows[active],cx=x(active);
-    this.describe({active,enabled,hasVol,split,x:cx,H,W,right,cursor,fmt});
+    this.describe({active,enabled,hasVol,split,x:cx,H,W,right,cursor,fmt,mark});
 
     // Reserve the actual legend rows, including wrapped MAs on narrow charts.
     const legend=$('maLegend'),volLegend=$('volLegend');
@@ -477,7 +496,7 @@ class DailyChart{
     const y=p=>top+pad+(upper-p)*height/delta;
     const atPrice=yy=>upper-(yy-top-pad)*delta/height;
     const vy=v=>vBase-(vBase-vTop)*v/(vMax||1);
-    const lastY=y(last[4]),curY=cursor?(ptr.y??y(current[4])):null;
+    const lastY=y(mark?.price??last[4]),curY=cursor?(ptr.y??y(current[4])):null;
     const inPrice=cursor&&curY>=top&&curY<=bottom;
     const inVol=cursor&&hasVol&&curY>=vTop&&curY<=vBase;
     const cursorValue=inPrice?fmt(ptr.y==null?current[4]:atPrice(curY)):
@@ -609,7 +628,7 @@ class DailyChart{
       mark(hiI,hi,-12);mark(loI,lo,12);
     }
     ctx.restore();
-    if(showLast)chip(fmt(last[4]),right+3,lastY,gutter-6,lastColor,bg);
+    if(showLast)chip(priceLabel,right+3,lastY,gutter-6,lastColor,bg);
     if(cursor){
       line(cx,top,cx,bottom,cursorColor,.85,[4,4]);
       if(hasVol)line(cx,vTop,cx,tickY,cursorColor,.85,[4,4]);
@@ -628,18 +647,19 @@ class DailyChart{
     this.lastLayout={W,H,d,right,split,top,vTop,close:fmt(last[4])};
   }
 
-  describe({active,enabled,hasVol,split,x,H,W,right=W-72,cursor,fmt}){
+  describe({active,enabled,hasVol,split,x,H,W,right=W-72,cursor,fmt,mark}){
     const r=this.rows[active],unverified=this.item.identityIssue||
       (this.cycle==='day'&&active===this.rows.length-1&&this.item.pair&&this.item.pct==null);
     const prev=unverified?null:this.previousClose(active);
     const pct=change(r[4],prev);
-    const key=[this.item.id,this.cycle,this.start,this.n,active,enabled,split,W,H,hasVol,cursor,this.prefs.tooltip].join('/');
+    const key=[this.item.id,this.cycle,this.start,this.n,active,enabled,split,W,H,hasVol,cursor,this.prefs.tooltip,!!mark].join('/');
     if(key===this.legendKey)return;
     this.legendKey=key;
     const end=this.rows[this.start+this.n-1][0];
     $('maLegend').innerHTML=enabled.map(n=>'<span style="color:'+MA_COLORS[n]+'"><i style="background:currentColor"></i>MA'+n+' <b>'+fmt(this.ma[n][active])+'</b></span>').join('');
     $('volLegend').hidden=!hasVol;$('volLegend').style.top=(split+4)+'px';
-    $('volLegend').innerHTML=hasVol?'<span>成交量 <b class="'+trend(this.barDirection(active))+'">'+volume(r[5])+'</b></span>'+
+    const volumeDate=mark?r[0].slice(5).replace('-','/')+' ':'';
+    $('volLegend').innerHTML=hasVol?'<span>'+volumeDate+'成交量 <b class="'+trend(this.barDirection(active))+'">'+volume(r[5])+'</b></span>'+
       '<span style="color:'+VOLUME_COLOR+'"><i style="background:currentColor"></i>MA'+VOLUME_PERIOD+' <b>'+volume(this.volMA[active])+'</b></span>':'';
     if(this.index){
       $('volLegend').hidden=false;

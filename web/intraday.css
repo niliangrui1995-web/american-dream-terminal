@@ -21,10 +21,18 @@ html[data-theme="light"]{--stream:#126997}
 .streamStamp{font:500 11px/14px var(--numbers);font-variant-numeric:tabular-nums;color:var(--muted);letter-spacing:.02em}
 .streamStamp.live,.sessionQuote[data-feed="实时"] time{color:var(--stream)}
 .streamStamp.delay{color:var(--warm)}
-.streamStamp.live::before,.receiving .labels small::before{
+.streamStamp.live::before{
  content:"";display:inline-block;width:5px;height:5px;background:var(--stream);
  border-radius:50%;vertical-align:2px;margin-right:5px
 }
+.listRow .price[data-stamp],.listRow .pill[data-feed]{line-height:20px;white-space:nowrap}
+.listRow .price[data-stamp]::after,.listRow .pill[data-feed]::after{
+ display:block;min-height:16px;font:400 11px/16px var(--numbers);color:var(--muted)
+}
+.listRow .price[data-stamp]::after{content:attr(data-stamp)}
+.listRow .pill[data-feed]::after{content:attr(data-feed)}
+.listRow .pill[data-feed="实时"]::after{content:"•  实时";color:var(--stream)}
+.listRow .pill[data-feed^="延迟"]::after{color:var(--warm)}
 .ticker[data-feed]::after{
  content:attr(data-feed);color:var(--muted);font-size:11px;font-weight:500;white-space:nowrap;margin-left:auto
 }
