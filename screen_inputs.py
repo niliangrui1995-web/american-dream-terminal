@@ -36,6 +36,8 @@ def check_cutoff(snapshot):
         with store.connect(snapshot.dbfile) as db:
             if db.execute("SELECT coalesce(max(seq),0) FROM bars").fetchone()[0] != snapshot.version:
                 raise ValueError("增量日线版本已变化，等待新一轮计算")
+            if store.volume_version(db) != getattr(snapshot, "volume_revision", 0):
+                raise ValueError("成交量证据已变化，等待新一轮计算")
 
 
 def fingerprint(snapshot, root=HOME, source=INPUT):
@@ -47,14 +49,14 @@ def fingerprint(snapshot, root=HOME, source=INPUT):
         files.append(market_cap.cache_path(snapshot, base_day))
     files += [Path(__file__).with_name(n + ".py") for n in (
         "screener", "screen_inputs", "daily_store", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
-        "security_master", "price_basis", "point_in_time", "close_review", "verify_screen", "universe",
+        "security_master", "price_basis", "point_in_time", "close_review", "volume_review", "verify_screen", "universe",
         "market_sessions", "screen_publication", "screen_review", "zero_review", "strategy_modes", "quote_identity", "verify_rules")]
     # A Git checkout resets mtimes even on a UI-only release. Read editable
     # rules afresh, including equal-length edits that preserve their timestamps.
     data = [(f.name, store.file_hash(f) if f.suffix == ".parquet" else hashlib.sha256(f.read_bytes()).hexdigest())
             for f in files if f.is_file()]
     key = (SCHEMA, MIN_MARKET_CAP_USD, day, snapshot.version, getattr(snapshot, "issue_stamp", 0),
-           getattr(snapshot, "directory_day", ""),
+           getattr(snapshot, "directory_day", ""), getattr(snapshot, "volume_revision", 0),
            history.signature(root, day), close_review.inputs(close_review.current(snapshot, day)), data)
     return hashlib.sha256(str(key).encode()).hexdigest()
 
@@ -66,8 +68,9 @@ def market_rows(snapshot, pool, source=INPUT):
     extra = []
     if snapshot.dbfile.is_file() and snapshot.version:
         with store.connect(snapshot.dbfile) as updates:
+            table = store.snapshot_bars(updates, snapshot)
             extra = [tuple(row) for row in updates.execute(
-                "SELECT substr(ticker,3),day,open,high,low,close,volume FROM bars "
+                f"SELECT substr(ticker,3),day,open,high,low,close,volume FROM {table} "
                 "WHERE ticker LIKE 's:%' AND seq<=?", (snapshot.version,))]
     with duckdb.connect(config={"threads": 4, "memory_limit": "1300MB"}) as db:
         store.base_view(db, source, getattr(snapshot, "repaired", ()))

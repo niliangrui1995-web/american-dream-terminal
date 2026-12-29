@@ -42,7 +42,7 @@ def builder_revision():
     return digest(encode([
         (name, digest((root / (name + ".py")).read_bytes()))
         for name in ("cloud_blocks", "cloud_ledger", "market_paths", "market_snapshot", "intraday", "quote_feed", "market_sessions",
-                     "daily_store", "listing_history",
+                     "daily_store", "volume_review", "listing_history",
                      "security_master", "price_basis", "corporate_actions", "universe")
     ]))
 
@@ -130,8 +130,9 @@ def _recent_rows(snapshot, wanted=None):
             where = "AND ticker IN (SELECT value FROM json_each(?))"
             params.append(json.dumps(sorted(wanted)))
         with store.connect(snapshot.dbfile) as db:
+            table = store.snapshot_bars(db, snapshot)
             query = db.execute(f"""SELECT ticker, day, open, high, low, close, volume, source
-                                   FROM bars WHERE seq<=? {where} ORDER BY ticker, day""", params)
+                                   FROM {table} WHERE seq<=? {where} ORDER BY ticker, day""", params)
             for key, group in itertools.groupby(query, key=lambda row: row[0]):
                 if key not in snapshot.items:
                     continue

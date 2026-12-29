@@ -41,6 +41,17 @@ CREATE TABLE IF NOT EXISTS bars(
      OR (substr(ticker,1,2)='i:' AND volume IS NULL))
 );
 CREATE INDEX IF NOT EXISTS bars_by_day ON bars(day,ticker);
+CREATE TABLE IF NOT EXISTS volume_proofs(
+  revision INTEGER PRIMARY KEY,
+  seq INTEGER NOT NULL UNIQUE,
+  ticker TEXT NOT NULL, day TEXT NOT NULL, sid TEXT NOT NULL,
+  price REAL NOT NULL, original INTEGER NOT NULL,
+  confirmed INTEGER NOT NULL, reference INTEGER NOT NULL,
+  checked INTEGER NOT NULL, proof TEXT NOT NULL,
+  UNIQUE(day,ticker),
+  CHECK (original>0 AND confirmed>original AND confirmed=reference
+         AND confirmed<9007199254740992 AND typeof(confirmed)='integer')
+);
 CREATE TABLE IF NOT EXISTS runs(
   day TEXT PRIMARY KEY, attempts INTEGER NOT NULL, checked INTEGER NOT NULL,
   retry INTEGER, message TEXT NOT NULL, added INTEGER NOT NULL
@@ -120,6 +131,48 @@ def connect(path=DB, *, write=False):
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
         yield db
+
+
+def volume_version(db):
+    """The price sequence never changes for a volume-only confirmation."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='volume_proofs'").fetchone():
+        return 0
+    return db.execute("SELECT coalesce(max(revision),0) FROM volume_proofs").fetchone()[0]
+
+
+def volume_cutoff(path):
+    if not path.is_file():
+        return 0
+    with connect(path) as db:
+        return volume_version(db)
+
+
+def observed_bars(db, book, cutoff=None):
+    """SQL source for a frozen, identity-bound view. Never overwrite a raw print."""
+    if cutoff is None:
+        cutoff = volume_version(db)
+    if not cutoff or not book:
+        return "bars"
+    if type(cutoff) is not int or not 0 < cutoff <= volume_version(db):
+        raise ValueError("成交量复核版本不一致")
+
+    def matches(key, day, sid):
+        issue = book.get(key)
+        return bool(issue and issue.sid == sid and not issue.status and issue.start <= day)
+
+    db.create_function("volume_issue", 3, matches, deterministic=True)
+    return f"""(SELECT b.seq,b.ticker,b.day,b.open,b.high,b.low,b.close,
+                coalesce(v.confirmed,b.volume) AS volume,b.source
+                FROM bars b LEFT JOIN volume_proofs v
+                  ON v.seq=b.seq AND v.revision<={cutoff}
+                  AND v.ticker=b.ticker AND v.day=b.day AND v.price=b.close
+                  AND b.source='tencent_close' AND v.original=b.volume
+                  AND v.confirmed=v.reference AND v.confirmed>v.original
+                  AND volume_issue(b.ticker,b.day,v.sid))"""
+
+
+def snapshot_bars(db, snapshot):
+    return observed_bars(db, getattr(snapshot, "issues", {}), getattr(snapshot, "volume_revision", 0))
 
 
 def replacements(db, version=None):
@@ -247,7 +300,8 @@ def append(db, target, candidates, missing, *, book=None):
     return count
 
 
-def read_rows(key, *, path=DB, version=None, start="0001-01-01", end="9999-12-31", book=None):
+def read_rows(key, *, path=DB, version=None, start="0001-01-01", end="9999-12-31", book=None,
+              volume_revision=None):
     """Version bounds make the catalog, sparks and chart one consistent snapshot."""
     if version == 0 or not path.is_file():
         return []
@@ -259,9 +313,10 @@ def read_rows(key, *, path=DB, version=None, start="0001-01-01", end="9999-12-31
         return [
             tuple(r)
             for r in db.execute(
-                """
+                f"""
             SELECT day, open, high, low, close, volume, source
-            FROM bars WHERE ticker=? AND day BETWEEN ? AND ? AND seq<=? ORDER BY day
+            FROM {observed_bars(db, book, volume_revision)}
+            WHERE ticker=? AND day BETWEEN ? AND ? AND seq<=? ORDER BY day
         """,
                 (key, str(start), str(end), version if version is not None else 2**63 - 1),
             )

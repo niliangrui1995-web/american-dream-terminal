@@ -172,6 +172,7 @@ def display(snapshot, pricing, update, screen):
             fields["l:" + key] = encode([company_logos.source_url(src), digest, mime])
     block = blocks.frame(fields)
     details = dict(update, version=snapshot.version, identityRevision=identity,
+                   volumeRevision=getattr(snapshot, "volume_revision", 0),
                    capRevision=caps["revision"], basisRevision=quotes["revision"])
     # The edge must detect a missed run without relying on another publication.
     details["deadlines"] = [[day, end + int(DELAY.total_seconds())]
@@ -179,6 +180,7 @@ def display(snapshot, pricing, update, screen):
     if not details["deadlines"] or (details.get("next") and details["next"] != details["deadlines"][0][1]):
         raise ValueError("发布日与下一交易日收盘计划不一致")
     info = dict(asof=snapshot.asof, version=snapshot.version, count=len(snapshot.items),
+                volumeRevision=details["volumeRevision"],
                 layout=2, ledgerThrough=quotes["through"],
                 hasCaps=bool(caps.get("caps")),
                 basis=quotes["revision"], identity=identity, update=details, screen=status)
@@ -505,6 +507,7 @@ def _publish_once(sender, offline, deploy_site, now, phase):
     info["builder"] = blocks.builder_revision()
     same = (all(info[field] == before.get(field) for field in
                 ("asof", "version", "count", "identity", "basis", "layout", "ledgerThrough"))
+            and info.get("volumeRevision", 0) == before.get("volumeRevision", 0)
             and info.get("signalDigest") == before.get("signalDigest")
             and info["builder"] == before.get("builder") and marks == old)
     cache = None if same else LedgerCache(DATA / "updates" / "cloud-ledgers-v1.gz", info["builder"],

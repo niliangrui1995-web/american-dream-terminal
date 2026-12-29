@@ -19,6 +19,7 @@ import quote_identity
 import screen_publication
 import screen_review
 import strategy_modes
+import volume_review
 from price_basis import checked_plan
 import daily_store as store
 from daily_sources import Feeds, Paused, Unavailable
@@ -431,6 +432,7 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
         recheck = quote_gaps(read_json(root / "latest.json"), day) if retry else set()
         quote_identity.migrate(snapshot, root, day, feeds)
         quotes = sync_closing_quotes(root, day, pool, feeds, progress, batches, recheck=recheck)
+        quotes = volume_review.confirmed_quotes(snapshot, day, quotes)
         actions = Actions(root)
         if actions.through < day:
             if online and actions.through and manifest and manifest == actions.info:

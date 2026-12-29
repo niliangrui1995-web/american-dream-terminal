@@ -43,6 +43,7 @@ class Snapshot:
         self.tails = {}
         self.baseline = {}
         self.version, updates = store.new_closes(self.dbfile, book=self.issues)
+        self.volume_revision = store.volume_cutoff(self.dbfile)
         self.repaired = store.replacement_keys(self.dbfile, self.version, self.issues, base=self.files["s"][0])
         with duckdb.connect(config={"threads": 4}) as db:
             install_boundaries(db)
@@ -94,7 +95,8 @@ class Snapshot:
         self._build(updates)
 
     def refreshed(self):
-        if self.issue_stamp != identities.stamp(self.dbfile):
+        if (self.issue_stamp != identities.stamp(self.dbfile) or
+                getattr(self, "volume_revision", 0) != store.volume_cutoff(self.dbfile)):
             return Snapshot(self.dbfile, **({"data_dir": self.data_dir} if getattr(self, "data_dir", None) else {}))
         seq, updates = store.new_closes(self.dbfile, self.version, book=self.issues)
         if seq == self.version:
@@ -103,6 +105,7 @@ class Snapshot:
             return Snapshot(self.dbfile, data_dir=self.data_dir)
         other = object.__new__(Snapshot)
         other.dbfile, other.version = self.dbfile, seq
+        other.volume_revision = getattr(self, "volume_revision", 0)
         other.files, other.data_dir = self.files, self.data_dir
         other.repaired = self.repaired
         other.original, other.base_closes = self.original, self.base_closes
@@ -156,6 +159,7 @@ class Snapshot:
             self.trades[key] = sorted(self.trades.get(key, []) + latest)[-2:]
         self.asof = max(item["last"] for item in self.items.values())
         payload = encode(dict(asof=self.asof, items=list(self.items.values()), version=self.version,
+                              volumeRevision=getattr(self, "volume_revision", 0),
                               marketHours=intraday.schedule(self.asof),
                               directoryDay=self.directory_day, identityRevision=str(self.issue_stamp)))
         self.catalog = payload, compressed(payload)
@@ -177,7 +181,8 @@ class Snapshot:
             """,
                 [symbol, self.items[key]["first"]],
             ).fetchall()
-        for row in store.read_rows(key, path=self.dbfile, version=self.version, book=self.issues):
+        for row in store.read_rows(key, path=self.dbfile, version=self.version, book=self.issues,
+                                   volume_revision=getattr(self, "volume_revision", 0)):
             rows.append((*row, prefix == "s" and row[5] == 0))
         if (len(rows) != self.items[key]["count"] or not rows or
                 rows[0][0] != self.items[key]["first"] or rows[-1][0] != self.items[key]["last"]

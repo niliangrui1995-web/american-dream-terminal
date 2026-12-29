@@ -695,7 +695,7 @@ for(const [input,key] of [['volumeCheck','volume'],['gridCheck','grid'],['extrem
   $(input).onchange=()=>{prefs[key]=$(input).checked;updatePrefs()}
 }
 $('defaults').onclick=()=>{Object.assign(prefs,initialPrefs);updatePrefs();closeMenus()};
-let catalogVersion=-1,catalogRevision='',loadNumber=0;
+let catalogVersion=-1,catalogRevision='',volumeRevision=0,loadNumber=0;
 function renderProfileStatus(){
   const button=$('watchSync'),state=account.status();
   button.hidden=tab!=='watch'&&(state==='saved'||state==='defaults');
@@ -773,6 +773,7 @@ async function refreshCatalog(initial=false,options,update){
       throw Error('行情目录和复权基准正在更新');
     }
     basisRevision=basis?.revision||'';identityRevision=payload.identityRevision||'';
+    volumeRevision=payload.volumeRevision||0;
     catalogVersion=payload.version;catalogRevision=payload.cloudRevision||'';capBatch=marketCaps;
     minutes?.reset(payload.marketHours,catalogVersion,catalogRevision);
     window.dispatchEvent(new CustomEvent('market-changing'));
@@ -870,6 +871,7 @@ const updatePanel=createUpdatePanel({
 async function applyMarketUpdate(u,live,options){
   updatePanel.render(u);
   const changed=catalogVersion>=0&&(u.version!==catalogVersion||(catalogRevision&&u.cloud?.revision!==catalogRevision)||
+      (u.volumeRevision!=null&&u.volumeRevision!==volumeRevision)||
       previewDay!==(u.preview?.day||'')||
       (u.basisRevision&&u.basisRevision!==basisRevision)||
       (u.identityRevision&&u.identityRevision!==identityRevision));

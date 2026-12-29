@@ -30,7 +30,8 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
       return '<li class="'+kind+'"><span>'+escapeHTML(name)+'</span><time title="'+localDateTime(at)+'">'+
         localDateTime(at).slice(5)+'</time><small>'+state+'</small></li>';
     }).join('');
-    $('syncVerdict').textContent=audit.market==='ready'?'市场日文件已核对 · 跨源比对 '+qty(audit.compared)+' 只':
+    const confirmed=audit.volumeConfirmed>0?' · 成交量订正 '+qty(audit.volumeConfirmed)+' 只':'';
+    $('syncVerdict').textContent=audit.market==='ready'?'市场日文件已核对 · 跨源比对 '+qty(audit.compared)+' 只'+confirmed:
       audit.market==='waiting'?(u.cloud?'全市场日文件待下次核验':'全市场日文件暂未就绪，将自动补查'):
       audit.market==='installed'?'已复用本地历史日线':'';
     const fresh=s.ready&&!s.stale&&s.day===u.day;

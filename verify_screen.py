@@ -19,6 +19,7 @@ from screen_inputs import (INPUT, MIN_MARKET_CAP_USD, PERIODS, calendar_index, f
                            validate_rows)
 from strategy_modes import strategies
 import verify_rules
+import volume_review
 
 
 def check(flag, message):
@@ -64,7 +65,8 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     rows = {r["symbol"]: r for r in report["rows"]}
     check(len(rows) == len(pool) == len(report["rows"]) and set(rows) == set(pool), "股票池不一致")
     check(Counter(r["status"] for r in rows.values()) == report["counts"], "状态计数不一致")
-    quotes = read_json(root / "closing_quotes" / (day + ".json"), {})
+    quotes = volume_review.confirmed_quotes(snapshot, day,
+                                           read_json(root / "closing_quotes" / (day + ".json"), {}))
     book = Actions(root)
     x = market_rows(snapshot, pool, source)
     cuts = validate_rows(x, len(pool))

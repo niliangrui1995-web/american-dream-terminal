@@ -15,6 +15,7 @@ import daily_store as store
 from listing_history import LISTINGS
 from market_sessions import DELAY, calendar, session_hours, sessions
 import security_master as identities
+import volume_review
 import zero_review
 
 UTC = timezone.utc
@@ -575,7 +576,8 @@ class DailyUpdater:
                             self.show(added=self.info["added"] + repaired)
                     self.refresh(True)
                     if times:
-                        self.review_day(db, latest, step, review, stamp, audit, current_plan, client)
+                        self.review_day(db, latest, step, review, stamp, audit, current_plan, client,
+                                        live=True)
                     self.report(db, latest, next_close, now, client.attempts, times, review, schedule=schedule)
             if self.after_close and times:
                 self.after_close(tuple(getattr(client, "closing_batches", ())))
@@ -640,7 +642,7 @@ class DailyUpdater:
                 return day, key
         return None
 
-    def review_day(self, db, day, step, review, stamp, audit, plan, client):
+    def review_day(self, db, day, step, review, stamp, audit, plan, client, *, live=False):
         # A late fill changes the evidence even on a day whose checkpoints
         # have already run. Recompare locally without downloading the file again.
         prior = review.copy()
@@ -654,6 +656,13 @@ class DailyUpdater:
             if not refs and not audit:
                 refs = close_review.references(self, client, day, self.universe["s"], download=False)
             if refs:
+                if live and step >= 3 and (audit or final):
+                    confirmed = volume_review.reconcile(self, db, day, refs, client, stamp)
+                    if confirmed:
+                        LOG.info("%s 复核了 %d 条收盘后补报成交量，原始快照已保留", day, confirmed)
+                        self.refresh(True)
+                    review["volumeConfirmed"] = db.execute(
+                        "SELECT count(*) FROM volume_proofs WHERE day=?", (day,)).fetchone()[0]
                 secondary = market_cap.cached_closes(self.path.parent / "market_caps", day, self.directory)
                 review.update(close_review.compare(self, db, day, refs, secondary=secondary),
                               market="ready", retry=0)
@@ -750,6 +759,7 @@ class DailyUpdater:
             backlog=backlog,
             step=review.get("step", 0),
             review=dict(market=review.get("market"), compared=review.get("compared", 0),
+                        volumeConfirmed=review.get("volumeConfirmed", 0),
                         combined=review.get("combined", []), primary=review.get("primary", 0),
                         zeroPending=sorted(disputed), conflicts=sorted(close_review.conflicts(review)),
                         checked=review.get("checked")),

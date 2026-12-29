@@ -142,8 +142,8 @@ def histories(snapshot, keys):
         rows["s:"+sym].append((day, o, None, None, c, v))
     if snapshot.version and snapshot.dbfile.is_file():
         with store.connect(snapshot.dbfile) as db:
-            for key, day, o, c, v in db.execute("""
-                SELECT ticker,day,open,close,volume FROM bars
+            for key, day, o, c, v in db.execute(f"""
+                SELECT ticker,day,open,close,volume FROM {store.snapshot_bars(db, snapshot)}
                 WHERE seq<=? AND ticker IN (SELECT value FROM json_each(?))
                 ORDER BY ticker,day""", (snapshot.version, json.dumps(keys))):
                 if day >= snapshot.items[key]["first"]:

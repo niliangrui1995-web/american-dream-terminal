@@ -75,7 +75,8 @@ def build(snapshot, status, pending, before, now):
         checked = db.execute("SELECT max(seq) FROM bars WHERE day=? AND ticker LIKE 's:%'", (day,)).fetchone()[0]
         if checked != review.get("seq"):
             raise ValueError("当日日线已变化，等待重新核验")
-        for row in db.execute("""SELECT ticker,day,open,high,low,close,volume,source FROM bars AS b
+        table = store.snapshot_bars(db, snapshot)
+        for row in db.execute(f"""SELECT ticker,day,open,high,low,close,volume,source FROM {table} AS b
                                 WHERE day=? AND seq>? AND seq<=? AND NOT EXISTS (
                                   SELECT 1 FROM bars AS late WHERE late.ticker=b.ticker
                                   AND late.day<b.day AND late.seq>?) ORDER BY ticker""",

@@ -75,7 +75,8 @@ def local_day(owner, db, day):
             base = con.execute("""SELECT 's:' || symbol,open,high,low,close,volume,source
                                   FROM daily_base WHERE date_et=?::DATE""", [day]).fetchall()
         rows.update((r[0], r[1:]) for r in base if r[0] in owner.covered["s"])
-    for item in db.execute("""SELECT ticker,open,high,low,close,volume,source FROM bars
+    table = store.observed_bars(db, getattr(owner, "identities", {}))
+    for item in db.execute(f"""SELECT ticker,open,high,low,close,volume,source FROM {table}
                               WHERE day=? AND ticker LIKE 's:%'""", (day,)):
         if item[0] in rows:
             raise ValueError("核验发现重复股票日线")

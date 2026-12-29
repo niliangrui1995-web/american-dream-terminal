@@ -85,7 +85,7 @@ function fixture(n=1,dreamProfile,published=false){
       reportVersion:state.reportVersion??version,running:false,stale:!!state.stale,cloud:{revision:state.revision}};
     switch(url.split('?')[0]){
       case '/api/instruments':{
-        const reply={version,asof:day,identityRevision:'issuer',items:all.map(stock)};
+        const reply={version,asof:day,identityRevision:'issuer',volumeRevision:state.volumeRevision,items:all.map(stock)};
         if(state.paused)return new Promise(resolve=>{state.resume=()=>resolve(reply)});
         return reply;
       }
@@ -103,6 +103,7 @@ function fixture(n=1,dreamProfile,published=false){
       case '/api/update/status':
         if(state.failStatus)throw Error('update service unavailable');
         return {version,day,screening,stocks:n,stockTotal:n,indices:0,indexTotal:0,running:false,queued:false,
+          volumeRevision:state.volumeRevision,review:state.audit,stages:state.stages,
           preview:state.preview,overdue:state.overdue,error:state.overdue?'云端行情未按时发布':'',
           cloud:published?{revision:state.revision,saved:123,signedIn:true}:null};
       case '/api/screen/status':return screening;
@@ -270,6 +271,22 @@ test('the cloud refresh button reuses one status and refreshes a changed catalog
   assert.equal(el('updated').textContent,'11-27 美东 · 待核验');
   assert.equal(run('[...screenLists.values()].every(group=>group.size===0)'),true);
   assert.equal(el('screenSave').disabled,true);
+});
+
+test('a volume-only update invalidates bars exactly once and reports verified changes',async()=>{
+  const {ready,el,state,run,log}=publishedFixture();
+  await ready();
+  const catalogs=()=>log.filter(x=>x==='/api/instruments').length;
+  const count=catalogs();
+  state.volumeRevision=17;
+  state.audit={market:'ready',compared:120,volumeConfirmed:17};
+  state.stages=[{name:'交叉核验',at:1700000000}];
+  await run('marketSync.check()');
+  assert.equal(catalogs(),count+1);
+  assert.equal(run('volumeRevision'),17);
+  assert.match(el('syncVerdict').textContent,/跨源比对 120 只 · 成交量订正 17 只/);
+  await run('marketSync.check()');
+  assert.equal(catalogs(),count+1);
 });
 
 test('quote date follows status changes and recovery without refetching daily bars',async()=>{

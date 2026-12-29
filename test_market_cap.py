@@ -358,6 +358,56 @@ class MarketCapTests(unittest.TestCase):
         self.assertEqual(self.request.call_count, 3)
         self.assertEqual(self.caps(), {})
 
+    def test_incomplete_volume_batch_can_only_be_promoted_by_a_new_full_check(self):
+        self.item("DEF", "Delta Inc. - Common Stock")
+        raw = feed(quote(), quote("DEF", "Delta Inc. Common Stock", volume=3100), asof=None)
+        self.bars([("ABC", DAY, 10.25, 2500), ("DEF", DAY, 10.25, 2500)])
+        self.request.return_value = raw
+        folder = market._folder(self.snap)
+        with patch.object(market, "MIN_UNDATED_MATCHES", 1):
+            with self.assertLogs("market_cap", level="WARNING"):
+                self.assertIsNone(market.refresh(self.snap))
+            self.assertIsNone(market._stored_batch(folder, DAY))
+            self.assertFalse((folder / "source.json").exists())
+            self.assertEqual(self.caps(), {})
+            path = folder / "pending-volume.json"
+            batch = json.loads(path.read_bytes())
+            self.assertFalse(batch["verified"])
+            self.assertEqual(batch["payload"].encode(), raw)
+            with patch.object(store, "volume_cutoff", return_value=1):
+                self.snap.volume_revision = 1
+                self.assertIsNone(market.refresh(self.snap))
+                self.assertEqual(self.caps(), {})
+                self.bars([("ABC", DAY, 10.25, 2500), ("DEF", DAY, 10.25, 3100)])
+                for fault in (dict(sha256="0"*64), dict(day="2026-12-23"),
+                              dict(captured=NOW.replace(tzinfo=None).isoformat()),
+                              dict(captured=(NOW+timedelta(hours=2)).isoformat()),
+                              dict(identityRevision="other"), dict(volumeRevision=1)):
+                    path.write_text(json.dumps(dict(batch, **fault)))
+                    self.assertIsNone(market.refresh(self.snap))
+                    self.assertEqual(self.caps(), {})
+                path.write_text(json.dumps(batch))
+                self.assertEqual(market.refresh(self.snap), 2)
+                self.assertEqual(market._stored_batch(folder, DAY), raw)
+                self.assertEqual(self.caps(), {"s:ABC": 45679, "s:DEF": 45679})
+                result = json.loads(market.cache_path(self.snap, DAY).read_bytes())
+                self.assertEqual(result["captured"], batch["captured"])
+                self.assertEqual(result["volumeRevision"], 1)
+                self.assertEqual(result["counts"]["matched"], result["checked"])
+                self.snap.volume_revision = 2
+                self.assertEqual(market.screen_caps(self.snap, DAY), {})
+        self.request.assert_called_once()
+
+    def test_bad_price_and_wrong_day_do_not_become_volume_candidates(self):
+        folder = market._folder(self.snap)
+        with patch.object(market, "MIN_UNDATED_MATCHES", 1), self.assertLogs("market_cap", level="WARNING"):
+            for payload in (feed(quote(), asof="2026-12-23"), feed(quote(price="$40"), asof=None)):
+                self.request.return_value = payload
+                self.assertIsNone(market.refresh(self.snap))
+                self.now.return_value += timedelta(hours=1)
+        self.request.assert_has_calls([unittest.mock.call(), unittest.mock.call()])
+        self.assertFalse((folder / "pending-volume.json").exists())
+
     def test_repeated_updates_cannot_spend_every_attempt_before_the_late_window(self):
         # XNYS closes at 13:00 ET on this date.
         self.request.side_effect = [TimeoutError(), TimeoutError(), feed(quote(), asof=None)]
@@ -429,6 +479,23 @@ class MarketCapTests(unittest.TestCase):
         relay.assert_called_once_with()
         self.assertEqual(json.loads(path.read_bytes())["count"], 3)
         self.assertTrue(json.loads(path.read_bytes())["relay"])
+
+    def test_one_final_transport_after_confirmed_volume_change_has_no_fallback_loop(self):
+        path = self.pending_transport(count=4, relay=True, unavailable=False)
+        relay = Mock(return_value=feed(quote(price="$22.50"), asof=None))
+        review = dict(step=4, market="ready", volumeConfirmed=52)
+        with patch.object(market.close_review, "current", return_value=review):
+            with self.assertLogs("market_cap", level="WARNING"):
+                self.assertIsNone(market.refresh(self.snap, secondary=relay))
+            self.now.return_value += timedelta(hours=2)
+            self.assertIsNone(market.refresh(self.snap, secondary=relay))
+        relay.assert_called_once_with()
+        self.request.assert_not_called()
+        self.assertEqual(self.caps(), {})
+        record = json.loads(path.read_bytes())
+        self.assertTrue(record["final"])
+        self.assertTrue(record["relay"])
+        self.assertEqual(record["count"], 5)
 
     def test_relay_does_not_bypass_an_invalid_direct_response_or_use_final_time(self):
         relay = Mock(return_value=feed(quote()))

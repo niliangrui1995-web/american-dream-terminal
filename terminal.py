@@ -151,6 +151,7 @@ class Handler(BaseHTTPRequestHandler):
             state = self.server.screen.state(data, update.get("day"))
             return self.respond(encode(dict(update, version=data.version, screening=state,
                                     identityRevision=str(data.issue_stamp),
+                                    volumeRevision=getattr(data, "volume_revision", 0),
                                     capRevision=market_cap.revision(data),
                                     basisRevision=basis_version(self.server.pricing.root))))
         if route == "/api/instruments":

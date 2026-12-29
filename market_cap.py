@@ -184,7 +184,8 @@ def _current(snapshot, day):
     return (bool(day) and _latest(_now()) == day
             and getattr(snapshot, "asof", day) == day
             and getattr(snapshot, "directory_day", "") in ("", day)
-            and snapshot.issue_stamp == security_master.stamp(snapshot.dbfile))
+            and snapshot.issue_stamp == security_master.stamp(snapshot.dbfile)
+            and getattr(snapshot, "volume_revision", 0) == store.volume_cutoff(snapshot.dbfile))
 
 
 def _stamp(snapshot):
@@ -215,12 +216,17 @@ def daily_observations(snapshot, day):
                               WHERE date_et=?::DATE""", [day]).fetchall()
     if snapshot.version and Path(snapshot.dbfile).is_file():
         with store.connect(snapshot.dbfile) as db:
-            rows.extend(db.execute("""SELECT ticker,close,volume,NULL FROM bars
+            table = store.snapshot_bars(db, snapshot)
+            rows.extend(db.execute(f"""SELECT ticker,close,volume,NULL FROM {table}
                 WHERE day=? AND ticker LIKE 's:%' AND seq<=?""", (day, snapshot.version)))
     unique = {}
     for key, close, volume, source in rows:
         unique[key] = None if key in unique else (close, volume, source)
     return unique
+
+
+class PendingVolume(ValueError):
+    """A well-formed response awaiting the independent end-of-day volume check."""
 
 
 def _validate(snapshot, day, payload, *, captured=None):
@@ -267,8 +273,12 @@ def _validate(snapshot, day, payload, *, captured=None):
     counts.update(skipped.values())
     comparable = len(skipped) + len(values) - counts["inactive_or_ineligible"] - counts["missing_or_invalid_session"]
     if not values or (not asof and counts["matched"] < max(comparable * .9, MIN_UNDATED_MATCHES)):
-        raise ValueError(f"Nasdaq 同日价量匹配不足（匹配 {counts['matched']}/{comparable}，"
-                         f"可用市值 {len(values)}），保留原有市值缓存")
+        threshold = max(comparable * .9, MIN_UNDATED_MATCHES)
+        error = (PendingVolume if not asof and values and counts["volume"]
+                 and counts["matched"] + counts["volume"] >= threshold else ValueError)
+        raise error(f"Nasdaq 同日价量匹配不足（匹配 {counts['matched']}/{comparable}，可用市值 {len(values)}，"
+                    f"价格差异 {counts['price']}，成交量差异 {counts['volume']}，"
+                    f"身份差异 {counts['identity']}），保留原有市值缓存")
     digest = hashlib.sha256(payload).hexdigest()
     if not asof and captured is None:
         # Revalidating a stored response after late bars must use its original
@@ -277,6 +287,7 @@ def _validate(snapshot, day, payload, *, captured=None):
         if batch.get("day") == day and batch.get("sha256") == digest:
             captured = batch["captured"]
     return dict(day=day, version=snapshot.version, identityRevision=str(snapshot.issue_stamp), listingRules=LISTING_RULES,
+                volumeRevision=getattr(snapshot, "volume_revision", 0),
                 files=_stamp(snapshot), source="Nasdaq", asOf=asof, sourceURL=URL,
                 sourceSHA256=digest, counts=dict(counts), captured=captured, volumes=volumes,
                 checked=comparable, skipped=skipped, entries=values)
@@ -328,6 +339,7 @@ def _cache_read(snapshot, day):
     if (isinstance(data, dict) and isinstance(data.get("entries"), dict) and data["entries"]
             and data.get("listingRules") == LISTING_RULES and _session_matches(data, day)
             and data.get("version") == snapshot.version and data.get("files") == _stamp(snapshot)
+            and data.get("volumeRevision", 0) == getattr(snapshot, "volume_revision", 0)
             and data.get("identityRevision") == str(snapshot.issue_stamp)
             and all(_entry_valid(k, v) for k, v in data["entries"].items())):
         return data
@@ -351,7 +363,7 @@ def revision(snapshot):
             return store.file_hash(cache_path(snapshot, key)) if key else None
         except FileNotFoundError:
             return None
-    state = (day, snapshot.version, str(snapshot.issue_stamp), _current(snapshot, day),
+    state = (day, snapshot.version, getattr(snapshot, "volume_revision", 0), str(snapshot.issue_stamp), _current(snapshot, day),
              _stamp(snapshot), digest(day), digest(baseline) if day != baseline else None)
     return hashlib.sha256(json.dumps(state).encode()).hexdigest()[:24]
 
@@ -424,6 +436,33 @@ def _retry_allowed(day, stamp, previous, count, retry_at, final):
             and close < retry_at <= close + LATE_WINDOW)
 
 
+def _recheck_pending(snapshot, day, folder):
+    """An unverified response is never a cache hit. Re-run the full same-day validator."""
+    revision = getattr(snapshot, "volume_revision", 0)
+    if not revision:
+        return None
+    try:
+        batch = screen_data.read_json(folder / "pending-volume.json", {})
+        if (batch.get("day") != day or batch.get("verified") is not False
+                or batch.get("transport") not in ("direct", "worker")
+                or not 0 <= batch["volumeRevision"] < revision
+                or batch["identityRevision"] != str(snapshot.issue_stamp)):
+            return None
+        stamp = datetime.fromisoformat(batch["captured"])
+        if stamp.tzinfo is None or stamp > _now() or not _fetch_window(stamp, day):
+            return None
+        payload = batch["payload"].encode("utf-8")
+        if len(payload) > MAX_FEED_BYTES or hashlib.sha256(payload).hexdigest() != batch["sha256"]:
+            return None
+        result = _validate(snapshot, day, payload, captured=batch["captured"])
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError):
+        return None
+    if not _current(snapshot, day):
+        return None
+    screen_data.save_json(folder / "source.json", dict(batch, verified=True, volumeRevision=revision))
+    return result
+
+
 def _fetch_validated(snapshot, day, folder, secondary=None):
     """No timer or sleep. Retry only when the existing update loop calls us."""
     now = _now()
@@ -431,7 +470,8 @@ def _fetch_validated(snapshot, day, folder, secondary=None):
         return None
     attempt = folder / "attempt.json"
     previous = screen_data.read_json(attempt, {})
-    final = close_review.current(snapshot, day).get("step") == 4
+    review = close_review.current(snapshot, day)
+    final = review.get("step") == 4
     count = 0
     relay = False
     if previous.get("day") == day:
@@ -447,24 +487,38 @@ def _fetch_validated(snapshot, day, folder, secondary=None):
                     or not previous.get("unavailable", legacy)):
                 return None
             relay = True
-    record = dict(day=day, count=count + int(not relay), final=final, relay=relay,
+    # Reuse the working transport for the single reserved final request if the
+    # direct route failed and the dated market file now confirms changed volumes.
+    via_worker = relay or bool(secondary and final and previous.get("day") == day
+                              and previous.get("relay") and not previous.get("unavailable")
+                              and review.get("market") == "ready" and review.get("volumeConfirmed"))
+    record = dict(day=day, count=count + int(not relay), final=final, relay=via_worker,
                   retryAfter=now.timestamp() + RETRY_SECONDS)
     screen_data.save_json(attempt, record)
     try:
         try:
-            payload = secondary() if relay else _download()
+            payload = secondary() if via_worker else _download()
         except (requests.Timeout, requests.ConnectionError, FeedUnavailable):
             record["unavailable"] = True
             raise
         captured = _now()
         if not _fetch_window(captured, day):
             raise ValueError("Nasdaq 市值请求跨越可用收盘时段")
-        result = _validate(snapshot, day, payload, captured=captured.isoformat())
+        transport = "worker" if via_worker else "direct"
+        try:
+            result = _validate(snapshot, day, payload, captured=captured.isoformat())
+        except PendingVolume:
+            if _current(snapshot, day):
+                screen_data.save_json(folder / "pending-volume.json", dict(
+                    day=day, captured=captured.isoformat(), sha256=hashlib.sha256(payload).hexdigest(),
+                    identityRevision=str(snapshot.issue_stamp), volumeRevision=getattr(snapshot, "volume_revision", 0),
+                    verified=False, transport=transport, payload=payload.decode("utf-8")))
+            raise
         if not _current(snapshot, day):
             raise ValueError("证券目录或交易日已变更")
         screen_data.save_json(folder / "source.json", dict(
             day=day, captured=captured.isoformat(), sha256=result["sourceSHA256"],
-            verified=True, transport="worker" if relay else "direct", payload=payload.decode("utf-8")))
+            verified=True, transport=transport, payload=payload.decode("utf-8")))
         return result
     except Exception:
         record["retryAfter"] = _now().timestamp() + RETRY_SECONDS
@@ -504,6 +558,8 @@ def _refresh(snapshot, day, secondary=None):
                 # Late bars can enlarge the quorum. The normal time and retry
                 # limits still apply, and historical/offline runs never fetch.
                 LOG.info("%s 已存市值批次未通过新行情复核，检查是否允许重新取数", day)
+        if result is None and payload is None:
+            result = _recheck_pending(snapshot, day, folder)
         if result is None:
             result = _fetch_validated(snapshot, day, folder, secondary if payload is None else None)
         if result and _current(snapshot, day):
