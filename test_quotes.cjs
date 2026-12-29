@@ -33,6 +33,26 @@ test('市值仅匹配同日、同证券和同版行情，独立于价格复权',
   assert.match(view.capTitle(123,t.last,null),/未标日期/);
 });
 
+test('上一交易日的公司图标只随同版、同一证券、整批暂缺的市值响应显示',()=>{
+  const t={...item(),quoteDay:'2025-04-03'};
+  const batch={day:t.last,version:1,identityRevision:'id',source:'Nasdaq',caps:{},
+    logoDay:'2025-04-02',logos:{'s:X':['issue-A','inline','']}};
+  const logoDay=(data=batch,record=t)=>view.priorLogoDay(record,data,1,'id');
+  assert.equal(logoDay(),batch.logoDay);
+  assert.equal(view.marketCap(t,batch,1,'id',t.last,t.securityId),null);
+  for(const patch of [{day:'2025-04-02'},{version:2},{identityRevision:'old'},{source:'bad'},
+    {logoDay:'2025-04-03'},{logoDay:'2025-03-31'},{asOf:t.last},{caps:{'s:Y':10**10}},
+    {logos:{'s:X':['issue-B','inline','']}},{caps:null},{logos:null}]){
+    assert.equal(logoDay({...batch,...patch}),null);
+  }
+  for(const patch of [{identityIssue:'待核'},{securityId:'former'},{id:'i:X'},{quoteDay:'2025-04-02'}]){
+    assert.equal(logoDay(batch,{...t,...patch}),null);
+  }
+  const today={...batch,caps:{'s:X':12345}};
+  assert.equal(logoDay(today),null);
+  assert.equal(view.marketCap(t,today,1,'id',t.last,t.securityId),12345);
+});
+
 test('仅在对应的历史日线恢复逐股成交量，保留原始记录和后续日线',()=>{
   const t=item(),bars=[['2025-04-01',6,6,6,6,2500,'ayush'],...rows.slice(1)];
   const batch={version:4,identityRevision:'v',source:'Nasdaq',volumeDay:t.first,

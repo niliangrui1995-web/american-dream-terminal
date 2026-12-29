@@ -12,6 +12,7 @@ import logging
 import math
 from pathlib import Path
 import re
+import sqlite3
 import threading
 import unicodedata
 
@@ -606,6 +607,51 @@ def screen_batch(snapshot, day, *, live=False):
 
 def screen_caps(snapshot, day):
     return screen_batch(snapshot, day)[0]
+
+
+def previous_logo_ids(snapshot, day, minimum):
+    """Return identity approvals only. Never supply old amounts to a quote or screen."""
+    if not day or getattr(snapshot, "directory_day", None) != day or snapshot.asof != day:
+        return None, {}
+    try:
+        if cache_path(snapshot, day).exists():
+            return None, {}
+        # The current close is not eligible until the exchange's 30-minute delay.
+        previous = _latest(session_close(day))
+        folder = _folder(snapshot)
+        old = screen_data.read_json(cache_path(snapshot, previous), {})
+        if (not _session_matches(old, previous) or old.get("listingRules") != LISTING_RULES
+                or old.get("sourceURL") != URL or old.get("files") != _stamp(snapshot)
+                or not isinstance(old.get("entries"), dict)):
+            return None, {}
+        raw = _stored_batch(folder, previous)
+        if not raw or hashlib.sha256(raw).hexdigest() != old.get("sourceSHA256"):
+            return None, {}
+        dated, issues = security_master.directory(snapshot.dbfile, previous, exact=True)
+        if dated != previous or not issues:
+            return None, {}
+        asof, rows = _feed(raw, previous)
+        if asof != old.get("asOf"):
+            return None, {}
+        ids = {}
+        for key, entry in old["entries"].items():
+            if not _entry_valid(key, entry) or entry[2] < minimum:
+                continue
+            item = snapshot.items.get(key)
+            if (not item or not _eligible(item, day) or basis_review(item, day)
+                    or item.get("issueStart", "") > previous or item.get("first", "") > previous
+                    or security_master.blocked(issues, key, previous)
+                    or issues[key].sid != entry[0] or item["securityId"] != entry[0]):
+                continue
+            row = rows.get(key[2:])
+            amount = _amount(row["marketCap"]) if row else None
+            if (amount and int(amount.to_integral_value(rounding=ROUND_HALF_UP)) == entry[2]
+                    and isinstance(row["name"], str) and _same_listing(item["name"], row["name"])):
+                ids[key] = entry[0]
+        return previous, ids
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, sqlite3.Error):
+        # Optional artwork must never block a market update.
+        return None, {}
 
 
 def base_volumes(snapshot):

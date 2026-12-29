@@ -39,18 +39,20 @@ const marks={
 };
 marks.GOOG=marks.GOOGL;
 const logoFinishes=new Set(['paper','dark','wide','full','frame','ink']);
-function logo(item,amount,ref) {
+function logo(item,amount,ref,priorDay) {
  const symbol=item.symbol, index=item.category==='index';
  const initial=index?icon('trend',18):(/^[A-Z0-9]/.test(symbol)?symbol[0]:'·');
+ const prior=amount==null && typeof priorDay==='string' && /^\d{4}-\d\d-\d\d$/.test(priorDay) && priorDay<item.last;
+ const note=prior?' title="图标依据 '+priorDay+' 已核实的市值展示，当日市值待核"':'';
  const eligible=!index && !item.identityIssue && item.securityId && Array.isArray(ref) &&
    ref[0]===item.securityId && item.id==='s:'+symbol && /^[A-Z0-9.]+$/.test(symbol) &&
-   Number.isSafeInteger(amount) && amount>=10_000_000_000;
+   (prior || Number.isSafeInteger(amount) && amount>=10_000_000_000);
  if(eligible && ref[1]==='inline' && Object.hasOwn(marks,symbol)){
    const [bg,content]=marks[symbol];
-   return '<span class="logo" aria-hidden="true" style="background:'+bg+'"><svg viewBox="0 0 30 30">'+content+'</svg></span>';
+   return '<span class="logo" aria-hidden="true"'+note+' style="background:'+bg+'"><svg viewBox="0 0 30 30">'+content+'</svg></span>';
  }
  if(eligible && logoFinishes.has(ref[1]) && typeof ref[2]==='string' && /^[A-Za-z0-9_-]{43}$/.test(ref[2])){
-   return '<company-logo class="logo fallback" aria-hidden="true" data-ticker="'+symbol+
+   return '<company-logo class="logo fallback" aria-hidden="true"'+note+' data-ticker="'+symbol+
      '" data-finish="'+ref[1]+'" data-hash="'+ref[2]+'">'+initial+'</company-logo>';
  }
  return '<span class="logo fallback" aria-hidden="true">'+initial+'</span>';

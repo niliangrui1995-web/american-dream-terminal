@@ -593,6 +593,10 @@ test('a missing cap batch cannot turn the last official list into apparent exits
   state.changes=Object.fromEntries([0,1,2,3].map(i=>['QA00'+i,
     {status:'review',marketCap:null,hits:[],issues:['缺少已核实的当日市值']}]));
   await ready();
+  run("Object.assign(capBatch,{source:'Nasdaq',logoDay:'2026-11-25',logos:{'s:QA000':['IDQA000','inline','']}});"+
+      "logo=(item,amount,ref,day)=>day&&amount==null?'<span>retained-mark</span>':''");
+  assert.match(run("companyMark(byId.get('s:QA000'))"),/retained-mark/);
+  assert.equal(run("capValue(byId.get('s:QA000'))"),null);
   run("tab='screen';drawList()");
   assert.equal(el('listCount').textContent,'等待当日市值核验');
   assert.equal(el('grouppassb').textContent,'—');
@@ -604,6 +608,8 @@ test('a missing cap batch cannot turn the last official list into apparent exits
   const group=value=>el('screenGroups').onclick({target:{closest:()=>({dataset:{group:value}})}});
   group('review');
   assert.match(el('screenList').innerHTML,/QA000.*QA003/);
+  assert.match(el('screenList').innerHTML,/retained-mark.*QA000/);
+  assert.equal(el('screenList').innerHTML.split('retained-mark').length,2);
   assert.doesNotMatch(el('screenList').innerHTML,/退出 ·/);
   assert.doesNotMatch(el('screenDetail').innerHTML,/退出 ·/);
   group('pass');

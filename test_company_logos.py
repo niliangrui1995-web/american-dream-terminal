@@ -66,6 +66,26 @@ class CompanyLogoTests(unittest.TestCase):
             self.assertEqual(len(logos.attach(self.snap, self.batch)), 2)
             self.assertEqual(self.batch["logos"]["s:TEST.B"], ["class-b", "inline", ""])
 
+    def test_only_a_missing_whole_batch_can_keep_prior_issuer_artwork(self):
+        fallback = self.enterContext(patch.object(logos.market_cap, "previous_logo_ids",
+                                                  return_value=("2026-06-12", {"s:TEST": "today"})))
+        self.enterContext(patch.object(logos, "registry", return_value=self.brands))
+        batch = dict(self.batch, caps={}, asOf=None)
+        self.assertTrue(logos.attach(self.snap, batch))
+        self.assertEqual(batch["logoDay"], "2026-06-12")
+        self.assertEqual(batch["caps"], {})
+        self.assertEqual(batch["logos"]["s:TEST"], ["today", "paper", self.tag])
+        for caps in ({"s:OTHER": 20_000_000_000}, {"s:TEST": 9_999_999_999}):
+            batch["caps"] = caps
+            self.assertFalse(logos.attach(self.snap, batch))
+            self.assertNotIn("logoDay", batch)
+            self.assertNotIn("logos", batch)
+        fallback.assert_called_once()
+        fallback.return_value = ("2026-06-12", {"s:TEST": "prior-issuer"})
+        batch["caps"] = {}
+        self.assertFalse(logos.attach(self.snap, batch))
+        self.assertNotIn("logoDay", batch)
+
     def test_only_reviewed_https_raster_sources(self):
         self.assertEqual(logos.source_url("!example.com"), "https://icon.horse/icon/example.com/64?fallback=404")
         self.assertEqual(logos.source_url("*example.com"), "https://logoapi.sh/icon/example.com")

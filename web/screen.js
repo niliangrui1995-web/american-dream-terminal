@@ -87,6 +87,10 @@
        t.securityId!==r.securityId||t.last!==report.day)return null;
     return 'marketCap' in r?r.marketCap:capValue(t,report.day,r.securityId);
   };
+  function screenMark(t,r,cap){
+    if(!t||r.securityId!==t.securityId||r.last!==report.day||report.version!==catalogVersion)return '';
+    return cap!=null||view.priorLogoDay(t,capBatch,catalogVersion,identityRevision)?companyMark(t):'';
+  }
   const capRule=meta=>'市值 ≥ '+view.capInYi(meta.minMarketCap)+' 亿美元';
   const capMin=$('screenCapMin'),capMax=$('screenCapMax'),capClear=$('screenCapClear');
   const capFormat=new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
@@ -281,7 +285,7 @@
       const note=report===primary?reviewNote(report,r):'';
       const seen=report===primary&&r.status==='pass'&&reviewUI.viewed('s:'+r.symbol);
       return '<tr data-symbol="'+code+'" title="'+esc(note)+'"><td><button class="screenTicker" aria-label="查看 '+code+' 的选股依据">'+
-        (t && cap!=null?companyMark(t):'')+'<strong>'+
+        screenMark(t,r,cap)+'<strong>'+
         code+'</strong>'+(seen?'<span class="seenPick" title="已复盘">✓</span>':'')+'<small>'+esc(t?.short||t?.name||'')+'</small></button></td>'+
         '<td title="'+esc(barHint(r))+'">'+price(dayBar(r)?.close)+'</td>'+
         '<td title="'+esc(capTip(cap))+'">'+capText(cap)+'</td>'+
@@ -347,7 +351,7 @@
     const issues=row.issues.concat(row.notes.map(n=>'历史提示 · '+n));
     const paths=pathLabels(row);
     host.innerHTML='<div class="detailHeading"><div><div class="detailCode">'+
-      (t && cap!=null?companyMark(t):'')+'<b>'+esc(current)+'</b>'+
+      screenMark(t,row,cap)+'<b>'+esc(current)+'</b>'+
       (t?starButton(t.id):'')+'</div><small>'+esc(t?.short||'')+'</small></div>'+
       '<button id="screenChart"'+(t?'':' disabled')+'>看 K 线 <i>'+icon('candle',15)+'</i></button></div>'+
       '<div class="detailStatus '+row.status+(both(row)?' both':'')+'" data-path="'+reviewPath(row)+'">'+names[row.status]+(paths.length?' · '+paths.map(esc).join(' + '):'')+

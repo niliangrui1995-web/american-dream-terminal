@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+import market_cap
+
 MINIMUM = 10_000_000_000
 MAX_BYTES = 196_608
 STYLES = {"full", "paper", "wide", "dark", "frame", "ink"}
@@ -46,20 +48,29 @@ def registry():
         return {}
 
 
-def approved(snapshot, batch):
-    """The price snapshot is authoritative. Do not infer a cap for another share class."""
+def _eligible(snapshot, batch):
+    """A partial current edition cannot borrow missing entries from a previous day."""
     if (batch.get("source") != "Nasdaq" or batch.get("version") != snapshot.version
             or batch.get("identityRevision") != str(snapshot.issue_stamp)
-            or batch.get("day") != snapshot.asof or batch.get("asOf") not in (None, snapshot.asof)):
-        return {}
+            or batch.get("day") != snapshot.asof or batch.get("asOf") not in (None, snapshot.asof)
+            or not isinstance(batch.get("caps"), dict)):
+        return None, {}
+    if not batch["caps"] and batch.get("asOf") is None:
+        return market_cap.previous_logo_ids(snapshot, batch["day"], MINIMUM)
+    return None, {key: None for key, dollars in batch["caps"].items()
+                  if type(dollars) is int and dollars >= MINIMUM}
+
+
+def _artwork(snapshot, batch):
+    """Resolve only registered marks tied to the correct listing."""
+    previous, eligible = _eligible(snapshot, batch)
     result = {}
     brands = registry()
-    for key, dollars in batch.get("caps", {}).items():
-        if type(dollars) is not int or dollars < MINIMUM:
-            continue
+    for key, prior_sid in eligible.items():
         item = snapshot.items.get(key)
         if (not item or key != item.get("id") or not key.startswith("s:") or not item.get("securityId")
-                or item.get("identityIssue") or item.get("last") != batch["day"]):
+                or item.get("identityIssue") or item.get("last") != batch["day"]
+                or prior_sid is not None and prior_sid != item["securityId"]):
             continue
         entry = brands.get(key[2:])
         if (not isinstance(entry, list) or len(entry) != 5 or entry[0] != item["securityId"]
@@ -71,7 +82,11 @@ def approved(snapshot, batch):
         elif (style in STYLES and mime in ALLOWED_MIME and re.fullmatch(r"[\w-]{43}", digest, re.ASCII)
               and source_url(src)):
             result[key] = entry
-    return result
+    return previous, result
+
+
+def approved(snapshot, batch):
+    return _artwork(snapshot, batch)[1]
 
 
 def source_url(source):
@@ -94,11 +109,14 @@ def source_url(source):
 
 
 def attach(snapshot, batch):
-    refs = approved(snapshot, batch)
+    previous, refs = _artwork(snapshot, batch)
     batch.pop("logos", None)
+    batch.pop("logoDay", None)
     if refs:
         # Only expose an opaque version and styling information to the browser.
         batch["logos"] = {key: [sid, style, checksum] for key, (sid, style, _, checksum, _) in refs.items()}
+        if previous:
+            batch["logoDay"] = previous
     return refs
 
 

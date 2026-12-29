@@ -100,12 +100,21 @@ window.quoteView = (() => {
       t.pct = prev ? change(last[4],prev[4]) : null;
     }
   }
+  function matchesBatch(t, batch, version, identity, day) {
+    return batch && t?.id?.startsWith('s:') && !t.identityIssue && t.securityId &&
+      batch.version === version && batch.identityRevision === identity && batch.source === 'Nasdaq' &&
+      batch.day === day && (batch.asOf == null || batch.asOf === day) && day === t.last && t.quoteDay === day;
+  }
+  function priorLogoDay(t, batch, version, identity) {
+    if (!batch?.logoDay || !matchesBatch(t,batch,version,identity,t?.last) ||
+        batch.asOf != null || !batch.caps || Object.keys(batch.caps).length ||
+        batch.logos?.[t.id]?.[0] !== t.securityId) return null;
+    const day=batch.logoDay;
+    return typeof day==='string' && /^\d{4}-\d\d-\d\d$/.test(day) && day<t.last && day>=t.first ? day : null;
+  }
   function marketCap(t, batch, version, identity, day, securityId) {
     // Dollar values are tied to the original traded close, independent of chart adjustments.
-    if (!batch || !t?.id?.startsWith('s:') || t.identityIssue || !t.securityId ||
-        batch.version !== version || batch.identityRevision !== identity || batch.source !== 'Nasdaq' ||
-        batch.day !== day || (batch.asOf != null && batch.asOf !== day) || day !== t.last || t.quoteDay !== day ||
-        (securityId && securityId !== t.securityId)) return null;
+    if (!matchesBatch(t,batch,version,identity,day) || (securityId && securityId !== t.securityId)) return null;
     const value = batch.caps?.[t.id];
     return Number.isSafeInteger(value) && value > 0 ? value : null;
   }
@@ -174,6 +183,6 @@ window.quoteView = (() => {
       return item && (!identities[id] || !item.securityId || identities[id] === item.securityId);
     });
   }
-  return {apply, title, subtitle, closingItem, verify, series, compare, sameIssue, marketCap, verifiedVolume, capText, capTitle,
+  return {apply, title, subtitle, closingItem, verify, series, compare, sameIssue, marketCap, priorLogoDay, verifiedVolume, capText, capTitle,
     capRange, inCapRange, capInYi};
 })();

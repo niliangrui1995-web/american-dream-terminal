@@ -33,6 +33,24 @@ test('stock and inline logos require matching identity, exact dollar floor, and 
   assert.match(logo({symbol:'SPX',id:'i:SPX',category:'index'}),/fallback.*<svg/);
 });
 
+test('a qualified prior day preserves both kinds of marks, never a changed issuer or a known small cap',()=>{
+  const logo=render(),day='2026-12-24';
+  for(const symbol of ['CRL','NTSK','NVDA','SPCX','ANT']){
+    const [sid,style,,hash]=manifest[symbol];
+    const item={symbol,id:'s:'+symbol,securityId:sid,last:'2026-12-28'};
+    const ref=[sid,style,hash];
+    const shown=logo(item,null,ref,day);
+    assert.match(shown,style==='inline'?/<svg/:/<company-logo/);
+    assert.match(shown,/2026-12-24.*当日市值待核/);
+    assert.doesNotMatch(logo(item,9_999_999_999,ref,day),/<svg|<company-logo/);
+    assert.doesNotMatch(logo({...item,securityId:'new'},null,ref,day),/<svg|<company-logo/);
+    assert.doesNotMatch(logo({...item,identityIssue:true},null,ref,day),/<svg|<company-logo/);
+    for(const invalid of [null,'2026-12-28','2026-12-29','2026-12-24" onload="bad']){
+      assert.doesNotMatch(logo(item,null,ref,invalid),/<svg|<company-logo|onload/);
+    }
+  }
+});
+
 function ui(){
   let Mark,observe;
   const calls=[],waiting=[];

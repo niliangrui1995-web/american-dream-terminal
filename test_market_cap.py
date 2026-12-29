@@ -126,6 +126,54 @@ class MarketCapTests(unittest.TestCase):
         market.refresh(self.snap)
         self.request.assert_called_once()
 
+    def test_prior_logo_eligibility_is_read_only_bound_to_the_last_session_and_issue(self):
+        self.request.return_value = feed(quote(cap="10000000000"))
+        self.assertEqual(market.refresh(self.snap), 1)
+        today = "2026-12-28"
+        self.snap.directory_day = self.snap.asof = today
+        item = self.snap.items["s:ABC"]
+        item.update(last=today, first="2024-02-08", close=12)
+        self.snap.version = 42
+        self.snap.issue_stamp = 33
+        issue = SimpleNamespace(sid=item["securityId"], start=item["first"], status="")
+        book = {"s:ABC": issue}
+        directory = self.enterContext(patch.object(market.security_master, "directory", return_value=(DAY, book)))
+
+        def marks(minimum=10**10):
+            return market.previous_logo_ids(self.snap, self.snap.asof, minimum)
+
+        self.assertEqual(marks(), (DAY, {"s:ABC": item["securityId"]}))
+        directory.assert_called_once_with(self.snap.dbfile, DAY, exact=True)
+        self.assertFalse(marks(10**10 + 1)[1])
+        self.assertFalse(self.caps())
+        self.assertEqual(market.screen_caps(self.snap, today), {})
+        for change in (dict(securityId="reused"), dict(identityIssue=True), dict(first=today),
+                       dict(issueStart=today), dict(name="New Company Inc. Common Stock"), dict(last=DAY)):
+            self.snap.items["s:ABC"] = dict(item, **change)
+            self.assertFalse(marks()[1], change)
+        self.snap.items["s:ABC"] = item
+        issue.status = "待核"
+        self.assertFalse(marks()[1])
+        issue.status = ""
+        issue.sid = "retired"
+        self.assertFalse(marks()[1])
+        issue.sid = item["securityId"]
+        self.snap.asof = self.snap.directory_day = item["last"] = "2026-12-29"
+        self.assertFalse(marks()[1])
+        self.snap.asof = self.snap.directory_day = item["last"] = today
+        prior = market.cache_path(self.snap, DAY)
+        data = json.loads(prior.read_bytes())
+        for change in [dict(source="other"), dict(files=[]), dict(listingRules=-1),
+                       dict(asOf=today), dict(sourceSHA256="0"*64),
+                       dict(entries={"s:ABC": [item["securityId"], 10.25, 11_000_000_000]})]:
+            prior.write_text(json.dumps(dict(data, **change)), encoding="utf8")
+            self.assertFalse(marks()[1], change)
+        prior.write_text(json.dumps(data), encoding="utf8")
+        self.assertTrue(marks()[1])
+        market.cache_path(self.snap, today).write_text("{}", encoding="utf8")
+        self.assertFalse(marks()[1])
+        self.request.assert_called_once_with()
+
     def test_undated_cache_requires_window_and_evidence_even_on_reuse(self):
         self.request.return_value = feed(quote(), asof=None)
         with patch.object(market, "MIN_UNDATED_MATCHES", 1):

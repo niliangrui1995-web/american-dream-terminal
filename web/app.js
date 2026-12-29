@@ -70,7 +70,8 @@ function capValue(item,day=item?.last,securityId){
   return view.marketCap(item,capBatch,catalogVersion,identityRevision,day,securityId);
 }
 function companyMark(item){
-  return logo(item,capValue(item.confirmed||item),capBatch?.logos?.[item.id]);
+  return logo(item,capValue(item.confirmed||item),capBatch?.logos?.[item.id],
+    view.priorLogoDay(item,capBatch,catalogVersion,identityRevision));
 }
 function quoteMode(){return typeof priceMode==='undefined'?'source':priceMode}
 function saveIssues(){

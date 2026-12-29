@@ -398,6 +398,24 @@ class OneShotTests(unittest.TestCase):
             self.assertNotIn(b"l:s:A", blob)
             self.assertNotIn("logos", json.loads(gzip.decompress(blocks.extract(blob, "market-caps"))))
 
+    def test_display_prior_artwork_without_exposing_or_using_the_previous_market_cap(self):
+        tag = once.company_logos.fingerprint(b"artwork")
+        self.caps.update(source="Nasdaq", caps={})
+        record = ["abc", "paper", "example.com", tag, "image/png"]
+        with patch.object(once.company_logos, "registry", return_value={"A": record}), \
+                patch.object(once.market_cap, "previous_logo_ids", return_value=("2026-12-23", {"s:A": "abc"})):
+            info, blob = self.display()
+            caps = json.loads(gzip.decompress(blocks.extract(blob, "market-caps")))
+            self.assertFalse(info["hasCaps"])
+            self.assertEqual(caps["caps"], {})
+            self.assertEqual(caps["logoDay"], "2026-12-23")
+            self.assertEqual(caps["logos"], {"s:A": ["abc", "paper", tag]})
+            self.assertEqual(json.loads(blocks.extract(blob, "l:s:A"))[1], tag)
+            self.assertNotIn("logoDay", json.loads(gzip.decompress(blocks.extract(blob, "screen"))))
+            self.report["preliminary"] = False
+            with self.assertRaisesRegex(ValueError, "没有已核实的当日市值"):
+                self.display()
+
     def test_missing_or_conflicting_identity_cannot_publish(self):
         self.display()
         for sid in ("", None, "retired"):
