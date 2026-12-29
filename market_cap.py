@@ -282,18 +282,27 @@ def _validate(snapshot, day, payload, *, captured=None):
                 checked=comparable, skipped=skipped, entries=values)
 
 
+class FeedUnavailable(ValueError):
+    """A transient provider outage, distinct from a rejected data batch."""
+
+
+def response_bytes(response):
+    if response.status_code != 200:
+        error = FeedUnavailable if response.status_code in (502, 503, 504) else ValueError
+        raise error(f"Nasdaq 市值抓取失败，HTTP {response.status_code}")
+    # Limit decoded bytes as they arrive. Never log a provider's response body.
+    body = bytearray()
+    for chunk in response.iter_content(65536):
+        if len(body) + len(chunk) > MAX_FEED_BYTES:
+            raise ValueError(f"Nasdaq 市值响应超过 {MAX_FEED_BYTES} 字节")
+        body.extend(chunk)
+    return bytes(body)
+
+
 def _download():
     headers = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
     with requests.get(URL, headers=headers, timeout=(5, 20), allow_redirects=False, stream=True) as response:
-        if response.status_code != 200:
-            raise ValueError(f"Nasdaq 市值抓取失败，HTTP {response.status_code}")
-        # Limit decoded bytes as they arrive. Never log a provider's response body.
-        body = bytearray()
-        for chunk in response.iter_content(65536):
-            if len(body) + len(chunk) > MAX_FEED_BYTES:
-                raise ValueError(f"Nasdaq 市值响应超过 {MAX_FEED_BYTES} 字节")
-            body.extend(chunk)
-    return bytes(body)
+        return response_bytes(response)
 
 
 def _session_matches(data, day):
@@ -415,7 +424,7 @@ def _retry_allowed(day, stamp, previous, count, retry_at, final):
             and close < retry_at <= close + LATE_WINDOW)
 
 
-def _fetch_validated(snapshot, day, folder):
+def _fetch_validated(snapshot, day, folder, secondary=None):
     """No timer or sleep. Retry only when the existing update loop calls us."""
     now = _now()
     if not _fetch_window(now, day):
@@ -424,15 +433,29 @@ def _fetch_validated(snapshot, day, folder):
     previous = screen_data.read_json(attempt, {})
     final = close_review.current(snapshot, day).get("step") == 4
     count = 0
+    relay = False
     if previous.get("day") == day:
         count = previous.get("count", 1)
         retry_at = previous.get("retryAfter", attempt.stat().st_mtime + RETRY_SECONDS)
         if not _retry_allowed(day, now.timestamp(), previous, count, retry_at, final):
-            return None
-    record = dict(day=day, count=count + 1, final=final, retryAfter=now.timestamp() + RETRY_SECONDS)
+            # Old attempt records lacked an outcome. Only a completed legacy
+            # catch-up can use the new path once. Never reset its counter.
+            legacy = "relay" not in previous and count == MAX_ATTEMPTS + 1
+            late = session_close(day).timestamp() + LATE_WINDOW
+            if (not secondary or final or previous.get("final") or previous.get("relay")
+                    or count < MAX_ATTEMPTS or now.timestamp() < max(late, retry_at)
+                    or not previous.get("unavailable", legacy)):
+                return None
+            relay = True
+    record = dict(day=day, count=count + int(not relay), final=final, relay=relay,
+                  retryAfter=now.timestamp() + RETRY_SECONDS)
     screen_data.save_json(attempt, record)
     try:
-        payload = _download()
+        try:
+            payload = secondary() if relay else _download()
+        except (requests.Timeout, requests.ConnectionError, FeedUnavailable):
+            record["unavailable"] = True
+            raise
         captured = _now()
         if not _fetch_window(captured, day):
             raise ValueError("Nasdaq 市值请求跨越可用收盘时段")
@@ -441,7 +464,7 @@ def _fetch_validated(snapshot, day, folder):
             raise ValueError("证券目录或交易日已变更")
         screen_data.save_json(folder / "source.json", dict(
             day=day, captured=captured.isoformat(), sha256=result["sourceSHA256"],
-            verified=True, payload=payload.decode("utf-8")))
+            verified=True, transport="worker" if relay else "direct", payload=payload.decode("utf-8")))
         return result
     except Exception:
         record["retryAfter"] = _now().timestamp() + RETRY_SECONDS
@@ -464,7 +487,7 @@ def revalidate_stored(snapshot, day):
             screen_data.save_json(cache_path(snapshot, day), _validate(snapshot, day, payload))
 
 
-def _refresh(snapshot, day):
+def _refresh(snapshot, day, secondary=None):
     folder = _folder(snapshot)
     with _LOCK, store.writer_lock(folder / "refresh") as locked:
         if not locked or not _current(snapshot, day):
@@ -482,19 +505,19 @@ def _refresh(snapshot, day):
                 # limits still apply, and historical/offline runs never fetch.
                 LOG.info("%s 已存市值批次未通过新行情复核，检查是否允许重新取数", day)
         if result is None:
-            result = _fetch_validated(snapshot, day, folder)
+            result = _fetch_validated(snapshot, day, folder, secondary if payload is None else None)
         if result and _current(snapshot, day):
             screen_data.save_json(cache_path(snapshot, day), result)
             return len(result["entries"])
 
 
-def refresh(snapshot, *, progress=None):
+def refresh(snapshot, *, progress=None, secondary=None):
     """Run from the existing post-close worker. Market caps must not block quote updates."""
     try:
         day = _day(snapshot)
         if progress:
             progress("核对 Nasdaq 美元市值")
-        count = _refresh(snapshot, day)
+        count = _refresh(snapshot, day, secondary)
         if count is not None:
             LOG.info("%s Nasdaq 市值已核对 %d 只", day, count)
         return count

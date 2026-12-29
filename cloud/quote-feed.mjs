@@ -1,9 +1,9 @@
 // Fixed destinations are chosen by the individual provider. Credentials never leave the terminal.
 export const listed=(id)=>typeof id==="string" && /^s:[A-Z][A-Z0-9]{0,8}(?:\.[A-Z])?$/.test(id);
 
-export async function loadJSON(url, agent="Mozilla/5.0", byteLimit=600000) {
+export async function loadBytes(url, agent, byteLimit, timeout=6500) {
   const control = new AbortController();
-  const timer = setTimeout(()=>control.abort(),6500);
+  const timer = setTimeout(()=>control.abort(),timeout);
   try {
     const response = await fetch(url, {redirect:"error", signal:control.signal,
       headers:{"Accept":"application/json","User-Agent":agent}});
@@ -23,9 +23,13 @@ export async function loadJSON(url, agent="Mozilla/5.0", byteLimit=600000) {
       }
       chunks.push(value);
     }
-    const bytesIn=await new Blob(chunks).arrayBuffer();
-    return JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytesIn));
+    return await new Blob(chunks).arrayBuffer();
   } finally { clearTimeout(timer); }
+}
+
+export async function loadJSON(url, agent="Mozilla/5.0", byteLimit=600000) {
+  const bytesIn=await loadBytes(url,agent,byteLimit);
+  return JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytesIn));
 }
 
 export function quoteFeed(valid,fetchSeries,ttl,errorTtl=15) {

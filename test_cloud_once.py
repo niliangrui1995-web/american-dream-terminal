@@ -155,6 +155,24 @@ class BlockTests(unittest.TestCase):
 
 
 class PublisherTests(unittest.TestCase):
+    @patch.object(once.requests, "post")
+    def test_close_feed_uses_publisher_origin_without_redirects_retries_or_user_input(self, post):
+        sender = once.Sender("https://unit.invalid", "unused")
+        reply = post.return_value.__enter__.return_value
+        reply.status_code = 200
+        reply.iter_content.return_value = [b"batch ", b"bytes"]
+        self.assertEqual(sender.nasdaq_close(), b"batch bytes")
+        self.assertEqual(post.call_args.args, ("https://unit.invalid/bridge/nasdaq-close",))
+        options = post.call_args.kwargs
+        self.assertFalse(options["allow_redirects"])
+        self.assertTrue(options["stream"])
+        self.assertEqual(options["data"], b"{}")
+        self.assertEqual(options["headers"]["Authorization"], "Bearer unused")
+        reply.status_code = 502
+        with self.assertRaisesRegex(ValueError, "HTTP 502"):
+            sender.nasdaq_close()
+        self.assertEqual(post.call_count, 2)
+
     def setUp(self):
         self.info = dict(asof="2026-01-06", count=2)
         self.content = b"known snapshot"

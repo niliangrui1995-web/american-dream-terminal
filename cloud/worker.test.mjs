@@ -603,6 +603,40 @@ test("only the request's validated clock zone can seed the initial theme, with n
   assert.match(await market.text(),/src="clocks.js" data-zone="Asia\/Makassar"/);
 });
 
+test("only the publisher can fetch the fixed public Nasdaq close without passing credentials upstream",async t=>{
+  const {get,post,bridge,store}=setup(t), path="/bridge/nasdaq-close";
+  const before=store.state(), raw=Buffer.from('{"status":{"rCode":200},"data":{"rows":[]}}');
+  const url="https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=25&offset=0&download=true";
+  const wire=globalThis.fetch.mock;
+  wire.mockImplementation(async (address,options)=>{
+    assert.equal(address,url);
+    assert.equal(options.redirect,"error");
+    assert.deepEqual(options.headers,{"Accept":"application/json","User-Agent":"Mozilla/5.0"});
+    return new Response(raw);
+  });
+  assert.equal((await get(path)).status,403);
+  assert.equal((await post(path,"{}")).status,401);
+  assert.equal((await bridge("nasdaq-close","{}",{origin})).status,403);
+  assert.equal((await bridge("nasdaq-close?symbol=X","{}")).status,400);
+  assert.equal((await bridge("nasdaq-close",'{"source":"X"}')).status,400);
+  assert.equal((await bridge("nasdaq-close","[]")).status,400);
+  assert.equal(wire.callCount(),0);
+  const response=await bridge("nasdaq-close","{}",{Cookie:"test=private"});
+  assert.equal(response.status,200);
+  assert.equal(response.headers.get("Cache-Control"),"no-store");
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()),raw);
+  assert.equal(wire.callCount(),1);
+  for(const factory of [()=>new Response("private provider error",{status:503}),
+    ()=>new Response("x",{headers:{"Content-Length":String(9*1024*1024)}}),
+    ()=>new Response(new Uint8Array(8*1024*1024+1))]){
+    wire.mockImplementation(async()=>factory());
+    const rejected=await bridge("nasdaq-close","{}");
+    assert.equal(rejected.status,502);
+    assert.equal(await rejected.text(),"");
+  }
+  assert.deepEqual(store.state(),before);
+});
+
 test("the network time zone is per authenticated request, uncached and independent of the quote store", async t=>{
   const app=setup(t);
   const cookie=await signIn(app);

@@ -97,6 +97,14 @@ class Sender:
     def state(self):
         return self.send("state", b"{}")
 
+    def nasdaq_close(self):
+        # Never follow a redirect or automatically repeat a full feed transfer.
+        headers = {"Authorization": "Bearer " + self.key, "User-Agent": USER_AGENT,
+                   "Content-Type": "application/json"}
+        with requests.post(self.host + "/bridge/nasdaq-close", data=b"{}", headers=headers,
+                           timeout=(12, 35), allow_redirects=False, stream=True) as reply:
+            return market_cap.response_bytes(reply)
+
     def block(self, slot, data, mark):
         checksum = blocks.digest(data)
         reply = self.send("block", data, {"X-Block": slot, "X-Digest": checksum, "X-History": mark})
@@ -282,7 +290,7 @@ def recover_previous(snapshot, now, progress):
     return snapshot.refreshed()
 
 
-def update_once(snapshot, now, *, offline=False):
+def update_once(snapshot, now, *, offline=False, cap_source=None):
     """Use exactly the desktop updater and rule engine, without a server or a scheduling loop."""
     if now.utcoffset() is None:
         raise ValueError("更新时刻缺少时区")
@@ -317,7 +325,7 @@ def update_once(snapshot, now, *, offline=False):
         # dated, verified Nasdaq response before fingerprinting the screen.
         market_cap.revalidate_stored(snapshot, status["day"])
     elif not offline:
-        market_cap.refresh(snapshot)
+        market_cap.refresh(snapshot, secondary=cap_source)
     try:
         screen = screen_once(snapshot, status["day"], now, progress, batches=batches, offline=offline)
     except screener.ActionsPending as pending:
@@ -467,7 +475,8 @@ def _publish_once(sender, offline, deploy_site, now, phase):
     screener.strategies(DATA / "screening", require_private=True)
     # Download, validate and screen even if the edge is temporarily unreachable.
     phase.name = "update-and-screen"
-    snapshot, status, screen = update_once(Snapshot(), now, offline=offline)
+    snapshot, status, screen = update_once(Snapshot(), now, offline=offline,
+                                           cap_source=None if offline else sender.nasdaq_close)
     if isinstance(screen, screener.ActionsPending):
         if offline or not deploy_site:
             raise screen

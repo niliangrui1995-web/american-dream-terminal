@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import duckdb
 
@@ -402,6 +402,70 @@ class MarketCapTests(unittest.TestCase):
             self.assertFalse(market._retry_allowed(day, late, {}, 2, late + 1, False))
             self.assertFalse(market._retry_allowed(day, late, {}, 3, 0, False))
             self.assertFalse(market._retry_allowed(day, late, {"final": True}, 1, 0, True))
+
+    def pending_transport(self, **record):
+        folder = market._folder(self.snap)
+        folder.mkdir(parents=True, exist_ok=True)
+        attempt = dict(day=DAY, count=3, final=False, retryAfter=NOW.timestamp(), relay=False, unavailable=True)
+        attempt.update(record)
+        path = folder / "attempt.json"
+        path.write_text(json.dumps(attempt))
+        return path
+
+    def test_one_late_cloud_download_uses_the_same_checks_and_preserves_the_original_bytes(self):
+        path = self.pending_transport()
+        raw = feed(quote(), asof=None)
+        relay = Mock(return_value=raw)
+        self.now.return_value -= timedelta(seconds=1)
+        self.assertIsNone(market.refresh(self.snap, secondary=relay))
+        relay.assert_not_called()
+        self.now.return_value = NOW
+        with patch.object(market, "MIN_UNDATED_MATCHES", 1):
+            self.assertEqual(market.refresh(self.snap, secondary=relay), 1)
+            self.snap.version += 1
+            self.assertEqual(market.refresh(self.snap, secondary=relay), 1)
+            self.assertEqual(market._stored_batch(path.parent, DAY), raw)
+        self.request.assert_not_called()
+        relay.assert_called_once_with()
+        self.assertEqual(json.loads(path.read_bytes())["count"], 3)
+        self.assertTrue(json.loads(path.read_bytes())["relay"])
+
+    def test_relay_does_not_bypass_an_invalid_direct_response_or_use_final_time(self):
+        relay = Mock(return_value=feed(quote()))
+        for state in (dict(unavailable=False), dict(final=True), dict(relay=True)):
+            self.pending_transport(**state)
+            self.assertIsNone(market.refresh(self.snap, secondary=relay))
+        self.pending_transport(count=2)
+        self.assertEqual(market.refresh(self.snap, secondary=relay), 1)
+        self.request.assert_called_once()
+        relay.assert_not_called()
+
+    def test_only_a_provider_outage_enables_the_cloud_retry(self):
+        relay = Mock(return_value=feed(quote(), asof=None))
+        self.request.side_effect = [ValueError("HTTP 403"), market.FeedUnavailable("HTTP 503")]
+        with self.assertLogs("market_cap", level="WARNING"):
+            for allowed in [False, True]:
+                path = self.pending_transport(count=2, retryAfter=self.now.return_value.timestamp())
+                self.assertIsNone(market.refresh(self.snap, secondary=relay))
+                self.assertEqual(json.loads(path.read_bytes()).get("unavailable", False), allowed)
+                self.now.return_value += timedelta(minutes=30)
+                self.assertIsNone(market.refresh(self.snap, secondary=relay))
+                self.assertEqual(relay.call_count, int(allowed))
+        self.assertFalse((path.parent/"source.json").exists())
+
+    def test_legacy_transport_rejects_stale_market_and_keeps_final_opportunity(self):
+        path = self.pending_transport()
+        path.write_text(json.dumps(dict(day=DAY, count=4, final=False, retryAfter=NOW.timestamp())))
+        relay = Mock(return_value=feed(quote(), asof="2026-12-23"))
+        with self.assertLogs("market_cap", level="WARNING"):
+            self.assertIsNone(market.refresh(self.snap, secondary=relay))
+        self.assertFalse((path.parent / "source.json").exists())
+        self.now.return_value += timedelta(hours=2)
+        self.assertIsNone(market.refresh(self.snap, secondary=relay))
+        with patch.object(market.close_review, "current", return_value={"step": 4}):
+            self.assertEqual(market.refresh(self.snap, secondary=relay), 1)
+        relay.assert_called_once()
+        self.request.assert_called_once()
 
     def test_legacy_batch_without_successful_price_checks_does_not_prevent_recovery(self):
         folder = market._folder(self.snap)

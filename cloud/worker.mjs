@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { minutes, validMinuteQuery } from "./intraday.mjs";
+import { loadBytes } from "./quote-feed.mjs";
 import { valuations, validValuationQuery } from "./valuation.mjs";
 import { companyLogo } from "./logos.mjs";
 import {profileRequest} from "./profile.mjs";
@@ -560,6 +561,16 @@ async function bridge(request, env, path, stub) {
   if (!matchesHash(sig, env.PUBLISH_HASH)) return error(401);
   const length=request.headers.get("Content-Length");
   if (!length||!/^\d+$/.test(length)||Number(length)>MAX_BLOCK) return error(413);
+  if (path==="/bridge/nasdaq-close") {
+    // One fixed, public provider request. No URL, input, cookies, publisher
+    // credentials or session data are passed to Nasdaq. Validation stays in Dot.
+    if (new URL(request.url).search||length!=="2"||await request.text()!=="{}") return error(400);
+    const url="https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=25&offset=0&download=true";
+    try {
+      const bytes=await loadBytes(url,"Mozilla/5.0",8*1024*1024,20000);
+      return new Response(bytes,{headers:{...headers,"Content-Type":"application/octet-stream"}});
+    } catch { return error(502); }
+  }
   if (path==="/bridge/state") return json(await stub.state());
   if (path==="/bridge/block") {
     const slot=request.headers.get("X-Block"), expected=request.headers.get("X-Digest");
