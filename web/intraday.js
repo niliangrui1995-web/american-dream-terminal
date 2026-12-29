@@ -1,7 +1,7 @@
 'use strict';
 // On-demand view only. Candles, watchlist order, technical indicators and
 // screening inputs never receive minute values.
-window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQuote,closeMenus,chart})=>{
+window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQuote,closeMenus,chart,live})=>{
   const model=window.marketSessions;
   const {clock,labels,phases}=model;
   const modes=['all',...phases];
@@ -183,7 +183,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     }
     put(records,k,{data,failed,retained,checked:now(),until:nextLoad(d,failed,data,mode)},96);
     if(t===item&&day()===d)render();
-    if(showWatch&&watchMode!=='daily'&&d===latest){
+    if(showWatch&&watchMode!=='daily'&&watchMode!=='regular'&&d===latest){
       clearTimeout(renderTimer);
       renderTimer=setTimeout(()=>{
         if(!document.querySelector('.watchMoving'))redrawList();
@@ -198,36 +198,58 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   function loadVisible(){
     if(document.hidden||!latest||!showWatch||watchMode==='daily'||watchBox.hidden)return;
     const box=$('instruments').getBoundingClientRect();
-    if(box.width<=0||box.right<=0||box.height<=0)return;
+    if(box.width<=0||box.right<=0||box.height<=0){live?.watch([]);return}
+    const regular=watchMode==='regular',visible=[];
     // Only request visible rows. Completed and missing segments have distinct retry intervals.
     for(const row of $('instruments').querySelectorAll('.listRow')){
-      if(pending.size>=3)break;
+      if(regular?visible.length>=26:pending.size>=3)break;
       const rect=row.getBoundingClientRect();
       if(rect.bottom<=box.top||rect.top>=box.bottom)continue;
       const t=lookup(row.dataset.id);
+      if(regular){if(window.liveQuotes.supported(t))visible.push(t.id);continue}
       if(!supported(t))continue;
       const bounds=latest.spans[watchMode];
       const minute=(now()-latest.midnight)/60;
       if(minute>=bounds[0])ensure(t,latest,false,watchMode);
     }
+    if(regular)live?.watch(visible);
+  }
+  function regular(on){
+    const button=watchBox.querySelector('[data-watch=regular]');
+    if(!button||button.hidden===!on)return;
+    button.hidden=!on;
+    if(on&&watchMode==='daily')watchMode='regular';
+    if(!on&&watchMode==='regular')watchMode='daily';
+    if(showWatch)redrawList();
+    if(item)render();
   }
   function list(visible){
     showWatch=visible&&!!latest;
     watchBox.hidden=!showWatch;
     const mode=showWatch?watchMode:'daily';
+    if(mode!=='regular')live?.watch([]);
     for(const b of watchBox.querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.watch===mode));
-    $('watchDate').textContent=mode==='daily'?'':latest.day.slice(5)+' 美东';
+    const date=$('watchDate');
+    date.textContent=date.dataset.session=mode==='daily'?'':latest.day.slice(5)+' 美东';
+    date.title='';
     const priceColumn=document.querySelector('.listHead [data-key=close]');
     const pctColumn=document.querySelector('.listHead [data-key=pct]');
     priceColumn.textContent=mode==='daily'?'收盘价':labels[mode]+'价';
     pctColumn.textContent=mode==='daily'?'日涨跌幅':'涨跌幅';
     if(mode!=='daily'){
-      pctColumn.title=mode==='pre'?'盘前相对前收盘价':'盘后相对当日收盘价';
+      pctColumn.title=mode==='post'?'盘后相对当日收盘价':labels[mode]+'相对前收盘价';
       scheduleWatch();
     }else pctColumn.title='常规交易时段的日涨跌幅';
   }
   function watch(t){
     if(!showWatch||watchMode==='daily')return null;
+    if(watchMode==='regular'){
+      const tick=live?.quote(t);
+      const note=tick?(tick.live?'':tick.label+' ')+tick.stamp:
+        window.liveQuotes.supported(t)?live.status()||'待报价':'不适用';
+      return {close:tick?.price??null,pct:tick?.pct??null,name:note+' · '+t.short,
+        title:t.name+' · '+(tick?.title||note),live:!!tick?.live};
+    }
     const saved=entry(t,latest,watchMode),sum=saved?.data?.summaries[watchMode],p=sum?.last;
     const notYet=now()<latest.midnight+latest.spans[watchMode][0]*60;
     const stamp=p?cursorTime(p):!supported(t)?'不适用':notYet?'未开始':
@@ -343,6 +365,36 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
       '<div class="stats">'+measure('首个报价',val[0])+measure('分时最高',Math.max(...val))+
       measure('分时最低',Math.min(...val))+measure('前收',d.base.previous)+measure('收盘',d.base.close)+'</div>';
   }
+  function liveTick(){
+    if(!item||!latest||day()!==latest)return null;
+    const point=live?.quote(item);
+    if(!point||point.day!==latest.day)return null;
+    const last=entry(item,latest,'regular')?.data?.summaries.regular.last;
+    return last&&last.ts>point.ts?null:point;
+  }
+  function liveHeader(){
+    return active?day()===latest&&(phase==='all'||phase==='regular'):chart.cycle==='day';
+  }
+  function pulse(){
+    const q=liveTick();
+    const button=strip.querySelector('[data-phase=regular]');
+    if(q&&button){
+      button.dataset.feed=q.label;
+      button.querySelector('span').textContent='盘中';
+      button.querySelector('b').textContent=timePrice(q.price);
+      const pct=button.querySelector('em');
+      pct.textContent=percent(q.pct);pct.className=trend(q.pct);
+      const time=button.querySelector('time');
+      time.textContent=q.stamp;
+      time.dataset.basis=' · '+q.label;
+      button.title=q.title+' · 点击看分时';
+      if(q.ref)regularQuote?.(item,{day:q.day,price:q.price,ts:q.ts,stamp:q.title});
+    }else if(button?.dataset.feed){
+      delete button.dataset.feed;
+      render();
+    }
+    if(active&&liveHeader())paint();
+  }
   function render(){
     if(!item||!latest)return;
     const d=day(),saved=entry(item,d),data=saved?.data;
@@ -354,6 +406,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     const regular=entry(item,d,'regular');
     for(const button of strip.querySelectorAll('.sessionQuote')){
       const name=button.dataset.phase;
+      if(name==='regular')delete button.dataset.feed;
       const quote=name==='regular'?regular:entry(item,d,name);
       const sum=quote?.data?.summaries[name],p=sum?.last;
       const due=now()>=d.midnight+d.spans[name][0]*60;
@@ -384,6 +437,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     refresh.querySelector('span').textContent=warning||(source?source+' · 可能延迟':busy?'读取中':'分时');
     if(d===latest&&regular?.data&&!regular.failed&&!regular.retained)
       regularQuote?.(item,model.regularPrice(item,d,regular.data));
+    if(live)pulse();
     if(!active)return;
     redrawQuote();
     const foot=$('minuteFoot');
@@ -425,7 +479,13 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     const [from,to]=spans[phase];
     const compact=w<600,showLabels=phase==='all'&&h>=230;
     const top=showLabels?66:46,base=h-32,left=compact?12:22;
-    const figures=points.map(p=>p.value),high=Math.max(...figures),low=Math.min(...figures);
+    // The live trade is an independent marker. The original minute path,
+    // comparison bases, volume and keyboard navigation remain untouched.
+    const pulse=liveHeader()&&liveTick();
+    const quote=pulse&&pulse.ts>=points.at(-1).ts?pulse:null;
+    const figures=points.map(p=>p.value);
+    if(quote)figures.push(quote.price);
+    const high=Math.max(...figures),low=Math.min(...figures);
     const step=niceStep((high-low||high*.005)/Math.max(2,Math.min(8,Math.floor((base-top)/55))));
     const topPrice=Math.ceil(high/step+.3)*step;
     const botPrice=Math.floor(low/step-.3)*step;
@@ -437,12 +497,13 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     const x=m=>left+(m-from)/(to-from)*span;
     const y=v=>top+(topPrice-v)/(topPrice-botPrice)*(base-top);
     const last=points.at(-1),hover=selectedPoint!=null&&!!points[selectedPoint];
-    const p=hover?points[selectedPoint]:last,xp=x(p.m),yp=y(p.value);
+    const current=!hover&&quote;
+    const p=hover?points[selectedPoint]:current?{phase:'regular',value:quote.price,m:quote.m}:last,xp=x(p.m),yp=y(p.value);
     offset={left,right,from,to,points};
-    const info=data.summaries[p.phase],pct=change(p.value,info.ref);
+    const info=current?quote:data.summaries[p.phase],pct=change(p.value,info.ref);
     const guide=p.phase==='post'?'收盘':'前收';
     $('minuteReadout').innerHTML='<b style="color:var(--'+tones[p.phase]+')"><i class="dot" style="background:currentColor"></i>'+
-      (p.official?'收盘':labels[p.phase])+'</b><span>'+cursorTime(p)+' ET</span><b>'+detailPrice(p.value)+'</b>'+
+      (current?quote.label:p.official?'收盘':labels[p.phase])+'</b><span>'+(current?quote.stamp:cursorTime(p))+' ET</span><b>'+detailPrice(p.value)+'</b>'+
       '<b class="'+trend(pct)+'">'+percent(pct)+'</b>'+
       '<span class="basis">'+(info.ref?'较'+guide+' '+detailPrice(info.ref):guide+'待核对')+
       (p.isolated?' · 源报价短暂回到前收，单独标点':'')+'</span>';
@@ -544,5 +605,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     else return;
     e.preventDefault();paint();
   });
-  return {reset,loading,install,leave,list,watch,header,paint,scheduleWatch};
+  return {reset,loading,install,leave,list,watch,header,paint,scheduleWatch,regular,liveHeader,pulse,
+    current:q=>!item||!latest||day()!==latest||!(entry(item,latest,'regular')?.data?.summaries.regular.last?.ts>q.ts),
+    watchingLive:()=>showWatch&&watchMode==='regular'};
 };

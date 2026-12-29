@@ -53,6 +53,7 @@
   <script defer src="watchlist.js"></script>
   <script defer src="quotes.js"></script>
   <script defer src="sessions.js"></script>
+  <script defer src="live.js"></script>
   <script defer src="intraday.js"></script>
   <script defer src="valuation.js"></script>
   <script defer src="zone-map.js"></script>
@@ -206,6 +207,7 @@
       <div id="watchHours" role="group" aria-label="自选报价时段" hidden>
         <button data-watch="daily" aria-pressed="true">收盘</button>
         <button data-watch="pre" aria-pressed="false">盘前</button>
+        <button data-watch="regular" aria-pressed="false" hidden>盘中</button>
         <button data-watch="post" aria-pressed="false">盘后</button>
         <time id="watchDate"></time>
       </div>

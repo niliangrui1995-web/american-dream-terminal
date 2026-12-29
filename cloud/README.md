@@ -80,7 +80,7 @@ Dot 优先直接读取 Nasdaq 筛选器。云端正常请求发生连接故障�
 
 ## 配置边缘服务
 
-使用自己的 HTTPS 域名。按 [Cloudflare 的 Worker 部署格式](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) 上传 `worker.mjs`、`access.mjs`、`google.mjs`、`profile.mjs`、`quote-feed.mjs`、`intraday.mjs`、`valuation.mjs`、`logos.mjs` 八个 ES 模块。再从同一提交上传三个 `text/plain` 文本模块。
+使用自己的 HTTPS 域名。按 [Cloudflare 的 Worker 部署格式](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) 上传 `worker.mjs`、`access.mjs`、`google.mjs`、`profile.mjs`、`quote-feed.mjs`、`intraday.mjs`、`live.mjs`、`valuation.mjs`、`logos.mjs` 九个 ES 模块。再从同一提交上传三个 `text/plain` 文本模块。
 
 | 仓库文件 | Worker 模块名 | 用途 |
 | --- | --- | --- |
@@ -93,6 +93,8 @@ Dot 优先直接读取 Nasdaq 筛选器。云端正常请求发生连接故障�
 先更新 Worker，再发布带图标引用的新快照。旧快照仍可访问。`/api/logo` 仅供已登录的浏览器按证券和版本读取。发布器将合资格的图标引用写入市值批次，原图不进入行情分块。Worker 仅请求预先核准的来源，验证摘要后返回图片。来源失效或审核未通过时，网页显示股票代码首字母。无需额外密钥。
 
 先部署 Worker，再发布含分时页面和证券目录的新快照。只有已登录的用户能访问 `/api/intraday`。Worker 核对已发布的证券身份后，按需向固定的 Nasdaq 或 Yahoo Finance 行情接口请求股票代码。只传递行情参数，不转发浏览器凭据。分时响应按发布版本和证券短暂缓存在内存中，不写入持久行情库。浏览器按快照内的美东交易日历分段。源站可能限制请求或延迟报价，分时不可用时仍能查阅已发布的 K 线和选股。
+
+盘中报价先部署含 `live.mjs` 的 Worker，再发布含 `live.js`、`info.liveHours` 的快照。旧快照可继续使用原页面。已登录的同源页面通过 `/api/live` 建立 WebSocket，每条连接仅允许一次订阅，最多 32 个标的。Worker 校验交易所日历和证券目录后，从 Yahoo Finance 接收常规时段的推送。连接每 18 秒复核会话与快照版本，到期、撤销、收盘和版本变化会终止连接。同路径 POST 每批最多查询 6 个快照，作为开高低及缺失推送的补充。仅在前台按需运行，不需新增绑定、定时任务或后台常驻进程。行情服务只返回已校验的必要字段，不保存用户的订阅历史。
 
 估值同样先部署 Worker，再发布包含 `valuation.js` 的网页。未包含该脚本的旧快照仍可使用。登录后访问 `/api/valuation` 时，Worker 核对证券目录，分别从东方财富读取财报和 Nasdaq 读取季度预测。缓存按证券身份与快照隔离，财报最长 6 小时，预测最长 1 小时，失败短暂缓存 90 秒。只发出固定来源的公开查询，不转发账号或凭据。无需新增绑定，也不修改历史分块或选股结果。
 
@@ -130,7 +132,7 @@ Worker 把本次请求的有效 Cloudflare 时区名交给页面，在首屏绘�
 在仓库根目录用 Node.js 24 测试登录、权限、会话、分块和原子发布。
 
 ```sh
-node --test cloud/google.test.mjs cloud/worker.test.mjs cloud/intraday.test.mjs cloud/valuation.test.mjs cloud/logos.test.mjs
+node --test cloud/google.test.mjs cloud/worker.test.mjs cloud/intraday.test.mjs cloud/live.test.mjs cloud/valuation.test.mjs cloud/logos.test.mjs
 ```
 
 上线后用未登录的浏览器检查首页只显示登录页，直接请求 `/api/screen` 和 `/api/bars?id=s:SPCX` 应返回 401。再用指定账号登录，核对行情日期、上市首日和初选或正式标记。验证「刷新网页行情」保留当前行情页，另开首页、打开同一行情链接和刷新整页均先显示登录页。再次验证后仍能查看目标标的。退出后再检查接口已拒绝访问。实际容量受 [免费方案限额](https://developers.cloudflare.com/durable-objects/platform/pricing/) 约束。

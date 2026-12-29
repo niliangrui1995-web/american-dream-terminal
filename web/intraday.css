@@ -14,6 +14,31 @@ html[data-theme="light"]{
 #watchHours [aria-pressed=true],#minuteRanges [aria-pressed=true]{background:#303741;color:var(--main);font-weight:600}
 #watchHours button:hover,#minuteRanges button:hover,#minuteTab:hover{color:var(--emphasis);background:var(--raise)}
 #watchDate{margin-left:auto;color:var(--dim)}
+/* Time and delivery quality use a neutral blue, independent of up/down colors. */
+:root{--stream:#78c9f2}
+html[data-theme="light"]{--stream:#126997}
+#streamPanel{display:contents}
+.streamStamp{font:500 11px/14px var(--numbers);font-variant-numeric:tabular-nums;color:var(--muted);letter-spacing:.02em}
+.streamStamp.live,.sessionQuote[data-feed="实时"] time{color:var(--stream)}
+.streamStamp.delay{color:var(--warm)}
+.streamStamp.live::before,.receiving .labels small::before{
+ content:"";display:inline-block;width:5px;height:5px;background:var(--stream);
+ border-radius:50%;vertical-align:2px;margin-right:5px
+}
+.ticker[data-feed]::after{
+ content:attr(data-feed);color:var(--muted);font-size:11px;font-weight:500;white-space:nowrap;margin-left:auto
+}
+.ticker[data-feed="实时"]::after{color:var(--stream)}
+.ticker[data-feed^="延迟"]::after{color:var(--warm)}
+.ticker[data-feed]{white-space:nowrap;gap:clamp(6px,.62vw,12px)}
+.ticker[data-feed] svg{display:none}
+#watchHours:has([data-watch=regular]:not([hidden])){padding:0 10px;gap:3px}
+#watchHours:has([data-watch=regular]:not([hidden])) button{padding:0 8px}
+@media(max-width:1175px){
+ .ticker[data-feed]{padding:0 8px;gap:6px;min-width:203px}
+ .ticker[data-feed] b,.ticker[data-feed] span{font-size:11px}
+ #watchHours:has([data-watch=regular]:not([hidden])) button{padding:0 6px}
+}
 #sessionStrip{padding:0 10px 0 var(--gutter);background:#151a21;gap:clamp(10px,1.7vw,31px);container:band/inline-size}
 #sessionStrip button{display:flex;align-items:center;justify-content:center;height:100%;gap:7px;color:var(--label);font-variant-numeric:tabular-nums}
 #sessionStrip button[aria-pressed=true]{box-shadow:inset 0 -2px var(--accent);color:var(--main)}

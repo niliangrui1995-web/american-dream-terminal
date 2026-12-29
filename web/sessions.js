@@ -196,5 +196,5 @@ window.marketSessions=(()=>{
     }
     return lo===points.length||lo>0&&minute-points[lo-1].m<points[lo].m-minute?lo-1:lo;
   }
-  return {usable,calendar,latest,activity,decode,confirmPreMarket,regularPrice,nearest,phases,labels,clock};
+  return {usable,calendar,latest,activity,decode,confirmPreMarket,regularPrice,nearest,phases,labels,clock,agree};
 })();

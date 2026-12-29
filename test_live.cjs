@@ -1,0 +1,177 @@
+'use strict';
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const {readFileSync}=require('node:fs');
+const vm=require('node:vm');
+const load=extra=>{
+  const context=vm.createContext({window:{},change:(a,b)=>b?(a-b)/b*100:null,price:n=>String(n),...extra});
+  for(const path of ['web/sessions.js','web/live.js'])vm.runInContext(readFileSync(path,'utf8'),context,{filename:path});
+  return context.window;
+};
+const market=load();
+const day='2026-11-27',open=Date.parse(day+'T14:30Z')/1000,close=open+12600;
+const previous='2026-11-25',at=open+47*60+1;
+const hours=[[previous,open-172800,open-172800+23400],[day,open,close]];
+const session=market.marketSessions.calendar(hours)[1];
+const equity=(id,close=10)=>({id,securityId:'current-'+id,category:'equity_candidate',quoteDay:previous,close});
+const a=equity('s:SPCX'),b=equity('s:BRK.B',20),index={id:'i:VIX',category:'index',last:previous,close:15};
+const symbols=new Map([a,b,index].map(t=>[t.id,t]));
+const lookup=id=>symbols.get(id);
+const packet=(ids,now=at)=>({revision:'same',version:2,hours:hours[1],now,items:ids.map(id=>[id,lookup(id).securityId??null])});
+const tick={id:a.id,price:10.25,prev:10,ts:at-2,volume:100,delayed:false};
+function setup(disputed=()=>false){
+  const book=market.liveQuotes.book(session,2,'same',lookup,disputed);
+  const ids=[a.id,index.id],allowed=book.identity(packet(ids),ids);
+  return {book,allow:allowed,add:(value,mode='stream')=>book.add(value,allowed,mode,at)};
+}
+test('a live price can never identify an old listing, different publication, session or unrequested symbol',()=>{
+  const {book,add}=setup(),ids=[a.id];
+  for(const override of [{revision:'older'},{version:3},{hours:hours[0]},{items:[[a.id,'prior-issue']]},
+    {items:[[b.id,b.securityId]]},{items:[[a.id,a.securityId],[a.id,a.securityId]]}])
+    assert.equal(book.identity({...packet(ids),...override},ids),null);
+  for(const over of [{ts:open-1},{ts:close},{ts:at+10},{ts:at+.5},{price:0},{price:Infinity},{id:b.id},{delayed:1}])
+    assert.equal(add({...tick,...over}),false);
+  assert.equal(book.read(a,at,true),null);
+  assert.equal(add(tick),true);
+  assert.equal(book.read(a,at,true).stamp,'10:16:59');
+  assert.equal(book.read(b,at,true),null);
+  assert.equal(book.read(a,close,true),null);
+  book.retain([index.id]);
+  assert.equal(book.read(a,at,true),null);
+});
+test('stream freshness expires, disconnect downgrades immediately, delayed prices and HTTP never acquire a real-time label',()=>{
+  const {book,add}=setup();
+  add(tick);
+  assert.equal(book.read(a,at,true).label,'实时');
+  assert.equal(book.read(a,at,false).label,'末次');
+  assert.equal(book.read(a,at+14,true).label,'末次');
+  add({...tick,ts:at,price:10.3},'snapshot');
+  assert.equal(book.read(a,at,true).label,'快照');
+  assert.equal(book.read(a,at+21,true).label,'末次');
+  add({...tick,id:index.id,prev:15,price:16,delayed:true,ts:at-901});
+  const v=book.read(index,at,true);
+  assert.equal(v.label,'延迟15分');
+  assert.equal(v.volume,undefined);
+  assert.equal(v.live,false);
+});
+test('trade order survives late snapshots, float32 round trips, volume corrections and conflicting split bases',()=>{
+  const {book,add}=setup();
+  add({...tick,price:Math.fround(10.3),prev:Math.fround(9.999999)});
+  add({...tick,price:9,ts:at-5,volume:30,range:[9,10,8]},'snapshot');
+  const q=book.read(a,at,true);
+  assert.equal(q.price,10.3);
+  assert.equal(q.source,'stream');assert.equal(q.volume,100);
+  assert.equal(q.range[1],10.3);
+  add({...tick,ts:at-1,price:9.5,volume:110});
+  add({...tick,ts:at-2,range:[10,10.1,9.7],volume:90},'snapshot');
+  const revised=book.read(a,at,true);
+  assert.deepEqual([...revised.range],[10,10.3,9.5]);
+  assert.equal(revised.volume,110);
+  assert.equal(q.ref,10);
+  assert.ok(Math.abs(q.pct-3)<1e-8);
+  assert.equal(a.close,10);assert.equal(a.quoteDay,previous);
+  add({...tick,ts:at,prev:5,price:5.3,volume:102});
+  assert.equal(book.read(a,at,true).price,5.3);
+  assert.equal(book.read(a,at,true).pct,null);
+  const conflict=setup(()=>true);
+  conflict.add(tick);
+  assert.equal(conflict.book.read(a,at,true).ref,null);
+  assert.equal(book.read({...a,quoteDay:'2026-11-24'},at,true).ref,null);
+});
+
+function terminal(t,start=at){
+  t.mock.timers.enable({apis:['setTimeout','Date'],now:start*1000});
+  const sockets=[],requests=[],answers=[],exits=[],states=[];
+  const doc=new EventTarget(),window=new EventTarget(),navigator={onLine:true};
+  doc.hidden=false;
+  class WS{
+    constructor(url){this.url=url;sockets.push(this)}
+    close(){this.closed=true}
+    send(raw){this.ids=JSON.parse(raw)}
+    message(value){this.onmessage({data:JSON.stringify(value)})}
+    ready(){this.onopen();this.message({...packet(this.ids,Math.floor(Date.now()/1000)),type:'ready'})}
+    push(q){this.message({type:'trade',now:Math.floor(Date.now()/1000),tick:q})}
+  }
+  window.WebSocket=WS;
+  let refreshed=0,painted=0;
+  const {liveQuotes}=load({window,document:doc,WebSocket:WS,navigator,AbortController,
+    Date,setTimeout,clearTimeout,location:{host:'test.invalid',replace:url=>exits.push(url)},
+    requestAnimationFrame:fn=>setTimeout(fn,16),
+    fetch:(url,options)=>new Promise(resolve=>{
+      const ids=JSON.parse(options.body);
+      requests.push({url,options,ids});
+      answers.push((ticks,status=200)=>resolve({ok:status===200,status,
+        json:async()=>({...packet(ids,Math.floor(Date.now()/1000)),ticks})}));
+    })});
+  const api=liveQuotes.create({indices:[index.id],lookup,disputed:()=>false,repaint:()=>painted++,
+    transition:active=>states.push(active),refresh:()=>refreshed++});
+  const advance=ms=>t.mock.timers.tick(ms);
+  const hide=value=>{doc.hidden=value;doc.dispatchEvent(new Event('visibilitychange'))};
+  const stop=()=>window.dispatchEvent(new Event('pagehide'));
+  api.reset(hours,2,'same');api.pick(a.id);api.watch([b.id,index.id]);advance(200);
+  return {api,sockets,requests,answers,exits,states,advance,hide,stop,navigator,window,
+    get refreshed(){return refreshed},get painted(){return painted}};
+}
+const flush=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('one same-origin connection for visible rows, cancellation on selection, hidden page and sign-out',async t=>{
+  const app=terminal(t),{api,sockets,requests,answers,advance,hide}=app;
+  assert.equal(sockets.length,1);
+  assert.equal(sockets[0].url,'wss://test.invalid/api/live');
+  sockets[0].ready();
+  assert.deepEqual(sockets[0].ids,[a.id,index.id,b.id]);
+  assert.equal(requests[0].url,'/api/live');
+  assert.equal(requests[0].options.headers['X-Atlas-Request'],'live');
+  sockets[0].push(tick);
+  assert.equal(api.quote(a).label,'实时');
+  api.pick(b.id);api.watch([]);advance(200);
+  assert.equal(sockets[0].closed,true);
+  assert.equal(requests[0].options.signal.aborted,true);
+  answers[0]([tick]);await flush();
+  sockets[0].push(tick);
+  assert.equal(api.quote(a),null);
+  sockets[1].ready();
+  assert.deepEqual(sockets[1].ids,[b.id,index.id]);
+  sockets[1].push({...tick,id:b.id,prev:20,price:19});
+  assert.equal(api.quote(b).price,19);
+  hide(true);advance(18000);
+  assert.equal(sockets[1].closed,true);assert.equal(sockets.length,2);
+  assert.equal(api.quote(b).label,'末次');
+  hide(false);advance(300);
+  assert.equal(sockets.length,3);
+  sockets[2].ready();sockets[2].onclose({code:4001});
+  assert.deepEqual(app.exits,['/']);
+  assert.equal(api.quote(b),null);
+  app.stop();
+});
+test('loss falls back to a timestamped snapshot, reconnects with backoff, drops superseded releases',async t=>{
+  const app=terminal(t),{api,sockets,answers,advance}=app;
+  sockets[0].ready();sockets[0].push(tick);
+  sockets[0].onclose({code:4010});
+  assert.equal(api.quote(a).label,'末次');
+  answers[0]([{...tick,price:10.4,ts:at}]);await flush();
+  assert.equal(api.quote(a).label,'快照');
+  advance(1000);assert.equal(sockets.length,1);
+  advance(2500);assert.equal(sockets.length,2);
+  sockets[1].onopen();
+  sockets[1].message({...packet([a.id]),type:'ready',revision:'other'});
+  assert.equal(app.refreshed,1);assert.equal(api.quote(a),null);
+  assert.equal(sockets[1].closed,true);
+  app.stop();
+});
+test('no requests beyond an early close or on a weekend',async t=>{
+  const app=terminal(t,close-2);
+  assert.equal(app.sockets.length,1);
+  app.advance(2300);
+  assert.deepEqual(app.states,[true,false]);
+  assert.equal(app.sockets[0].closed,true);assert.equal(app.requests[0].options.signal.aborted,true);
+  app.api.reset(hours,2,'same');app.advance(90000);
+  assert.equal(app.sockets.length,1);
+  app.stop();
+});
+test('POST 401 cancels the socket even if a quote just arrived',async t=>{
+  const app=terminal(t);app.sockets[0].ready();app.sockets[0].push(tick);
+  app.answers[0]([],401);await flush();
+  assert.equal(app.sockets[0].closed,true);assert.equal(app.api.quote(a),null);
+  assert.deepEqual(app.exits,['/']);app.stop();
+});

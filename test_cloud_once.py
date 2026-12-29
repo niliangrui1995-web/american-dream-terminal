@@ -365,6 +365,11 @@ class OneShotTests(unittest.TestCase):
             "2026-12-28T16:30:00-05:00").timestamp())])
         self.assertEqual(deadlines, sorted(deadlines))
         self.assertGreater(len(deadlines), 45)
+        hours = info["liveHours"]
+        self.assertEqual([[day, close + 1800] for day, _, close in hours], deadlines)
+        self.assertEqual(hours[0][1], int(datetime.fromisoformat("2026-12-28T09:30:00-05:00").timestamp()))
+        self.assertEqual(dict((d, start) for d, start, _ in hours)["2027-03-15"],
+                         int(datetime.fromisoformat("2027-03-15T09:30:00-04:00").timestamp()))
         with self.assertRaisesRegex(ValueError,"收盘计划"):
             once.display(self.snap, self.pricing, dict(day=self.day,next=1), self.screen)
 

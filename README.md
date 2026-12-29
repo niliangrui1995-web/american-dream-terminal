@@ -10,6 +10,17 @@
 
 ## 盘前、盘中和盘后
 
+登录云端终端后，常规交易时段内会自动订阅当前证券、顶部主要指数和「盘中」自选的可见行。日 K 上方和当天的盘中、全天分时显示最新未复权报价。报价下方是美东成交时间，右侧列出盘中开高低、股票累计成交量（万股）和最近一次已核实的收盘市值。分时图末端独立标出较新的报价，不改写分钟线。自选切回「收盘」可查看已发布的日线价。
+
+| 报价标记 | 含义 |
+| --- | --- |
+| 实时、蓝点 | 本次连接收到的推送，源时间距当前不超过 15 秒 |
+| 快照 | 按需查询的近期报价，可在推送不可用时继续刷新 |
+| 延迟 | 部分指数的来源有延迟，按报价时间显示相差的分钟数 |
+| 末次 | 最近成交较早，或推送已经断开，保留原时间 |
+
+鼠标移到报价可查看美东日期、数据来源和比较基准。前收与日线无法核对时暂不计算涨跌幅。网页退到后台时断开推送，回到前台重新连接。每页最多订阅 32 个代码，其中自选最多 26 个可见标的。行情来自 [Yahoo Finance](https://help.yahoo.com/kb/SLN2310.html)，供个人参考。更新取决于标的活跃程度、上游覆盖和网络，可能中断或延迟，不能保证全市场逐笔成交、最优买卖价或下单时的执行价格。盘中报价不进入日 K、复权或选股。
+
 有明确证券身份的受支持股票可以切换到「分时」，按美东时间查看全天或分时段的分钟报价。日期菜单列出最近五个交易日内的有效日期。当天优先查询 Nasdaq 图表，分类股和历史日期使用 Yahoo Finance，当前日行情不足时也会尝试备用来源。每张图只使用一个来源的分钟序列，缺口留空，收盘价单独标注。实际覆盖和延迟取决于来源。
 
 分时按需读取当前股票。自选列表切到盘前或盘后时，也会读取可见行。常规交易日为美东 04:00–09:30、09:30–16:00、16:00–20:00，提前收盘日依交易日历在 13:00 和 17:00 切分。盘前和盘中相对前收计算，盘后相对当日收盘计算。对应基准不明时隐藏涨跌幅。报价未复权，未接入隔夜、指数分时或分钟成交量。数据仅短暂缓存，不合并到日线、选股或复权计算。
@@ -173,7 +184,7 @@ Nasdaq 未标明市值日期时，核对采集时间是否在对应收盘可用�
 
 ```powershell
 .\.venv\Scripts\python.exe -B -X utf8 -m unittest -v
-node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_sessions.cjs test_terminal_ui_qa.cjs test_logos.cjs test_valuation.cjs test_clocks.cjs test_zone_map.cjs test_market_sync.cjs
+node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_sessions.cjs test_live.cjs test_terminal_ui_qa.cjs test_logos.cjs test_valuation.cjs test_clocks.cjs test_zone_map.cjs test_market_sync.cjs
 ```
 
 更新与选股测试使用临时数据库和模拟行情。依赖已有基础行情的接口测试在缺少本地文件时跳过。前端和 [Worker 测试](cloud/README.md#验收) 使用 Node.js，启动本机终端无需安装 Node.js。
@@ -185,6 +196,7 @@ node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs tes
 | `web/market-sync.js`、`web/updates.js`、`web/profile.js` | 行情和选股共用的状态检查、更新面板、独立的账号同步 |
 | `cloud_once.py`、`cloud_blocks.py`、`cloud_ledger.py` | 按次发布、行情分块、复权明细的增量核算 |
 | `intraday.py`、`web/sessions.js`、`web/intraday.js` | 分时来源、开收盘日历、时段校验和交互 |
+| `web/live.js`、`cloud/live.mjs` | 盘中订阅、快照补充、证券和时间校验 |
 | `quote_feed.py`、`valuation.py`、`web/valuation.js` | 按证券隔离的短期缓存、财报和预测、市盈率计算和界面 |
 | `market_paths.py`、`market_sessions.py`、`market_snapshot.py` | 数据路径、交易日历、合并后的证券目录和日线 |
 | `daily_update.py`、`zero_review.py`、`quote_identity.py` | 收盘调度、零量补核与历史收盘身份核对 |

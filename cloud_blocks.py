@@ -28,7 +28,7 @@ SITE = (
     "dream.svg", "icons.js", "index.html", "names.js", "quotes.js",
     "screen.css", "screen.js", "watchlist.js", "sessions.js", "intraday.js", "intraday.css", "valuation.js",
     "clocks.js", "zone-map.js", "timezones.json", "profile.js", "market-sync.js", "updates.js",
-    "review.js", "review.css",
+    "review.js", "review.css", "live.js",
 )
 
 

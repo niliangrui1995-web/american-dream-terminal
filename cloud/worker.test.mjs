@@ -156,6 +156,32 @@ test("one RPC per private read, with fresh authentication even on a warm or rest
   assert.equal(app.charts.length+app.forecasts.length+app.logos.length,0);
 });
 
+test("regular quotes and socket upgrades stay behind the original account and site boundary",async t=>{
+  const app=setup(t),cookie=await signIn(app),route="/api/live";
+  const html='<html data-published><meta name="dream-profile" content=""><meta content="connect-src \'self\'">'+
+    '<script src="live.js"></script></html>';
+  seedPage(app,gzipSync(html));
+  const page=await app.get("/market",{cookie});
+  assert.ok(page.headers.get("content-security-policy").includes("connect-src 'self' wss://private.example/api/live;"));
+  assert.ok((await page.text()).includes("connect-src 'self' wss://private.example/api/live"));
+  const socket={cookie,origin,Upgrade:"websocket"};
+  assert.equal((await app.get(route,{origin,Upgrade:"websocket"})).status,401);
+  assert.equal((await app.get(route,{...socket,origin:"https://other.invalid"})).status,403);
+  assert.equal((await app.get(route,{...socket,"Sec-Fetch-Site":"cross-site"})).status,403);
+  assert.equal((await app.get(route+"?ids=a",socket)).status,403);
+  assert.equal((await app.get(route,{cookie,origin})).status,426);
+  assert.equal((await app.get(route,socket)).status,409); // old snapshot lacks hours
+  const h={cookie,origin,"Content-Type":"application/json","X-Atlas-Request":"live"};
+  for(const [body,extra,code] of [['["s:ABC"]',{},409],['["s:ABC"]',{cookie:""},401],
+    ['["s:ABC"]',{origin:"null"},403],['["s:ABC"]',{"X-Atlas-Request":"profile"},403],
+    ['["s:ABC"]',{"Content-Length":"2"},400],['["s:ABC"]',{"Content-Type":"text/plain"},415],
+    [" ".repeat(257),{},413],['["s:ABC","s:ABC"]',{},400],['["s:A","s:B","s:C","s:D","s:E","s:F","s:G"]',{},400]])
+    assert.equal((await app.post(route,body,{...h,...extra})).status,code);
+  app.db.exec("DELETE FROM google_sessions");
+  assert.equal((await app.get(route,socket)).status,401);
+  assert.equal((await app.post(route,'["s:ABC"]',h)).status,401);
+});
+
 test("large block indexes evict the least recently used entry without changing its data",t=>{
   const {db,store}=setup(t), session=sha("reader"), active={};
   db.prepare("INSERT INTO google_sessions VALUES(?,?)").run(session,Number.MAX_SAFE_INTEGER);

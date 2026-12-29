@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { minutes, validMinuteQuery } from "./intraday.mjs";
+import { liveRequest, liveDirectory, validHours } from "./live.mjs";
 import { loadBytes } from "./quote-feed.mjs";
 import { valuations, validValuationQuery } from "./valuation.mjs";
 import { companyLogo } from "./logos.mjs";
@@ -29,7 +30,7 @@ const baseResources = [
 const clockResources = ["clocks.js", "zone-map.js", "timezones.json"];
 const updateResources = ["market-sync.js", "updates.js"];
 const reviewResources = ["review.js", "review.css"];
-const resources = new Set([...baseResources, "valuation.js", "profile.js", ...clockResources, ...updateResources, ...reviewResources]);
+const resources = new Set([...baseResources, "valuation.js", "profile.js", "live.js", ...clockResources, ...updateResources, ...reviewResources]);
 const slots = ["site", "api", ...Array.from({length: 256}, (_, i) => "h"+i),
   ...Array.from({length: 16}, (_, i) => "d"+i)];
 const allow = new Set(slots);
@@ -204,7 +205,7 @@ function validInfo(info) {
       info.screen.reportVersion===info.version&&typeof info.screen.preliminary==="boolean"&&
       (info.screen.preliminary||info.screen.step===4&&info.hasCaps===true)&&
       /^\d{4}-\d\d-\d\d$/.test(info.ledgerThrough)&&info.ledgerThrough>=info.asof))&&
-    validSchedule(info.update,info.asof)&&!info.update.running&&!info.screen.running;
+    validSchedule(info.update,info.asof)&&validHours(info)&&!info.update.running&&!info.screen.running;
 }
 
 // A transport retry can reorder JSON object keys, but cannot replace content
@@ -288,9 +289,12 @@ export class TerminalStore extends DurableObject {
     });
   }
   signedIn(session) {
-    if (!hashPattern.test(session)) return false;
-    return this.db.exec("SELECT 1 FROM google_sessions WHERE digest=? AND expires>?",
-      session, Math.floor(Date.now()/1000)).toArray().length===1;
+    return this.#sessionExpiry(session)>0;
+  }
+  #sessionExpiry(session) {
+    if (!hashPattern.test(session)) return 0;
+    return this.db.exec("SELECT expires FROM google_sessions WHERE digest=? AND expires>?",
+      session, Math.floor(Date.now()/1000)).toArray()[0]?.expires ?? 0;
   }
   enter(session) {
     if (!hashPattern.test(session)) return null;
@@ -428,7 +432,11 @@ export class TerminalStore extends DurableObject {
   }
   read(session,route,key) {
     // Authentication and the subsequent read share one synchronous RPC.
-    return this.signedIn(session) ? this.#read(route,key) : {code:401};
+    const expires=this.#sessionExpiry(session);
+    if (!expires) return {code:401};
+    const result=this.#read(route,key);
+    if (route==="/api/live" && !result.code) result.expires=expires;
+    return result;
   }
   #currentMarket() {
     // null is a known empty store while staging the first release.
@@ -480,6 +488,10 @@ class PublishedMarket {
   }
   read(route, key) {
     const m=this.snapshot;
+    if (route==="/api/live") return liveDirectory(m,key,id=>{
+      const bytes=this.#part("d"+bucket(id,16),"r:"+id);
+      return bytes && JSON.parse(dec.decode(bytes));
+    });
     if (route==="/api/update/status"||route==="/api/screen/status") {
       const update=currentStatus(m);
       return {value:route==="/api/screen/status"?update.screening:update,revision:m.revision};
@@ -629,6 +641,7 @@ async function handle(request,env) {
   const stub=env.STATE.getByName(env.WORKSPACE);
   if (path.startsWith("/bridge/")) return bridge(request,env,path,stub);
   if (path==="/api/profile") return profileRequest(request,env,stub,headers);
+  if (path==="/api/live") return liveRequest(request,await sessionId(request,env),stub,headers);
   if (path==="/auth/google" || path==="/logout") {
     if (request.method!=="POST" || url.search) return error(405);
     return path==="/auth/google" ? signIn(request, env, stub, headers) : signOut(request, env, stub, headers);
@@ -660,7 +673,14 @@ async function handle(request,env) {
     const zone=networkZone(request.cf?.timezone);
     if (zone) html=html.replace('src="clocks.js" data-zone=""','src="clocks.js" data-zone="'+zone+'"');
     if (entry.animate) html=html.replace("<html data-published ", '<html data-published data-arriving="true" ');
-    return new Response(html,{headers:{...terminalHeaders,"Content-Type":types.html,
+    let policy=terminalHeaders["Content-Security-Policy"];
+    if (html.includes('src="live.js"')) {
+      // Some browsers exclude wss: from 'self'. Permit only this private endpoint.
+      const origin="connect-src 'self'", rule=origin+" wss://"+url.host+"/api/live";
+      html=html.replace(origin,rule);
+      policy=policy.replace(origin,rule);
+    }
+    return new Response(html,{headers:{...terminalHeaders,"Content-Security-Policy":policy,"Content-Type":types.html,
       "X-Dream-Revision":reply.revision}});
   }
   // Pasting a resource URL into the address bar must not open a data feed.
