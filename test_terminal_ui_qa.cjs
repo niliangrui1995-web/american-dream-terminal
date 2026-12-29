@@ -475,6 +475,38 @@ test('a verified day explains its repaired volume only on the correct daily cand
   assert.match(el('actionBody').innerHTML,/2026-11-27.*同日未复权日线.*Nasdaq/);
 });
 
+test('cloud comparison retains its verified revision across refreshes with or without pending caps',async()=>{
+  for(const pending of [true,false]){
+    const {el,state,ready,run,settle,log}=publishedFixture();
+    state.preliminary=pending;
+    state.step=pending?2:4;
+    if(pending){
+      state.waitingFor=['等待开盘前终核','等待当日市值核验'];
+      state.changes={QA000:{status:'review',marketCap:null,hits:[]},QA001:{status:'fail',marketCap:null,hits:[]}};
+    }
+    state.comparison={meta:{title:'QA',drawdownMode:'tdx',strategyId:'other',percent:[],
+      rules:['MRGC','SXHCG',''].map(name=>({name,expr:'C>1'})),branches:{MRGC:[],SXHCG:[]}},
+      added:[],removed:[],counts:{},changes:{}};
+    await ready();
+    el('screenOpen').click();await settle();
+    assert.doesNotMatch(el('screenStatus').textContent,/身份或行情版本已变化/);
+    if(pending)assert.match(el('screenStatus').textContent,/等待当日市值核验/);
+    el('screenCompare').click();
+    assert.match(el('screenSub').textContent,/仅对照.*通达信/);
+    await run('marketSync.check()');
+    assert.match(el('screenSub').textContent,/仅对照.*通达信/);
+    assert.equal(log.filter(path=>path==='/api/screen').length,1);
+    assert.equal(el('screenSave').disabled,pending);
+    el('screenCompare').click();
+    assert.doesNotMatch(el('screenSub').textContent,/仅对照/);
+    state.generation++;
+    state.nextRevision='foreign';
+    await run('marketSync.check()');
+    assert.match(el('screenStatus').textContent,/正在切换/);
+    assert.equal(el('screenSave').disabled,true);
+  }
+});
+
 test('drawdown comparison stays local and expires together with the primary screen',async()=>{
   const {el,state,ready,run,settle}=fixture(2);
   state.comparison={meta:{title:'QA',drawdownMode:'tdx',strategyId:'other',percent:[],

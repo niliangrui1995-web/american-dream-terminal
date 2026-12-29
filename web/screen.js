@@ -38,6 +38,14 @@
   let primary=null,different=new Set();
   const modeText=m=>({tdx:'通达信兼容',window:'窗口最大回撤',custom:'自定义'})[m]||'';
   const compare=$('screenCompare');
+  function deriveReport(source,changes){
+    // load() binds the verified HTTP revision as a non-enumerable property.
+    // Keep it on local views without copying it into exported market data.
+    const next={...source,...changes};
+    const revision=Object.getOwnPropertyDescriptor(source,'cloudRevision');
+    if(revision)Object.defineProperty(next,'cloudRevision',revision);
+    return next;
+  }
   function switchReport(alternate){
     const comparison=primary?.comparison;
     report=primary;
@@ -49,7 +57,7 @@
         for(const [index,value] of columns)values[index]=value;
         return {...row,...other,values};
       });
-      report={...primary,rows,counts:comparison.counts,meta:comparison.meta};
+      report=deriveReport(primary,{rows,counts:comparison.counts,meta:comparison.meta});
     }
     different=new Set(comparison?[...comparison.added,...comparison.removed]:[]);
     compare.hidden=!comparison;
@@ -504,7 +512,8 @@
         // exits. Preserve the historical signal series and per-row evidence.
         const pending=reply.preliminary&&reply.meta.minMarketCap>0&&
           reply.waitingFor?.includes(capsWaiting);
-        primary=pending?{...reply,pendingCaps:true,review:reply.review&&{...reply.review,comparable:false}}:reply;
+        primary=pending?deriveReport(reply,{pendingCaps:true,
+          review:reply.review&&{...reply.review,comparable:false}}):reply;
         switchReport(false);
         $('screenOpen').dataset.preview=String(!!report.preliminary);
       }
