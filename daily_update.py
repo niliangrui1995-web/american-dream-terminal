@@ -15,6 +15,7 @@ import daily_store as store
 from listing_history import LISTINGS
 from market_sessions import DELAY, calendar, session_hours, sessions
 import security_master as identities
+import session_evidence
 import volume_review
 import zero_review
 
@@ -57,6 +58,7 @@ class SessionPlan:
         self.references = []
         self.universe = owner.universe
         self.missing = owner.gaps(db, day)
+        self.halted = session_evidence.confirmed(db, day, owner.identities) & self.missing
         self.checked = {
             (r["ticker"], r["source"]): (r["result"], r["retry"])
             for r in db.execute("SELECT * FROM checked WHERE day=?", (day,))
@@ -65,7 +67,7 @@ class SessionPlan:
     def want(self, source, kind="s"):
         return {
             key
-            for key in self.missing
+            for key in self.missing - self.halted
             if key[0] == kind and (self.checked.get((key, source), ("", 0))[1] <= self.stamp or
                                    self.checkpoint and self.checked.get((key, source), ("",))[0] == "absent")
             and not self.owner.blocked(key, self.day)
@@ -77,7 +79,7 @@ class SessionPlan:
         return category == "equity_candidate"
 
     def priority_gap(self, key):
-        return (self.finalizing and not self.owner.blocked(key, self.day) and
+        return (self.finalizing and key not in self.halted and not self.owner.blocked(key, self.day) and
                 (key.startswith("i:") or self.equity_candidate(key))
                 and self.checked.get((key, "quote"), ("",))[0] != "empty")
 
@@ -187,7 +189,8 @@ class SessionPlan:
                     self.failed("备用指数", exc)
 
     def finish(self):
-        no_trade = sum(self.checked.get((key, "quote"), ("", 0))[0] == "empty" for key in self.missing)
+        no_trade = len(self.halted) + sum(self.checked.get((key, "quote"), ("", 0))[0] == "empty"
+                                          for key in self.missing - self.halted)
         count = len(self.missing) - no_trade
         message = "、".join(sorted(self.issues)) if count else ""
         retry = None
@@ -566,6 +569,9 @@ class DailyUpdater:
                     for p in plans:
                         self.show(message=f"{p.day} · 核对缺失的个股日线")
                         p.stock_history(client, latest)
+                        if (p.day == latest and step >= 3
+                                and (p.references or review.get("market") == "ready")):
+                            session_evidence.reconcile(p, client)
                         p.finish()
                     self.fill_one(db, client, schedule, now)
                     if times:
@@ -637,7 +643,7 @@ class DailyUpdater:
             if day not in schedule or self.blocked(key, day):
                 continue
             if day != last_day:
-                last_day, gaps = day, self.gaps(db, day)
+                last_day, gaps = day, self.gaps(db, day) - session_evidence.confirmed(db, day, self.identities)
             if key in gaps:
                 return day, key
         return None
@@ -674,12 +680,13 @@ class DailyUpdater:
                 review.update(market="waiting", retry=stamp + 3600)
         # A late "no trade" confirmation clears a pending constituent without
         # inserting a new bar or incrementing the price sequence.
-        empty = [r[0] for r in db.execute("""SELECT ticker FROM checked
-                     WHERE day=? AND source='quote' AND result='empty' ORDER BY ticker""", (day,))]
+        empty = {r[0] for r in db.execute("""SELECT ticker FROM checked
+                     WHERE day=? AND source='quote' AND result='empty'""", (day,))}
+        empty.update(session_evidence.confirmed(db, day, self.identities) & self.gaps(db, day))
         if step > review.get("step", 0):
             skipped = range(review.get("step", 0) + 1, step)
             review["combined"] = [*review.get("combined", []), *skipped]
-        review.update(step=step, seq=seq, identity=identity, empty=empty)
+        review.update(step=step, seq=seq, identity=identity, empty=sorted(empty))
         if review != prior:
             review["checked"] = stamp
             close_review.save(db, day, review)
@@ -700,7 +707,8 @@ class DailyUpdater:
         review = review or {}
         disputed = set(review.get("zeroPending", {}))
         empty -= disputed
-        open_keys = (missing - empty) | disputed
+        halted = (session_evidence.confirmed(db, latest, self.identities) & missing) - empty - disputed
+        open_keys = (missing - empty - halted) | disputed
         held = sorted(k for k in open_keys if self.blocked(k, latest))
         inactive = {k for k, rec in self.identities.items() if rec.status == identities.ABSENT
                     and self.identity_day == latest}
@@ -755,6 +763,7 @@ class DailyUpdater:
             missingSymbols=sorted(open_keys),
             identityHolds=held, directoryDay=self.identity_day,
             emptySymbols=sorted(empty),
+            haltedSymbols=sorted(halted),
             requests=requests,
             backlog=backlog,
             step=review.get("step", 0),

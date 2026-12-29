@@ -80,9 +80,11 @@ def check_membership(snapshot, day, pool, *, preview=False, pending=()):
         return 0
     confirmed = set()
     if snapshot.dbfile.is_file():
+        import session_evidence
         with store.connect(snapshot.dbfile) as db:
             confirmed = {r[0] for r in db.execute(
                 "SELECT ticker FROM checked WHERE day=? AND source='quote' AND result='empty'", (day,))}
+            confirmed.update(session_evidence.confirmed(db, day, snapshot.issues))
     gaps = sorted(set(missing) - confirmed)
     if gaps and not preview:
         raise ValueError(f"尚有 {len(gaps)} 只股票缺少当日日线且未确认无成交，暂停发布排名，"

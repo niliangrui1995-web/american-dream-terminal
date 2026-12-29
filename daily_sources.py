@@ -322,6 +322,13 @@ class Feeds:
         )
         return parse_listings(raw)
 
+    def halt_feed(self, day, *, deletions=False):
+        url = "https://www.nasdaqtrader.com/rss.aspx?feed=tradehalts"
+        if deletions:
+            url += "&resumedate=" + date.fromisoformat(day).strftime("%m%d%Y")
+        body, _ = self.get("Nasdaq 停牌", url, delay=61)
+        return body
+
     def quotes(self, keys, close):
         mapping = {code: key for key in keys if (code := qq_code(key))}
         if len(mapping) != sum(bool(qq_code(key)) for key in keys):

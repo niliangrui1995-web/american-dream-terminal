@@ -73,7 +73,7 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     if(preview){
       // The official catalog is deliberately unchanged. Never reuse its counts,
       // gaps, verdicts or timestamps for the next day's raw close.
-      u={...u,...preview,review:{},backlog:0,missingSymbols:[],emptySymbols:[],
+      u={...u,...preview,review:{},backlog:0,missingSymbols:[],emptySymbols:[],haltedSymbols:[],
         message:'股票日 K 预览使用源行情。复权及更长周期截至 '+u.day};
     }
     const busy=u.running||u.queued, state=busy?'loading':u.phase;
@@ -97,6 +97,7 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('retryRow').hidden=!u.retry;
     drawGaps('syncGaps','gapTitle','gapRows',u.missingSymbols||[],'暂无有效日线');
     drawGaps('syncEmpty','emptyTitle','emptyRows',u.emptySymbols||[],'无成交记录');
+    drawGaps('syncHalts','haltTitle','haltRows',u.haltedSymbols||[],'交易所确认全天停牌');
     $('checkNow').disabled=busy;
     $('checkNow').lastElementChild.textContent=busy?'正在检查…':'检查更新';
     if(u.cloud){

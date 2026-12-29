@@ -45,6 +45,7 @@ function fixture(n=1,dreamProfile,published=false){
     querySelector(q){return q==='[data-dismiss]'||q==='button'||q==='b'||q==='h3'?el(this.id+q):null}
     remove(){}
     replaceChildren(...a){this.children=a}
+    append(...nodes){this.children.push(...nodes)}
     add(a){this.children.push(a)}
     showModal(){this.open=true}
     close(){this.open=false;this.listeners.close?.()}
@@ -59,7 +60,7 @@ function fixture(n=1,dreamProfile,published=false){
   for(const group of ['pass','path:MRGC','path:SXHCG','both']){
     const button=el('group'+group);button.dataset.group=group;el('pickGroups').children.push(button);
   }
-  const doc={getElementById:el,documentElement:el('html'),body:el('body'),hidden:false,
+  const doc={getElementById:el,createElement:tag=>new Node(tag),documentElement:el('html'),body:el('body'),hidden:false,
     addEventListener:(name,fn)=>documentListeners[name]=fn,querySelectorAll:()=>[],
     querySelector:q=>q==='dialog[open]'?null:el(q)};
   const errors=[], log=[], state={version:1, status:true, count:n, failBars:false, forReview:false, generation:1};
@@ -297,6 +298,24 @@ test('travel updates preview and cloud timestamps without changing the trade dat
   assert.equal(el('nextClose').textContent,'2026-12-30 04:30');
   assert.equal(el('nextRetry').textContent,'2026-12-29 04:50');
   assert.deepEqual(log,before);
+});
+
+test('full Nasdaq halts are distinct from gaps and never carried into a preview',async()=>{
+  const {ready,el,run}=publishedFixture();
+  await ready();
+  const update={day:'2026-12-24',stocks:10,stockTotal:13,indices:1,indexTotal:1,
+    missingSymbols:['s:A'],emptySymbols:['s:B'],haltedSymbols:['s:C']};
+  run('updatePanel.render('+JSON.stringify(update)+')');
+  assert.equal(el('haltTitle').textContent,'交易所确认全天停牌 · 1 个标的');
+  assert.equal(el('haltRows').dataset.ids,'s:C');
+  assert.equal(el('haltRows').children[0].textContent,'C');
+  assert.equal(el('haltRows').children[0].disabled,true);
+  assert.equal(el('emptyRows').dataset.ids,'s:B');
+  assert.equal(el('gapRows').dataset.ids,'s:A');
+  update.preview={day:'2026-12-28',stocks:11,indices:1,step:1};
+  run('updatePanel.render('+JSON.stringify(update)+')');
+  assert.equal(el('syncHalts').hidden,true);
+  assert.equal(el('haltRows').dataset.ids,'');
 });
 
 test('a volume-only update invalidates bars exactly once and reports verified changes',async()=>{
