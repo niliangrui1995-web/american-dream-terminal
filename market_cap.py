@@ -21,7 +21,7 @@ import requests
 import close_review
 import daily_store as store
 from daily_sources import ET
-from market_sessions import calendar
+from market_sessions import calendar, session_close
 import screen_data
 import security_master
 
@@ -33,6 +33,8 @@ _LOCK = threading.Lock()
 MIN_UNDATED_MATCHES = 1000
 MAX_ATTEMPTS = 3  # Ordinary attempts. Reserve one more for the pre-open check.
 RETRY_SECONDS = 30 * 60
+SECOND_WINDOW = 2 * 3600  # Second market checkpoint after the exchange bell.
+LATE_WINDOW = 5 * 3600    # Four extended hours, then an hour for the screener to roll.
 MAX_USD = 2**53 - 1
 LISTING_RULES = 3
 # A review stays open for this issuer until a documented resolution. Set
@@ -390,6 +392,29 @@ def cached_closes(folder, day, directory):
         return {}
 
 
+def _retry_allowed(day, stamp, previous, count, retry_at, final):
+    """Spread attempts across provider publication windows, including short days."""
+    if previous.get("final"):
+        return False
+    if final:
+        # A late failure never consumes the independent pre-open opportunity.
+        return True
+    if stamp < retry_at:
+        return False
+    close = session_close(day).timestamp()
+    if stamp < close + SECOND_WINDOW:
+        return count < 1
+    if stamp < close + LATE_WINDOW:
+        return count < 2
+    if count < MAX_ATTEMPTS:
+        return True
+    # Older jobs could spend every attempt before the late window. Admit one
+    # late check only with evidence that the last backoff already ended then.
+    # Keep the original count. The next persisted attempt cannot qualify again.
+    return (count == MAX_ATTEMPTS and "retryAfter" in previous
+            and close < retry_at <= close + LATE_WINDOW)
+
+
 def _fetch_validated(snapshot, day, folder):
     """No timer or sleep. Retry only when the existing update loop calls us."""
     now = _now()
@@ -402,9 +427,7 @@ def _fetch_validated(snapshot, day, folder):
     if previous.get("day") == day:
         count = previous.get("count", 1)
         retry_at = previous.get("retryAfter", attempt.stat().st_mtime + RETRY_SECONDS)
-        # A late third pass must not consume the only pre-open opportunity.
-        first_final = final and not previous.get("final")
-        if count >= MAX_ATTEMPTS + int(final) or (not first_final and now.timestamp() < retry_at):
+        if not _retry_allowed(day, now.timestamp(), previous, count, retry_at, final):
             return None
     record = dict(day=day, count=count + 1, final=final, retryAfter=now.timestamp() + RETRY_SECONDS)
     screen_data.save_json(attempt, record)

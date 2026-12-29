@@ -358,6 +358,51 @@ class MarketCapTests(unittest.TestCase):
         self.assertEqual(self.request.call_count, 3)
         self.assertEqual(self.caps(), {})
 
+    def test_repeated_updates_cannot_spend_every_attempt_before_the_late_window(self):
+        # XNYS closes at 13:00 ET on this date.
+        self.request.side_effect = [TimeoutError(), TimeoutError(), feed(quote(), asof=None)]
+        with patch.object(market, "MIN_UNDATED_MATCHES", 1), self.assertLogs("market_cap", level="WARNING"):
+            for clock, count in [("13:30", 1), ("14:01", 1), ("14:59", 1),
+                                 ("15:00", 2), ("16:50", 2), ("17:59", 2), ("18:00", 3), ("19:00", 3)]:
+                self.now.return_value = datetime.fromisoformat(DAY + "T" + clock).replace(tzinfo=market.ET)
+                result = market.refresh(self.snap)
+                self.assertEqual(self.request.call_count, count, clock)
+                self.assertEqual(result, 1 if count == 3 else None, clock)
+
+    def test_legacy_early_exhaustion_allows_one_late_check_and_preserves_preopen(self):
+        folder = market._folder(self.snap)
+        folder.mkdir(parents=True)
+        retry = datetime.fromisoformat(DAY+"T15:40").replace(tzinfo=market.ET)
+        path = folder / "attempt.json"
+        path.write_text(json.dumps(dict(day=DAY, count=3, final=False, retryAfter=retry.timestamp())))
+        self.request.side_effect = [TimeoutError(), feed(quote())]
+        self.now.return_value = retry + timedelta(hours=2)
+        self.assertIsNone(market.refresh(self.snap))
+        self.request.assert_not_called()
+        self.now.return_value += timedelta(minutes=20)
+        with self.assertLogs("market_cap", level="WARNING"):
+            self.assertIsNone(market.refresh(self.snap))
+        self.assertEqual(json.loads(path.read_bytes())["count"], 4)
+        self.now.return_value += timedelta(hours=5)
+        self.assertIsNone(market.refresh(self.snap))
+        self.request.assert_called_once()
+        with patch.object(market.close_review, "current", return_value={"step": 4}):
+            self.now.return_value = datetime(2026, 12, 28, 8, 30, tzinfo=market.ET)
+            self.assertEqual(market.refresh(self.snap), 1)
+            self.assertEqual(market.refresh(self.snap), 1)
+        self.assertEqual(self.request.call_count, 2)
+        self.assertTrue(json.loads(path.read_bytes())["final"])
+
+    def test_late_window_respects_normal_close_and_daylight_saving(self):
+        for day, utc in [("2026-06-15", "2026-06-16T01:00:00+00:00"),
+                         ("2026-12-28", "2026-12-29T02:00:00+00:00")]:
+            late = datetime.fromisoformat(utc).timestamp()
+            self.assertFalse(market._retry_allowed(day, late - 1, {}, 2, 0, False))
+            self.assertTrue(market._retry_allowed(day, late, {}, 2, 0, False))
+            self.assertFalse(market._retry_allowed(day, late, {}, 2, late + 1, False))
+            self.assertFalse(market._retry_allowed(day, late, {}, 3, 0, False))
+            self.assertFalse(market._retry_allowed(day, late, {"final": True}, 1, 0, True))
+
     def test_legacy_batch_without_successful_price_checks_does_not_prevent_recovery(self):
         folder = market._folder(self.snap)
         folder.mkdir(parents=True)

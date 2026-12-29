@@ -109,6 +109,8 @@ py -3.12 -m venv .venv
 
 Nasdaq 未标明市值日期时，核对采集时间是否在对应收盘可用时段，并要求至少 1,000 只且不低于可比证券的 90% 通过收盘价量匹配。页面市值提示和 CSV 标明日期依据。来源明确标注其他日期时拒绝使用。
 
+市值请求失败时按交易所实际收盘时刻分配机会。收盘两小时内最多尝试一次，五小时内累计最多两次，五小时后可用第三次。正常相邻尝试至少间隔 30 分钟。旧版若在五小时内已用完三次且退避已结束，允许一次补查。开盘前终核另留一次。已通过核验的同日原始响应优先复用，行情补齐后在本地重新对照。时间窗口只决定任务运行时能否请求，不会自行启动云端任务。
+
 证券分类保留原身份标识。按[丰业银行年报](https://www.sec.gov/Archives/edgar/data/9631/000119312526484375/d168818d40f.htm)确认的 NYSE 普通股不会因目录名称含 Pfd 被排除。有限合伙企业普通份额要在目录和来源中同时核对，组合单位、优先单位仍排除。分类规则更新时先复核原有收盘批次。
 
 价量一致不能保证不同来源的股本口径一致。2026-12-24 批次有四个跨过筛选门槛的分歧，按当日证券和发行人标记市值待核。依据包括 [Klarna 多股类经济权益](https://www.sec.gov/Archives/edgar/data/2003292/000162828026038366/annualreport2025.htm)及[股本](https://www.sec.gov/Archives/edgar/data/2003292/000162828026074554/exhibitno991klarnagroupp.htm)、[On 股类换算](https://www.sec.gov/Archives/edgar/data/1858985/000185898526000018/R45.htm)、[DS Smith 存托比例](https://www.sec.gov/Archives/edgar/data/2145470/000162828026079064/xslSCHEDULE_13D_X01/primary_doc.xml)和 [XP 股权结构](https://investors.xpinc.com/en/corporate-governanace/corporate-structure/)。披露日股数只用于核对，未据此换算并回填当日市值。后续日期重新按当期来源核对。
