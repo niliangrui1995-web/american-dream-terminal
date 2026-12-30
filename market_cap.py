@@ -22,7 +22,7 @@ import requests
 
 import close_review
 import daily_store as store
-from daily_sources import ET
+from daily_sources import ET, slbt_class_conflict
 from market_sessions import calendar, session_close
 import screen_data
 import security_master
@@ -104,7 +104,7 @@ def _same_listing(local, remote):
     if bool(screen_data.US_DEPOSITARY.search(local)) != bool(screen_data.US_DEPOSITARY.search(remote)):
         return False
     a, b = CLASS.search(local), CLASS.search(remote)
-    if a and b and a[0].casefold() != b[0].casefold():
+    if b and ((a and a[0].casefold() != b[0].casefold()) or slbt_class_conflict(local, remote)):
         return False
     if " ".join(local.split()).casefold() == " ".join(remote.split()).casefold():
         return True
@@ -511,11 +511,15 @@ def _save_source(snapshot, batch, validated):
     screen_data.save_json(path, batch)
 
 
-def cached_closes(folder, day, directory, *, raw=None):
+def cached_closes(folder, day, directory, *, raw=None, strict=False):
     """Read corroborating close and volume from an already validated Nasdaq response."""
     try:
         payload = _stored_batch(folder, day, raw=raw)
         if payload is None:
+            # A later session normally replaces this file. A broken original
+            # for the requested session must not erase a potential objection.
+            if strict and raw and json.loads(raw)["day"] == day:
+                raise ValueError("原始收盘批次核验失败")
             return {}
         _, rows = _feed(payload, day)
         prices = {}
@@ -531,6 +535,8 @@ def cached_closes(folder, day, directory, *, raw=None):
                 prices[key] = (float(price), int(volume))
         return prices
     except (KeyError, ValueError, TypeError, AttributeError, OSError):
+        if strict:
+            raise
         return {}
 
 

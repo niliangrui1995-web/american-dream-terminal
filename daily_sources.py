@@ -15,8 +15,9 @@ import duckdb
 import requests
 
 from daily_store import DailyBar
+from listing_continuity import SLBT
 from market_sessions import ET
-from security_master import SEC, clean, parse_listings, parse_sec
+from security_master import SEC, clean, issue_id, parse_listings, parse_sec
 
 UTC = timezone.utc
 LOG = logging.getLogger("feeds")
@@ -119,6 +120,34 @@ def _issuer_name(value):
 _DESIGNATION = re.compile(r"\b(class|series) ([a-z]\d*|\d+)\b")
 _GENERIC_WORDS = frozenset("the inc corp corporation ltd limited co company group plc sa common class "
                            "shares holding holdings stock acquisition acquisitions".split())
+_SLBT_NAMES = (_issuer_name(SLBT.before), _issuer_name(SLBT.after))
+_SLBT_OTHER = re.compile(r"\b(?:class|series|warrants?|rights?|units?|preferred|ad[rs]s?|depositary)\b")
+
+
+def slbt_class_conflict(local, remote):
+    # Before the conversion the local name had no class marker. In particular,
+    # an explicit Class B must not pass on the issuer name alone.
+    if _issuer_name(local) not in _SLBT_NAMES:
+        return False
+    # Preserve Class A-1 etc. as distinct designations after punctuation folding.
+    label = re.sub(r"\bclass a\b(?! \d)", "", _issuer_name(remote))
+    return bool(_SLBT_OTHER.search(label))
+
+
+def _slbt_label(issue, day, label):
+    """Bridge only the two complete names on the two verified trading dates."""
+    if slbt_class_conflict(issue.name, label):
+        return None
+    value = _issuer_name(label)
+    if value not in _SLBT_NAMES or value == _issuer_name(issue.name):
+        return label
+    if (day in (SLBT.observed, SLBT.effective) and issue.cik == SLBT.cik
+            and issue.exchange_code == SLBT.venue and issue.category == "equity_candidate"
+            and issue.start < SLBT.observed and issue.name in (SLBT.before, SLBT.after)
+            and value == _issuer_name(getattr(issue, "quote_alias", ""))
+            and issue.sid == issue_id(SLBT.ticker, SLBT.before, issue.category, SLBT.venue, issue.start)):
+        return issue.name
+    return None
 
 
 def _english_conflict(issue, label, english):
@@ -150,8 +179,14 @@ def _english_conflict(issue, label, english):
 def quote_matches(issue, day, key, code, suffix, label, *, english=""):
     """A vendor symbol alone cannot identify a dated US listing."""
     if (not issue or not issue.sid or issue.status or issue.start > day or issue.ticker != key
-            or not key.startswith("s:") or qq_code(key) != code or suffix != SUFFIX.get(issue.exchange_code)
-            or _english_conflict(issue, label, english)):
+            or not key.startswith("s:") or qq_code(key) != code or suffix != SUFFIX.get(issue.exchange_code)):
+        return False
+    if key == SLBT.ticker:
+        label = _slbt_label(issue, day, label)
+        english = _slbt_label(issue, day, english)
+        if label is None or english is None:
+            return False
+    if _english_conflict(issue, label, english):
         return False
     # Tencent may supply a localized display label, not an English legal name.
     # Never infer an issuer from it. Reject contradictory English names / share

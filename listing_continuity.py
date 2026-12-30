@@ -101,7 +101,10 @@ def project(db, day, book, *, exchange_names):
     """Keep the observed labels in the database and expose the effective listing."""
     for rule in CHANGES:
         issue = book.get(rule.ticker)
-        if not issue or day < rule.observed or (not issue.status and day >= rule.effective):
+        if not issue or day < rule.observed:
+            continue
+        # A current directory can be used to check a late bar for the transition.
+        if not issue.status and day >= rule.effective and (rule is not SLBT or exchange_names):
             continue
         approved = db.execute("""
             SELECT 1 FROM decisions WHERE ticker=? AND previous_id=? AND new_id=?
@@ -118,6 +121,11 @@ def project(db, day, book, *, exchange_names):
                 ORDER BY day DESC LIMIT 1""", (rule.ticker, issue.sid, day)).fetchone()
             if prior:
                 issue = replace(issue, name=prior[0], category=prior[1], exchange_code=prior[2], cik=prior[3])
+        if (rule is SLBT and not exchange_names and not issue.status and issue.name == rule.after
+                and issue.cik == rule.cik and issue.exchange_code == rule.venue
+                and issue.category == "equity_candidate"):
+            alias = rule.after if day < rule.effective else rule.before
+            issue = replace(issue, quote_alias=alias)
         if not exchange_names and day < rule.effective and issue.name == rule.after:
             issue = replace(issue, name=rule.before)
         book[rule.ticker] = issue

@@ -144,6 +144,8 @@ class Security:
     start: str
     evidence: str
     status: str = ""
+    # Read-time metadata only. An alias never changes the directory or SID.
+    quote_alias: str = ""
 
     def matches(self, row):
         return (clean(self.name) == clean(row["name"]) and self.category == row["category"]

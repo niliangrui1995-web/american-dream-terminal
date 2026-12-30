@@ -330,7 +330,7 @@ def _check_feed(plan, client, missing, targets, excluded):
     return state
 
 
-def recovery_closes(owner, db, day, book, directory, *, require_current=False):
+def recovery_closes(owner, db, day, book, directory, *, require_current=False, strict=False):
     """Use one validated Nasdaq batch and the newest receipt for this day and SID.
 
     An empty entry blocks recovery but still contradicts a no-trade claim.
@@ -339,9 +339,15 @@ def recovery_closes(owner, db, day, book, directory, *, require_current=False):
     folder = owner.path.parent / "market_caps"
     try:
         raw = (folder / "source.json").read_bytes()
-    except OSError:
+        if strict and not raw:
+            raise ValueError("原始收盘批次为空")
+    except FileNotFoundError:
         raw = b""
-    fresh = market_cap.cached_closes(folder, day, directory, raw=raw)
+    except OSError:
+        if strict:
+            raise
+        raw = b""
+    fresh = market_cap.cached_closes(folder, day, directory, raw=raw, strict=strict)
     captured = datetime.fromisoformat(json.loads(raw)["captured"]).timestamp() if fresh and raw else None
     refs = {}
     with db:

@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import json
 import logging
+from math import isfinite
 import threading
 import time
 
@@ -47,9 +48,9 @@ def remember(db, name, value):
         db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (name, str(value)))
 
 
-def priority_stock(owner, key):
+def priority_stock(owner, key, *, issue=None):
     # The screen also admits ordinary issuers with an ambiguous description.
-    issue = getattr(owner, "identities", {}).get(key)
+    issue = issue or getattr(owner, "identities", {}).get(key)
     category = identities.trading_category(issue) if issue else owner.directory[key]["category"]
     return category in ("equity_candidate", "other")
 
@@ -235,7 +236,7 @@ class SessionPlan:
                 and self.checked.get((k, "quote"), ("",))[0] in ("absent", "mismatch")
                 and k not in self.halted and not self.owner.blocked(k, self.day)}
 
-    def stock_history(self, client, latest, *, late_only=False):
+    def stock_history(self, client, latest, *, late_only=False, expected=None):
         # Older sessions require explicitly dated bars. No prior day may stand in for this day.
         if self.day == latest and self.age < 2 * 3600:
             return
@@ -244,11 +245,26 @@ class SessionPlan:
         if not keys and not late:
             return
         refreshed = set()
-        prints, disputes = session_evidence.recovery_prints(
-            self.owner, client, self.day, self.owner.identities, keys | late, refreshed=refreshed)
+        try:
+            prints, disputes = session_evidence.recovery_prints(
+                self.owner, client, self.day, self.owner.identities, keys | late, refreshed=refreshed)
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            if self.day == latest:
+                raise
+            self.failed("历史收盘凭据", exc)
+            return
         keys.update(k for k in late & prints.keys() if prints[k]["volume"] > 0)
+        historical = keys & self.owner.identities.keys() if self.day != latest else set()
+        if historical and expected is None:
+            # A rollover can have one last ordinary sweep before runs.retry
+            # clears. Retain available evidence before the rolling file changes.
+            guarded = self.owner.past_checks(self.db, self.day, historical, prints=prints)
+            keys.difference_update(historical - guarded.keys())
+        pending_rows = {}
         eligible = []
         for key in keys:
+            if expected is not None and prints.get(key) != expected:
+                continue
             if self.checked.get((key, "quote"), ("", 0))[0] == "empty":
                 continue
             if (
@@ -293,14 +309,33 @@ class SessionPlan:
                 elif key in prints and (rows[0].close != prints[key]["price"]
                                         or rows[0].volume != prints[key]["volume"]):
                     self.record([key], "daily", "mismatch", DAILY_BACKOFF)
+                elif key in historical:
+                    pending_rows[key] = rows[0]
                 else:
                     self.save(rows)
             except ISSUES as exc:
-                if key in late:
+                if key in late or expected is not None:
                     # Do not replace the original absence with a network error
                     # or let frequent background ticks repeatedly hit the source.
                     self.record([key], "late_daily", "failed", DAILY_BACKOFF)
                 self.failed("个股日线", exc)
+        if pending_rows:
+            # Recheck once per batch, not once per symbol. An ordinary active
+            # sweep may lack an archived print, so compare the actual bar too.
+            checks = self.owner.past_checks(self.db, self.day, pending_rows, stopped=expected is not None)
+            if stamp != identities.stamp(self.owner.path):
+                self.failed("个股日线", ValueError("历史日线核对期间证券身份已变化"))
+                return
+            accepted = []
+            for key, (trade, ref) in checks.items():
+                bar = pending_rows[key]
+                if trade == prints.get(key) and not close_review.nasdaq_fields(bar.close, bar.volume, ref):
+                    accepted.append(bar)
+            if accepted:
+                self.save(accepted)
+            if expected is not None and not accepted:
+                self.record(pending_rows, "late_daily", "failed", DAILY_BACKOFF)
+                self.failed("个股日线", ValueError("历史日线复核期间收盘凭据已变化"))
 
     def indices(self, client):
         for key in sorted(self.want("index", "i")):
@@ -733,6 +768,7 @@ class DailyUpdater:
                         p.stock_history(client, latest)
                         if p is not current_plan or not times:
                             p.finish()
+                    daily_retry = self.retry_daily(db, client, schedule, latest, now, next_close)
                     self.fill_one(db, client, schedule, now)
                     if times:
                         repaired = zero_review.retry_previous(self, db, latest, client, stamp)
@@ -744,7 +780,8 @@ class DailyUpdater:
                                         live=True)
                         if current_plan in plans:
                             current_plan.finish()
-                    self.report(db, latest, next_close, now, client.attempts, times, review, schedule=schedule)
+                    self.report(db, latest, next_close, now, client.attempts, times, review,
+                                schedule=schedule, daily_retry=daily_retry)
             if self.after_close and times:
                 self.after_close(tuple(getattr(client, "closing_batches", ())))
             return True
@@ -754,13 +791,123 @@ class DailyUpdater:
             self.show(running=False)
             self.running.release()
 
+    def past_checks(self, db, day, keys, *, stopped=False, prints=None):
+        """Check the original listing and closing evidence before and after a late request."""
+        try:
+            if prints is None:
+                prints = session_evidence.dated_prints(self.data_root / "screening", day, self.identities, keys)
+            items = {k: {"securityId": self.identities[k].sid} for k in keys
+                     if not stopped or (k in prints and prints[k]["volume"] > 0)}
+            if not items:
+                return {}
+            pending = items.keys() - close_review.conflicts(close_review.read(db, day), items=items).keys()
+            if not pending:
+                return {}
+            dated, book = identities.directory(self.path, day, exact=True)
+            if dated != day:
+                if stopped:
+                    return {}
+                # A skipped trading day may never have had a directory. Do
+                # not apply today's names to an older stock screener file.
+                closes = {k: self._history_close(db, day, k, items[k]["securityId"], None, None)
+                          for k in pending}
+            else:
+                pending -= session_evidence.confirmed(db, day, book)
+                names = {}
+                for key in pending:
+                    issue, current = book.get(key), self.identities[key]
+                    if (issue and not issue.status and issue.start <= day and issue.sid == current.sid
+                            and issue.exchange_code == current.exchange_code
+                            and (not stopped or priority_stock(self, key, issue=issue))):
+                        names[key] = {"name": issue.name}
+                if not names:
+                    return {}
+                pending = names.keys()
+                # A late or pre-upgrade file can still veto a retained receipt.
+                closes = session_evidence.recovery_closes(self, db, day, book, names, strict=True)
+        except (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError):
+            LOG.warning("%s 历史收盘凭据不可读，保留缺项", day)
+            return {}
+        # Past sessions no longer get review_day. Keep the same main-source
+        # tolerance and never clear an unresolved equal-time disagreement.
+        checks = {}
+        for key in pending:
+            trade, prior = prints.get(key), closes.get(key)
+            if prior == [] or (trade and close_review.nasdaq_fields(trade["price"], trade["volume"], prior)):
+                continue
+            checks[key] = trade, prior
+        return checks
+
+    def retry_daily(self, db, client, schedule, latest, now, next_close):
+        """A stopped full-session sweep need not abandon a dated, positive closing print."""
+        if (not latest or self.identity_day != latest or self.identity_missing or self.directory_error
+                or not self.identities):
+            return
+        first = (now.astimezone(ET).date() - timedelta(days=30)).isoformat()
+        # Do not revive the entire session or scan beyond the next scheduled
+        # close. The original retry times also cover installations upgraded
+        # after their session-level retry was cleared.
+        pending = {}
+        until = int(next_close.timestamp())
+        for day, key, at in db.execute("""
+            SELECT d.day,d.ticker,max(d.retry,coalesce(l.retry,0)) FROM checked d
+            JOIN runs r ON r.day=d.day AND r.retry IS NULL
+            JOIN checked q ON q.day=d.day AND q.ticker=d.ticker AND q.source='quote' AND q.result='absent'
+            LEFT JOIN checked l ON l.day=d.day AND l.ticker=d.ticker AND l.source='late_daily'
+            LEFT JOIN bars b ON b.day=d.day AND b.ticker=d.ticker
+            WHERE d.day>=? AND d.day<? AND d.source='daily' AND d.result='absent'
+              AND b.seq IS NULL AND d.retry<=?
+        """, (first, latest, until)):
+            if (day in schedule and day > self.baseline["s"] and key in self.universe["s"]
+                    and not self.blocked(key, day) and at <= until
+                    and (datetime.fromtimestamp(at, ET).date() - timedelta(days=30)).isoformat() <= day):
+                pending.setdefault(day, {})[key] = at
+        slots = []
+        for day, keys in pending.items():
+            checks = self.past_checks(db, day, keys, stopped=True)
+            if not checks:
+                continue
+            for key in checks.keys() & self.gaps(db, day):
+                trade, _ = checks[key]
+                slots.append((keys[key], day, key, trade))
+        if not slots:
+            return
+        slots.sort()
+        at, day, key, trade = slots[0]
+        stamp = int(now.timestamp())
+        if at > stamp:
+            return at
+        if "腾讯日线" in client.blocked:
+            return stamp + 1800
+        plan = SessionPlan(self, db, day, schedule[day], now, None)
+        plan.missing.intersection_update({key})
+        plan.stock_history(client, latest, expected=trade)
+        # One extra ordinary day request per pass. A successful append clears
+        # all receipts. An absence retains the normal seven-day delay.
+        retry = max(stamp + 60, slots[1][0]) if len(slots) > 1 else None
+        if plan.issues:
+            retry = min(retry or stamp + DAILY_BACKOFF, stamp + DAILY_BACKOFF)
+        return retry
+
     @staticmethod
     def _history_close(db, day, key, sid, quote, captured):
         """Retain a dated Nasdaq countercheck while this bar is missing."""
         row = db.execute("SELECT result FROM checked WHERE day=? AND ticker=? AND source='history_close'",
                          (day, key)).fetchone()
         if row:
-            prior_sid, when, prior = json.loads(row[0])
+            # A malformed receipt is neither an absence nor permission to
+            # replace it with a possibly older batch. Isolate only this ticker.
+            try:
+                prior_sid, when, prior = json.loads(row[0])
+                if (not isinstance(prior_sid, str) or not prior_sid
+                        or type(when) not in (int, float) or not isfinite(when) or when <= 0
+                        or not isinstance(prior, list) or len(prior) not in (0, 2)
+                        or any(type(v) not in (int, float) or not 0 < v <= market_cap.MAX_USD for v in prior)
+                        or prior and not float(prior[1]).is_integer()):
+                    raise ValueError("历史收盘凭据格式不符")
+            except (TypeError, ValueError, OverflowError):
+                LOG.warning("%s %s 历史收盘比对记录不可读，保留缺项", day, key)
+                return []
             if prior_sid == sid:
                 if captured is None or captured < when:
                     return prior
@@ -1023,7 +1170,7 @@ class DailyUpdater:
                      review.get("market", "pending"), review.get("compared", 0),
                      len(review.get("conflicts", {})))
 
-    def report(self, db, latest, next_close, now, requests, times=(), review=None, *, schedule):
+    def report(self, db, latest, next_close, now, requests, times=(), review=None, *, schedule, daily_retry=None):
         stamp = int(now.timestamp())
         latest = latest or ""
         missing = self.gaps(db, latest) if latest else set()
@@ -1038,6 +1185,8 @@ class DailyUpdater:
         inactive = {k for k, rec in self.identities.items() if rec.status == identities.ABSENT
                     and self.identity_day == latest}
         retry = db.execute("SELECT min(retry) FROM runs WHERE retry IS NOT NULL").fetchone()[0]
+        if daily_retry:
+            retry = min(retry or daily_retry, daily_retry)
         backlog = db.execute(
             "SELECT count(*) FROM runs WHERE day<? AND retry IS NOT NULL", (latest,)
         ).fetchone()[0]
