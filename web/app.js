@@ -66,6 +66,18 @@ function showConflict(){
   const warning=conflictDay===chart.item?.last&&conflicts.has(chart.item?.id)?'日线价量冲突 · 待核查':'';
   if(chart.conflictWarning!==warning){chart.conflictWarning=warning;chart.legendKey='';chart.paintSoon()}
 }
+function priorCloseOnly(t){
+  const review=chart.priorCloseOnly;
+  return !!(t?.securityId&&review?.ids.has(t.id)&&!t.identityIssue&&!t.previewRow&&
+    review.day===window.asof&&review.day===t.last&&t.quoteDay===t.last&&
+    review.version===catalogVersion&&(review.revision||'')===catalogRevision&&
+    (!review.identityRevision||review.identityRevision===identityRevision)&&
+    byId.get(t.id)?.securityId===t.securityId);
+}
+// Mask only the daily readout. The source bar and its volume remain available for inspection.
+function priorQuote(t){
+  return priorCloseOnly(t)?{close:null,pct:null,note:'仅有前收',title:t.name+' · '+t.last+' · 有成交量，CTA 仅有前收'}:null;
+}
 function capValue(item,day=item?.last,securityId){
   return view.marketCap(item,capBatch,catalogVersion,identityRevision,day,securityId);
 }
@@ -235,13 +247,13 @@ function drawList(){
   $('pickSingle').hidden=tab!=='screen'||!pickGroup.startsWith('path:');
   minutes?.list(tab==='watch'&&!editing);
   let ids=(tab==='watch'?watch:tab==='history'?historyOrder:tab==='screen'?filteredPicks():[...byId.values()].filter(isIndex).sort((a,b)=>a.rank-b.rank).map(t=>t.id)).filter(id=>byId.has(id));
-  const timed=new Map();
-  if(tab==='watch'&&!editing&&minutes)for(const id of ids){
-    const entry=minutes.watch(byId.get(id));
-    if(entry)timed.set(id,entry);
+  const quotes=new Map();
+  for(const id of ids){
+    const t=byId.get(id),entry=(tab==='watch'&&!editing&&minutes?.watch(t))||priorQuote(t);
+    if(entry)quotes.set(id,entry);
   }
   if(sortBy)ids.sort((a,b)=>{
-    const column=id=>sortBy!=='symbol'&&timed.has(id)?timed.get(id):byId.get(id);
+    const column=id=>sortBy!=='symbol'&&quotes.has(id)?quotes.get(id):byId.get(id);
     const x=column(a)[sortBy],y=column(b)[sortBy];
     return x==null?(y==null?0:1):y==null?-1:direction*(typeof x==='string'?x.localeCompare(y):x-y)
   });
@@ -255,12 +267,12 @@ function drawList(){
     b.dataset.order=b.dataset.key===sortBy?(direction===1?'↑':'↓'):'';
   });
   $('instruments').innerHTML=ids.map(id=>{
-    const t=byId.get(id),timedRow=timed.get(id),row=timedRow||t;
-    const name=escapeHTML(timedRow?.name||view.subtitle(t,window.asof));
-    const title=escapeHTML(timedRow?.title||t.name+' · '+view.title(t,quoteMode()));
-    const formatted=percent(row.pct);
-    const feed=timedRow?.label?' data-feed="'+escapeHTML(timedRow.label)+'"':'';
-    const stamp=feed?' data-stamp="'+escapeHTML(timedRow.stamp)+'"':'';
+    const t=byId.get(id),quote=quotes.get(id),row=quote||t;
+    const name=escapeHTML(quote?.name||view.subtitle(t,window.asof));
+    const title=escapeHTML(quote?.title||t.name+' · '+view.title(t,quoteMode()));
+    const formatted=quote?.note||percent(row.pct);
+    const feed=quote?.label?' data-feed="'+escapeHTML(quote.label)+'"':'';
+    const stamp=feed?' data-stamp="'+escapeHTML(quote.stamp)+'"':'';
     const last=editing?'<span class="remove" data-pin="'+id+'" title="移出自选">'+icon('minus',16)+'</span>':'<span class="pill '+trend(row.pct)+'"'+feed+'>'+formatted+'</span>';
     const badge=tab==='screen'&&screenBadges.get(id);
     const code='<strong class="ellipsis">'+escapeHTML(t.symbol)+'</strong>';
@@ -430,11 +442,15 @@ function drawQuote(t){
     return;
   }
   const [,o,h,l,c,v]=r,unverified=t.identityIssue||(chart.cycle==='day'&&t.pair&&t.pct==null);
-  const pc=unverified?null:chart.previousClose(chart.rows.length-1),diff=change(c,pc),cl=trend(diff);
-  const field=value=>onlyClose(r)?'—':price(value);
+  const prior=t===chart.item&&chart.hasPriorCloseOnly?.(r[0]),dailyPrior=prior&&chart.cycle==='day';
+  const warning=prior?chart.dailyNote(chart.rows.length-1):'';
+  const pc=unverified?null:chart.previousClose(chart.rows.length-1),diff=prior?null:change(c,pc),cl=trend(diff);
+  const field=value=>dailyPrior||onlyClose(r)?'—':price(value);
+  const move=prior?(dailyPrior?'有成交量<br>CTA 仅有前收':cycle.unit+'线<br>价格待核'):
+    priceDiff(c,pc)+'<br><small class="quoteUnit">'+cycle.unit+'</small>'+percent(diff);
   const prefix=chart.cycle==='day'?'':cycle.unit;
   const metric=(label,value,color='',tip='')=>'<div class="metric" title="'+tip+'"><small>'+label+'</small><b class="'+color+'">'+value+'</b></div>';
-  const cmp=n=>pc==null?'':trend(priceDelta(n,pc));
+  const cmp=n=>prior||pc==null?'':trend(priceDelta(n,pc));
   const amount=capValue(t);
   const hold=capBatch?.capReview?.[t.id];
   const note=amount==null && hold?.[0] && hold[0]===t.securityId && capBatch.day===t.last &&
@@ -454,12 +470,12 @@ function drawQuote(t){
   }
   const name=escapeHTML(t.short),desc=escapeHTML(t.name);
   $('quote').innerHTML='<div class="identity" title="'+desc+'">'+companyMark(t)+'<div class="assetName"><div class="miniTitle">'+t.symbol+starButton(t.id)+'</div><small class="ellipsis">'+name+(t.exchange?' · '+t.exchange:' · 指数')+'</small></div></div>'+
-    '<div class="value '+cl+'" title="'+barDates(r)+' · '+cycle.unit+'涨跌幅 · '+(isIndex(t)?'点':'USD')+'">'+
-    '<div class="barPrice"><strong>'+price(c)+'</strong><time id="barStamp"></time></div>'+
-    '<span>'+priceDiff(c,pc)+'<br><small class="quoteUnit">'+cycle.unit+'</small>'+percent(diff)+'</span></div>'+
+    '<div class="value '+cl+'" title="'+barDates(r)+' · '+(warning||cycle.unit+'涨跌幅 · '+(isIndex(t)?'点':'USD'))+'">'+
+    '<div class="barPrice"><strong>'+price(dailyPrior?null:c)+'</strong><time id="barStamp"></time></div>'+
+    '<span>'+move+'</span></div>'+
     '<div class="stats">'+metric(prefix+'开盘',field(o),cmp(o))+metric(prefix+'最高',field(h),cmp(h))+metric(prefix+'最低',field(l),cmp(l))+metric(cycle.previous,price(pc),'','前一根'+cycle.unit+'K收盘价')+
     metric(prefix+'成交量',volume(v),'',v==null?'指数不提供成交量':volume(v)+'股'+volumeNote)+cap+'</div>';
-  $('quote').title='最新'+cycle.unit+'线 '+barDates(r)+(isIndex(t)?'':' · 美元');
+  $('quote').title='最新'+cycle.unit+'线 '+barDates(r)+(isIndex(t)?'':' · 美元')+(warning?' · '+warning:'');
   stampQuote();
   document.title=t.symbol+' '+t.short+' · 美国梦';
 }
@@ -615,11 +631,13 @@ function renderResults(reset=true){
   found=matches.slice(0,100);
   focusRow=Math.max(0,Math.min(focusRow,found.length-1));
   $('resultTitle').textContent=term?(matches.length>100?'前 100 条匹配 · 可输入更多字符':'找到 '+matches.length+' 个标的'):(filter==='index'?'主要指数':'常用标的');
-  $('results').innerHTML=found.map((t,i)=>
-    '<div role="option" id="result'+i+'" class="result '+(i===focusRow?'focused':'')+'" data-k="'+i+'" data-id="'+t.id+'" aria-selected="'+(i===focusRow)+'">'+companyMark(t)+
+  $('results').innerHTML=found.map((t,i)=>{
+    const quote=priorQuote(t),row=quote||t;
+    return '<div role="option" id="result'+i+'" class="result '+(i===focusRow?'focused':'')+'" data-k="'+i+'" data-id="'+t.id+'" aria-selected="'+(i===focusRow)+'">'+companyMark(t)+
     '<div class="labels"><strong class="ellipsis">'+escapeHTML(t.symbol)+'<span>'+escapeHTML(view.subtitle(t,window.asof))+'</span></strong><small class="ellipsis">'+escapeHTML(t.name)+'</small></div>'+
-    '<span class="type">'+(cats[t.category]||'证券')+'</span><span class="resultQuote" title="'+escapeHTML(view.title(t,quoteMode()))+'">'+
-    price(t.close)+'<small class="'+trend(t.pct)+'">'+percent(t.pct)+'</small></span>'+starButton(t.id)+'</div>').join('')||'<div class="blank">没有匹配的标的<br>可试试代码、英文名、中文名或拼音首字母</div>';
+    '<span class="type">'+(cats[t.category]||'证券')+'</span><span class="resultQuote" title="'+escapeHTML(quote?.title||view.title(t,quoteMode()))+'">'+
+    price(row.close)+'<small class="'+trend(row.pct)+'">'+(quote?.note||percent(row.pct))+'</small></span>'+starButton(t.id)+'</div>';
+  }).join('')||'<div class="blank">没有匹配的标的<br>可试试代码、英文名、中文名或拼音首字母</div>';
   if(found.length)query.setAttribute('aria-activedescendant','result'+focusRow);else query.removeAttribute('aria-activedescendant');
   document.querySelectorAll('#filters button').forEach(b=>b.classList.toggle('on',b.dataset.group===filter));
 }
@@ -1108,6 +1126,12 @@ const marketSync=createMarketSync({
   menuOpen:()=>!$('updateMenu').hidden,screenOpen:()=>$('screenDlg').open,
   apply:applyMarketUpdate,offline(){updatePanel.offline();stampQuote('离线')},
   confirm:changed=>notify(chartPending?'目录已更新，图表读取失败，请重试':changed?'已加载新发布的行情':'已是最新发布的行情')
+});
+window.addEventListener('cta-prior-close',()=>{
+  if(catalogVersion<0)return;
+  drawList();
+  if(!$('dropdown').hidden)renderResults(false);
+  if(chart.item?.id===selected&&!$('photo').disabled)drawQuote(chart.item);
 });
 window.addEventListener('market-ready',()=>marketSync.check({catalog:true}));
 function resumeMarket(){

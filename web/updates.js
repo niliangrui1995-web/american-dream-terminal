@@ -2,24 +2,42 @@
 
 // Rendering and user controls are independent of polling and catalog state.
 function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,publishedTerminal,check}){
-  let userChecking=false,lastTimes;
+  let userChecking=false,lastTimes,priorSignature='';
   function localDateTime(epoch){
     if(!epoch||!Number.isFinite(new Date(epoch*1000).getTime()))return '—';
     if(window.dreamLocalDateTime)return window.dreamLocalDateTime(epoch*1000);
     const d=new Date(epoch*1000),pad=v=>String(v).padStart(2,'0');
     return [d.getFullYear(),pad(d.getMonth()+1),pad(d.getDate())].join('-')+' '+pad(d.getHours())+':'+pad(d.getMinutes());
   }
+  function linkGap(el){
+    const item=byId.get(el.dataset.id);
+    el.disabled=!item;
+    el.title=item?.name||'尚无可用日线';
+  }
+  // A status update may be drawn before its new catalog has arrived.
+  window.addEventListener('market-ready',()=>{
+    for(const el of $('updateMenu').querySelectorAll('.gapRows button'))linkGap(el);
+  });
   function drawGaps(section,title,container,keys,text){
     $(section).hidden=!keys.length;
+    if(!keys.length)$(section).open=false;
     $(title).textContent=text+' · '+qty(keys.length)+' 个标的';
     const box=$(container), sig=keys.join(',');
     if(box.dataset.ids===sig)return;
     box.dataset.ids=sig;box.replaceChildren();
     for(const key of keys){
       const el=document.createElement('button');el.dataset.id=key;el.textContent=key.slice(2);
-      el.disabled=!byId.has(key);
-      el.title=byId.get(key)?.name||'尚无可用日线';box.append(el);
+      linkGap(el);box.append(el);
     }
+  }
+  function renderPriorClose(u,keys){
+    const ids=Array.isArray(keys)?[...new Set(keys.filter(k=>typeof k==='string'&&/^s:[^,\s]+$/.test(k)))]:[];
+    if($('syncPriorClose'))drawGaps('syncPriorClose','priorCloseTitle','priorCloseRows',ids,'有成交量，CTA 仅有前收');
+    const revision=u.cloud?.revision,identityRevision=u.identityRevision;
+    const signature=ids.length?[u.day,u.version,revision,identityRevision,...ids].join(','):'';
+    if(signature===priorSignature)return;
+    priorSignature=signature;
+    window.dispatchEvent(new CustomEvent('cta-prior-close',{detail:{day:u.day,version:u.version,revision,identityRevision,ids}}));
   }
   function renderTimes(){
     if(!lastTimes)return;
@@ -53,6 +71,7 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('syncPicks').textContent=s.running?'选股中 · '+(s.note||'正在计算'):s.error||
       (fresh?(s.preliminary?['初选名单',...(s.waitingFor||[])].join(' · '):'正式名单已更新'):'等待当日选股数据');
     drawGaps('syncConflicts','conflictTitle','conflictRows',audit.conflicts||[],'日线价量待核查');
+    renderPriorClose(u,audit.priorCloseOnly);
     onConflicts(u.day,audit.conflicts||[]);
   }
   function showCloudSync(cloud){

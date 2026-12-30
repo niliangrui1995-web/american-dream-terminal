@@ -112,16 +112,16 @@ function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBo
       case '/api/screen/status':return screening;
       case '/api/screen':return {version,day,generated:state.moved?generated+1:generated,signature,rows:all.map(row),samples:{50:n,120:n,250:n},
         step:state.step,preliminary:state.preliminary,review:state.review,waitingFor:state.waitingFor,
-        history:state.review?{membershipVerified:!state.preliminary,priorDays:1}:undefined,audit:{day,signature},
+        history:state.history??(state.review?{membershipVerified:!state.preliminary,priorDays:1}:undefined),audit:{day,signature},
         comparison:state.comparison,counts:{pass:n},covered:n,total:n,eventsThrough:day,meta:{title:'QA',rules:['MRGC','SXHCG',''].map(name=>({name,expr:'C>0'})),
           branches:{MRGC:[],SXHCG:[]},percent:[],minMarketCap:1e10,completeWindows:state.completeWindows,...state.capMeta}};
       default: throw Error(url)
     }
   }
   const matchMedia=()=>({addEventListener(){},matches:false});
-  const env=vm.createContext({document:doc,window:{matchMedia,dreamProfile,navigator:{locks},addEventListener:(name,cb)=>windowListeners[name]=cb,
-    dispatchEvent:ev=>windowListeners[ev.type]?.(ev),
-    companySearch:{load:()=>({}),labels:t=>[t.name]}}, matchMedia,CustomEvent:class{constructor(type){this.type=type}},
+  const env=vm.createContext({document:doc,window:{matchMedia,dreamProfile,navigator:{locks},addEventListener:(name,cb)=>(windowListeners[name]??=[]).push(cb),
+    dispatchEvent:ev=>windowListeners[ev.type]?.forEach(cb=>cb(ev)),
+    companySearch:{load:()=>({}),labels:t=>[t.name]}}, matchMedia,CustomEvent:class{constructor(type,init){this.type=type;this.detail=init?.detail}},
     icon:()=>'',logo:()=>'',setupWatchlist:()=>()=>{}, ResizeObserver:class{observe(){}},
     requestAnimationFrame:()=>1,setTimeout:()=>1,clearTimeout(){}, Option:class{},AbortController,
     addEventListener(){},getComputedStyle:()=>({display:'none'}),
@@ -864,6 +864,69 @@ test('full Nasdaq halts are distinct from gaps and never carried into a preview'
   assert.equal(el('haltRows').dataset.ids,'');
 });
 
+test('CTA volume with prior close is distinct from gaps, conflicts, halts and empty sessions',async()=>{
+  for(const f of [fixture(),publishedFixture()]){
+    const {ready,el,run}=f;
+    await ready();
+    const day=run('window.asof'),version=run('chart.source.version');
+    const update={day,version,identityRevision:'issuer',stocks:1,stockTotal:4,indices:0,indexTotal:0,
+      missingSymbols:['s:MISSING'],emptySymbols:['s:EMPTY'],haltedSymbols:['s:HALT'],
+      review:{conflicts:['s:QA000'],priorCloseOnly:['s:QA000','s:MISSING','s:QA000']}};
+    if(run('publishedTerminal'))update.cloud={revision:run('chart.source.cloudRevision')};
+    const render=u=>run('updatePanel.render('+JSON.stringify(u)+')');
+    const hover=i=>run('chart.describe({active:'+i+',enabled:[],hasVol:true,split:300,x:140,H:450,W:360,cursor:true,fmt:String})');
+    el('eventsOpen').click();
+    assert.match(el('actionBody').innerHTML,/最近成交/);
+    render(update);
+    assert.match(el('actionBody').innerHTML,/CTA 仅有前收/);
+    assert.equal(el('syncPriorClose').hidden,false);
+    assert.match(el('priorCloseTitle').textContent,/有成交量.*CTA.*前收.*2 个/);
+    assert.deepEqual(el('priorCloseRows').children.map(e=>[e.textContent,e.disabled]),[['QA000',false],['MISSING',true]]);
+    el('updateMenu').querySelectorAll=q=>q==='.gapRows button'?el('priorCloseRows').children:[];
+    run("document.hidden=true;byId.set('s:MISSING',{name:'New listing'});window.dispatchEvent(new CustomEvent('market-ready'));document.hidden=false");
+    assert.equal(el('priorCloseRows').children[1].disabled,false);
+    assert.equal(el('priorCloseRows').children[1].title,'New listing');
+    for(const [part,ids] of [['gap','s:MISSING'],['conflict','s:QA000'],['empty','s:EMPTY'],['halt','s:HALT']])
+      assert.equal(el(part+'Rows').dataset.ids,ids);
+    run('chart.describe({active:1,enabled:[],hasVol:true,split:300,x:140,H:450,W:320,cursor:false,fmt:String})');
+    assert.match(el('flags').textContent,/CTA 仅有前收/);
+    hover(1);
+    assert.match(el('hover').innerHTML,/CTA 仅有前收，不能当作当日成交价/);
+    assert.doesNotMatch(el('hover').innerHTML,/20\.00%/);
+    assert.match(el('flags').textContent,/价量冲突/);
+    assert.match(el('actionBody').innerHTML,/源行情记录.*CTA 仅有前收，不能当作当日成交价/);
+    assert.doesNotMatch(el('actionBody').innerHTML,/最近成交/);
+    hover(0);
+    assert.doesNotMatch(el('hover').innerHTML,/CTA/);
+    for(const override of [{version:version+1},{cloud:{revision:'other'}},{identityRevision:'other'},{day:'2026-11-25'},
+      {review:{}},{preview:{day:'2026-11-30',stocks:1,indices:0}}]){
+      render(update);hover(1);
+      assert.match(el('hover').innerHTML,/CTA/);
+      render({...update,...override});hover(1);
+      assert.doesNotMatch(el('hover').innerHTML,/CTA/);
+      assert.doesNotMatch(el('actionBody').innerHTML,/CTA/);
+    }
+    assert.equal(el('syncPriorClose').hidden,true);
+    assert.equal(el('priorCloseRows').dataset.ids,'');
+    render(update);
+    f.state.issues={QA000:'replacement'};
+    f.state.version++;
+    if(update.cloud)f.state.revision='next';
+    await run('document.hidden=true;refreshCatalog()');
+    assert.equal(run('chart.item'),null);
+    assert.equal(el('actionDlg').open,false);
+    await run("select('s:QA000',false)");
+    el('eventsOpen').click();
+    assert.doesNotMatch(el('actionBody').innerHTML,/CTA/);
+    const next={...update,version:f.state.version,cloud:update.cloud&&{revision:'next'}};
+    render({...next,identityRevision:'different'});
+    assert.doesNotMatch(run('chart.dailyNote(1)'),/CTA/);
+    render(next);
+    assert.match(run('chart.dailyNote(1)'),/CTA/);
+    assert.match(el('actionBody').innerHTML,/CTA/);
+  }
+});
+
 test('a volume-only update invalidates bars exactly once and reports verified changes',async()=>{
   const {ready,el,state,run,log}=publishedFixture();
   await ready();
@@ -1045,6 +1108,39 @@ test('a missing session and a disputed zero stay blank in the screen and CSV, wi
   assert.deepEqual(rows.map(row=>[row[1],row[4],row[10]]),[
     ['QA002','45','0.0194'],['QA000','',''],['QA001','','']
   ]);
+});
+
+test('CTA-only prior close is blank on screen and in CSV while preserving traded volume and unrelated prices',async()=>{
+  const {el,state,ready,run,settle}=fixture(2);
+  const pending={status:'review',hits:[],marketCap:null};
+  state.history={priorDays:1,priorCloseOnly:['QA000'],missingDaily:[]};
+  state.changes={
+    QA000:{...pending,close:987,volume:194,issues:['CTA 有成交量，综合收盘价沿用 2026-11-25，无当日综合高低价']},
+    QA001:{...pending,close:45,volume:402,issues:['有效成交历史不足 279 根']}
+  };
+  state.comparison={meta:{title:'QA',drawdownMode:'tdx',rules:[],branches:{}},
+    changes:{},counts:{review:2},added:[],removed:[]};
+  await ready();el('screenOpen').click();await settle();
+  el('screenGroups').onclick({target:{closest:()=>({dataset:{group:'review'}})}});
+  assert.doesNotMatch(el('screenList').innerHTML,/987\.00/);
+  assert.match(el('screenList').innerHTML,/CTA.*45\.00/);
+  assert.match(el('screenDetail').innerHTML,/收盘价<\/small><strong>—<\/strong>.*成交量<\/small><strong>0\.0194万/);
+  el('screenReason').value='conflict';el('screenReason').onchange();
+  assert.match(el('screenList').innerHTML,/QA000/);
+  assert.doesNotMatch(el('screenList').innerHTML,/QA001/);
+  el('screenReason').value='';el('screenReason').onchange();
+  el('screenCompare').click();
+  assert.match(el('screenSub').textContent,/仅对照/);
+  assert.doesNotMatch(el('screenList').innerHTML,/987\.00/);
+  el('screenCompare').click();
+  el('screenCols').onclick({target:{closest:()=>({dataset:{sort:'close'}})}});
+  assert.ok(el('screenList').innerHTML.indexOf('QA001')<el('screenList').innerHTML.indexOf('QA000'));
+  run(`let output;const URL={createObjectURL:parts=>{output=parts.join('');return 'memory'}};
+    const Blob=class{constructor(parts){return parts}};
+    document.createElement=()=>({click(){}})`);
+  el('screenSave').click();
+  const lines=run('output').split('\r\n').slice(1).map(line=>line.slice(1,-1).split('","'));
+  assert.deepEqual(lines.map(r=>[r[1],r[4],r[10]]),[['QA001','45','0.0402'],['QA000','','0.0194']]);
 });
 
 test('strict windows are visible and CSV preserves share units, ranks, branch labels and dollar amounts',async()=>{

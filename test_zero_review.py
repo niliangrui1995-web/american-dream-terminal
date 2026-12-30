@@ -203,6 +203,79 @@ class Reconciliation(unittest.TestCase):
         self.assertFalse(store.replacements(self.db))
         self.assertFalse(self.db.execute("SELECT * FROM checked").fetchall())
 
+    def add_empty(self, day, key):
+        self.owner.identities = ids.observe(self.path, day, self.owner.directory)
+        self.owner.identity_day = day
+        sid = self.owner.identities[key].sid
+        with self.db:
+            self.db.executemany("INSERT INTO checked VALUES(?,?,?,?,?)",
+                                [(day, key, "quote", "empty", 999999),
+                                 (day, key, "quote_sid", sid, 999999)])
+
+    def prior_price(self):
+        self.review["cta"] = {"day": NEXT, "previous": {
+            self.key: dict(securityId=self.issue.sid, previous=BASE, last="10", volume="64731.2")}}
+        close_review.save(self.db, NEXT, self.review)
+
+    def test_cta_previous_close_prevents_cached_and_raw_additions_for_this_issue_only(self):
+        self.add_empty(NEXT, self.key)
+        self.prior_price()
+        flat = store.DailyBar(self.key, NEXT, 10, 10, 10, 10, 64731, "tencent")
+        self.feed.kline.return_value = [flat]
+        with patch.object(close_review, "references", return_value=[replace(flat, source="marketparquet")]) as cached:
+            self.assertEqual(self.fix(day=NEXT), 0)
+            cached.assert_not_called()
+        self.assertEqual(self.fix(day=NEXT), 0)
+        self.feed.kline.assert_not_called()
+        self.assertEqual(dict(self.db.execute("SELECT source,result FROM checked")),
+                         {"quote": "empty", "quote_sid": self.issue.sid})
+        self.assertFalse(self.db.execute("SELECT * FROM bars").fetchall())
+        self.assertFalse(self.review.get("zeroNext"))
+        self.review["cta"]["previous"][self.key]["securityId"] = "retired"
+        self.assertEqual(self.fix(day=NEXT), 1)
+        self.feed.kline.assert_called_once_with(self.key, NEXT, "Q", raw=True)
+
+    def test_cta_previous_close_freezes_pending_receipt_but_not_another_issue(self):
+        self.add_empty(NEXT, self.key)
+        self.assertEqual(self.fix(day=NEXT, limit=0), 0)
+        original = self.review["zeroPending"][self.key].copy()
+        self.prior_price()
+        other = "s:ABR$D"
+        self.add_empty(NEXT, other)
+        self.prices.return_value = {self.key: (11, 100), other: (10, 64731)}
+        self.feed.kline.return_value = [replace(self.bar, day=NEXT, ticker=other)]
+        self.assertEqual(self.fix(500, day=NEXT), 1)
+        self.feed.kline.assert_called_once_with(other, NEXT, "N", raw=True)
+        self.assertEqual(self.review["zeroPending"], {self.key: original})
+        self.assertEqual(self.review["zeroNext"], 0)
+        self.assertIn(self.key, close_review.conflicts(close_review.read(self.db, NEXT)))
+
+    def test_prior_day_cta_receipt_does_not_consume_the_next_retry_slot(self):
+        self.add_empty(NEXT, self.key)
+        self.assertEqual(self.fix(day=NEXT, limit=0), 0)
+        original = self.review["zeroPending"][self.key].copy()
+        # Simulate a restart after CTA evidence, before the old timer was retired.
+        self.prior_price()
+        self.review = {}
+        later = "2026-12-29"
+        self.add_empty(later, self.key)
+        self.assertEqual(self.fix(day=later, limit=0), 0)
+        self.prices.return_value = {}
+        self.feed.kline.return_value = [replace(self.bar, day=later)]
+        self.assertEqual(zero_review.retry_previous(self.owner, self.db, "2026-12-30", self.feed, 500), 1)
+        self.feed.kline.assert_called_once_with(self.key, later, "Q", raw=True)
+        saved = close_review.read(self.db, NEXT)
+        self.assertEqual(saved["zeroPending"], {self.key: original})
+        self.assertEqual(saved["zeroNext"], 0)
+        with patch.object(zero_review, "reconcile") as check:
+            self.assertEqual(zero_review.retry_previous(self.owner, self.db, "2026-12-30", self.feed, 90000), 0)
+            # A legacy receipt without a SID cannot occupy every later slot.
+            del saved["zeroPending"][self.key]["securityId"]
+            close_review.save(self.db, NEXT, saved)
+            self.assertEqual(zero_review.retry_previous(self.owner, self.db, "2026-12-30", self.feed, 90001), 0)
+            check.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM checked WHERE day=?", (NEXT,)).fetchone()[0], 2)
+
     def test_invalid_batch_rolls_back_and_corrupt_legacy_record_is_not_bound(self):
         entry = dict(ticker=self.key, securityId=self.issue.sid, day=BASE,
                      original=[10,10,10,10,0,"fixture"], nasdaq=[10,64731])

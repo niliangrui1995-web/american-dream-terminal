@@ -172,7 +172,7 @@ Nasdaq 未标明市值日期时，核对采集时间是否在对应收盘可用�
 7. 日线补齐、无成交得到确认、复权数据或核验结论变化时自动重算。初选文件写在 `data/screening/preview/`，不进入历史排名。交易日目录、股票池缺项、日文件和复权检查满足要求后，终核会复查全市场排名与入选 CSV。未通过时保留上一份正式文件。页面和 `latest.json` 用 `preliminary` 区分初选和正式名单。
 8. 开盘前终核后仍缺普通股候选或指数行情时，最新交易日继续按缺项补查，通常每 30 分钟一次。已确认无成交、身份未核实的证券单独处理。下一次收盘更新开始后，历史缺项恢复较长的重试间隔。
 
-初选时，在选股页展开「待补日线明细」可查看当日选股池的缺项。已有历史行情的证券列在「缺当日日线」，已进目录但从未取得日线的证券列在「暂无首根日线」。确认全天停牌或无成交后，两组都会剔除相应代码。选股结果的 `history.missingDaily` 保存同一份清单，`history.pendingListings` 还会保留已确认无成交但没有首根日线的证券。两项不能直接相加。
+初选时，在选股页展开「待补日线明细」可查看当日选股池的缺项。美国综合行情汇总只有前收的证券单列，其余按「暂无首根日线」和「缺当日日线」分组。确认全天停牌或无成交后从缺项中移除。选股结果的 `history.missingDaily` 保存同一份清单，`history.pendingListings` 还会保留已确认无成交但没有首根日线的证券。两项不能直接相加。
 
 「证券身份待核实」按全市场统计，身份暂停期间不计入「待补日线」。两者都与策略结果中的「待核查」分开统计。临时发行交易代码与正股分别核对，不能用正股行情填补临时代码。
 
@@ -182,7 +182,13 @@ Nasdaq 未标明市值日期时，核对采集时间是否在对应收盘可用�
 
 备用的 [Market History 日线](https://getmarkethistory.com/docs/guides/historical-stock-market-data/)通常在次日 UTC 12 时左右发布。发布前查空的证券到期可再查，预计发布后首小时仍查空的普通股候选还可在一小时后再查一次。预计已发布、重试到期的普通股候选优先于权证等其他缺项，组内按交易日从新到旧，同日先查未试过的，再按到期时间轮换。每轮至多一个请求，间隔至少 31 秒。
 
-补查只接受与原交易日、证券身份及常规交易时段相符的唯一日线。遇到重复行、日期错位、价量异常或现有收盘凭据矛盾时保留缺项。已确认无成交、已停牌或有未决零成交争议的证券由各自的核验流程处理，备用源不能直接清除这些记录。
+Market History 补查只接受与原交易日、证券身份及常规交易时段相符的唯一日线。遇到重复行、日期错位、价量异常或现有收盘凭据矛盾时保留缺项。备用源不能直接清除已确认无成交、停牌或有争议的零成交记录。对排队等待的缺项，程序按交易日和证券身份保留已核实的 Nasdaq 收盘价量。换日后滚动快照被替换也不会丢失这份反证。先后收到的收盘报价相互矛盾时暂停补查，原始日线本身的矛盾另行保留。
+
+第 3、4 次核验会在有适用标的时检查 [CTA 日终汇总](https://www.ctaplan.com/files)。每个阶段最多下载一次当日汇总，成功后复用核验结论。按原交易日、证券代码和主上市地核对四轮汇总与分场所成交量。CTA 的前收日期早于当日、综合高低价均为零且成交量为正时，更新面板单列「有成交量，CTA 仅有前收」。[CTS 规范第 49、51 页](https://www.ctaplan.com/publicdocs/ctaplan/CTS_Pillar_Output_Specification.pdf#page=49)说明了综合价与场所价的口径。此项可与待补日线和价量待核查重叠。原始行保留，价格不参加当日排名和依赖该价格的选股计算。缺少原始行时继续列在待补中，不按停牌或无成交处理。
+
+选股列表与导出表将这类证券的当日收盘价留空。若有当日源日线，保留其成交股数。图表仍可查看带提示的源记录。即使所有股票已有源日线，前一轮未能读取汇总时仍会在终核重试。错过终核且已跨到下一交易日时，补核只查原日汇总，不用新交易日的交易所即时报价补旧日价格。
+
+对 [KBR 分拆公告](https://www.sec.gov/Archives/edgar/data/1357615/000114036126048343/ef20087755_ex99-1.htm) 指定的 2026 年 12 月 29 至 31 日临时市场，仅在目录身份一致时分别核对 [KBR WI](https://www.nyse.com/quote/XNYS:KBRw) 和 [TZIC WI](https://www.nyse.com/quote/XNYS:TZICw)。标记为 `cta_nyse` 的日线使用纽交所开盘价、CTA 综合高低收和含延长时段的全天累计量。须有四次稳定的汇总，纽交所场内高低收、独立报价的四价以及可用的同日历史行均须一致。价量与来源证据在同一事务内写入，正式交易代码和其他同后缀证券不套用此映射。
 
 已核实的目录变更记录在 [listing_continuity.py](listing_continuity.py)。程序核对交易所、名称、股类、发行人、原身份、交易日和公告，保留原始观察和既有人工决定。审核通过后按日期重新检查缺口，优先使用已下载的同日市场文件。更名或目录标签变化本身不触发价格复权。
 
@@ -208,7 +214,7 @@ Nasdaq 未标明市值日期时，核对采集时间是否在对应收盘可用�
 
 ```powershell
 .\.venv\Scripts\python.exe -B -X utf8 -m unittest -v
-node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_sessions.cjs test_live.cjs test_terminal_ui_qa.cjs test_logos.cjs test_valuation.cjs test_clocks.cjs test_zone_map.cjs test_market_sync.cjs test_screen_gaps.cjs
+node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs test_sessions.cjs test_live.cjs test_terminal_ui_qa.cjs test_logos.cjs test_valuation.cjs test_clocks.cjs test_zone_map.cjs test_market_sync.cjs test_screen_gaps.cjs test_cta_quotes.cjs
 ```
 
 更新与选股测试使用临时数据库和模拟行情。依赖已有基础行情的接口测试在缺少本地文件时跳过。前端和 [Worker 测试](cloud/README.md#验收) 使用 Node.js，启动本机终端无需安装 Node.js。

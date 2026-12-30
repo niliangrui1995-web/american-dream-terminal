@@ -52,14 +52,17 @@ def _verify_csv(path, header, expected):
 def verify_exports(output, report, ledger=None):
     meta = report["meta"]
     header = csv_header(meta)
+    prior = set(report.get("history", {}).get("priorCloseOnly", ()))
     status = {"pass":"入选", "fail":"未入选", "review":"待核查"}
     batch = [meta["strategyId"], meta["drawdownMode"], "初选" if report["preliminary"] else "终核",
              time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(report["generated"])), report["signature"]]
 
     def expected(row):
         basis = market_cap.cap_basis(meta) if row["marketCap"] else ""
+        carried = row["symbol"] in prior
         return [report["day"], row["symbol"], status[row["status"]], " + ".join(row["hits"]),
-                row["close"], row["volume"], *(row["rps"+str(n)] for n in (50, 120, 250)),
+                None if carried else row["close"], row["volume"] if not carried or row["last"] == report["day"] else None,
+                *(row["rps"+str(n)] for n in (50, 120, 250)),
                 row["first"], row["last"], row["bars"], row["tradedBars"],
                 " / ".join(row["issues"]), " / ".join(row["notes"]), row["securityId"],
                 row["marketCap"], MIN_MARKET_CAP_USD, *row["values"], basis, *batch]
@@ -127,9 +130,14 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     pool = dict(sorted(stocks(snapshot, root).items()))
     conflicts = close_review.conflicts(review, items=snapshot.items)
     late = close_review.late_entries(identity[1], day, review.get("screenReceipts", {}))
+    pending_listings = unrepresented(snapshot, root)
     check_membership(snapshot, day, pool, preview=report["preliminary"],
-                     pending=unrepresented(snapshot, root), root=root,
+                     pending=pending_listings, root=root,
                      expected=report.get("history", {}).get("missingDaily"))
+    prior = close_review.prior_only(review, book=getattr(snapshot, "issues", {}))
+    check(report.get("history", {}).get("priorCloseOnly", []) ==
+          sorted(k[2:] for k in prior if k[2:] in pool or k[2:] in pending_listings),
+          "CTA 仅前收证券明细与核验记录不一致")
     secondary, _ = current_prints(snapshot, day, late, review.get("screenReceipts"))
     rows = {r["symbol"]: r for r in report["rows"]}
     check(len(rows) == len(pool) == len(report["rows"]) and set(rows) == set(pool), "股票池不一致")

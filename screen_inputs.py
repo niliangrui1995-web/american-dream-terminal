@@ -127,32 +127,47 @@ def _dated_reviews(snapshot, day, acknowledgements):
         db = stack.enter_context(store.connect(snapshot.dbfile))
         directory = None
         path = identities.path_for(snapshot.dbfile)
+
+        def relevant(when, key, sid, current):
+            nonlocal directory
+            if not sid and path.is_file():
+                if directory is None:
+                    directory = stack.enter_context(store.connect(path))
+                row = directory.execute("SELECT sid FROM observations WHERE day=? AND ticker=?",
+                                        (when, key)).fetchone()
+                sid = row[0] if row else None
+            return not sid or sid == current
+
         for name, raw in db.execute("""SELECT name,value FROM metadata
                 WHERE name >= 'close:' AND name < ? ORDER BY name""", ("close:"+day,)):
             when, review = name[6:], json.loads(raw)
+            if "cta" in review and review["cta"].get("day") != when:
+                raise ValueError("CTA 日结证据日期与历史交易日不符")
             acknowledgements[when] = review.get("screenReceipts", {})
-            for key, reason in sorted(close_review.conflicts(review).items()):
+            prior = close_review.prior_only(review, items=snapshot.items)
+            conflicts = review.get("conflicts", {})
+            zeros = review.get("zeroPending", {})
+            for key, reason in sorted(close_review.conflicts(review, items=snapshot.items).items()):
                 item = snapshot.items.get(key)
                 if not item or when < max(item.get("first", ""), item.get("issueStart", "")):
                     continue
-                zero = review.get("zeroPending", {}).get(key)
-                sid = (zero or {}).get("securityId") or review.get("conflictIds", {}).get(key)
-                if not sid and path.is_file():
-                    if directory is None:
-                        directory = stack.enter_context(store.connect(path))
-                    row = directory.execute("SELECT sid FROM observations WHERE day=? AND ticker=?",
-                                            (when, key)).fetchone()
-                    sid = row[0] if row else None
                 current = history.sid_of(item)
-                if sid and sid != current:
-                    continue
-                fields = review.get("conflictFields", {}).get(key)
-                if not fields:
-                    fields = [k for k, label in zip("ohlcv", ("开盘价", "最高价", "最低价", "收盘价", "成交量"))
-                              if label in reason]
+                # Each source carries its own issuer binding. Only infer legacy
+                # fields from the original reason, before combining the masks.
+                flags = (ALL_FIELDS ^ FIELDS["v"]) if key in prior else 0
+                if key in conflicts and relevant(when, key, review.get("conflictIds", {}).get(key), current):
+                    fields = review.get("conflictFields", {}).get(key)
+                    if not fields:
+                        fields = [k for k, label in zip("ohlcv", ("开盘价", "最高价", "最低价", "收盘价", "成交量"))
+                                  if label in conflicts[key]]
+                    flags |= sum(FIELDS[k] for k in set(fields) if k in FIELDS) or ALL_FIELDS
                 # A disputed zero can change whether this was a trading bar at all.
-                flags = ALL_FIELDS if zero is not None else sum(FIELDS[k] for k in set(fields) if k in FIELDS)
-                yield when, key, current, flags or ALL_FIELDS, reason
+                zero = zeros.get(key)
+                sid = zero.get("securityId") if isinstance(zero, dict) else None
+                if key in zeros and relevant(when, key, sid, current):
+                    flags = ALL_FIELDS
+                if flags:
+                    yield when, key, current, flags, reason
 
 
 def _prior_quotes(root, day):
@@ -201,6 +216,13 @@ def disputed_inputs(snapshot, root, pool, dates, x, t, cuts):
         index = locate(key[2:], baseline)
         if index is not None:
             flags[index] |= FIELDS["v"]
+    # A positive tape volume can accompany a previous session's last sale.
+    # Retain the bar and volume, but never evaluate today's OHLC from that sale.
+    current = close_review.current(snapshot, dates[-1])
+    for key in close_review.prior_only(current, items=snapshot.items):
+        index = locate(key[2:], dates[-1])
+        if index is not None:
+            flags[index] |= ALL_FIELDS ^ FIELDS["v"]
     acknowledgements = {}
     for when, key, _, mask, _ in _dated_reviews(snapshot, dates[-1], acknowledgements):
         index = locate(key[2:], when)
@@ -267,7 +289,8 @@ def screen_identity(snapshot, root=HOME, source=INPUT):
         "tencent_caps", "daily_sources",
         "security_master", "listing_continuity", "price_basis", "point_in_time", "close_review", "volume_review",
         "verify_screen", "universe",
-        "market_sessions", "session_evidence", "screen_publication", "screen_review", "zero_review", "strategy_modes",
+        "market_sessions", "session_evidence", "cta_review", "cta_summary", "screen_publication", "screen_review",
+        "zero_review", "strategy_modes",
         "quote_identity", "verify_rules")]
     # A Git checkout resets mtimes even on a UI-only release. Read editable
     # rules afresh, including equal-length edits that preserve their timestamps.

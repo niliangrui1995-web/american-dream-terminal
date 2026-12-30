@@ -63,6 +63,17 @@ test('only unresolved daily bars appear, grouped separately from confirmed no-tr
   assert.deepEqual(groups(),['缺当日日线 · 1 只','NEW']);
 });
 
+test('CTA prior-close-only symbols split existing gaps without adding covered listings',async()=>{
+  const {$,refresh,groups}=fixture();
+  await refresh({missingDaily:['FIRST','BOTH','OLD'],pendingListings:['FIRST','BOTH'],
+    priorCloseOnly:['BOTH','BOTH','COVERED']});
+  assert.match($('screenGapSummary').textContent,/3 只/);
+  assert.deepEqual(groups(),['有成交量，CTA 仅有前收 · 1 只','BOTH','暂无首根日线 · 1 只','FIRST','缺当日日线 · 1 只','OLD']);
+  await refresh({missingDaily:[],priorCloseOnly:['COVERED']});
+  assert.equal($('screenGaps').hidden,true);
+  assert.deepEqual(groups(),[]);
+});
+
 test('missing, resolved, obsolete or invalidated batches never retain old codes',async()=>{
   const {$,refresh,groups,listeners}=fixture();
   const previous={missingDaily:['OLD'],pendingListings:['OLD']};

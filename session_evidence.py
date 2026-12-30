@@ -217,6 +217,7 @@ def no_trade(db, day, book, review=None, *, root=None):
     disputed = {k for k, item in review.get("zeroPending", {}).items()
                 if not isinstance(item, dict) or not item.get("securityId")
                 or k not in book or item["securityId"] == book[k].sid}
+    disputed.update(close_review.prior_only(review, book=book))
     empty = confirmed_empty(db, day, book)
     halted = confirmed(db, day, book)
     if (empty or halted) and book:
@@ -262,7 +263,7 @@ def _check_batches(client, day, book, mapping, prints, positive):
         prints.pop(key, None)
 
 
-def recovery_prints(owner, client, day, book, keys):
+def recovery_prints(owner, client, day, book, keys, *, refreshed=None):
     """Apply the in-flight close as well as previously archived evidence."""
     prints = dated_prints(owner.data_root / "screening", day, book, keys)
     if day != owner.identity_day or not book or not getattr(client, "closing_batches", ()):
@@ -270,7 +271,12 @@ def recovery_prints(owner, client, day, book, keys):
     codes = Counter(qq_code(k) for k in book.keys() | owner.universe["s"])
     mapping = {qq_code(k): k for k in keys if k in book and qq_code(k) and codes[qq_code(k)] == 1}
     positive = set()
+    archived = set(prints)
     _check_batches(client, day, book, mapping, prints, positive)
+    if refreshed is not None:
+        # Only a positive new print agreeing with the dated, SID-bound archive
+        # can resolve a previous conflict. _check_batches removes rejected rows.
+        refreshed.update(archived & positive & prints.keys())
     # Rejected or contradictory rows were removed from prints. Never mistake
     # that removal for a session without contrary evidence.
     return prints, positive - prints.keys()
@@ -332,7 +338,7 @@ def reconcile(plan, client, *, raw_only=False):
     book = owner.identities
     missing = {key for key in plan.missing if key.startswith("s:") and key in book
                and not owner.blocked(key, day)}
-    targets = {key for key in missing
+    targets = {key for key in missing - getattr(plan, "prior_only", set())
                if all(plan.checked.get((key, source), ("",))[0] == "absent" for source in ("quote", "daily"))}
     if raw_only:
         # During a session roll only consult due requests and dated receipts.

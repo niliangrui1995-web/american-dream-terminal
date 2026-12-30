@@ -345,6 +345,10 @@ class DailyChart{
   bind(){
     this.bindDivider();
     window.addEventListener('dreamthemechange',()=>this.paintSoon());
+    window.addEventListener('cta-prior-close',({detail})=>{
+      this.priorCloseOnly=detail.ids.length?{...detail,ids:new Set(detail.ids)}:null;
+      this.legendKey='';this.paintSoon();
+    });
     const c=this.canvas;
     const point=e=>{const r=c.getBoundingClientRect();return {x:e.clientX-r.left,y:e.clientY-r.top}};
     const span=()=>{let [a,b]=[...this.contacts.values()];return Math.max(10,Math.abs(a.x-b.x))};
@@ -665,9 +669,28 @@ class DailyChart{
     this.lastLayout={W,H,d,right,split,top,vTop,close:fmt(last[4])};
   }
 
+  // A review can arrive before either its catalog or the matching chart.
+  hasPriorCloseOnly(day){
+    const {item,source,priorCloseOnly:review}=this;
+    if(!item?.securityId||this.index||!review?.ids.has(item.id)||day!==review.day||
+       day!==window.asof||day!==item.last||item.previewRow||item.identityIssue||
+       source?.securityId!==item.securityId||source.id!==item.id||source.version!==review.version||
+       (source.cloudRevision||'')!==(review.revision||''))return false;
+    if(typeof priorCloseOnly==='function')return priorCloseOnly(item);
+    return !review.identityRevision||typeof identityRevision!=='undefined'&&identityRevision===review.identityRevision;
+  }
+  dailyNote(i){
+    const r=this.rows[i];
+    if(i===this.rows.length-1&&this.hasPriorCloseOnly(r[0]))
+      return this.cycle==='day'?'CTA 仅有前收，不能当作当日成交价':'本期含 CTA 仅前收的源日线，价格待核';
+    if(this.index||this.cycle!=='day')return '';
+    if(r[6]==='cta_nyse')return '纽交所开盘，CTA 综合高低收及全天成交量';
+    return i>0&&this.unchanged?.get(r[0])===this.rows[i-1][0]?'源日线四价同前收，逐笔成交价可能不同':'';
+  }
   describe({active,enabled,hasVol,split,x,H,W,right=W-72,cursor,fmt,mark}){
-    const r=this.rows[active],unverified=this.item.identityIssue||
-      (this.cycle==='day'&&active===this.rows.length-1&&this.item.pair&&this.item.pct==null);
+    const r=this.rows[active],latest=active===this.rows.length-1;
+    const unverified=this.item.identityIssue||latest&&(this.hasPriorCloseOnly(r[0])||
+      this.cycle==='day'&&this.item.pair&&this.item.pct==null);
     const prev=unverified?null:this.previousClose(active);
     const pct=change(r[4],prev);
     const key=[this.item.id,this.cycle,this.start,this.n,active,enabled,split,W,H,hasVol,cursor,this.prefs.tooltip,!!mark].join('/');
@@ -687,18 +710,17 @@ class DailyChart{
     const unit=CYCLES[this.cycle].unit;
     $('dateWindow').innerHTML=icon('calendar',14)+firstDate(this.rows[this.start])+' — '+end+'<span>·　'+this.n+' 根'+unit+'K</span>';
     const msg=[];
-    const note=this.cycle==='day'&&active>0&&this.unchanged?.get(r[0])===this.rows[active-1][0]?
-      '源日线四价同前收，逐笔成交价可能不同':'';
+    const note=this.dailyNote(active);
     if(this.index&&this.rows.slice(this.start,this.start+this.n).some(onlyClose))msg.push('含仅收盘点位');
     if(!this.index&&this.conflictWarning)msg.push(this.conflictWarning);
     if(!this.index&&this.actionWarning)msg.push(this.actionWarning);
+    const tip=$('hover');
+    tip.hidden=!cursor||!this.prefs.tooltip;
+    if(note&&tip.hidden&&(cursor||r[0]===this.item.last&&(r[0]===window.asof||r[6]==='cta_nyse')))msg.push(note);
     if(this.rows.at(-1)[0]<window.asof)msg.push('末日 '+this.rows.at(-1)[0]);
     if(this.omitted)msg.push('已略过 '+this.omitted+' 条零成交记录');
     else if(this.index&&this.rows.some(b=>b[7]))msg.push('部分收盘待复核');
     else if(this.item.count<100)msg.push('历史 '+this.item.count+' 日');
-    const tip=$('hover');
-    tip.hidden=!cursor||!this.prefs.tooltip;
-    if(note&&tip.hidden&&(cursor||r[0]===this.item.last&&r[0]===window.asof))msg.push(note);
     const flags=$('flags');
     flags.title=flags.textContent=msg.join(' · ');flags.classList.toggle('warn',!!msg.length);
     if(!tip.hidden){

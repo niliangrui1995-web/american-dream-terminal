@@ -312,7 +312,7 @@ def repair_zeroes(db, candidates):
     return len(candidates)
 
 
-def append(db, target, candidates, missing, *, book=None):
+def append(db, target, candidates, missing, *, book=None, before_commit=None):
     """Accept only planned keys, for exactly this session. Commit before marking success."""
     session_close(target)
     if book is None:
@@ -347,6 +347,10 @@ def append(db, target, candidates, missing, *, book=None):
         )
         count = result.rowcount
         db.executemany("DELETE FROM checked WHERE day=? AND ticker=?", [(target, key) for key in clean])
+        if before_commit is not None:
+            # Persist the evidence in this transaction, before any observer
+            # can see a bar or the deletion of the gap receipts.
+            before_commit(db, count)
     missing.difference_update(clean)
     return count
 

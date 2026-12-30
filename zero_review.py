@@ -25,6 +25,13 @@ def _pending_print(entry, key, day, sid):
     return None
 
 
+def _stop_retry(db, day, review):
+    """Retain the original zero and Nasdaq receipts for the dated dispute."""
+    if review.get("zeroNext"):
+        review["zeroNext"] = 0
+        close_review.save(db, day, review)
+
+
 def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None):
     """Called under the daily writer lock. Never promote a volume-only observation."""
     if not day or not owner.base_file or not owner.identities:
@@ -44,6 +51,12 @@ def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None
     dated, book = identities.directory(owner.path, day, exact=True)
     if dated != day or not book:
         return 0
+    if "cta" in review and review["cta"].get("day") != day:
+        raise ValueError("CTA 日结证据日期与核验交易日不符")
+    prior = close_review.prior_only(review, book=book)
+    if prior and not base and (empty | previous.keys()) <= prior:
+        _stop_retry(db, day, review)
+        return 0
     directory = {k: {"name": v.name} for k, v in book.items() if not v.status}
     if prepare and not previous:
         # The first day must have the same evidence as a later retry, even if
@@ -54,12 +67,15 @@ def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None
     if not quotes and not previous:
         return 0
     local = close_review.local_day(owner, db, day)
+    # A positive volume corroborates trading but the quoted price can be a
+    # prior close. Never promote a cached or raw bar for that exact issue.
+    held = {k: previous[k] for k in previous.keys() & prior}
     pending = {}
     codes = Counter(qq_code(k) for k in book)
     keys = empty | (previous.keys() - local.keys())
     if base:
         keys.update(k for k, v in local.items() if v[4] == 0)
-    for key in sorted(keys):
+    for key in sorted(keys - prior):
         old = previous.get(key)
         if not isinstance(old, dict):
             old = {}
@@ -139,6 +155,7 @@ def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None
     if additions:
         n += store.append(db, day, additions, {b.ticker for b in additions}, book=book)
     retry = min((max(stamp + 300, e.get("retry", 0)) for e in pending.values()), default=0)
+    pending.update(held)
     if pending != previous or retry != review.get("zeroNext", 0):
         review["zeroPending"] = pending
         review["zeroNext"] = retry
@@ -156,7 +173,21 @@ def retry_previous(owner, db, latest, client, stamp):
                       ("close:" + cutoff, "close:" + latest)).fetchall()
     for (day,) in days:
         review = close_review.read(db, day)
-        if not review.get("zeroPending") or review.get("zeroNext", 0) > stamp:
+        pending = review.get("zeroPending")
+        if not pending:
+            continue
+        if pending.keys() <= close_review.prior_only(review):
+            # Normally the dated receipts agree and the timer is already off.
+            # Check the original edition after an interruption or for legacy
+            # receipts without IDs. Today's issuer may be a different one.
+            items = {k: e for k, e in pending.items() if isinstance(e, dict)}
+            if not review.get("zeroNext") and pending.keys() <= close_review.prior_only(review, items=items):
+                continue
+            dated, book = identities.directory(owner.path, day, exact=True)
+            if dated == day and pending.keys() <= close_review.prior_only(review, book=book):
+                _stop_retry(db, day, review)
+                continue
+        if review.get("zeroNext", 0) > stamp:
             continue
         count = reconcile(owner, db, day, review, client, stamp, limit=48)
         if count:

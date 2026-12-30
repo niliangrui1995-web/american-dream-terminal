@@ -468,6 +468,18 @@ class Feeds:
         )
         return parse_listings(raw)
 
+    def consolidated(self, day):
+        # https://www.ctaplan.com/files — one published file per trading day.
+        stamp = date.fromisoformat(day).strftime("%Y%m%d")
+        url = f"https://ftp.nyse.com/cts_summary_files/CTA.Summary.EODSUM.{stamp}.csv"
+        return self.get("CTA", url, delay=61, limit=96 * 1024 * 1024)[0]
+
+    def nyse_when_issued(self, symbol):
+        if not re.fullmatch(r"[A-Z]{1,5}/I", symbol):
+            raise ValueError("临时证券代码格式错误")
+        url = "https://www.nyse.com/api/nyseservice/v1/quotes?symbol=" + symbol
+        return self.get("NYSE", url, delay=3, limit=262144)[0]
+
     def halt_feed(self, day, *, deletions=False):
         url = "https://www.nasdaqtrader.com/rss.aspx?feed=tradehalts"
         if deletions:

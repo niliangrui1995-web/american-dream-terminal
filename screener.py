@@ -356,6 +356,8 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     late = close_review.late_entries(saved, day, review.get("screenReceipts", {}))
     pending = history.unrepresented(snapshot, root)
     missing = history.membership_gaps(snapshot, day, pool, pending=pending, root=root)
+    prior = close_review.prior_only(review, book=getattr(snapshot, "issues", {}))
+    prior_symbols = sorted({k[2:] for k in prior} & (pool.keys() | set(pending)))
     pending_actions = review.get("step") == 4 and actions.info.get("finalCheck") != day
     waiting = []
     if getattr(snapshot, "directory_day", "") != day:
@@ -448,7 +450,8 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     if comparison:
         payload["comparison"] = comparison
     payload["history"] = {**previous, "membershipVerified": False,
-                          "pendingListings": pending, "missingDaily": missing}
+                          "pendingListings": pending, "missingDaily": missing,
+                          "priorCloseOnly": prior_symbols}
     for field in ("h", "l", "v"):
         x[field][(x["pending"] & FIELDS[field]) != 0] = np.nan
     payload["review"] = screen_review.build(root, payload, dates, x, cuts)
@@ -481,15 +484,23 @@ def exports(root, payload, ledger):
         atomic(root / name, buf.getvalue().encode("utf-8-sig"))
 
     rows = payload["rows"]
+    prior = set(payload.get("history", {}).get("priorCloseOnly", ()))
     header = screen_publication.csv_header(payload["meta"])
     run = [payload["meta"]["strategyId"], payload["meta"]["drawdownMode"],
            "初选" if payload["preliminary"] else "终核",
            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(payload["generated"])), payload["signature"]]
 
     def fields(r):
+        # Keep the raw observation in the audit record. A carried price is
+        # not today's close, even when the volume for today is available.
+        price, volume = r["close"], r["volume"]
+        if r["symbol"] in prior:
+            price = None
+            if r["last"] != payload["day"]:
+                volume = None
         return [payload["day"], r["symbol"],
                 {"pass": "入选", "fail": "未入选", "review": "待核查"}[r["status"]],
-                " + ".join(r["hits"]), r["close"], r["volume"],
+                " + ".join(r["hits"]), price, volume,
                 r["rps50"], r["rps120"], r["rps250"], r["first"], r["last"], r["bars"],
                 r["tradedBars"], " / ".join(r["issues"]), " / ".join(r["notes"]), r["securityId"],
                 r["marketCap"], payload["meta"]["minMarketCap"], *r["values"],

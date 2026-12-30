@@ -162,6 +162,11 @@
           <div><span>指数</span><strong id="syncIndices">—</strong></div>
         </div>
         <details id="syncGaps" hidden><summary id="gapTitle"></summary><div class="gapRows" id="gapRows"></div></details>
+        <details id="syncPriorClose" hidden>
+          <summary id="priorCloseTitle"></summary>
+          <div class="syncHint">CTA 记录了成交量，但没有符合条件的当日综合价。前收不能当作当日成交价。这些代码也可能出现在待补日线或价量待核查中。</div>
+          <div class="gapRows" id="priorCloseRows"></div>
+        </details>
         <details id="syncEmpty" hidden><summary id="emptyTitle"></summary><div class="gapRows" id="emptyRows"></div></details>
         <details id="syncHalts" hidden><summary id="haltTitle"></summary><div class="gapRows" id="haltRows"></div></details>
         <details id="syncConflicts" hidden><summary id="conflictTitle"></summary><div class="gapRows" id="conflictRows"></div></details>

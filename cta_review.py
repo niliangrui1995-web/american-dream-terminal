@@ -1,0 +1,186 @@
+"""Check US consolidated end-of-day receipts against the exact listing edition."""
+from datetime import date
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import logging
+import re
+
+import close_review
+import cta_summary
+from daily_sources import Unavailable, make_bar
+from market_sessions import ET, session_close
+import security_master as ids
+
+LOG = logging.getLogger("daily")
+MARKETS = {"N": "NYSE", "A": "NYSE_MKT", "P": "ARCA"}
+# Dated NYSE when-issued markets, not ordinary KBR or regular-way TZIC.
+# https://www.sec.gov/Archives/edgar/data/1357615/000114036126048343/ef20087755_ex99-1.htm
+# The 2026-12-29 Nasdaq Trader directory and NYSE XNYS quotes identify
+# distinct CQS and eSignal symbols. Never strip a general .V suffix.
+WI = {
+    "s:KBR.V": ("KBR, Inc.", 1357615, "KBRw", "KBR/I", "48242W114"),
+    "s:TZIC.V": ("Trinzic, Inc.", 2101664, "TZICw", "TZIC/I", "89668A103"),
+}
+
+
+def symbol(key, issue, day):
+    if (not issue or issue.status or not issue.sid or issue.ticker != key or issue.start > day
+            or issue.exchange_code not in MARKETS or issue.category not in ("equity_candidate", "other")):
+        return None
+    if key in WI:
+        name, cik, cqs, _, _ = WI[key]
+        if (issue.exchange_code == "N" and issue.category == "equity_candidate" and issue.cik in (None, cik)
+                and issue.start == "2026-12-29" and day <= "2026-12-31"
+                and ids.clean(issue.name) == ids.clean(name + " Common Stock When-Issued")
+                and issue.sid == ids.issue_id(key, issue.name, issue.category, "N", issue.start)):
+            return cqs
+        return None
+    if re.fullmatch(r"s:[A-Z]{1,5}(?:\.[AB])?", key):
+        return key[2:]
+    return None
+
+
+def _unique(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("NYSE 重复字段")
+    return fields
+
+
+def _price(row, field):
+    value = row[field]
+    if not isinstance(value, str) or not re.fullmatch(r"\d{1,14}(?:\.\d{1,8})?", value):
+        raise ValueError("NYSE 报价字段异常")
+    return Decimal(value)
+
+
+def confirm_nyse(raw, key, day, record):
+    """Validate independent OHLC; the quote's zero volume is not a daily total."""
+    name, _, _, ticker, cusip = WI[key]
+    data = json.loads(raw, object_pairs_hook=_unique)
+    quote, history = data["quote"], data["quoteHistory"]
+    if (data.get("errorMessages") or quote["exchg"] != "NYSE" or quote["dispname"] != ticker
+            or not isinstance(history, dict) or history.get("symbol") != ticker or quote["cusip"] != cusip
+            or ids.clean(quote["desc"]) != ids.clean(name.replace(",", "").replace(".", ""))):
+        return False
+    rows = history.get("historyList")
+    if not isinstance(rows, list):
+        return False
+    expected = (record.open, record.high, record.low, record.close)
+    seen = set()
+    for row in rows:
+        stamp = row.get("date") if isinstance(row, dict) else None
+        if not isinstance(stamp, str) or not re.fullmatch(r"[0-9]{4}([/-])[0-9]{2}\1[0-9]{2}", stamp):
+            return False
+        try:
+            trading_day = date.fromisoformat(stamp.replace("/", "-")).isoformat()
+        except ValueError:
+            return False
+        if trading_day > day or trading_day in seen:
+            return False
+        seen.add(trading_day)
+        if trading_day == day and (tuple(_price(row, f) for f in ("open", "high", "low", "close")) != expected
+                                   or _price(row, "volume") != record.volume):
+            return False
+    # The quote is an English US Eastern wall clock, independent of the OS locale.
+    close = session_close(day).astimezone(ET)
+    weekday = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")[close.weekday()]
+    prefix = f"{weekday}, December {close.day}, {close.year} "
+    if not quote["time"].startswith(prefix):
+        return False
+    match = re.fullmatch(r"(0?[1-9]|1[0-2]):([0-5]\d):([0-5]\d) PM ET", quote["time"][len(prefix):])
+    if not match:
+        return False
+    hour, minute, second = map(int, match.groups())
+    stamp = close.replace(hour=12 + hour % 12, minute=minute, second=second)
+    return (stamp >= close and tuple(_price(quote, f) for f in ("open", "high", "low", "last")) == expected
+            and _price(quote, "volume") in (0, record.volume))
+
+
+def _targets(plan):
+    # Limit the public full-file check to actual gaps and suspect flat bars.
+    keys = plan.missing | {r[0] for r in plan.db.execute(
+        "SELECT ticker FROM bars WHERE day=? AND open=high AND high=low AND low=close AND volume>0",
+        (plan.day,))}
+    book = plan.owner.identities
+    return {code: key for key in keys if (code := symbol(key, book.get(key), plan.day))}
+
+
+def check(plan, client, review, step, *, dated_only=False):
+    """Keep one dated decision. A network miss never certifies a price or an absence."""
+    owner, db, day = plan.owner, plan.db, plan.day
+    if (step < 3 or owner.identity_day != day or owner.identity_missing or owner.directory_error
+            or day <= owner.baseline["s"] or not hasattr(client, "consolidated")):
+        return
+    done = review.get("cta")
+    if done and not done.get("retry"):
+        return
+    targets = _targets(plan)
+    if not targets:
+        return
+    # At most one transfer per checkpoint, including across restarts.
+    tag = "cta_attempt:" + day
+    last = db.execute("SELECT value FROM metadata WHERE name=?", (tag,)).fetchone()
+    if last and int(last[0]) >= step:
+        return
+    identity = ids.stamp(owner.path)
+    edition, book = ids.directory(owner.path, day, exact=True)
+    if edition != day or any(book.get(k) != owner.identities[k] for k in targets.values()):
+        raise ValueError("CTA 复核前证券目录不一致")
+    with db:
+        db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (tag, str(step)))
+    symbols = {s: MARKETS[book[k].exchange_code] for s, k in targets.items()}
+    try:
+        payload = client.consolidated(day)
+        if not payload:
+            return
+        results = cta_summary.parse(payload, day, symbols)
+    except (Unavailable, ValueError, InvalidOperation):
+        LOG.info("%s CTA 日结文件暂不可核验", day)
+        return
+    digest = hashlib.sha256(payload).hexdigest()
+    del payload
+    if done and done["sha256"] != digest:
+        LOG.warning("%s CTA 日结版本发生变化，保留原核验", day)
+        return
+    previous = dict(done["previous"]) if done else {}
+    accepted = dict(done["whenIssued"]) if done else {}
+    retry = False
+    bars = []
+    for cqs, record in results.items():
+        key = targets[cqs]
+        issue = book[key]
+        proof = dict(securityId=issue.sid, line=record.line, symbol=cqs)
+        if record.previous:
+            if record.previous >= issue.start:
+                previous[key] = dict(proof, previous=record.previous, last=str(record.close), volume=str(record.volume))
+            continue
+        if (dated_only or key not in WI or key not in plan.missing or key in plan.halted or key in plan.disputed_empty
+                or plan.checked.get((key, "quote"), ("",))[0] == "empty" or owner.blocked(key, day)):
+            continue
+        try:
+            raw = client.nyse_when_issued(WI[key][3])
+            bar = make_bar(key, day, record.open, record.high, record.low, record.close, record.volume, "cta_nyse")
+            if (not raw or not bar or not confirm_nyse(raw, key, day, record)
+                    or not owner.history_matches(db, client, key, day, [bar])):
+                retry = True
+                continue
+        except (Unavailable, KeyError, ValueError, TypeError, AttributeError, OverflowError, RecursionError,
+                InvalidOperation):
+            retry = True
+            continue
+        bars.append(bar)
+        accepted[key] = dict(proof, nyseSHA256=hashlib.sha256(raw).hexdigest())
+    receipt = dict(day=day, sha256=digest, previous=previous, whenIssued=accepted, retry=retry)
+
+    def commit(conn, count):
+        if identity != ids.stamp(owner.path):
+            raise ValueError("CTA 复核期间证券目录发生变化")
+        if count != len(bars):
+            raise ValueError("临时证券日线与已核对的缺项不符")
+        close_review.write(conn, day, dict(review, cta=receipt))
+
+    plan.save(bars, before_commit=commit)
+    review["cta"] = receipt
+    plan.prior_only = close_review.prior_only(review, book=book)

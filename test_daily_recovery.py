@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import timedelta
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,6 +23,7 @@ import screen_data
 import security_master as ids
 import session_evidence
 from test_close_review import DelayedFeed
+from test_market_cap import feed as market_feed, quote
 from test_tencent_daily import ROW, packet
 from test_updates import BASE, NEXT, fixture, make_bar, utc
 
@@ -430,13 +432,111 @@ class RecoveryTests(unittest.TestCase):
         self.job.fill_one(self.db, self.feed, self.schedule, self.now + timedelta(days=1))
         self.assertIn(self.key, self.job.gaps(self.db, NEXT))
 
+    def write_nasdaq(self, volume, hour=22, day=NEXT):
+        data = market_feed(quote("AAPL", "Apple Inc.", "$11", str(volume)), asof=day)
+        screen_data.save_json(self.path.parent / "market_caps/source.json",
+                              dict(day=day, payload=data.decode(), sha256=hashlib.sha256(data).hexdigest(),
+                                   captured=f"{day}T{hour}:30:00+00:00", verified=True))
+
+    def test_history_retains_contrary_volume_after_nasdaq_rolls(self):
+        self.plan().record([self.key], "daily", "absent", 300)
+        self.write_close()
+        self.feed.history = Mock(return_value=[replace(make_bar(self.key, NEXT), source="market_history")])
+        for hours, volume, hour, day in [(0, 12346, 22, NEXT), (17, 12345, 22, "2026-12-29"),
+                                         (24, 12345, 21, NEXT), (31, 12345, 22, NEXT)]:
+            self.write_nasdaq(volume, hour, day)
+            self.job.fill_one(self.db, self.feed, self.schedule, self.now + timedelta(hours=hours))
+            self.assertIn(self.key, self.job.gaps(self.db, NEXT))
+        # A strictly newer correction for the original day can resolve it.
+        self.write_nasdaq(12345, hour=23)
+        self.job.fill_one(self.db, self.feed, self.schedule, self.now + timedelta(hours=38))
+        self.assertEqual(self.feed.history.call_count, 5)
+        self.assertNotIn(self.key, self.job.gaps(self.db, NEXT))
+        self.assertFalse(self.db.execute("SELECT * FROM checked WHERE ticker=?", (self.key,)).fetchall())
+
+    def test_untried_history_candidate_keeps_only_its_own_dated_close(self):
+        p = self.plan()
+        p.record([self.key], "daily", "absent", 300)
+        p.record([self.pref], "daily", "mismatch", 300)
+        self.write_nasdaq(12346)
+        self.job.review_day(self.db, NEXT, 3, {}, self.stamp, True, p, self.feed)
+        changes = self.db.total_changes
+        prices = {self.key: (11, 12346), self.pref: (4, 1)}
+        self.job.remember_history_closes(self.db, NEXT, prices, utc(NEXT + "T22:30").timestamp())
+        self.assertEqual(self.db.total_changes, changes)
+        self.assertEqual(self.job.next_fallback(self.db, self.stamp, self.schedule), (NEXT, self.key))
+        self.write_nasdaq(12345, day="2026-12-29")
+        self.feed.history = Mock(return_value=[replace(make_bar(self.key, NEXT), source="market_history")])
+        self.job.fill_one(self.db, self.feed, self.schedule, self.now + timedelta(hours=17))
+        self.assertIn(self.key, self.job.gaps(self.db, NEXT))
+        # A receipt from a retired issuer must not decide the next issue.
+        with self.db:
+            self.db.execute("UPDATE checked SET result=replace(result,?,'retired') WHERE source='history_close'",
+                            (self.job.identities[self.key].sid,))
+        self.job.fill_one(self.db, self.feed, self.schedule, self.now + timedelta(hours=24))
+        self.assertNotIn(self.key, self.job.gaps(self.db, NEXT))
+
+    def partial_close(self, price=11, volume=12345):
+        fields = packet("AAPL.OQ", "Apple Inc.")["qt"]["usAAPL.OQ"]
+        fields[0], fields[3], fields[5], fields[33], fields[34] = 'v_usAAPL="200', str(price), "0", "0", "0"
+        fields[6] = fields[36] = str(volume)
+        return ("~".join(fields) + '";').encode()
+
+    def test_corrected_close_reopens_raw_only_after_a_matching_recheck(self):
+        self.write_close(volume=12344)
+        batch = self.partial_close()
+        feed = Mock(blocked=set(), closing_batches=[batch])
+        feed.kline.return_value = []
+        p = self.plan()
+        p.record([self.key], "quote", "absent", 300)
+        p.record([self.pref], "quote", "empty", 300)
+        p.stock_history(feed, NEXT)
+        feed.kline.assert_not_called()
+        self.assertIsNone(self.job.next_fallback(self.db, self.stamp, self.schedule))
+        # Neither an archived print alone nor a wrong day, a different SID
+        # or two different in-flight prints can clear a previous disagreement.
+        for batches, changes in [([], {}), ([batch.replace(NEXT.encode(), BASE.encode())], {}),
+                                 ([batch], {"securityId": "retired"}),
+                                 ([batch, self.partial_close(volume=12344)], {})]:
+            self.write_close(**changes)
+            feed.closing_batches = batches
+            p = self.plan(checkpoint=True)
+            p.stock_history(feed, NEXT)
+            self.assertNotEqual(p.checked[self.key, "daily"][0], "absent")
+            self.assertIsNone(self.job.next_fallback(self.db, self.stamp, self.schedule))
+        self.now += timedelta(hours=7, minutes=30)
+        feed.closing_batches = [batch]
+        feed.kline.side_effect = [[], [replace(make_bar(self.key, NEXT), source="tencent")]]
+        p = self.plan(checkpoint=True, finalizing=True)
+        p.stock_history(feed, NEXT)
+        self.assertEqual(p.checked[self.key, "daily"][0], "absent")
+        with patch("market_cap.cached_closes", return_value={self.key: (11, 12345)}):
+            session_evidence.reconcile(p, feed)
+        self.assertTrue(feed.kline.call_args.kwargs["raw"])
+        self.assertNotIn(self.key, self.job.gaps(self.db, NEXT))
+
+    def test_close_revision_never_downgrades_a_real_daily_mismatch(self):
+        self.write_close(volume=12344)
+        p = self.plan()
+        p.record([self.key], "quote", "absent", 300)
+        p.record([self.pref], "quote", "empty", 300)
+        self.feed.kline = Mock(return_value=[make_bar(self.key, NEXT)])
+        p.stock_history(self.feed, NEXT)
+        self.assertEqual(p.checked[self.key, "daily"][0], "mismatch")
+        self.feed.closing_batches = [self.partial_close()]
+        self.plan(checkpoint=True).stock_history(self.feed, NEXT)
+        self.write_close()
+        self.feed.kline.return_value = []
+        p = self.plan(checkpoint=True)
+        p.stock_history(self.feed, NEXT)
+        self.assertEqual(p.checked[self.key, "daily"][0], "mismatch")
+        self.assertIsNone(self.job.next_fallback(self.db, self.stamp, self.schedule))
+        self.assertIn(self.key, self.job.gaps(self.db, NEXT))
+
     def test_fresh_partial_closes_veto_different_daily_prices_before_archive(self):
         # The updater receives an incomplete trade print before the screener
         # writes it to disk. Both recovery routes must see that same evidence.
-        fields = packet("AAPL.OQ", "Apple Inc.")["qt"]["usAAPL.OQ"]
-        fields[0], fields[3], fields[5], fields[33], fields[34] = 'v_usAAPL="200', "10", "0", "0", "0"
-        fields[6] = fields[36] = "120"
-        body = ("~".join(fields) + '";').encode()
+        body = self.partial_close(10, 120)
         self.feed.closing_batches = [body]
         bar = replace(make_bar(self.key, NEXT, value=4), volume=1)
         self.feed.kline = Mock(return_value=[bar])

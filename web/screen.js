@@ -35,7 +35,7 @@
   const pageSize=80;
   let report=null, key='rps120', order=-1, page=0, group='pass', scope='', current='', rows=[], token=0;
   let dictionary=new Map(), fresh=false;
-  let primary=null,different=new Set();
+  let primary=null,different=new Set(),priorSymbols=new Set();
   const modeText=m=>({tdx:'通达信兼容',window:'窗口最大回撤',custom:'自定义'})[m]||'';
   const compare=$('screenCompare');
   function deriveReport(source,changes){
@@ -97,8 +97,9 @@
       list.textContent=symbols.join('　');
       groups.append(term,list);
     }
-    addGroup('暂无首根日线',codes.filter(s=>pending.has(s)));
-    addGroup('缺当日日线',codes.filter(s=>!pending.has(s)));
+    addGroup('有成交量，CTA 仅有前收',codes.filter(s=>priorSymbols.has(s)));
+    addGroup('暂无首根日线',codes.filter(s=>!priorSymbols.has(s)&&pending.has(s)));
+    addGroup('缺当日日线',codes.filter(s=>!priorSymbols.has(s)&&!pending.has(s)));
     $('screenGapBody').scrollTop=0;
   }
   const sec=s=>byId.get('s:'+s);
@@ -110,8 +111,11 @@
   // The engine keeps the source row for investigation. It can be a previous
   // day's close or a zero placeholder, neither of which is a trade today.
   const dayBar=r=>r.last===report.day&&Number.isFinite(r.volume)&&r.volume>0?r:null;
+  // The CTA can report valid volume alongside a prior session's last sale.
+  const dayClose=r=>priorSymbols.has(r.symbol)?null:dayBar(r)?.close;
   const barHint=r=>r.last!==report.day?'缺少当日日线，末条记录为 '+r.last:
-    dayBar(r)?'':'当日没有有效成交量，暂不显示收盘价和成交量';
+    !dayBar(r)?'当日没有有效成交量，暂不显示收盘价和成交量':
+    priorSymbols.has(r.symbol)?'CTA 仅有前收，保留成交量，暂不显示当日收盘价':'';
   const capSource=()=>report.meta.capSource??'Nasdaq';
   function capBasis(){
     const asOf=report.meta.capAsOf;
@@ -139,7 +143,7 @@
   const capText=v=>v==null?'—':v<1e6?'&lt;0.01':capFormat.format(v/1e8);
   const capTip=v=>(v==null?'':view.capInYi(v)+' 亿美元 · ')+view.capTitle(v,report.day,report.meta.capAsOf,capSource());
   let range, rangedRows=[], missingCaps=[], missingCount=0;
-  const pick=(r,k)=>k==='close'?dayBar(r)?.close:k==='marketCap'?amount(r):k==='hits'?pathLabels(r).join(' · ')||names[r.status]:r[k];
+  const pick=(r,k)=>k==='close'?dayClose(r):k==='marketCap'?amount(r):k==='hits'?pathLabels(r).join(' · ')||names[r.status]:r[k];
   const cmp=(a,b)=>{
     const x=pick(a,key),y=pick(b,key);
     if(x==null||y==null)return (x==null)-(y==null)||a.symbol.localeCompare(b.symbol);
@@ -160,7 +164,8 @@
     ['action','公司行动与行情',/^\d{4}-\d\d-\d\d |证券或公司行动|复权|经核实的连续/],
     ['missing','指标缺数',/规则中|规则所需/]
   ];
-  const hasReason=(row,pattern)=>row.issues.some(text=>pattern.test(text));
+  const hasReason=(row,pattern)=>(pattern===conflict&&priorSymbols.has(row.symbol))||
+    row.issues.some(text=>pattern.test(text));
   function reviewGuide(row,meta){
     if(row.status!=='review')return '';
     const tips=[];
@@ -330,7 +335,7 @@
       return '<tr data-symbol="'+code+'" title="'+esc(note)+'"><td><button class="screenTicker" aria-label="查看 '+code+' 的选股依据">'+
         screenMark(t,r,cap)+'<strong>'+
         code+'</strong>'+(seen?'<span class="seenPick" title="已复盘">✓</span>':'')+'<small>'+esc(t?.short||t?.name||'')+'</small></button></td>'+
-        '<td title="'+esc(barHint(r))+'">'+price(dayBar(r)?.close)+'</td>'+
+        '<td title="'+esc(barHint(r))+'">'+price(dayClose(r))+'</td>'+
         '<td title="'+esc(capTip(cap))+'">'+capText(cap)+'</td>'+
         [50,120,250].map(n=>'<td class="'+(r['rps'+n]>=95?'leading':'')+'">'+num(r['rps'+n])+'</td>').join('')+
         '<td>'+hits+'</td></tr>';
@@ -414,7 +419,7 @@
         (row.tradedBars!=null&&row.tradedBars!==row.bars?' · '+qty(row.tradedBars)+' 个成交日参与计算':'')+'</div>'+
       (issues.length?'<div class="screenWarnings">'+issues.map(esc).join('<br>')+'</div>':'')+
       reviewGuide(row,meta)+
-      '<div class="screenMetrics">'+metric('收盘价',price(bar?.close),hint)+metric('成交量',volume(bar?.volume),hint)+
+      '<div class="screenMetrics">'+metric('收盘价',price(dayClose(row)),hint)+metric('成交量',volume(bar?.volume),hint)+
         metric('市值 · 亿美元',capText(cap),capTip(cap))+'</div>'+
       ((report===primary&&reviewScores(report,row))||'<div class="screenMetrics">'+metric('RPS 50',num(row.rps50))+
         metric('RPS 120',num(row.rps120))+metric('RPS 250',num(row.rps250))+'</div>')+
@@ -514,7 +519,7 @@
     notice(message);
   }
   function switchReportEmpty(){
-    primary=report=null;rows=[];rangedRows=[];different.clear();
+    primary=report=null;rows=[];rangedRows=[];different.clear();priorSymbols.clear();
     compare.hidden=true;
     for(const id of ['screenSub','screenGroupButtons','screenList','screenDetail','screenInfo','screenCount','screenPage']){
       $(id).textContent='';
@@ -565,6 +570,8 @@
           reply.waitingFor?.includes(capsWaiting);
         primary=pending?deriveReport(reply,{pendingCaps:true,
           review:reply.review&&{...reply.review,comparable:false}}):reply;
+        const prior=primary.history?.priorCloseOnly;
+        priorSymbols=new Set(Array.isArray(prior)?prior:[]);
         switchReport(false);
         $('screenOpen').dataset.preview=String(!!report.preliminary);
       }
@@ -673,7 +680,7 @@
       if(typeof v==='string'&&/^[\s]*[=+@\x2d]/.test(s))s="'"+s;
       return '"'+s.replaceAll('"','""')+'"';
     };
-    const lines=[head,...rows.map(r=>[report.day,r.symbol,r.securityId,chartItem(r)?.name,dayBar(r)?.close,view.capInYi(amount(r)),amount(r),r.rps50,r.rps120,r.rps250,
+    const lines=[head,...rows.map(r=>[report.day,r.symbol,r.securityId,chartItem(r)?.name,dayClose(r),view.capInYi(amount(r)),amount(r),r.rps50,r.rps120,r.rps250,
       volumeInWan(dayBar(r)?.volume),names[r.status],pathLabels(r).join(' + '),r.issues.join(' / '),report.meta.minMarketCap,...(r.departed?report.meta.rules.map(()=>null):r.values),
       amount(r)?capBasis():'',report.meta.strategyId,
       modeText(report.meta.drawdownMode),status,new Date(report.generated*1000).toISOString(),report.signature])];
@@ -682,14 +689,18 @@
     a.href=url;a.download=['美国梦选股',report.day,status,report.meta.strategyId?.slice(0,8),report.generated].filter(Boolean).join('-')+'.csv';
     a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);
   };
-  $('eventsOpen').onclick=()=>{
+  function renderActions(){
     const ledger=cache.get(selected)?.ledger;
     const t=byId.get(selected);
     const issue=t?.securityId?'<p>证券 ID '+esc(t.securityId)+
       (t.issuerCik?' · SEC CIK '+esc(t.issuerCik):'')+'<br>首条日线 '+esc(t.first)+
       (t.issueStart&&t.issueStart!=='0001-01-01'?' · 证券起始界限 '+esc(t.issueStart):'')+'</p>':'';
     const pair=t?.pair;
-    const comparison=pair&&pair[0]?'<p>最近成交 '+esc(pair[0])+' · 收盘 '+price(pair[1])+
+    const prior=pair?.[0]&&pair[0]===t.last&&t.securityId&&typeof chart!=='undefined'&&
+      chart.item?.id===selected&&chart.item.securityId===t.securityId&&chart.hasPriorCloseOnly?.(pair[0]);
+    const comparison=pair&&pair[0]?'<p>'+(prior?
+      '源行情记录 '+esc(pair[0])+' · 价格 '+price(pair[1])+'<br>CTA 仅有前收，不能当作当日成交价':
+      '最近成交 '+esc(pair[0])+' · 收盘 '+price(pair[1]))+
       '<br>源行情前收 '+price(pair[2])+' · 复权比较基准 '+price(pair[3],4)+
       (t.quoteNote?'<br>'+esc(t.quoteNote):'')+'</p>':'';
     $('actionTitle').textContent=selected.slice(2)+' · 除权与核验';
@@ -708,8 +719,15 @@
       (notes.length?'<div class="screenWarnings">'+notes.map(([d,n])=>esc(d+' · '+n)).join('<br>')+'</div>':'')+
       (lines.length?'<table><thead><tr><th>生效日</th><th>公司行动</th><th>此前价格</th></tr></thead><tbody>'+lines.join('')+
         '</tbody></table>':'<div class="blank">当前可用区间内没有可展示的记录</div>');
-    actionDialog.showModal();
-  };
+  }
+  $('eventsOpen').onclick=()=>{renderActions();actionDialog.showModal()};
+  function refreshActions(){
+    if(!actionDialog.open)return;
+    if($('eventsOpen').disabled||!byId.has(selected))actionDialog.close();
+    else renderActions();
+  }
+  window.addEventListener('cta-prior-close',refreshActions);
+  window.addEventListener('market-ready',refreshActions);
   for(const el of [dialog,actionDialog]){
     el.querySelector('[data-dismiss]').onclick=()=>el.close();
     el.addEventListener('click',e=>{if(e.target===el)el.close()});

@@ -113,6 +113,55 @@ test('日线同前收提示只跟随当前原始连续正量记录，切周期�
   assert.ok(!hover(1).includes(note));
 });
 
+test('CTA 与纽交所日线区分开盘、高低收及全天量，不把来源带到其他日期或周期',()=>{
+  const chart=sample(2),source='纽交所开盘，CTA 综合高低收及全天成交量';
+  const bars=[chart.dailyRows[0],['2026-01-02',20,23,20,23,2008,'cta_nyse',false]];
+  const describe=(active,cursor)=>{
+    chart.describe({active,enabled:[],hasVol:true,split:300,x:140,H:450,W:320,cursor,fmt:String});
+    return cursor?getElementById('hover').innerHTML:getElementById('flags').textContent;
+  };
+  chart.install(chart.item,bars);
+  assert.ok(describe(1,false).includes(source));
+  assert.ok(describe(1,true).includes(source));
+  assert.ok(!describe(0,true).includes(source));
+  chart.changeCycle('week');
+  assert.ok(!describe(0,true).includes(source));
+  assert.ok(!describe(0,false).includes(source));
+});
+
+test('仅当前同证券 CTA 前收的聚合末根提示价格待核，不改动价量',()=>{
+  const chart=sample(3),day='2026-02-01';
+  const bars=['2025-11-20','2026-01-31',day].map(d=>[d,12,12,12,12,194,'tencent',false]);
+  const item={id:'s:TEST',securityId:'one',count:3,last:day};
+  const source={...item,version:7,rows:bars};
+  chart.install(item,bars,source);
+  const review={day,version:7,ids:new Set([item.id])};
+  const hover=()=>{
+    chart.legendKey='';
+    chart.describe({active:chart.rows.length-1,enabled:[],hasVol:true,split:300,x:140,H:450,W:320,cursor:true,fmt:String});
+    return getElementById('hover').innerHTML;
+  };
+  chart.priorCloseOnly=review;
+  for(const cycle of ['week','month','quarter','year']){
+    chart.changeCycle(cycle);
+    assert.match(chart.dailyNote(chart.rows.length-1),/本期含 CTA 仅前收的源日线，价格待核/);
+    assert.match(hover(),/收盘.*>12<.*涨跌幅.*>—<.*本期含 CTA 仅前收/);
+    assert.doesNotMatch(hover(),/0\.00%/);
+    assert.equal(chart.dailyNote(0),'');
+    assert.deepEqual(chart.rows,groupSessions(bars,cycle));
+    chart.priorCloseOnly=null;
+    assert.equal(chart.dailyNote(chart.rows.length-1),'');
+    assert.match(hover(),/0\.00%/);
+    chart.priorCloseOnly=review;
+  }
+  chart.changeCycle('day');
+  assert.match(chart.dailyNote(1),/源日线四价同前收/);
+  assert.match(chart.dailyNote(2),/CTA 仅有前收/);
+  assert.doesNotMatch(hover(),/0\.00%/);
+  chart.install({...item,securityId:'other'},bars,source);
+  assert.equal(chart.dailyNote(2),'');
+});
+
 test('同前收须使用未复权相邻日线，不跨零量、隔离区间或预览，保留原提示', () => {
   const chart=sample(3), note=/源日线四价同前收/;
   const prev=['2026-01-30',10,11,9,10,42,'a',false];

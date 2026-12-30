@@ -21,7 +21,10 @@ def timetable(close, next_open):
 
 def read(db, day):
     row = db.execute("SELECT value FROM metadata WHERE name=?", ("close:" + day,)).fetchone()
-    return json.loads(row[0]) if row else {}
+    review = json.loads(row[0]) if row else {}
+    if "cta" in review and review["cta"].get("day") != day:
+        raise ValueError("CTA 日结证据日期与核验交易日不符")
+    return review
 
 
 def current(snapshot, day):
@@ -32,10 +35,15 @@ def current(snapshot, day):
         return read(db, day)
 
 
+def write(db, day, review):
+    """Record evidence in the caller's transaction."""
+    db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)",
+               ("close:" + day, json.dumps(review, ensure_ascii=False, sort_keys=True)))
+
+
 def save(db, day, review):
     with db:
-        db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)",
-                   ("close:" + day, json.dumps(review, ensure_ascii=False, sort_keys=True)))
+        write(db, day, review)
 
 
 def inputs(review):
@@ -43,7 +51,7 @@ def inputs(review):
     return (review.get("step", 0), review.get("market"), review.get("empty", []),
             review.get("conflicts", {}), sorted(review.get("zeroPending", {})),
             review.get("evidence"), review.get("conflictFields", {}), review.get("conflictIds", {}),
-            evidence_digest(review.get("screenReceipts", {})))
+            evidence_digest(review.get("screenReceipts", {})), evidence_digest(review.get("cta", {})))
 
 
 def late_path(root, day):
@@ -101,6 +109,19 @@ def current_observations(prices, captured, entries, receipts, security_id):
     return accepted
 
 
+def prior_only(review, *, book=None, items=None):
+    """A positive tape volume and an earlier last sale are neither a halt nor a fresh price."""
+    result = set()
+    for key, proof in review.get("cta", {}).get("previous", {}).items():
+        sid = proof["securityId"]
+        if book is not None and (key not in book or book[key].status or book[key].sid != sid):
+            continue
+        if items is not None and items.get(key, {}).get("securityId") != sid:
+            continue
+        result.add(key)
+    return result
+
+
 def conflicts(review, *, items=None):
     """Discard a finding only when both issuer IDs prove it belongs to another listing."""
     def relevant(key, sid):
@@ -114,6 +135,10 @@ def conflicts(review, *, items=None):
         sid = proof.get("securityId") if isinstance(proof, dict) else None
         if relevant(key, sid):
             result[key] = "零成交记录与同日成交证据不符，等待日线复核"
+    for key in prior_only(review, items=items):
+        prior = review["cta"]["previous"][key]["previous"]
+        warning = f"CTA 有成交量，综合收盘价沿用 {prior}，无当日综合高低价"
+        result[key] = " / ".join(filter(None, (result.get(key), warning)))
     return result
 
 
