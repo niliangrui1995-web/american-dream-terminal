@@ -117,6 +117,46 @@ test('successive fiscal years and restatements use the actual split factor, neve
     assert.equal(report(rows,t,day,book)[0].eps,undefined);
   }
 });
+test('earnings use a complete split history even on a three-bar chart',()=>{
+  const rows=[row('2026/FY','2025-07-01','2026-06-30',10,'2026-08-01',1000)];
+  const short={...ledger,first:'2026-12-22',earningsFrom:'2020-01-01',earningsSplits:[['2026-10-01',.5]]};
+  const long={...short,first:'2026-01-02',
+    events:[[5,.5,2,'split','2026-10-01',.5]]};
+  for(const book of [short,long]){
+    const fy=report(rows,stock,day,book)[1];
+    assert.equal(fy.eps,5);
+    assert.equal(text(fy,100),'20.00');
+  }
+  for(const changes of [{earningsSplits:undefined},{earningsSplits:[['2026-10-01',-1]]},
+    {earningsFrom:undefined},{earningsFrom:'2026-12-22'},{securityId:'other'},
+    {usableFrom:'9999-12-31'},{earningsFrom:'9999-12-31'},
+    {earningsSplits:[['2026-10-01',.5],['2026-10-01',.5]]},{earningsSplits:null}]){
+    assert.equal(report(rows,stock,day,{...short,...changes})[1].eps,undefined);
+  }
+  assert.equal(report(rows,stock,day,{...long,earningsSplits:[]})[1].eps,undefined);
+  assert.equal(report(rows,stock,day,{...short,earningsSplits:[]})[1].eps,10);
+  assert.equal(report(rows,{...stock,issueStart:'2026-07-05'},day,short)[1].eps,undefined);
+});
+test('ambiguous or silently restated EPS cannot have a second split applied',()=>{
+  const book={...ledger,first:'2026-12-22',earningsFrom:'2020-01-01',earningsSplits:[['2026-08-15',.5]]};
+  const fy=(eps,income,actions=book.earningsSplits)=>report([
+    row('2026/FY','2025-07-01','2026-06-30',eps,'2026-08-01',1000),
+    row('2027/Q1','2026-07-01','2026-09-30',2,'2026-11-01',income)
+  ],stock,day,{...book,earningsSplits:actions})[1];
+  assert.match(fy(5,400).reason,/口径/);
+  assert.equal(fy(10,400).eps,5);
+  assert.match(fy(10,240,[['2026-07-15',1/1.2]]).reason,/口径/);
+  const two=[['2026-09-15',.5],['2026-07-15',.5]];
+  assert.equal(fy(5,800,two).eps,2.5);
+  assert.match(fy(10,800,two).reason,/口径/);
+  const rows=[row('2026/FY','2025-04-01','2026-03-31',5,'2026-08-01',1000),
+    row('2027/Q2','2026-07-01','2026-09-30',2,'2026-11-01',400),
+    row('2027/Q6','2026-04-01','2026-09-30',4,'2026-11-01',600)];
+  for(const batch of [rows,rows.toReversed()]){
+    const fixed=report(batch,stock,day,{...book,earningsSplits:[['2026-07-15',.5]]})[1];
+    assert.match(fixed.reason,/口径/);
+  }
+});
 test('equivalent earnings are expressed in the correct Berkshire class for every quarter',()=>{
   for(const symbol of ['BRK.A','BRK.B']){
     const item={...stock,symbol,exchange:'NYSE',issuerCik:1067983};
@@ -154,6 +194,19 @@ test('loss signs, zero denominators, unsupported depositary and non-dollar repor
   foreign[4][7]=-1;
   assert.equal(report(foreign)[1].loss,true);
   assert.equal(report(foreign)[1].eps,undefined);
+});
+test('catalogue depositary classification and the legacy issue-name fallback agree',()=>{
+  for(const name of ['Bank A.D.R.s','Bank A.D.S.','Company ADS','Company ADR','Company ADSs',
+                     'Issuer American Depository Receipts','Issuer American Depositary Shares']){
+    for(const fields of [{name},{name,depositary:true}]){
+      const values=report(apple,{...stock,...fields});
+      assert.ok(values.every(r=>!r.eps&&/存托/.test(r.reason)),name);
+    }
+  }
+  for(const name of ['ADS-TEC ENERGY PLC - Ordinary Shares','Ordinary Shares','ADS-TECH Class A'])
+    assert.equal(report(apple,{...stock,name})[1].eps,8.98,name);
+  assert.equal(report(apple,{...stock,name:'Bank A',depositary:true})[1].eps,undefined);
+  assert.equal(report(apple,{...stock,name:'Legacy ADR',depositary:false})[1].eps,8.98);
 });
 test('fiscal forecasts cover exactly twelve months, counting boundary days and leap years',()=>{
   const value=estimate(projection.toReversed(),day);
@@ -197,7 +250,7 @@ test('the headline ignores stale promises, caches by ID and reprices only with n
   const nodes={peSummary:trigger,peDetails:elem(),peTitle:elem(),peBody:elem()};
   global.document={getElementById:key=>nodes[key],createElement:elem};
   t.after(()=>{delete global.document});
-  t.mock.timers.enable({apis:['setTimeout']});
+  t.mock.timers.enable({apis:['setTimeout','Date'],now:Date.UTC(2026,11,24)});
   const calls=[];
   const view=create(url=>new Promise((resolve,reject)=>calls.push({url,resolve,reject})));
   const install=(item,hold=false)=>view.install(item,11,'a',day,hold,ledger);
@@ -216,7 +269,8 @@ test('the headline ignores stale promises, caches by ID and reprices only with n
   install(stock);tick();
   assert.equal(calls.length,4);
   assert.equal(calls[2].url,'/api/valuation?id=s%3AAAPL&feed=reported');
-  calls[2].resolve(reply(stock,'reported',apple));
+  const received=Math.floor(Date.now()/1000)-21600+3;
+  calls[2].resolve({...reply(stock,'reported',apple),received});
   calls[3].reject(new Error('temporary'));
   await drain();
   assert.deepEqual(show(),['38.54','38.49','—']);
@@ -236,6 +290,13 @@ test('the headline ignores stale promises, caches by ID and reprices only with n
   assert.equal(show()[0],'38.54');
   assert.equal(calls.length,4);
   assert.equal(trigger['aria-busy'],'false');
+  // Refresh from the original server receipt, not six hours after this page opened.
+  t.mock.timers.tick(3000);
+  trigger.click();
+  assert.equal(calls.length,5);
+  assert.match(calls[4].url,/reported$/);
+  calls[4].resolve(reply(stock,'reported',apple));
+  await drain();
   view.reset();
   assert.ok(trigger.hidden);
 });

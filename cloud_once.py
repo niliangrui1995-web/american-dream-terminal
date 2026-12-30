@@ -310,7 +310,8 @@ def update_once(snapshot, now, *, offline=False, cap_source=None):
             snapshot = snapshot.refreshed()
 
         updater = DailyUpdater(snapshot, reload_catalog, after_close=batches.extend,
-                               prepare_closes=lambda: market_cap.refresh(snapshot))
+                               prepare_closes=lambda: market_cap.refresh(
+                                   snapshot, secondary=cap_source, checkpoint=updater.checkpoint))
         try:
             if not updater.run(now):
                 raise RuntimeError("行情库正在使用，未替换网页结果")
@@ -326,8 +327,6 @@ def update_once(snapshot, now, *, offline=False, cap_source=None):
         # Cache schemas can change with the Git release. Rebuild from the original
         # dated, verified Nasdaq response before fingerprinting the screen.
         market_cap.revalidate_stored(snapshot, status["day"])
-    elif not offline:
-        market_cap.refresh(snapshot, secondary=cap_source)
     if not offline:
         market_cap.ensure_backup(snapshot, batches)
     try:

@@ -9,8 +9,10 @@ import re
 import time as clock
 from xml.etree import ElementTree
 
+import close_review
+import daily_store as store
 from daily_sources import SUFFIX, Unavailable, qq_code
-from market_sessions import ET, session_close
+from market_sessions import ET as ET, session_close
 import market_cap
 from quote_identity import valid_print
 import screen_data
@@ -21,19 +23,27 @@ NS = "{http://www.nasdaqtrader.com/}"
 
 
 def same_issuer(local, short):
-    # The Nasdaq feed abbreviates issuers. Never accept a symbol-only match.
+    # Abbreviations in Nasdaq's halt feed are common. An identical opening
+    # phrase (e.g. "Bank of") does not identify the rest of the issuer.
+    aliases = {"hldgs": "holdings", "grp": "group", "tech": "technology",
+               "ltd": "limited", "incorporated": "inc", "corporation": "corp",
+               "intl": "international", "finl": "financial", "co": "company"}
+    classes = re.compile(r"\b(cl|class|series)\.?\s+([a-z0-9]+(?:-[a-z0-9]+)?)\b")
+
     def words(name):
-        aliases = {"hldgs": "holdings", "grp": "group", "tech": "technology",
-                   "ltd": "limited", "incorporated": "inc"}
-        return [aliases.get(w, w) for w in re.findall("[a-z0-9]+", ids.clean(name))]
+        name = ids.clean(name)
+        series = [(kind == "series", value) for kind, value in classes.findall(name)]
+        name = re.sub(r"['’]", "", classes.sub(" ", name))
+        tokens = [aliases.get(w, w) for w in re.findall(r"[^\W_]+", name) if w not in {"the", "and", "of"}]
+        while tokens and tokens[-1] in {"stock", "common", "ordinary", "sh", "shs", "share", "shares",
+                                        "limited", "inc", "corp", "company", "plc"}:
+            tokens.pop()
+        return tokens, series
 
-    def series(name):
-        return re.findall(r"\b(?:cl|class|series)\.?\s+([a-z0-9]+)\b", ids.clean(name))
-
-    a, b = words(local), words(short)
-    x, y = series(local), series(short)
-    return (len(a) >= 2 and a[:2] == b[:2] and len("".join(a[:2])) >= 6
-            and (not x or not y or x == y))
+    a, x = words(local)
+    b, y = words(short)
+    generic = {"bank", "bancorp", "holdings", "group", "financial", "national", "international"}
+    return a == b and x == y and len("".join(w for w in a if w not in generic)) >= 3
 
 
 def parse_halts(payload, day, stamp, *, deletions):
@@ -102,6 +112,51 @@ def confirmed(db, day, book):
     proofs = _state(db, day)["proofs"]
     return {k for k, proof in proofs.items() if _matches(k, book.get(k), proof, day)
             and book[k].sid == proof["sid"]}
+
+
+def empty_receipts(db, day):
+    """An absent binding is a legacy receipt. A broken pair cannot authorize a release."""
+    return dict(db.execute("""
+        SELECT q.ticker,CASE WHEN i.retry<>q.retry THEN '' ELSE i.result END
+        FROM checked q LEFT JOIN checked i
+          ON q.day=i.day AND q.ticker=i.ticker AND i.source='quote_sid'
+        WHERE q.day=? AND q.source='quote' AND q.result='empty' ORDER BY q.ticker""", (day,)))
+
+
+def confirmed_empty(db, day, book):
+    """Keep unbound legacy receipts only when the master shows no other issuer."""
+    receipts = empty_receipts(db, day)
+    if not book:
+        return {key for key, sid in receipts.items() if not sid}
+    valid, legacy = set(), set()
+    for key, sid in receipts.items():
+        issue = book.get(key)
+        if (not issue or issue.status or not issue.sid or getattr(issue, "ticker", key) != key
+                or getattr(issue, "start", "") > day):
+            continue
+        if sid is None:
+            legacy.add(key)
+        elif sid == issue.sid:
+            valid.add(key)
+    if legacy:
+        # A reviewed rename keeps its ID. A reissue has two distinct firms,
+        # even when the prior catalog was restored without dated observations.
+        filename = db.execute("PRAGMA database_list").fetchone()[2]
+        if filename and (path := ids.path_for(filename)).is_file():
+            with store.connect(path) as master:
+                legacy.difference_update(k for k, in master.execute("""
+                    SELECT ticker FROM firms WHERE start<=? GROUP BY ticker HAVING count(*)>1""", (day,)))
+    return valid | legacy
+
+
+def no_trade(db, day, book, review=None):
+    """Keep the original receipts for audit and retry, but never certify a disputed absence."""
+    if review is None:
+        review = close_review.read(db, day)
+    disputed = {k for k, item in review.get("zeroPending", {}).items()
+                if not item.get("securityId") or k not in book or item["securityId"] == book[k].sid}
+    empty = confirmed_empty(db, day, book)
+    return empty - disputed, confirmed(db, day, book) - disputed
 
 
 def _check_feed(plan, client, targets, excluded):

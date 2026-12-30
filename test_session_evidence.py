@@ -73,6 +73,10 @@ class ExchangeTests(unittest.TestCase):
         self.assertTrue(evidence.same_issuer("Example Holdings Ltd. Class A", "Example Hldgs Cl A Sh"))
         self.assertFalse(evidence.same_issuer("Example Holdings Ltd.", "Example Mining Ltd."))
         self.assertFalse(evidence.same_issuer("Example Holdings Class A", "Example Hldgs Cl B"))
+        self.assertTrue(evidence.same_issuer("O'Brien & King Corporation - Common Stock", "O’Brien and King Corp."))
+        self.assertFalse(evidence.same_issuer("Bank of Marin Bancorp", "Bank of the James Financial Group"))
+        self.assertFalse(evidence.same_issuer("First National Bank of Marin", "First National Bank of Oakland"))
+        self.assertFalse(evidence.same_issuer("Example Holdings Class A", "Example Holdings"))
 
     def test_bounded_official_requests_only(self):
         http = Mock()
@@ -150,6 +154,21 @@ class GapTests(unittest.TestCase):
         self.now.return_value += 100
         evidence.reconcile(self.new_plan(), self.feed)
         self.assertEqual(self.feed.halt_feed.call_count, 2)
+
+    def test_halt_proof_cannot_cross_issuers_with_same_prefix_or_symbol(self):
+        self.feed.halt_feed.return_value = rss(IssueName="Apple Inc. Overseas Holdings")
+        evidence.reconcile(self.plan, self.feed)
+        self.assertFalse(self.plan.halted)
+        self.assertFalse(evidence.confirmed(self.db, NEXT, self.book))
+        self.assertTrue(self.new_plan().priority_gap(self.key))
+
+    def test_previously_saved_proof_rechecked_against_dated_issuer(self):
+        evidence.reconcile(self.plan, self.feed)
+        self.assertTrue(evidence.confirmed(self.db, NEXT, self.book))
+        for name, expected in (("Apple, Incorporated - Common Stock", True),
+                               ("Apple Inc. Overseas Holdings", False)):
+            renamed = replace(self.book[self.key], name=name)
+            self.assertEqual(bool(evidence.confirmed(self.db, NEXT, {self.key: renamed})), expected)
 
     def test_outage_and_positive_volume_keep_the_gap(self):
         self.feed.halt_feed.side_effect = Unavailable()

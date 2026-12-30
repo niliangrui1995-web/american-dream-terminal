@@ -1,5 +1,6 @@
 """Offline reconciliation of every chart with its listing and quote basis."""
 from collections import Counter
+import hashlib
 import json
 from math import isclose, prod
 from pathlib import Path
@@ -7,6 +8,7 @@ from pathlib import Path
 import duckdb
 import numpy as np
 
+import daily_store as store
 from price_basis import QuoteBasis, checked_plan, version
 from security_master import effective_start, stamp
 
@@ -40,7 +42,8 @@ def audit(snapshot, root, source):
         require(dates[0] >= effective_start(key, snapshot.issues), symbol + " 越过证券生效日")
         require((dates[0], dates[-1], len(dates), raw[-1]) ==
                 (item["first"], item["last"], item["count"], item["close"]), symbol + " 目录与行情不一致")
-        plan = checked_plan(book, symbol, dates, x["o"][lo:hi], raw, vol, snapshot.baseline["s"])
+        plan = checked_plan(book, symbol, dates, x["o"][lo:hi], raw, vol, snapshot.baseline["s"],
+                            issue_start=item.get("issueStart"))
         if plan.issues or item.get("identityIssue"):
             issues[symbol] = dict(identity=item.get("identityIssue"), action=plan.issues)
         events.update(e[3] for e in plan.events)
@@ -102,6 +105,10 @@ def audit(snapshot, root, source):
     require(version(root) == result["revision"] and snapshot.issue_stamp == stamp(snapshot.dbfile),
             "核对过程中基准变更")
     return dict(asof=day, securities=len(pool), first=days[0], sessions=len(days),
+                dataset=dict(asof=snapshot.asof, version=snapshot.version,
+                             directoryDay=snapshot.directory_day, volumeRevision=snapshot.volume_revision,
+                             catalogSHA256=hashlib.sha256(snapshot.catalog[0]).hexdigest(),
+                             files={kind: store.file_hash(path) for kind, (path, _) in snapshot.files.items()}),
                 bars=len(x["d"]), priorRowsExcluded=pre, counts=dict(totals), actions=dict(events),
                 issues=issues, blockedSymbols=blocked_symbols, insufficientHistory=insufficient,
                 identityRevision=result["identityRevision"],

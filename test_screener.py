@@ -1,6 +1,7 @@
 """Screening, rank alignment, append-only data and stale-result protections."""
 import csv
-from datetime import datetime
+from datetime import datetime, timedelta
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -20,6 +21,7 @@ from screen_data import save_json
 from screen_service import ScreenService, quote_delay
 import screener
 from test_screen_data import feed_line, save_events
+from test_market_cap import feed, quote
 from verify_screen import verify
 
 
@@ -96,11 +98,11 @@ class OfflineTests(unittest.TestCase):
                     else:
                         rows.append((symbol, day, close, close+1, close-1, close, volume))
                 key = "s:" + symbol
-                self.items[key] = dict(id=key, category="equity_candidate", name=symbol, symbol=symbol,
+                self.items[key] = dict(id=key, category="equity_candidate", name=symbol, symbol=symbol, exchange="Nasdaq",
                                        first=seq[0], last=self.day, close=close, count=len(seq))
                 self.quotes[symbol] = dict(asof=self.day, price=close, volume=volume)
             db.executemany("INSERT INTO samples VALUES (?,?,?,?,?,?,?)", rows)
-            db.execute("COPY samples TO ? (FORMAT PARQUET)", [str(self.src)])
+            db.execute("COPY (SELECT *, 'ayush' AS source FROM samples) TO ? (FORMAT PARQUET)", [str(self.src)])
         self.snapshot = SimpleNamespace(items=self.items, baseline={"s": self.day}, version=1, dbfile=self.db,
                                         files={"s": (self.src, None)}, issue_stamp=0)
         for item in self.items.values():
@@ -113,11 +115,16 @@ class OfflineTests(unittest.TestCase):
         save_json(self.root / "strategy.json", dict(history=279, requireAll=True, branches={"通过": ["强度"]}))
         save_json(self.root / "closing_quotes" / (self.day + ".json"), self.quotes)
 
-    def save_caps(self, day, amount=10_000_000_000):
-        entries = {k: [item["securityId"], item["close"], amount] for k, item in self.items.items()}
-        save_json(market_cap.cache_path(self.snapshot, day), dict(
-            day=day, asOf=day, version=self.snapshot.version, source="Nasdaq", identityRevision="0",
-            listingRules=market_cap.LISTING_RULES, files=market_cap._stamp(self.snapshot), entries=entries))
+    def save_caps(self, day, amount=10_000_000_000, *, volumes=None):
+        payload = feed(*(quote(item["symbol"], item["name"], price=f"${item['close']}",
+                               volume=str((volumes or {}).get(key, 4000)), cap=str(amount))
+                         for key, item in self.items.items()), asof=day)
+        captured = (market_cap.session_close(day) + timedelta(minutes=31)).isoformat()
+        path = market_cap.cache_path(self.snapshot, day)
+        validated = market_cap._validate(self.snapshot, day, payload, captured=captured)
+        market_cap._save_source(self.snapshot, dict(day=day, captured=captured, verified=True,
+                                sha256=hashlib.sha256(payload).hexdigest(), payload=payload.decode()), validated)
+        save_json(path, validated)
 
     def run_case(self):
         return screener.execute(self.snapshot, root=self.root, source=self.src, online=False, progress=str)
@@ -126,6 +133,7 @@ class OfflineTests(unittest.TestCase):
         baseline = self.run_case()
         self.assertEqual(baseline["rows"][2]["status"], "pass")
         self.items["s:ZZXC"]["name"] = "Issuer - American Depositary Shares"
+        self.save_caps(self.day)
         result = self.run_case()
         self.assertNotIn("ZZXC", [r["symbol"] for r in result["rows"]])
         self.assertTrue(result["meta"]["excludeUSDepositary"])
@@ -136,11 +144,9 @@ class OfflineTests(unittest.TestCase):
 
     def test_nasdaq_precision_applies_to_volume_rule_not_raw_storage(self):
         key = "s:ZZXA"
-        item = self.items[key]
+        self.save_caps(self.day, volumes={key: 4023})
         path = market_cap.cache_path(self.snapshot, self.day)
         data = json.loads(path.read_bytes())
-        data["volumes"] = {key: [item["securityId"], item["close"], 4000, 4023]}
-        save_json(path, data)
         self.strategy.write_text("强度:=VOL; 通过:=强度=4023; 通过;", encoding="utf-8")
         row = self.run_case()["rows"][0]
         self.assertEqual((row["volume"], row["status"]), (4023, "pass"))

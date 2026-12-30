@@ -23,24 +23,34 @@ window.valuationView=(()=>{
   // Raw prices and per-share earnings must refer to the same share unit.
   // Restatements can update one comparative quarter without updating its
   // neighbours. Never apply a chart's dividend/adjustment multiplier to EPS.
-  function onCurrentBasis(r,reports,splits){
-    let eps=r.eps;
-    if(!numeric(eps)||Math.abs(eps)>=1e7)return null;
-    for(const [date,factor] of splits){
-      if(date<=r.last)continue;
-      if(!Number.isFinite(r.notice)||r.notice===date||!numeric(factor)||factor<=0)return null;
-      if(r.notice<date){
-        eps*=factor;
-        r.split=true;
-      }else{
-        // For a period predating the split but republished after it, require
-        // supporting share units. Otherwise the report could be on either basis.
-        const next=reports.find(q=>q.last>=date&&q.ccy===r.ccy&&q.income&&Math.abs(q.eps)>.05);
-        const units=(r.income/eps)/(next?.income/next?.eps);
-        if(!Number.isFinite(units)||units<.8||units>1.25||Math.abs(eps)<.05)return null;
-        r.split=true;
+  function onCurrentBasis(r,reports,splits,coveredFrom){
+    if(!numeric(r.eps)||Math.abs(r.eps)>=1e7||r.last<coveredFrom)return null;
+    const actions=splits.filter(([date])=>date>r.last);
+    if(!actions.length)return r.eps;
+    if(!Number.isFinite(r.notice)||actions.some(([date])=>r.notice===date))return null;
+    // A supplier may restate EPS but leave the original announcement date.
+    // Compare all possible share bases with a post-split report. Do not select
+    // a basis when both (e.g. a small split) or neither fit the share count.
+    const basis=[1];
+    for(const [,factor] of actions)basis.push(basis.at(-1)*factor);
+    const published=actions.filter(([date])=>date<r.notice).length;
+    const eps=r.eps*(basis.at(-1)/basis[published]);
+    const refs=reports.filter(q=>q.last>=actions.at(-1)[0]&&q.ccy===r.ccy&&
+      q.income&&Math.abs(q.eps)>.05&&q.income/q.eps>0&&
+      (q.label!=='Q4'||!uncertainFourth(q,reports.find(a=>a.label==='FY'&&a.year===q.year))));
+    if(refs.length&&r.income&&Math.abs(r.eps)>=.05){
+      const matches=n=>n>=.8&&n<=1.25;
+      for(const next of refs){
+        // Quarterly and cumulative results can share a closing date.
+        if(next.last!==refs[0].last)break;
+        const units=(r.income/eps)/(next.income/next.eps);
+        if(!matches(units)||basis.some(b=>Math.abs(b/basis[published]-1)>1e-10&&
+            matches(units*b/basis[published])))return null;
       }
+    }else if(published){
+      return null;
     }
+    r.split=true;
     return numeric(eps)&&Math.abs(eps)<1e7?eps:null;
   }
   // Some feeds divide Q4 income by the full year's weighted share count.
@@ -73,10 +83,33 @@ window.valuationView=(()=>{
     if(!Number.isFinite(cutoff)||!Array.isArray(rows)||!rows.length||rows.length>24)
       return unavailable('暂无可核实的财报');
     if(ledger&&(!Array.isArray(ledger.events)||ledger.through<t.last||
+        (ledger.securityId&&ledger.securityId!==t.securityId)||
         ledger.blocked?.some(([d])=>dateNumber(d)>=cutoff-480)))
       return unavailable('相关期间的公司行动待核实');
-    const splits=(ledger?.events||[]).filter(e=>e[3]==='split').map(e=>[dateNumber(e[4]),e[5]]);
-    if(splits.some(([d])=>!Number.isFinite(d)||d>cutoff))return unavailable('拆股日期待核实');
+    const chart=(ledger?.events||[]).filter(e=>e[3]==='split').map(e=>[e[4],e[5]]);
+    // Older snapshots only prove the events strictly after the first bar.
+    // Do not extrapolate their empty event array to earlier earnings.
+    const complete=ledger?.earningsSplits!==undefined;
+    const sourceSplits=complete?ledger.earningsSplits:chart;
+    if(!Array.isArray(sourceSplits))return unavailable('拆股历史待核实');
+    const splits=[],ratios=new Map();
+    for(const entry of sourceSplits){
+      if(!Array.isArray(entry)||entry.length!==2)return unavailable('拆股记录待核实');
+      const [d,factor]=entry,at=dateNumber(d);
+      if(!Number.isFinite(at)||at>cutoff||ratios.has(at)||!numeric(factor)||factor<=0)
+        return unavailable('拆股日期或倍率待核实');
+      ratios.set(at,factor);
+      splits.push([at,factor]);
+    }
+    splits.sort((a,b)=>a[0]-b[0]);
+    if(complete&&chart.some(([d,f])=>ratios.get(dateNumber(d))!==f))
+      return unavailable('拆股记录与图表不一致');
+    const floor=complete?ledger.earningsFrom:ledger?.first||t.first;
+    if((complete||floor)&&!Number.isFinite(dateNumber(floor)))return unavailable('公司行动起日待核实');
+    if(ledger?.usableFrom&&!Number.isFinite(dateNumber(ledger.usableFrom)))
+      return unavailable('证券或公司行动仍待核实');
+    const coveredFrom=Math.max(floor?dateNumber(floor):0,dateNumber(t.issueStart)||0,
+      dateNumber(ledger?.usableFrom)||0);
     const brk=['BRK.A','BRK.B'].includes(t.symbol);
     const code=t.symbol.replace('.','_')+'.',seen=new Map();
     const market={Nasdaq:'O',NYSE:'N','NYSE American':'A'}[t.exchange];
@@ -93,7 +126,7 @@ window.valuationView=(()=>{
       if(!Number.isFinite(first)||!Number.isFinite(last)||first>last||last>cutoff||
          (published!=null&&(!Number.isFinite(notice)||notice<last||notice>cutoff)))
         return unavailable('财报日期与报价不一致');
-      if(cutoff-last>800)continue;
+      if(cutoff-last>800||last<dateNumber(t.issueStart))continue;
       const part=/^(20\d\d)\/(Q[123469]|FY)$/.exec(period);
       if(!part||quarters[part[2]]!==kind)return unavailable('财报期标识不一致');
       const year=Number(part[1]),label=part[2],n=label==='FY'?4:label==='Q6'?2:label==='Q9'?3:1;
@@ -107,13 +140,12 @@ window.valuationView=(()=>{
     }
     const reports=[...seen.values()].sort((a,b)=>b.last-a.last);
     if(!reports.length)return unavailable('没有覆盖报价日的财报');
-    const since=dateNumber(t.issueStart);
-    if(Number.isFinite(since)&&!reports.some(r=>r.notice>=since||r.last>=since))
-      return unavailable('无法确认财报属于现有证券');
     const last=reports[0].last,annual=reports.find(r=>r.label==='FY');
     const periods=reports.filter(r=>/^Q[1-4]$/.test(r.label)).slice(0,4);
     const current=periods[0];
-    const adr=/\b(?:ADSs?|ADRs?|American Deposit(?:a|o)ry (?:Shares?|Receipts?))\b/i.test(t.name||'');
+    // The directory uses universe.US_DEPOSITARY. Older catalogues lack this flag.
+    const adr=typeof t.depositary==='boolean'?t.depositary:
+      /\bAmerican\s+deposit[oa]ry\b|\bA\.?D\.?[RS]s?\b(?!-)/i.test(t.name||'');
     const source=brk?'东方财富 · 伯克希尔等值股财报':'东方财富 · 美股财报';
     const splitIssue=missing('拆股前后的每股收益口径待核实');
     function reported(eps,period,r,extra){
@@ -125,7 +157,7 @@ window.valuationView=(()=>{
     }
     let fixed=missing('最新年报未提供可核实的稀释每股收益');
     if(annual&&cutoff-annual.last<=480&&last-annual.last<=300&&numeric(annual.eps)){
-      const eps=onCurrentBasis(annual,reports,splits);
+      const eps=onCurrentBasis(annual,reports,splits,coveredFrom);
       fixed=eps==null?splitIssue:reported(eps,iso(annual.first)+' 至 '+iso(annual.last),annual,
         {fiscal:annual.year,split:annual.split});
     }
@@ -145,7 +177,7 @@ window.valuationView=(()=>{
           ?{loss:true,period:iso(first)+' 至 '+iso(last),source,reason:'同期累计净利润为负。'+reason}
           :missing(reason);
       }else if(contiguous&&Math.abs(last-periods[3].first+1-365)<=18){
-        const series=periods.map(r=>onCurrentBasis(r,reports,splits)).reverse();
+        const series=periods.map(r=>onCurrentBasis(r,reports,splits,coveredFrom)).reverse();
         ttm=series.some(v=>v==null)?splitIssue:reported(series.reduce((a,b)=>a+b,0),
           iso(periods[3].first)+' 至 '+iso(last),current,{series,split:periods.some(r=>r.split)});
       }else if(current.label==='Q3'){
@@ -276,10 +308,17 @@ window.valuationView=(()=>{
       const {t,version,revision}=state;
       const key=JSON.stringify([revision,version,t.id,t.securityId,feed]);
       let entry=saved.get(key);
-      if(!entry||entry.expires<Date.now()){
+      if(!entry||entry.expires<=Date.now()){
         const url='/api/valuation?id='+encodeURIComponent(t.id)+'&feed='+feed;
-        const promise=load(url).then(data=>validate(data,t,feed,version,revision));
-        entry={promise,expires:Date.now()+(feed==='reported'?21600:3600)*1000};
+        const ttl=(feed==='reported'?21600:3600)*1000;
+        entry={expires:Date.now()+ttl};
+        entry.promise=load(url).then(data=>{
+          const rows=validate(data,t,feed,version,revision);
+          // Spend only the remaining lifetime of a server-cached result.
+          if(Number.isSafeInteger(data.received)&&data.received>0)
+            entry.expires=Math.min(entry.expires,data.received*1000+ttl);
+          return rows;
+        });
         saved.delete(key);
         if(saved.size>=128)saved.delete(saved.keys().next().value);
         saved.set(key,entry);

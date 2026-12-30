@@ -199,6 +199,9 @@ class MarketCapTests(unittest.TestCase):
                 self.assertEqual(bool(batch["volumes"]), expected)
                 if expected:
                     market.screen_data.save_json(market.cache_path(self.snap, DAY), batch)
+                    market._save_source(self.snap, dict(day=DAY, verified=True, captured=NOW.isoformat(),
+                                        sha256=batch["sourceSHA256"], payload=feed(quote(volume=actual)).decode()), batch)
+        self.enterContext(patch.object(market, "daily_observations", return_value={"s:ABC": (10.25, 2500, "ayush")}))
         self.assertEqual(market.base_volumes(self.snap)["s:ABC"], ["s:ABC-issue", 10.25, 2500, 2450])
         with patch("close_review.current", return_value={"conflicts": {"s:ABC": "日文件与本地成交量不符"}}):
             self.assertFalse(market.base_volumes(self.snap))
@@ -354,6 +357,77 @@ class MarketCapTests(unittest.TestCase):
         self.assertEqual(self.caps(), {})
         self.assertEqual(market.refresh(self.snap), 1)
         self.assertEqual(self.caps(), {"s:ABC": 45679})
+        self.request.assert_called_once()
+
+    def test_valid_numbers_must_reproduce_original_batch_before_screening(self):
+        from screener import apply_market_cap
+
+        self.item("DEF", "Second Inc. Common Stock")
+        self.bars([("ABC", DAY, 10.25, 2500), ("DEF", DAY, 10.25, 2500)])
+        self.request.return_value = feed(quote(cap="9999999999"),
+                                         quote("DEF", "Second Inc. Common Stock", cap="10000000000"))
+        self.assertEqual(market.refresh(self.snap), 2)
+        path = market.cache_path(self.snap, DAY)
+        original = path.read_bytes()
+        expected = {"s:ABC": 9_999_999_999, "s:DEF": 10_000_000_000}
+        self.assertEqual(self.caps(), expected)
+        for field, amount in (("s:ABC", 19_999_999_999), ("s:DEF", 9_999_999_999)):
+            with self.subTest(field=field):
+                data = json.loads(original)
+                data["entries"][field][2] = amount
+                market.screen_data.save_json(path, data)
+                self.assertEqual(self.caps(), {})
+                self.assertEqual(market.screen_caps(self.snap, DAY), {})
+                self.assertEqual(market.refresh(self.snap), 2)
+                self.assertEqual(self.caps(), expected)
+                rows = [dict(symbol=s, status="pass", issues=[]) for s in ("ABC", "DEF")]
+                apply_market_cap(rows, market.screen_caps(self.snap, DAY))
+                self.assertEqual([r["status"] for r in rows], ["fail", "pass"])
+        self.request.assert_called_once()
+
+    def test_source_corruption_or_removal_invalidates_a_warm_cache(self):
+        market.refresh(self.snap)
+        self.assertEqual(self.caps(), {"s:ABC": 45679})
+        revision = market.revision(self.snap)
+        source = market._folder(self.snap) / "source.json"
+        raw = source.read_bytes()
+        rejected = json.dumps(dict(json.loads(raw), verified=False)).encode()
+        for broken in (raw.replace(b"45,678.90", b"95,678.90"), rejected, b"{", None):
+            with self.subTest(broken=bool(broken)):
+                if broken is None:
+                    source.unlink()
+                else:
+                    source.write_bytes(broken)
+                self.assertEqual(self.caps(), {})
+                self.assertNotEqual(market.revision(self.snap), revision)
+                source.write_bytes(raw)
+                self.assertEqual(self.caps(), {"s:ABC": 45679})
+        self.request.assert_called_once()
+
+    def test_verified_cache_replays_only_once_per_pair_of_contents(self):
+        market.refresh(self.snap)
+        path = market.cache_path(self.snap, DAY)
+        with patch.object(market, "daily_observations", wraps=market.daily_observations) as inspect:
+            for _ in range(3):
+                self.assertEqual(self.caps(), {"s:ABC": 45679})
+            self.assertEqual(inspect.call_count, 1)
+            path.write_bytes(path.read_bytes().replace(b"45679", b"45678"))
+            self.assertFalse(self.caps())
+            self.assertEqual(inspect.call_count, 2)
+
+    def test_legacy_publication_implicitly_has_only_volume_revision_zero(self):
+        self.assertEqual(market.refresh(self.snap), 1)
+        path = market.cache_path(self.snap, DAY)
+        data = json.loads(path.read_bytes())
+        self.assertEqual(data.pop("volumeRevision"), 0)
+        market.screen_data.save_json(path, data)
+        self.assertEqual(market.screen_caps(self.snap, DAY), {"s:ABC": 45679})
+        self.snap.volume_revision = 1
+        self.assertEqual(market.screen_caps(self.snap, DAY), {})
+        self.snap.volume_revision = 0
+        data["entries"]["s:ABC"][2] += 1
+        market.screen_data.save_json(path, data)
+        self.assertEqual(market.screen_caps(self.snap, DAY), {})
         self.request.assert_called_once()
 
     def test_regular_session_does_not_fetch_a_live_quote_for_prior_close(self):

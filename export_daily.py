@@ -8,11 +8,13 @@ from pathlib import Path
 import re
 import tempfile
 import zipfile
-from build import STOCK, INDEX, DATA, REPORT
-from universe import INDEX as INDEX_NAMES
+from market_paths import require_ready
+from universe import DATA, REPORT, INDEX as INDEX_NAMES
 import duckdb
 import numpy as np
 
+STOCK = DATA / "美股日线.parquet"
+INDEX = DATA / "指数日线.parquet"
 CAT = {
     "equity_candidate": "普通股、存托股等（名称初筛）",
     "preferred": "优先股类",
@@ -32,14 +34,24 @@ ST = {
 }
 
 
-def catalog(report=REPORT, destination=DATA / "代码覆盖表.csv"):
+def catalog(report=REPORT, destination=DATA / "代码覆盖表.csv", *, raw=None):
     from init_data import INDEX as STARTER_NAMES
 
+    if raw is None:
+        raw = report.parent / "raw"
     labels = dict(STARTER_NAMES)
-    directory = DATA / "raw/index_directory.csv"
+    # A restore target may have its coverage table but no raw Cboe directory.
+    # Recover index labels only. Never inherit a stock name by ticker.
+    previous = raw.parent / "代码覆盖表.csv"
+    if previous.is_file():
+        with previous.open(encoding="utf-8-sig", newline="") as f:
+            labels.update({r["代码"]: r["证券名称"] for r in csv.DictReader(f)
+                           if r.get("类型") == "指数" and r.get("代码") and r.get("证券名称")})
+    directory = raw / "index_directory.csv"
     if directory.exists():
         with directory.open(encoding="utf-8-sig") as f:
-            labels.update({row["Symbol"]: row["Description"] for row in csv.DictReader(f)})
+            labels.update({row["Symbol"]: row["Description"] for row in csv.DictReader(f)
+                           if row["Description"]})
     labels.update(dict(INDEX_NAMES.values()))
     labels.update(
         NDX="Nasdaq-100",
@@ -50,10 +62,12 @@ def catalog(report=REPORT, destination=DATA / "代码覆盖表.csv"):
     )
     with (report / "sessions.csv").open(encoding="utf-8-sig") as f:
         sessions = sum(1 for _ in csv.DictReader(f))
-    checked = {}
+    checked, required = {}, {}
     if (report / "index_audit.csv").exists():
         with (report / "index_audit.csv").open(encoding="utf-8-sig") as f:
-            checked = {r["symbol"]: int(r["review_close"]) for r in csv.DictReader(f)}
+            for row in csv.DictReader(f):
+                checked[row["symbol"]] = int(row.get("review_close") or 0)
+                required[row["symbol"]] = int(row.get("sqlite_rows") or 0)
     tmp = destination.with_suffix(".part")
     with tmp.open("w", newline="", encoding="utf-8-sig") as out:
         w = csv.writer(out)
@@ -77,9 +91,14 @@ def catalog(report=REPORT, destination=DATA / "代码覆盖表.csv"):
                     cat = row.get("category", "index")
                     n = int(row["bars"])
                     gaps = sessions - n
+                    dependency = required.get(row["symbol"], 0) if cat == "index" else 0
                     if cat == "index":
-                        gaps = int(row["missing_sessions"])
+                        # The archive contains base files only. Its coverage must
+                        # not silently count rows held by the originating SQLite.
+                        gaps = int(row["missing_sessions"]) + dependency
                     note = ST.get(row.get("status"), "期间有缺日" if gaps else "覆盖发布期交易日")
+                    if dependency:
+                        note += f"，其中 {dependency} 日依赖原库增量"
                     if cat != "index" and n and int(row["traded_days"]) == 0:
                         note = "只有零成交量记录"
                     if cat == "index" and checked.get(row["symbol"]):
@@ -164,6 +183,26 @@ def export_actions(db, archive, folder, stock=STOCK, home=DATA / "screening"):
 
 
 def export():
+    require_ready(DATA)
+    # Older starter installations have no trading calendar or index report.
+    # Check before opening any output, including the existing coverage table.
+    common = ("symbol", "first_day", "last_day", "bars", "source")
+    missing = []
+    for name, required in (("sessions.csv", ("date_et",)),
+                           ("indices.csv", (*common, "missing_sessions")),
+                           ("stocks.csv", (*common, "category", "traded_days", "zero_volume"))):
+        path = REPORT / name
+        if not path.is_file():
+            missing.append(name)
+            continue
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            fields = csv.DictReader(f).fieldnames or []
+        absent = [key for key in required if key not in fields]
+        if absent:
+            missing.append(f"{name} 缺少字段 {', '.join(absent)}")
+    if missing:
+        raise ValueError("批量导出需要完整覆盖报表，缺少 " + "、".join(missing)
+                         + "。旧版轻量库仍可用 read_daily.py 单股导出，或在独立空目录初始化新版。")
     sessions = catalog()
     span = "十年" if sessions >= 2400 else "五年" if 1200 <= sessions <= 1300 else "历史"
     archive = DATA / (span + "日线_按代码CSV.zip")
@@ -200,7 +239,8 @@ def export():
                 expected = db.execute(
                     "select count(*),count(distinct symbol) from read_parquet(?)", [str(f)]
                 ).fetchone()
-                assert (total, count) == expected
+                if (total, count) != expected:
+                    raise ValueError(f"{group} 导出行数或代码数与基础行情不一致")
                 print(group, count, total, flush=True)
             export_actions(db, z, tmp)
             z.write(DATA / "代码覆盖表.csv", "代码覆盖表.csv")

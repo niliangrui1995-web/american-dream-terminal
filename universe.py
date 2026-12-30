@@ -13,6 +13,11 @@ DATA = Path(__file__).resolve().parent / "data"
 RAW, TMP, REPORT = (DATA / f for f in ["raw", "normalized", "reports"])
 START, END = "2021-12-25", "2026-12-24"
 NASDAQ = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqtraded.txt"
+# Match the issue description, never the ticker or the issuer's country.
+# Keep the legacy catalogue fallback in web/valuation.js in sync.
+US_DEPOSITARY = re.compile(
+    r"\bAmerican\s+deposit[oa]ry\b|\bA\.?D\.?[RS]s?\b(?!-)", re.I
+)
 INDEX = {
     "GSPC": ("SPX", "S&P 500"),
     "DJI": ("DJI", "Dow Jones Industrial Average"),

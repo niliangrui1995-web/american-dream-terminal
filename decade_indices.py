@@ -26,6 +26,7 @@ import pandas as pd
 import requests
 
 import cboe
+from daily_store import index_evidence
 from extra_indices import FRED
 from universe import INDEX
 
@@ -325,11 +326,9 @@ def select_quote(symbol, options, reference, deviations=None, previous=None):
 def read_updates():
     path = DATA / "updates" / "daily.sqlite3"
     if not path.exists():
-        return set()
+        return {}
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        rows = db.execute("SELECT substr(ticker,3),day FROM bars WHERE ticker LIKE 'i:%' AND day BETWEEN ? AND ?",
-                          (START, END))
-        return set(rows)
+        return index_evidence(db, START, END)
 
 
 def save_parquet(filename, records):
@@ -493,6 +492,9 @@ def build(offline=False):
                 holidays.append((symbol, day, *quote))
         inspect_prices(selected, symbol, vendors, detail, unusual)
         snapshots = {d for s, d in updates if s == symbol and d in active}
+        if snapshots and selected and min(snapshots) <= max(selected):
+            raise ValueError(f"{symbol} 的增量位于基础库内部，请先核对增量边界")
+        required = [[day, *updates[symbol, day]] for day in sorted(snapshots)]
         missing = active - selected.keys() - snapshots
         eod_count = sum(q[4].endswith("_eod") for q in selected.values())
         names = sorted({q[4] for q in selected.values()})
@@ -500,7 +502,8 @@ def build(offline=False):
                          len(missing), eod_count))
         audit.append((*coverage[-1], len(selected.keys() - sessions), len(snapshots), verified,
                       sum(q[-1] for q in selected.values()), len(back), min(back, default=""), max(back, default=""),
-                      launch if notice else "", BULLETIN + notice if notice else ""))
+                      launch if notice else "", BULLETIN + notice if notice else "",
+                      json.dumps(required, separators=(",", ":"))))
         for source in names:
             used = [d for d, q in selected.items() if q[4] == source]
             sources.append((symbol, source, min(used), max(used), len(used)))
@@ -514,7 +517,7 @@ def build(offline=False):
     head = "symbol source first_day last_day bars market_sessions missing_sessions flat_bars"
     report("indices", head, coverage)
     report("index_audit", head + " non_xnys sqlite_rows matching_reference review_close prelaunch_rows "
-           "prelaunch_first prelaunch_last launch_in_window launch_evidence", audit)
+           "prelaunch_first prelaunch_last launch_in_window launch_evidence sqlite_evidence", audit)
     report("index_sources", "symbol source first_day last_day bars", sources)
     report("index_crosscheck", "symbol source rows overlaps matching_close matching_within_0.5pct", checks)
     report("index_disagreements", "symbol date_et reference expected source selected action provider_closes", disagreements)
@@ -536,7 +539,12 @@ def build(offline=False):
                    sqlite_rows=sum(r[9] for r in audit), expected_active=sum(r[5] for r in coverage))
     if summary["live"] + len(gaps) + summary["sqlite_rows"] - len(holidays) != summary["expected_active"]:
         raise ValueError("Index coverage reconciliation failed")
-    (OUT / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    # Bind the candles and their coverage documents to one completed build.
+    files = ["指数日线.parquet", "indices.csv", "index_audit.csv", "index_gaps.csv", "index_non_xnys.csv"]
+    summary["sha256"] = {name: hashlib.sha256((OUT / name).read_bytes()).hexdigest() for name in files}
+    draft = OUT / "summary.draft"
+    draft.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    draft.replace(OUT / "summary.json")
     return summary
 
 

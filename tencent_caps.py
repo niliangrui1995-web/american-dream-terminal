@@ -7,14 +7,16 @@ import json
 import re
 import threading
 
-from daily_sources import ET, Feeds, SUFFIX, Unavailable, qq_code
+from daily_sources import ET, Feeds, SUFFIX, Unavailable, qq_code, quote_matches
 from market_sessions import session_close
 from screen_data import US_DEPOSITARY, read_json, save_json
 
 URL = "https://qt.gtimg.cn/q="
 # Keep only the listing, regular print and the evidence for *total* market cap.
 # Never use free float (44), extended-hours prices or a second ADR conversion.
-COLUMNS = (0, 2, 3, 6, 30, 35, 36, 45, 46, 53, 56, 62, 42)
+# Append the display name so that the original field positions stay stable.
+# Schema 1 kept the English issuer in field 46 but omitted the display name.
+COLUMNS = (0, 2, 3, 6, 30, 35, 36, 45, 46, 53, 56, 62, 42, 1)
 PRICE = re.compile(r"[0-9]{1,10}\.[0-9]{2,6}")
 CAP = re.compile(r"[0-9]{1,8}\.[0-9]{5}")
 WHOLE = re.compile(r"[1-9][0-9]{0,15}")
@@ -34,11 +36,12 @@ def read(path, day):
     try:
         batch = read_json(path)
         rows = batch["rows"]
-        if (batch["source"] == "Tencent" and batch["day"] == day and batch["schema"] == 1
-                and isinstance(rows, dict) and all(isinstance(v, list) and len(v) == len(COLUMNS) + 1
+        schema = batch["schema"]
+        if (batch["source"] == "Tencent" and batch["day"] == day and schema in (1, 2)
+                and isinstance(rows, dict) and all(isinstance(v, list) and len(v) == len(COLUMNS) + (schema == 2)
                                                   and all(isinstance(x, str) for x in v) for v in rows.values())
                 and batch["sha256"] == fingerprint(rows)):
-            return rows
+            return rows if schema == 2 else {k: [*row, ""] for k, row in rows.items()}
     except (KeyError, TypeError, ValueError, OSError):
         pass
     return {}
@@ -56,7 +59,7 @@ def listings(snapshot, day, candidates):
                 and counts[code] == 1 and issue and issue.ticker == key and not issue.status
                 and issue.sid == item["securityId"] and issue.start <= day
                 and issue.exchange_code in SUFFIX and issue.name == item["name"]):
-            mapping[code] = (key, issue.sid, SUFFIX[issue.exchange_code])
+            mapping[code] = (key, issue.sid, SUFFIX[issue.exchange_code], issue)
     return mapping
 
 
@@ -68,7 +71,7 @@ def _parse(bodies, mapping, day):
             code = parts[0].partition('="')[0].removeprefix("v_us")
             if code not in mapping or len(parts) <= max(COLUMNS) or parts[30][:10] != day:
                 continue
-            key, sid, _ = mapping[code]
+            key, sid, _, _ = mapping[code]
             row = [sid, *[parts[i] for i in COLUMNS]]
             # Ambiguous codes in a batch must not be decided by response order.
             result[key] = None if key in result and result[key] != row else row
@@ -91,20 +94,24 @@ def _depositary_matches(name, ratio):
     return units is not None and units * receipts == shares
 
 
+def _regular(stamp, close, now):
+    try:
+        moment = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
+    except ValueError:
+        return False
+    return close <= moment < close + timedelta(hours=1) and moment <= now
+
+
 def _value(row, code, sid, venue, close, observed, name, same_listing, now):
     if not isinstance(row, list) or len(row) != len(COLUMNS) + 1 or not all(isinstance(x, str) for x in row):
         return None
-    identity, label, symbol, price, volume, stamp, currency, volume2, cap, issuer, cap2, kind, shares, ratio = row
+    identity, label, symbol, price, volume, stamp, currency, volume2, cap, issuer, cap2, kind, shares, ratio, _ = row
     if (identity != sid or label != f'v_us{code}="200' or symbol != f"{code}.{venue}"
             or currency != "USD" or kind != "GP" or not issuer or len(issuer) > 256
             or not PRICE.fullmatch(price) or not WHOLE.fullmatch(volume) or volume != volume2
             or not CAP.fullmatch(cap) or cap != cap2 or not WHOLE.fullmatch(shares)):
         return None
-    try:
-        moment = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
-    except ValueError:
-        return None
-    if moment > now or not close <= moment < close + timedelta(hours=1):
+    if not _regular(stamp, close, now):
         return None
     # Match the exchange and issuer as well as the exact vendor symbol. Different
     # classes of the same issuer are separate listings and must never be summed.
@@ -130,15 +137,18 @@ def _value(row, code, sid, venue, close, observed, name, same_listing, now):
 def verified(rows, mapping, day, candidates, daily, same_listing, now):
     close = session_close(day).astimezone(ET)
     caps = {}
-    for code, (key, sid, venue) in mapping.items():
+    for code, (key, sid, venue, issue) in mapping.items():
+        row = rows.get(key)
+        if not row or not quote_matches(issue, day, key, code, venue, row[-1]):
+            continue
         item = candidates[key]
-        value = _value(rows.get(key), code, sid, venue, close, daily[key], item["name"], same_listing, now)
+        value = _value(row, code, sid, venue, close, daily[key], item["name"], same_listing, now)
         if value:
             caps[key] = value
     return caps
 
 
-def collect(path, day, mapping, batches, saved, now, stop=None):
+def collect(path, day, mapping, batches, saved, now, verify, stop=None):
     """Reuse the updater's prints. Only missing evidence may make a network call."""
     rows = dict(saved)
     incoming = _parse(batches, mapping, day)
@@ -146,23 +156,29 @@ def collect(path, day, mapping, batches, saved, now, stop=None):
     attempt = path.with_name("tencent-attempt.json")
     last = read_json(attempt, {})
     tried = last.get("securities", {}) if last.get("day") == day else {}
+    disputed = set(last.get("disputed", ())) if last.get("day") == day else set()
+    close = session_close(day).astimezone(ET)
     # A later first print (or volume correction) must have its own budget.
     # Retrying a set of difficult listings must not lock out the whole market.
     def reserve(sid):
         count, _ = tried.get(sid, (0, 0))
         tried[sid] = [count + 1, moment + 1800]
 
-    for key, row in incoming.items():
-        old = rows.get(key)
-        if row is None or (old and (old[8], old[12]) != (row[8], row[12])):
-            # Conflicting total or share count. Do not keep the first result.
-            rows.pop(key, None)
-        elif not old:
-            rows[key] = row
+    valid = verify(incoming) if incoming else {}
     todo = []
-    for code, (key, sid, _) in sorted(mapping.items()):
-        if key in incoming:
-            if key not in saved or key not in rows:
+    for code, (key, sid, _, _) in sorted(mapping.items()):
+        if key in incoming and sid not in disputed:
+            old, row = saved.get(key), incoming[key]
+            if old and row and not _regular(row[5], close, now):
+                continue
+            if row is None or (old and (key not in valid or (old[8], old[12]) != (row[8], row[12]))):
+                # A reused packet cannot settle its own contradiction. Only a
+                # separate request after the usual cooldown may release it.
+                rows.pop(key, None)
+                disputed.add(sid)
+            elif key in valid and (not old or row[5] >= old[5]):
+                rows[key] = row
+            if not old or key not in rows:
                 reserve(sid)
             continue
         count, retry_at = tried.get(sid, (0, 0))
@@ -182,9 +198,11 @@ def collect(path, day, mapping, batches, saved, now, stop=None):
                         break
                     continue
                 found = _parse((data,), {c: mapping[c] for c in codes}, day)
-                rows.update({key: row for key, row in found.items() if row})
+                for key in verify(found) if found else ():
+                    rows[key] = found[key]
+                    disputed.discard(found[key][0])
         finally:
             feeds.close()
     if todo or incoming:
-        save_json(attempt, dict(day=day, securities=tried))
+        save_json(attempt, dict(day=day, securities=tried, disputed=sorted(disputed)))
     return rows

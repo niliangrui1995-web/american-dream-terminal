@@ -9,7 +9,7 @@ import duckdb
 import daily_store as store
 import intraday
 from listing_history import install_boundaries
-from market_paths import DATA, FILES, SERVICE
+from market_paths import DATA, FILES, SERVICE, require_ready, updates_db
 import security_master as identities
 
 
@@ -24,20 +24,22 @@ def compressed(data):
 class Snapshot:
     """Load the search index once. Use a separate DuckDB connection on each cache miss."""
 
-    def __init__(self, dbfile=store.DB, *, data_dir=None):
-        self.dbfile = dbfile
+    def __init__(self, dbfile=None, *, data_dir=None):
+        self.dbfile = updates_db(data_dir, dbfile)
         self.data_dir = data_dir
         self.files = FILES if data_dir is None else {
             k: (data_dir / path.name, flag) for k, (path, flag) in FILES.items()
         }
         root = data_dir or DATA
+        require_ready(root)
         with (root / "reports/stocks.csv").open(encoding="utf-8-sig", newline="") as f:
             stocks = {r["symbol"]: r for r in csv.DictReader(f)}
         with (root / "代码覆盖表.csv").open(encoding="utf-8-sig", newline="") as f:
             indices = {r["代码"]: r["证券名称"] for r in csv.DictReader(f) if r["类型"] == "指数"}
         self.items = {}
-        self.issue_stamp = identities.stamp(dbfile)
-        self.directory_day, self.issues = identities.directory(dbfile)
+        self.issue_stamp = identities.stamp(self.dbfile)
+        self.directory_day, self.issues = identities.directory(self.dbfile)
+        self.static_stocks = {s: r for s, r in stocks.items() if "s:" + s not in self.issues}
         self.base_trades = {}
         self.sparks = {}
         self.tails = {}
@@ -92,6 +94,7 @@ class Snapshot:
                     )
         self.original = self.items.copy()
         self.base_closes = self.sparks.copy()
+        self.trades = self.base_trades.copy()
         self._build(updates)
 
     def refreshed(self):
@@ -110,7 +113,9 @@ class Snapshot:
         other.repaired = self.repaired
         other.original, other.base_closes = self.original, self.base_closes
         other.base_trades = self.base_trades
+        other.trades = self.trades.copy()
         other.issue_stamp, other.directory_day, other.issues = self.issue_stamp, self.directory_day, self.issues
+        other.static_stocks = self.static_stocks
         other.baseline = self.baseline
         other.items, other.sparks = self.items.copy(), self.sparks.copy()
         other.tails = self.tails.copy()
@@ -118,8 +123,11 @@ class Snapshot:
         return other
 
     def _build(self, updates):
-        additions = store.listings(self.dbfile) if updates.keys() - self.items.keys() else {}
+        additions = store.listings(self.dbfile) if updates else {}
         for key, (added, rows, first) in updates.items():
+            if key in additions and identities.listing_conflict(
+                    additions[key], self.directory_day, self.issues.get(key), self.static_stocks.get(key[2:])):
+                raise ValueError(f"{key} {identities.CATALOG_CONFLICT}")
             if key not in self.items:
                 if key in self.issues:
                     issue = self.issues[key]
@@ -150,13 +158,14 @@ class Snapshot:
                 close=closes[-1],
                 prev=closes[-2] if len(closes) > 1 else None,
             )
+        # A directory or volume revision rebuilds the entire snapshot in refreshed().
+        # An append only affects the tickers returned by new_closes.
         identities.identify(self.items, self.issues)
         for key, day in self.repaired:
             if key in self.items:
                 self.items[key] = dict(self.items[key], repairedZeroDay=day)
-        self.trades = self.base_trades.copy()
-        for key, latest in store.traded_closes(self.dbfile, self.version, self.issues).items():
-            self.trades[key] = sorted(self.trades.get(key, []) + latest)[-2:]
+        for key, latest in store.traded_closes(self.dbfile, self.version, self.issues, keys=updates).items():
+            self.trades[key] = sorted(self.base_trades.get(key, []) + latest)[-2:]
         self.asof = max(item["last"] for item in self.items.values())
         payload = encode(dict(asof=self.asof, items=list(self.items.values()), version=self.version,
                               volumeRevision=getattr(self, "volume_revision", 0),

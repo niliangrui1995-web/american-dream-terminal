@@ -1,6 +1,10 @@
 """Shared snapshot boundaries and reproducible input manifest for both screen and audit."""
+from bisect import bisect_left
+from contextlib import ExitStack
 from datetime import datetime
+from functools import lru_cache
 import hashlib
+import json
 from pathlib import Path
 
 import duckdb
@@ -13,13 +17,35 @@ import daily_store as store
 import market_cap
 from market_sessions import sessions
 import point_in_time as history
-from screen_data import HOME, market_close
+from screen_data import HOME, market_close, read_json, save_json
 import security_master as identities
+import session_evidence
+import volume_review
 
 INPUT = store.ROOT / "data" / "美股日线.parquet"
 PERIODS = {1: 120, 2: 250, 3: 50}
-SCHEMA = 8
+SCHEMA = 9
 MIN_MARKET_CAP_USD = 10_000_000_000
+FIELDS = {"o": 1, "h": 2, "l": 4, "c": 8, "v": 16}
+RANK_FIELDS = {n: 1 << (4+channel) for channel, n in PERIODS.items()}
+ENDPOINT = FIELDS["c"] | FIELDS["v"]
+ALL_FIELDS = sum(FIELDS.values())
+
+
+def adjusted_prices(prices, factors):
+    """Quote comparisons use 15 significant digits after a binary adjustment.
+
+    A computed split product can contain an extra binary digit (10.05 × 0.1
+    becomes 1.0050000000000001). Never round an unadjusted quote, a literal
+    cutoff, a share count or an intermediate formula to this precision.
+    """
+    changed = factors != 1
+    result = prices * factors
+    if changed.any():
+        values = result[changed]
+        scale = 10. ** np.clip(14 - np.floor(np.log10(values)), -290, 290)
+        result[changed] = np.rint(values * scale) / scale
+    return result
 
 
 def stock_day(snapshot):
@@ -40,10 +66,198 @@ def check_cutoff(snapshot):
                 raise ValueError("成交量证据已变化，等待新一轮计算")
 
 
-def fingerprint(snapshot, root=HOME, source=INPUT):
+def current_prints(snapshot, day, entries, receipts):
+    """An older restored market batch cannot withdraw a newer observation."""
+    fresh = market_cap.screen_closes(snapshot, day)
+    if not fresh:
+        return {}, None
+    batch = market_cap._source_record(market_cap.cache_path(snapshot, day).parent, day)
+    if not batch:
+        return {}, None
+    captured = datetime.fromisoformat(batch[1]).timestamp()
+    fresh = close_review.current_observations(
+        fresh, captured, entries or {}, receipts or {}, lambda k: snapshot.items.get(k, {}).get("securityId"))
+    return fresh, captured
+
+
+def retained_print(entries, key, sid, close, volume):
+    """Recheck just the contested fields against the current unadjusted bar."""
+    record = entries.get(key)
+    if record and record["securityId"] == sid:
+        return (record["c"][1] if "c" in record else close,
+                record["v"][1] if "v" in record else volume)
+
+
+def save_late(root, day, review, entries, previous):
+    """Persist only objections the daily updater has not already recorded."""
+    for key, price_volume in review.get("nasdaqDisputes", {}).items():
+        record = entries.get(key)
+        receipt = review.get("screenReceipts", {}).get(key)
+        known = review.get("sourceFields", {}).get(key, {}).get("nasdaq", ())
+        if (record and receipt and receipt["captured"] >= record["captured"]
+                and record["securityId"] == receipt["securityId"] == review.get("conflictIds", {}).get(key)
+                and set(record) - {"securityId", "captured"} <= set(known)
+                and all(record[f][1] == price_volume[i] for i, f in enumerate("cv") if f in record)):
+            del entries[key]
+    if not entries and not previous:
+        return {}
+    proof = dict(day=day, entries=entries, digest=close_review.evidence_digest([day, entries]))
+    if previous != proof:
+        save_json(close_review.late_path(root, day), proof)
+    return proof
+
+
+def _prior_late(root, day):
+    folder = close_review.late_path(root, day).parent
+    if folder.is_dir():
+        yield from (p for p in sorted(folder.glob("????-??-??.json")) if p.stem < day)
+
+
+@lru_cache(maxsize=4096)
+def _late_digest(path, content_hash):
+    # Cache only the canonical checksum, never a whole market batch.
+    return close_review.evidence_digest(close_review.read_late(path))
+
+
+def _dated_reviews(snapshot, day, acknowledgements):
+    """Keep only unresolved evidence for the same issue. Pre-ID records use the dated directory."""
+    if not snapshot.dbfile.is_file():
+        return
+    with ExitStack() as stack:
+        db = stack.enter_context(store.connect(snapshot.dbfile))
+        directory = None
+        path = identities.path_for(snapshot.dbfile)
+        for name, raw in db.execute("""SELECT name,value FROM metadata
+                WHERE name >= 'close:' AND name < ? ORDER BY name""", ("close:"+day,)):
+            when, review = name[6:], json.loads(raw)
+            acknowledgements[when] = review.get("screenReceipts", {})
+            for key, reason in sorted(close_review.conflicts(review).items()):
+                item = snapshot.items.get(key)
+                if not item or when < max(item.get("first", ""), item.get("issueStart", "")):
+                    continue
+                zero = review.get("zeroPending", {}).get(key)
+                sid = (zero or {}).get("securityId") or review.get("conflictIds", {}).get(key)
+                if not sid and path.is_file():
+                    if directory is None:
+                        directory = stack.enter_context(store.connect(path))
+                    row = directory.execute("SELECT sid FROM observations WHERE day=? AND ticker=?",
+                                            (when, key)).fetchone()
+                    sid = row[0] if row else None
+                current = history.sid_of(item)
+                if sid and sid != current:
+                    continue
+                fields = review.get("conflictFields", {}).get(key)
+                if not fields:
+                    fields = [k for k, label in zip("ohlcv", ("开盘价", "最高价", "最低价", "收盘价", "成交量"))
+                              if label in reason]
+                # A disputed zero can change whether this was a trading bar at all.
+                flags = ALL_FIELDS if zero is not None else sum(FIELDS[k] for k in set(fields) if k in FIELDS)
+                yield when, key, current, flags or ALL_FIELDS, reason
+
+
+def _prior_quotes(root, day):
+    folder = root / "closing_quotes"
+    if folder.is_dir():
+        for path in sorted(folder.glob("????-??-??.json")):
+            if path.stem < day:
+                yield path
+
+
+def _evidence_signature(snapshot, root, day):
+    quotes = [(p.stem, store.file_hash(p)) for p in _prior_quotes(root, day)]
+    receipts = None
+    if snapshot.dbfile.is_file() and getattr(snapshot, "directory_day", "") == day:
+        with store.connect(snapshot.dbfile) as db:
+            receipts = (session_evidence.empty_receipts(db, day),
+                        sorted(session_evidence.confirmed(db, day, snapshot.issues)))
+    acknowledgements = {}
+    reviews = list(_dated_reviews(snapshot, day, acknowledgements))
+    late = [(p.stem, _late_digest(p, store.file_hash(p)), close_review.evidence_digest(acknowledgements.get(p.stem, {})))
+            for p in _prior_late(root, day)]
+    return history.checksum([reviews, quotes, receipts, late])
+
+
+def disputed_inputs(snapshot, root, pool, dates, x, t, cuts):
+    """One field mask per bar, computed on unadjusted, identity-bound observations.
+
+    Never remove a disputed bar and shift REF offsets. A rank depends on two
+    close/volume endpoints, not on every price between those endpoints.
+    """
+    flags = np.zeros(len(t), dtype=np.uint8)
+    positions = {d: i for i, d in enumerate(dates)}
+    slots = {symbol: i for i, symbol in enumerate(pool)}
+
+    def locate(symbol, when):
+        slot = slots.get(symbol)
+        if slot is None or when not in positions:
+            return None
+        lo, hi = cuts[slot:slot+2]
+        target = positions[when]
+        index = bisect_left(t, target, lo, hi)
+        return index if index < hi and t[index] == target else None
+
+    baseline = getattr(snapshot, "baseline", {}).get("s")
+    for key in market_cap.base_volume_batch(snapshot)[1]:
+        index = locate(key[2:], baseline)
+        if index is not None:
+            flags[index] |= FIELDS["v"]
+    acknowledgements = {}
+    for when, key, _, mask, _ in _dated_reviews(snapshot, dates[-1], acknowledgements):
+        index = locate(key[2:], when)
+        if index is not None:
+            flags[index] |= mask
+    for path in _prior_late(root, dates[-1]):
+        when = path.stem
+        if when not in positions:
+            continue
+        entries = close_review.late_entries(close_review.read_late(path), when, acknowledgements.get(when, {}))
+        for key in entries:
+            item = pool.get(key[2:])
+            if not item or when < item.get("issueStart", ""):
+                continue
+            index = locate(key[2:], when)
+            if index is None:
+                continue
+            c, v = x["c"][index], x["v"][index]
+            ref = retained_print(entries, key, history.sid_of(item), c, v)
+            fields = close_review.nasdaq_fields(c, v, ref)
+            if fields:
+                flags[index] |= ALL_FIELDS if not v else sum(FIELDS[f] for f in fields)
+    for path in _prior_quotes(root, dates[-1]):
+        when = path.stem
+        if when not in positions:
+            continue
+        quotes = volume_review.confirmed_quotes(snapshot, when, read_json(path))
+        for symbol, record in quotes.items():
+            item = pool.get(symbol)
+            if not item or record.get("securityId") != history.sid_of(item) or when < item.get("issueStart", ""):
+                continue
+            index = locate(symbol, when)
+            if index is None:
+                continue
+            c, v = x["c"][index], x["v"][index]
+            if record.get("price") != c or record.get("volume") != v:
+                flags[index] |= quote_conflicts(record, c, v, when)
+    # A zero contradicted by any positive print might be an entire missing
+    # trading day. Preserve its slot so REF cannot skip across the dispute.
+    flags[(x["v"] == 0) & ((flags & FIELDS["v"]) != 0)] |= ALL_FIELDS
+    for index in np.flatnonzero(flags & ENDPOINT):
+        flags[index] |= sum(RANK_FIELDS.values())
+        end = cuts[x["slot"][index]+1]
+        for n, field in RANK_FIELDS.items():
+            target = t[index]+n
+            i = bisect_left(t, target, index, end)
+            if i < end and t[i] == target:
+                flags[i] |= field
+    return flags
+
+
+def screen_identity(snapshot, root=HOME, source=INPUT):
     day = stock_day(snapshot)
     files = [source, root / "strategy.tdx", root / "strategy.json", root / "closing_quotes" / (day + ".json"),
-             root / "sources" / "funds.csv", *ledger_files(root), market_cap.cache_path(snapshot, day)]
+             root / "sources" / "funds.csv", *ledger_files(root), market_cap.cache_path(snapshot, day),
+             market_cap.cache_path(snapshot, day).with_name("source.json"),
+             market_cap.cache_path(snapshot, day).with_name("base-source.json")]
     files.append(market_cap.backup_path(snapshot, day))
     base_day = getattr(snapshot, "baseline", {}).get("s")
     if base_day and base_day != day:
@@ -52,15 +266,24 @@ def fingerprint(snapshot, root=HOME, source=INPUT):
         "screener", "screen_inputs", "daily_store", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
         "tencent_caps",
         "security_master", "price_basis", "point_in_time", "close_review", "volume_review", "verify_screen", "universe",
-        "market_sessions", "screen_publication", "screen_review", "zero_review", "strategy_modes", "quote_identity", "verify_rules")]
+        "market_sessions", "session_evidence", "screen_publication", "screen_review", "zero_review", "strategy_modes",
+        "quote_identity", "verify_rules")]
     # A Git checkout resets mtimes even on a UI-only release. Read editable
     # rules afresh, including equal-length edits that preserve their timestamps.
     data = [(f.name, store.file_hash(f) if f.suffix == ".parquet" else hashlib.sha256(f.read_bytes()).hexdigest())
             for f in files if f.is_file()]
     key = (SCHEMA, MIN_MARKET_CAP_USD, day, snapshot.version, getattr(snapshot, "issue_stamp", 0),
            getattr(snapshot, "directory_day", ""), getattr(snapshot, "volume_revision", 0),
-           history.signature(root, day), close_review.inputs(close_review.current(snapshot, day)), data)
-    return hashlib.sha256(str(key).encode()).hexdigest()
+         history.signature(root, day), close_review.inputs(close_review.current(snapshot, day)),
+         _evidence_signature(snapshot, root, day), data)
+    # A screen can add evidence for today. Keep the other inputs frozen
+    # across that atomic write instead of accepting a new market generation.
+    path = close_review.late_path(root, day)
+    return hashlib.sha256(str(key).encode()).hexdigest(), close_review.read_late(path) if path.is_file() else {}
+
+
+def fingerprint(snapshot, root=HOME, source=INPUT):
+    return close_review.evidence_digest(screen_identity(snapshot, root, source))
 
 
 def market_rows(snapshot, pool, source=INPUT):
@@ -130,22 +353,28 @@ def calendar_index(dates, day):
     return days, positions
 
 
-def quality(record, price, vol, day):
+def quote_conflicts(record, price, vol, day):
     """Only an independent print from the same close can invalidate a bar."""
     if not record or record.get("asof") != day:
-        return ""
+        return 0
     stamp = record.get("time")
     if stamp or record.get("source") == "tencent_us":
         try:
             when = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
         except (ValueError, TypeError):
-            return ""
+            return 0
         if when.date().isoformat() != day or stamp < market_close(day):
-            return ""
+            return 0
+    fields = 0
     if (type(record.get("price")) not in (float, int) or not np.isfinite(record["price"])
             or record["price"] <= 0 or close_review.price_conflict(price, record["price"])):
-        return "两源收盘价不符"
+        fields |= FIELDS["c"]
     if (type(record.get("volume")) not in (int, float) or not np.isfinite(record["volume"])
-            or record["volume"] < 0 or abs(record["volume"] - vol) > max(100, .03 * vol)):
-        return "两源成交量不符"
-    return ""
+            or record["volume"] < 0 or close_review.volume_conflict(vol, record["volume"])):
+        fields |= FIELDS["v"]
+    return fields
+
+
+def quality(record, price, vol, day):
+    fields = quote_conflicts(record, price, vol, day)
+    return "两源收盘价不符" if fields & FIELDS["c"] else "两源成交量不符" if fields else ""

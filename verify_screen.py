@@ -2,6 +2,8 @@
 import argparse
 from bisect import bisect_left, bisect_right
 from collections import Counter
+import csv
+from itertools import zip_longest
 import json
 from math import floor
 import time
@@ -11,12 +13,14 @@ import numpy as np
 
 import close_review
 import market_cap
-from corporate_actions import Actions, read_table
+from corporate_actions import Actions
 from price_basis import checked_plan
-from point_in_time import sid_of
+from point_in_time import check_membership, sid_of, unrepresented
 from screen_data import HOME, read_json, save_json, stocks
-from screen_inputs import (INPUT, MIN_MARKET_CAP_USD, PERIODS, calendar_index, fingerprint, market_rows, quality,
-                           validate_rows)
+from screen_publication import CSV_RUN, csv_header
+from screen_inputs import (ENDPOINT, FIELDS, INPUT, MIN_MARKET_CAP_USD, PERIODS, RANK_FIELDS, adjusted_prices, calendar_index,
+                           current_prints, disputed_inputs, fingerprint, market_rows, quality, retained_print,
+                           screen_identity, validate_rows)
 from strategy_modes import strategies
 import verify_rules
 import volume_review
@@ -25,6 +29,47 @@ import volume_review
 def check(flag, message):
     if not flag:
         raise ValueError(message)
+
+
+def _verify_csv(path, header, expected):
+    # DictReader would hide duplicated headings. Require the raw dimensions,
+    # order, exact serialized numbers, empty fields and row count instead.
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as source:
+            rows = csv.reader(source, strict=True)
+            check(next(rows, None) == header and len(set(header)) == len(header),
+                  f"CSV {path.name} 列名或列序不符")
+            for i, (actual, record) in enumerate(zip_longest(rows, expected), 2):
+                check(actual is not None and record is not None and len(actual) == len(header) == len(record),
+                      f"CSV {path.name} 第 {i} 行缺失、重复或列数不符")
+                for column, value, saved in zip(header, record, actual, strict=True):
+                    if saved != ("" if value is None else str(value)):
+                        raise ValueError(f"CSV {path.name} 第 {i} 行「{column}」与核验结果不一致")
+    except (OSError, UnicodeError, csv.Error) as exc:
+        raise ValueError(f"CSV {path.name} 缺失或无法解析") from exc
+
+
+def verify_exports(output, report, ledger=None):
+    meta = report["meta"]
+    header = csv_header(meta)
+    status = {"pass":"入选", "fail":"未入选", "review":"待核查"}
+    batch = [meta["strategyId"], meta["drawdownMode"], "初选" if report["preliminary"] else "终核",
+             time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(report["generated"])), report["signature"]]
+
+    def expected(row):
+        basis = market_cap.cap_basis(meta) if row["marketCap"] else ""
+        return [report["day"], row["symbol"], status[row["status"]], " + ".join(row["hits"]),
+                row["close"], row["volume"], *(row["rps"+str(n)] for n in (50, 120, 250)),
+                row["first"], row["last"], row["bars"], row["tradedBars"],
+                " / ".join(row["issues"]), " / ".join(row["notes"]), row["securityId"],
+                row["marketCap"], MIN_MARKET_CAP_USD, *row["values"], basis, *batch]
+
+    for name, state in (("screen.csv", None), ("selected.csv", "pass"), ("review.csv", "review")):
+        rows = (expected(r) for r in report["rows"] if not state or r["status"] == state)
+        _verify_csv(output/name, header, rows)
+    if ledger is not None:
+        _verify_csv(output/"price_review.csv", ["代码", "日期", "提示", *CSV_RUN],
+                    ([*entry, *batch] for entry in ledger))
 
 
 def rank_by_sort(changes):
@@ -42,10 +87,28 @@ def rank_by_sort(changes):
     return result
 
 
+def _prior_ranks(path, day, symbols):
+    """Read a bounded range from the symbol-sorted export only on a historical lookup."""
+    result = {}
+    with duckdb.connect(config={"threads": 3, "memory_limit": "192MB"}) as db:
+        cursor = db.execute("""SELECT symbol,date_et::VARCHAR,rps50,rps120,rps250
+            FROM read_parquet(?) WHERE symbol BETWEEN ? AND ? AND date_et<?::DATE
+            AND (rps50 IS NOT NULL OR rps120 IS NOT NULL OR rps250 IS NOT NULL)""",
+                            [str(path), symbols[0], symbols[-1], day])
+        while records := cursor.fetchmany(4096):
+            for symbol, when, short, medium, long in records:
+                by_day = result.setdefault(symbol, {})
+                check(when not in by_day, f"{symbol} {when} 历史排名重复")
+                # EXTDATA_USER channel order is 120, 250, 50.
+                by_day[when] = (medium, long, short)
+    return result
+
+
 def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     if report is None:
         report = read_json(root / "latest.json")
-    check(report and report["signature"] == fingerprint(snapshot, root, source), "结果缺失或已经过期")
+    identity = screen_identity(snapshot, root, source)
+    check(report and report["signature"] == close_review.evidence_digest(identity), "结果缺失或已经过期")
     day = report["day"]
     check(report["meta"].get("minMarketCap") == MIN_MARKET_CAP_USD, "最低市值条件不一致")
     check(report["meta"].get("excludeUSDepositary") is True, "未执行美国存托股排除规则")
@@ -61,8 +124,11 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     if output is None:
         output = root / "preview" if report.get("preliminary") else root
     review = close_review.current(snapshot, day)
-    conflicts = close_review.conflicts(review)
     pool = dict(sorted(stocks(snapshot, root).items()))
+    conflicts = close_review.conflicts(review, items=snapshot.items)
+    late = close_review.late_entries(identity[1], day, review.get("screenReceipts", {}))
+    check_membership(snapshot, day, pool, preview=report["preliminary"], pending=unrepresented(snapshot, root))
+    secondary, _ = current_prints(snapshot, day, late, review.get("screenReceipts"))
     rows = {r["symbol"]: r for r in report["rows"]}
     check(len(rows) == len(pool) == len(report["rows"]) and set(rows) == set(pool), "股票池不一致")
     check(Counter(r["status"] for r in rows.values()) == report["counts"], "状态计数不一致")
@@ -72,18 +138,36 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     x = market_rows(snapshot, pool, source)
     cuts = validate_rows(x, len(pool))
     dates, t = calendar_index(x["d"], day)
+    disputed = disputed_inputs(snapshot, root, pool, dates, x, t, cuts)
     check(dates[-1] == day <= book.through, "公司行动或交易日历未覆盖截点")
     returns = {n: {} for n in PERIODS.values()}
     selected = set()
     scalar_checks = 0
     other_status = {}
+    ledger = []
+    branches = {r.name:i for i,r in enumerate(rules) if r.name in meta["branches"]}
+    symbols = tuple(pool)
+    batch_size = 64
+    prior_start, prior_rows = -1, {}
     for j, (sym, item) in enumerate(pool.items()):
         r = rows[sym]
         lo, hi = cuts[j:j+2]
         ts = dates[t[lo:hi]].tolist()
         prices = x["c"][lo:hi]
         volumes = x["v"][lo:hi]
-        plan = checked_plan(book, sym, ts, x["o"][lo:hi], prices, volumes, snapshot.baseline["s"])
+        pending = disputed[lo:hi]
+        plan = checked_plan(book, sym, ts, x["o"][lo:hi], prices, volumes, snapshot.baseline["s"],
+                            issue_start=item.get("issueStart"))
+        # Reconstruct uncertain dividend steps from the original observations,
+        # independently of the batch's adjusted-price and rank masks.
+        cash_steps = []
+        for idx, _, _, kind, *_ in plan.events:
+            if kind != "cash":
+                continue
+            trade = next((i for i in range(idx-1, -1, -1) if volumes[i] > 0), idx-1)
+            if (pending[trade] | pending[idx-1]) & FIELDS["c"]:
+                cash_steps.append(idx)
+        ledger.extend((sym, d, msg) for d, msg in (*plan.warnings, *plan.issues))
         check(sid_of(item) == r["securityId"], f"{sym} 证券身份有变更")
         cap = caps.get(item["id"])
         check(r["marketCap"] == cap, f"{sym} 市值与当日快照不一致")
@@ -95,10 +179,17 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
               r["volume"] == volumes[-1], f"{sym} 原始行情不一致")
         ref = quotes.get(sym, {})
         bad = quality(ref, prices[-1], volumes[-1], day) or conflicts.get(item["id"])
+        if ts[-1] == day:
+            observed = secondary.get(item["id"]) or retained_print(
+                late, item["id"], sid_of(item), prices[-1], volumes[-1])
+            bad = bad or close_review.nasdaq_fields(prices[-1], volumes[-1], observed)
         eligible = (not bad and ts[-1] == day and volumes[-1] > 0 and not item.get("identityIssue")
                     and (not ref or ref.get("securityId") == sid_of(item)))
         check((r["status"] == "review") == bool(r["issues"]), f"{sym} 待核状态不一致")
         check(r["status"] in ("pass","review","fail"), f"{sym} 状态无效")
+        check(r["hits"] == [name for name in meta["branches"]
+                            if r["status"] == "pass" and r["values"][branches[name]] == 1],
+              f"{sym} 入选路径与公式不一致")
         changed = comparison["changes"].get(sym, {}) if comparison else {}
         alt_status = changed.get("status", r["status"])
         if alternate:
@@ -108,38 +199,52 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
             floor_day = max([plan.usable_from, *(d for d, _ in plan.issues)])
             start = bisect_left(ts, floor_day)
             data, valid = verify_rules.adjusted_inputs(
-                {k:v[lo:hi] for k,v in x.items()}, start, len(ts), plan.events)
+                {k:v[lo:hi] for k,v in x.items()}, start, len(ts), plan.events,
+                pending[start:] if pending.any() else None)
+            rank_flags = pending[start:][valid]
+            if cash_steps:
+                before = int(valid[:max(0, max(cash_steps)-start)].sum())
+                for field in "OHLC":
+                    data[field][:before] = [verify_rules.DISPUTED]*before
+                sessions = t[lo+start:hi][valid]
             prior = None
 
             def external(channel, i):
-                nonlocal prior
+                nonlocal prior, prior_start, prior_rows
                 n = PERIODS.get(channel)
                 if not n:
                     return None
+                if rank_flags[i] & RANK_FIELDS[n]:
+                    return verify_rules.DISPUTED
+                if cash_steps and any(sessions[i]-n < t[lo+step] <= sessions[i] for step in cash_steps):
+                    return verify_rules.DISPUTED
                 if i == len(data["C"]) - 1:
                     value = r["rps"+str(n)]
                 elif report["history"].get("priorDays"):
                     if prior is None:
-                        with duckdb.connect() as db:
-                            old = db.execute("""SELECT date_et::VARCHAR,rps50,rps120,rps250
-                                FROM read_parquet(?) WHERE symbol=? AND date_et<?::DATE""",
-                                [str(output/"rps.parquet"), sym, day]).fetchall()
-                        by_day = {d: dict(zip((50,120,250), values)) for d, *values in old}
-                        prior = [by_day.get(d,{}) for d, keep in zip(ts[start:],valid,strict=True) if keep]
-                    value = prior[i].get(n)
+                        first = j // batch_size * batch_size
+                        if first != prior_start:
+                            prior_rows.clear()
+                            prior_start = first
+                            prior_rows = _prior_ranks(output/"rps.parquet", day, symbols[first:first+batch_size])
+                        by_day = prior_rows.pop(sym, {})
+                        prior = [by_day.get(d) for d, keep in zip(ts[start:], valid, strict=True) if keep]
+                    value = prior[i][channel-1] if prior[i] is not None else None
                 else:
                     return None
                 return None if value is None else round(value*10)
 
             if not r["issues"]:
-                scalar_checks += verify_rules.compare(rules,r["values"],data,external,sym)
+                scalar_checks += verify_rules.compare(rules,r["values"],data,external,sym,
+                                                      strict=meta["requireAll"])
                 check(r["status"] == ("pass" if r["values"][-1] == 1 and cap is not None
                                        and cap >= MIN_MARKET_CAP_USD else "fail"), f"{sym} 选股状态不一致")
             if alternate and (alt_status == "pass" or r["status"] == "pass"):
                 alt = r["values"].copy()
                 for pos, value in changed.get("columns", ()):
                     alt[pos] = value
-                scalar_checks += verify_rules.compare(alternate[0],alt,data,external,sym)
+                scalar_checks += verify_rules.compare(alternate[0],alt,data,external,sym,
+                                                      strict=alternate[1]["requireAll"])
                 check((alt_status == "pass") == (not changed.get("issues", r["issues"]) and alt[-1] == 1
                         and cap is not None and cap >= MIN_MARKET_CAP_USD), f"{sym} 对照模式信号不符")
         if r["status"] == "pass":
@@ -171,14 +276,16 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
                 continue
             start = dates[-n-1]
             k = bisect_left(ts, start)
-            if (ts[k] != start or not volumes[k] or plan.usable_from > start or
+            if (ts[k] != start or not volumes[k] or pending[k] & ENDPOINT or plan.usable_from > start or
+                    any(k < step for step in cash_steps) or
                     any(start < d <= day for d, _ in plan.issues)):
                 continue
             factor = 1.
             for index in sorted(multipliers, reverse=True):
                 if index > k:
                     factor *= multipliers[index]
-            returns[n][sym] = float(prices[-1] / (prices[k] * factor) - 1)
+            anchor = adjusted_prices(prices[k:k+1], np.array([factor]))[0] if factor != 1 else prices[k]
+            returns[n][sym] = float(prices[-1] / anchor - 1)
     with duckdb.connect(config={"threads": 3}) as db:
         data = db.execute("SELECT symbol,rps50,rps120,rps250 FROM read_parquet(?) WHERE date_et=?::date",
                           [str(output / "rps.parquet"), day]).fetchall()
@@ -197,20 +304,7 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         check(Counter(other_status.values()) == comparison["counts"] and
               sorted(other-selected) == comparison["added"] and sorted(selected-other) == comparison["removed"],
               "对照模式证券数量或差异不符")
-    csv_rows = read_table(output / "selected.csv")
-    check(len(selected) == len(csv_rows) and {r["代码"] for r in csv_rows} == selected,
-          "入选 CSV 与终端名单不一致")
-    check(all(r["美东日期"] == day == r["末日"] and
-              r["批次"] == report["signature"] and r["策略版本"] == meta["strategyId"] and
-              r["回撤模式"] == meta["drawdownMode"] and
-              r["核验状态"] == ("初选" if report.get("preliminary") else "终核") and
-              r["生成时间（UTC）"] == time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(report["generated"])) and
-              r["证券 ID"] == rows[r["代码"]]["securityId"] and
-              float(r["成交股数"]) == rows[r["代码"]]["volume"] and
-              r["市值日期依据"] == market_cap.cap_basis(report["meta"]) and
-              r["市值（美元）"] == str(caps.get("s:" + r["代码"])) and
-              r["最低市值（美元）"] == str(MIN_MARKET_CAP_USD) for r in csv_rows),
-          "入选 CSV 日期、证券身份、成交量或市值与当日快照不一致")
+    verify_exports(output, report, ledger)
     check(report["signature"] == fingerprint(snapshot, root, source), "校验时行情或公式发生变化")
     details = dict(day=day, symbols=len(rows), ranked=samples, checked=len(rows)*len(returns),
                    selected=len(selected), rules=len(rules), scalarChecks=scalar_checks,

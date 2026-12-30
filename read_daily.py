@@ -8,21 +8,26 @@ import sys
 import csv
 import duckdb
 import daily_store as store
+from market_paths import require_ready, updates_db
 import security_master as identities
+
+IDENTITY_FIELDS = ["security_id", "identity_issue"]
 
 
 def source_bars(
-    symbol, start="0001-01-01", end=None, index=False, *, dbfile=store.DB, data_dir=store.ROOT / "data",
-    precise=False
+    symbol, start="0001-01-01", end=None, index=False, *, dbfile=None, data_dir=store.ROOT / "data",
+    precise=False, _directory=None
 ):
     end = end or date.max
+    require_ready(data_dir)
+    dbfile = updates_db(data_dir, dbfile)
     symbol = symbol.strip().upper()
     book, masked, version = {}, (), 0
     if dbfile.is_file():
         with store.connect(dbfile) as updates:
             version = updates.execute("SELECT coalesce(max(seq),0) FROM bars").fetchone()[0]
     if not index:
-        book = identities.directory(dbfile)[1]
+        directory_day, book = identities.directory(dbfile) if _directory is None else _directory
         start = max(str(start), identities.effective_start("s:" + symbol, book))
         masked = store.replacement_keys(dbfile, version, book, base=data_dir / "美股日线.parquet")
     if index:
@@ -44,7 +49,7 @@ def source_bars(
             baseline = str(db.execute("SELECT max(date_et) FROM raw_base").fetchone()[0])
             d, c, v, src = (columns.index(k) for k in ("date_et", "close", "volume", "source"))
             issue = book[key]
-            item = dict(securityId=issue.sid, identityIssue=issue.status,
+            item = dict(securityId=issue.sid, identityIssue=issue.status, name=issue.name, issueStart=issue.start,
                         first=str(rows[0][d]), last=str(rows[-1][d]))
             view = SimpleNamespace(dbfile=dbfile, files={"s": (path, None)}, baseline={"s": baseline},
                                    items={key: item})
@@ -55,14 +60,29 @@ def source_bars(
                     last[v] = entry[3]
                     rows[-1] = tuple(last)
         extra = store.read_rows(key, path=dbfile, start=start, end=end, version=version, book=book)
-        if not extra:
-            return columns, rows
         category = "index"
+        issue = book.get(key)
+        conflict = False
         if not index:
-            with (data_dir / "reports/stocks.csv").open(encoding="utf-8-sig", newline="") as f:
-                category = next((r["category"] for r in csv.DictReader(f) if r["symbol"] == symbol), None)
-            if not category:
-                category = store.listings(dbfile).get("s:" + symbol, {}).get("category", "other")
+            listing = store.listings(dbfile).get(key)
+            old = None
+            report = data_dir / "reports/stocks.csv"
+            if not book and (extra or listing) and report.is_file():
+                with report.open(encoding="utf-8-sig", newline="") as f:
+                    old = next((r for r in csv.DictReader(f) if r["symbol"] == symbol), None)
+            conflict = identities.listing_conflict(listing, directory_day, issue, old)
+        if conflict:
+            if precise:
+                raise ValueError(f"{key} {identities.CATALOG_CONFLICT}")
+            category = None
+        elif issue and "asset_type" in columns:
+            # Both readers have already clipped rows to this issue's start.
+            # Never inherit a former issuer's category from the static CSV.
+            category = identities.trading_category(issue) if not issue.status else None
+        elif book and not index:
+            category = None
+        elif extra and not index:
+            category = (old or listing or {}).get("category", "other")
         for day, o, h, l, c, v, source in extra:
             row = dict(
                 symbol=symbol,
@@ -81,10 +101,23 @@ def source_bars(
                 else ("split" if source == "marketparquet" else "unknown"),
             )
             rows.append(tuple(row[k] for k in columns))
+        if extra:
+            day_col = columns.index("date_et")
+            rows.sort(key=lambda row: row[day_col])
+        if not index:
+            status = issue.status if issue else identities.UNRESOLVED
+            if conflict:
+                status = identities.CATALOG_CONFLICT
+            sid = issue.sid if issue and not status else None
+            if (book or conflict) and "asset_type" in columns:
+                pos = columns.index("asset_type")
+                rows = [(*row[:pos], category, *row[pos+1:]) for row in rows]
+            columns += IDENTITY_FIELDS
+            rows = [(*row, sid, status) for row in rows]
         return columns, rows
 
 
-def bars(symbol, start="0001-01-01", end=None, index=False, *, dbfile=store.DB,
+def bars(symbol, start="0001-01-01", end=None, index=False, *, dbfile=None,
          data_dir=store.ROOT / "data", basis="source"):
     """Match the chart's split/cash basis, then slice dates. Raw reads retain zeroes."""
     if basis == "source":
@@ -95,7 +128,10 @@ def bars(symbol, start="0001-01-01", end=None, index=False, *, dbfile=store.DB,
     from corporate_actions import Actions
 
     symbol = symbol.strip().upper()
-    columns, rows = source_bars(symbol, dbfile=dbfile, data_dir=data_dir, precise=True)
+    dbfile = updates_db(data_dir, dbfile)
+    directory = identities.directory(dbfile)
+    book = directory[1]
+    columns, rows = source_bars(symbol, dbfile=dbfile, data_dir=data_dir, precise=True, _directory=directory)
     if not rows:
         return columns, rows
     with duckdb.connect() as db:
@@ -109,7 +145,8 @@ def bars(symbol, start="0001-01-01", end=None, index=False, *, dbfile=store.DB,
     from price_basis import checked_plan
     plan = checked_plan(ledger, symbol, dates, np.array([r[offsets["open"]] for r in rows]),
                         np.array([r[offsets["close"]] for r in rows]),
-                        np.array([r[offsets["volume"]] for r in rows]), str(baseline))
+                        np.array([r[offsets["volume"]] for r in rows]), str(baseline),
+                        issue_start=identities.effective_start("s:" + symbol, book))
     start = max([str(start), plan.usable_from, *(d for d, _ in plan.issues)])
     price, volume = plan.arrays(len(rows))
     if basis == "backward":
@@ -129,8 +166,8 @@ def bars(symbol, start="0001-01-01", end=None, index=False, *, dbfile=store.DB,
         row[offsets["volume"]] *= float(volume[i])
         if "adjustment" in columns:
             row[columns.index("adjustment")] = basis
-        out.append((*row, float(price[i]), float(volume[i]), notes))
-    return columns + ["price_factor", "volume_factor", "review_notes"], out
+        out.append((*row[:-2], float(price[i]), float(volume[i]), notes, *row[-2:]))
+    return columns[:-2] + ["price_factor", "volume_factor", "review_notes"] + IDENTITY_FIELDS, out
 
 
 if __name__ == "__main__":

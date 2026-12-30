@@ -1,5 +1,6 @@
 """Offline checks for ten-year index dates, identities, coverage and source selection."""
 
+import hashlib
 import json
 import sqlite3
 import unittest
@@ -112,8 +113,9 @@ class IndexSnapshot(unittest.TestCase):
             updates = data / "updates" / "daily.sqlite3"
             updates.parent.mkdir()
             db = sqlite3.connect(updates)
-            db.execute("CREATE TABLE bars(ticker TEXT,day TEXT)")
-            db.execute("INSERT INTO bars VALUES ('i:VIX1D', '2023-04-25'), ('s:VIX1D','2023-04-24')")
+            db.execute("CREATE TABLE bars(ticker TEXT,day TEXT,open REAL,high REAL,low REAL,close REAL,source TEXT)")
+            db.execute("INSERT INTO bars VALUES ('i:VIX1D','2023-04-25',10,12,8,11,'cboe'),"
+                       " ('s:VIX1D','2023-04-24',1,2,1,2,'stock')")
             db.commit()
             db.close()
             before = updates.read_bytes()
@@ -125,6 +127,11 @@ class IndexSnapshot(unittest.TestCase):
             self.assertEqual(updates.read_bytes(), before)
             self.assertFalse((data / "指数日线.parquet").exists())
             self.assertEqual([summary[k] for k in ("live", "prelaunch", "missing", "sqlite_rows")], [1, 1, 1, 1])
+            proof = json.loads(pd.read_csv(dest / "index_audit.csv").iloc[0].sqlite_evidence)
+            self.assertEqual([p[:2] for p in proof], [[dates[2], "cboe"]])
+            self.assertEqual(len(proof[0][2]), 64)
+            for name in ("指数日线.parquet", "index_audit.csv", "indices.csv", "index_gaps.csv", "index_non_xnys.csv"):
+                self.assertEqual(summary["sha256"][name], hashlib.sha256((dest / name).read_bytes()).hexdigest())
             with duckdb.connect() as con:
                 for filename, expected in (("指数日线.parquet", dates[1]), ("index_prelaunch.parquet", dates[0])):
                     actual = con.execute("SELECT date_et::VARCHAR,volume,asset_type,adjustment FROM read_parquet(?)",

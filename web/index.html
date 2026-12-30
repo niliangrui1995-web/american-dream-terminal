@@ -83,7 +83,7 @@
   </div>
   <img id="arrivalMark" width="33" height="28" src="dream.svg" alt="" aria-hidden="true">
   <header class="top">
-    <button id="showList" class="icon" data-icon="list" aria-label="行情列表" aria-expanded="false"></button>
+    <button id="showList" class="icon" data-icon="list" aria-label="行情列表" aria-controls="side" aria-expanded="false"></button>
     <div class="brand">
       <img width="33" height="28" src="dream.svg" alt="">
       <b aria-label="美国梦"><svg class="wordmark" viewBox="0 0 326 100" fill="currentColor" aria-hidden="true">
@@ -191,7 +191,7 @@
   <nav id="tape" aria-label="主要指数"></nav>
   <div class="work">
     <div id="shade" hidden></div>
-    <aside id="side">
+    <aside id="side" aria-label="行情列表" tabindex="-1">
       <div class="tabs" id="tabs" role="group" aria-label="行情列表">
         <button data-tab="watch" class="on">自选</button><button data-tab="index">指数</button><button data-tab="history">最近</button>
         <button data-tab="screen">入选</button>
@@ -353,6 +353,16 @@
     <div id="peBody"></div>
     <footer>市盈率按股价除以每股收益计算。动态值用 Nasdaq 季度预测估算，与富途采用的标普预测利润口径有差异。盘前、盘后报价不参与计算。</footer>
   </section>
+  <dialog id="unsyncedLogout" class="research" aria-labelledby="logoutTitle" aria-describedby="logoutReason logoutWarning">
+    <h2 id="logoutTitle">还有修改未同步</h2>
+    <p id="logoutReason"></p>
+    <p id="logoutWarning">退出会清除本页尚未同步的修改。你可以留在此页核对，或重试同步后退出。</p>
+    <div>
+      <button id="logoutStay" type="button" autofocus>留在此页</button>
+      <button id="logoutRetry" type="button">重试同步并退出</button>
+      <button id="logoutDiscard" type="button">放弃修改并退出</button>
+    </div>
+  </dialog>
   <dialog id="actionDlg" class="research" aria-labelledby="actionTitle">
     <header class="researchTitle"><h2 id="actionTitle">除权记录</h2><button class="icon" data-dismiss data-icon="close" aria-label="关闭"></button></header>
     <div id="actionBody"></div>
@@ -386,10 +396,11 @@
           </div>
           <button type="button" id="screenCapClear" aria-label="清空市值范围" disabled>清空</button>
         </div>
-        <label><i data-icon="search"></i><input type="search" id="screenFind" aria-label="在选股结果中搜索" placeholder="查代码或公司名"></label>
+        <label><i data-icon="search"></i><input type="search" id="screenFind" aria-label="在选股结果中搜索" aria-describedby="screenScope" placeholder="查代码或公司名"></label>
       </div>
     </div>
     <div id="screenCapNote" role="status" hidden></div>
+    <div id="screenScope" role="status" hidden></div>
     <div id="screenBody">
       <section id="screenLeft" aria-label="选股列表">
         <div id="screenScroll"><table id="screenTable" aria-label="选股结果，按上下键查看依据，回车看 K 线"><thead><tr id="screenCols"></tr></thead><tbody id="screenList"></tbody></table>

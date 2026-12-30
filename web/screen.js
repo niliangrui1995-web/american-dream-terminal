@@ -33,7 +33,7 @@
     return group==='all'||group===r.status;
   }
   const pageSize=80;
-  let report=null, key='rps120', order=-1, page=0, group='pass', current='', rows=[], token=0;
+  let report=null, key='rps120', order=-1, page=0, group='pass', scope='', current='', rows=[], token=0;
   let dictionary=new Map(), fresh=false;
   let primary=null,different=new Set();
   const modeText=m=>({tdx:'通达信兼容',window:'窗口最大回撤',custom:'自定义'})[m]||'';
@@ -89,7 +89,14 @@
   const barHint=r=>r.last!==report.day?'缺少当日日线，末条记录为 '+r.last:
     dayBar(r)?'':'当日没有有效成交量，暂不显示收盘价和成交量';
   const capSource=()=>report.meta.capSource??'Nasdaq';
-  const capBasis=()=>view.capBasis(report.day,report.meta.capAsOf,capSource());
+  function capBasis(){
+    const asOf=report.meta.capAsOf;
+    if(typeof view.capBasis==='function')return view.capBasis(report.day,asOf,capSource());
+    // The old entry script can load this file beside its Nasdaq-only quotes.
+    // Keep its original date checks and never send a fallback amount to it.
+    if(capSource()!=='Nasdaq'||asOf!=null&&asOf!==report.day)return '';
+    return asOf?'Nasdaq 标注':'收盘价量匹配';
+  }
   const amount=r=>{
     if(r.departed)return null;
     const t=sec(r.symbol);
@@ -194,6 +201,7 @@
       ...(different.size?[['difference','入选差异',count('difference'),'主策略与对照模式入选名单的差集']]:[]),
       ['review','待核查',count('review')],['all','股票池',rangedRows.length]];
     if(!sets.some(a=>a[0]===group)&&!(report===primary&&report.review?.comparable&&reviewGroups.has(group)))group='pass';
+    scope=sets.find(([id])=>id===group)?.[1]||reviewGroups.get(group);
     changes();
     screenOnlySingle.parentElement.hidden=!paired;
     $('screenGroupButtons').innerHTML=sets.map(([k,title,n,tip])=>'<button data-group="'+esc(k)+'"'+
@@ -316,6 +324,17 @@
     $('screenPrev').disabled=page===0;
     $('screenNext').disabled=page+1>=pages;
     $('screenSave').disabled=!rows.length||!fresh;
+    const reason=reasons.find(([id])=>id===$('screenReason').value)?.[1];
+    const single=group.startsWith('path:')&&pathNames.has(group.slice(5))&&onlySingle.checked;
+    const summary=[scope,single&&'仅单强',reason,range.active&&'已筛选市值',qty(rows.length)+' 只'].filter(Boolean).join(' · ');
+    const searching=!!$('screenFind').value.trim();
+    const scopeNote=$('screenScope');
+    if(scopeNote){
+      scopeNote.hidden=!searching;
+      scopeNote.textContent=searching?'搜索与导出范围 · '+summary+(pages>1?' · 含所有分页':''):'';
+    }
+    $('screenSave').title='导出 CSV · '+summary+(searching?' · 仅匹配结果':'')+(pages>1?' · 含所有分页':'');
+    $('screenSave').setAttribute('aria-label',$('screenSave').title);
     const active=part.find(r=>r.symbol===current)||part[0];
     display(active);
     if(dialog.open&&active)revealChoice();
@@ -436,6 +455,7 @@
     if(!report)return;
     dictionary=new Map(report.meta.rules.map((r,i)=>[r.name,i]));
     $('screenSub').textContent=report.meta.title+'  /  '+report.day+' 美东 · 前复权'+
+      (typeof view.capBasis!=='function'&&capSource()==='Tencent'?' · 旧版组件无法核对腾讯市值，已隐藏金额，请确认修改已保存后刷新网页':'')+
       (report.meta.excludeUSDepositary?' · 选股与排名排除 ADS/ADR':'')+
       (report.meta.minMarketCap?' · 入选须满足'+capRule(report.meta):'')+
       (report===primary?(report.preliminary?' · 初选':report.step?' · 正式名单':''):' · 仅对照，不归档')+
@@ -443,6 +463,7 @@
     $('screenInfo').textContent='有成交 '+qty(report.covered)+' / '+qty(report.total)+
       '　RPS 样本 50 日 '+qty(report.samples[50])+' · 120 日 '+qty(report.samples[120])+' · 250 日 '+qty(report.samples[250])+
       '　公司行动截至 '+report.eventsThrough+
+      (report.meta.completeWindows?'　严格窗口 · 观测不足转待核查':'')+
       (report.comparison&&!report.pendingCaps?'　主策略 '+qty(primary.counts.pass||0)+' 只 · 对照 '+qty(report.comparison.counts.pass||0)+' 只':'')+
       (report.preliminary?'　初选不写入历史排名':report.history?'　归档股票池 '+(report.history.membershipVerified?'已核验':'待核验')+
         (report.history.pendingListings?.length?' · '+qty(report.history.pendingListings.length)+' 只等候首笔成交':''):'')+
@@ -457,6 +478,8 @@
     pickNotice='等待最新选股结果';
     reviewUI.setReport(null);
     $('screenChanges').hidden=$('screenReview').hidden=true;
+    const scopeNote=$('screenScope');
+    if(scopeNote)scopeNote.hidden=true;
     $('screenSave').disabled=true;
     if(tab==='screen')drawList();
   }
@@ -541,10 +564,11 @@
           if(path)screenBadges.set('s:'+row.symbol,routeTag(both(row)?'双强股':pathName(path),true));
         }
         const entry=cache.get(selected);
-        if(entry&&!isIndex(byId.get(selected))&&chart.item?.id===selected&&
+        if(entry&&(typeof chartPending==='undefined'||chartPending!==selected)&&!isIndex(byId.get(selected))&&chart.item?.id===selected&&
             (entry.ledger?.through||'')<report.eventsThrough){
           entry.ledger=null;
-          select(selected,false,true);
+          await select(selected,false,true,false,options);
+          if(seq!==token||!live())return;
         }
       }
       if(changed||wasFresh!==fresh||catalogChanged){

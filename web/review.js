@@ -133,6 +133,7 @@ function createReview(){
       chart.rows.length>0&&$('notice').hidden;
   }
   function setOpen(value){
+    if(value&&!$('shade').hidden)showList(false);
     expanded=value;
     if(value&&ready(selected))mark(true);
     render();
@@ -223,5 +224,10 @@ function createReview(){
   $('reviewNext').onclick=()=>browseSymbol(1);
   return {setReport,render,chartReady,setOpen,viewed,nextUnread,text,attachSignals,
     restore(){read();if(tab==='screen')drawList();else render()},
-    close(){if(pane.hidden)return false;setOpen(false);return true}};
+    close(restoreFocus=false){
+      if(pane.hidden)return false;
+      setOpen(false);
+      if(restoreFocus)toggle.focus({preventScroll:true});
+      return true;
+    }};
 }

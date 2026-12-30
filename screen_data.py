@@ -11,19 +11,16 @@ from tempfile import NamedTemporaryFile
 import threading
 import time
 
-from daily_sources import ET, Unavailable, qq_code
+from daily_sources import ET, Unavailable, qq_code, quote_matches
 from market_paths import ROOT
 from market_sessions import session_close
+import security_master as identities
+from universe import US_DEPOSITARY
 
 HOME = ROOT / "data" / "screening"
 FEED = "https://huggingface.co/datasets/defeatbeta/yahoo-finance-data/resolve/main/"
 EVENT_FILES = ("stock_split_events", "stock_dividend_events")
 EVENT_LOCK = threading.RLock()
-# Match the issue description, never the ticker or the issuer's country.
-# A hyphenated company name such as ADS-TEC is not a depositary share.
-US_DEPOSITARY = re.compile(
-    r"\bAmerican\s+deposit[oa]ry\b|\bA\.?D\.?[RS]s?\b(?!-)", re.I
-)
 OTHER = re.compile(
     r"\bfunds?\b|\bclosed[- ]end\b|\b(?:corporate|equity|tangible equity) units?\b|"
     r"\b(?:STRATS|CorTS|ZONES|synthetic fixed.income|backed tr certs|PPlus Tr|"
@@ -122,26 +119,51 @@ def parse_closing_quotes(body, day, wanted, *, with_listing=False):
     return {s: v for s, v in result.items() if s not in conflicted}
 
 
-def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, recheck=()):
+def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, recheck=(), snapshot=None):
     """Reuse closing prints. Only request symbols with actual cross-source conflicts."""
     path = root / "closing_quotes" / (day + ".json")
     # Never resolve a vendor-code collision by whichever instrument came last.
     mapping, ambiguous = {}, set()
-    for s in names:
+    book = getattr(snapshot, "issues", {})
+    symbols = set(names)
+    for s in symbols | {key[2:] for key in book}:
         k = qq_code("s:" + s)
         if k and re.fullmatch(r"[A-Z0-9.-]+", k):
             if k in mapping and mapping[k] != s:
                 ambiguous.add(k)
             mapping[k] = s
-    for k in ambiguous:
-        mapping.pop(k)
+    mapping = {k: s for k, s in mapping.items() if k not in ambiguous and s in symbols}
+    exchanges = {label: code for code, label in identities.EXCHANGES.items()}
+
     def bind(data):
-        if isinstance(names, dict):
-            for symbol, record in data.items():
-                issue = names.get(symbol, {}).get("securityId")
-                if issue:
-                    record["securityId"] = issue
-        return data
+        if not isinstance(names, dict):
+            return data
+        if getattr(snapshot, "directory_day", day) != day:
+            return {}
+        if snapshot and getattr(snapshot, "issue_stamp", 0) != identities.stamp(snapshot.dbfile):
+            raise ValueError("收盘回执与当前证券目录不一致")
+        bound = {}
+        for symbol, record in data.items():
+            item = names[symbol]
+            key = "s:" + symbol
+            sid = item.get("securityId")
+            if (item.get("id") != key or not sid or not item.get("name") or not item.get("category")
+                    or item.get("identityIssue")
+                    or item.get("issueStart", "") > day):
+                continue
+            issue = book.get(key)
+            venue = item.get("exchange_code") or exchanges.get(item.get("exchange"))
+            if not book:
+                issue = identities.Security(key, sid, item["name"], item["category"], venue,
+                                            item.get("issuerCik"), item.get("issueStart", ""), "")
+            if (not issue or issue.sid != sid or not venue or getattr(issue, "exchange_code", None) != venue
+                    or not quote_matches(issue, day, key, qq_code(key), record["suffix"], record["name"])):
+                continue
+            # Do not persist vendor labels. Store the validated local identity.
+            record.pop("name")
+            record.pop("suffix")
+            bound[symbol] = dict(record, securityId=sid)
+        return bound
     saved = read_json(path, {})
     records = {s: r for s, r in saved.items() if r.get("asof") == day}
     def merge(incoming):
@@ -159,7 +181,7 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
         if qq_code("s:" + symbol) in ambiguous:
             records.pop(symbol, None)
     for body in batches:
-        merge(parse_closing_quotes(body, day, mapping))
+        merge(parse_closing_quotes(body, day, mapping, with_listing=isinstance(names, dict)))
     if batches and records != saved:
         save_json(path, records)
     todo = sorted(k for k, s in mapping.items() if s in recheck)
@@ -174,7 +196,8 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
                 if "腾讯收盘复核" in feeds.blocked:
                     break
                 continue
-            incoming = parse_closing_quotes(raw, day, {k: mapping[k] for k in request})
+            incoming = parse_closing_quotes(raw, day, {k: mapping[k] for k in request},
+                                            with_listing=isinstance(names, dict))
             if incoming:
                 prior = records.copy()
                 merge(incoming)

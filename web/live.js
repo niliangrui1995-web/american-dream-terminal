@@ -3,7 +3,12 @@
 window.liveQuotes=(()=>{
   const model=window.marketSessions;
   const positive=x=>Number.isFinite(x)&&x>0&&x<1e10;
-  const supported=t=>!!t&&(model.usable(t)||(t.category==='index'&&/^i:[A-Z0-9]+$/.test(t.id)));
+  // Keep the public capability check aligned with cloud/live.mjs. One
+  // unsupported index would invalidate the entire live request.
+  const liveIndices=new Set(('SPX DJI DJTA DJUA IXIC NBI NDX SOX RUA RUI RUT MID SP600 XSP '+
+    'VIX VIX1D VIX9D VIX3M VIX6M VIX1Y VXN RVX VXD VXAPL VXIBM VXGS VXGOG VXAZN VXSMH '+
+    'SPOTVOL COR1M COR3M COR6M COR1Y COR10D COR30D COR70D COR90D').split(' ').map(k=>'i:'+k));
+  const supported=t=>!!t&&(model.usable(t)||(t.category==='index'&&liveIndices.has(t.id)));
   const clock=(s,ts)=>model.clock(Math.floor((ts-s.midnight)/60))+':'+String(ts%60).padStart(2,'0');
   function decimal(n){
     for(let places=2;places<=6;places++){
@@ -18,12 +23,12 @@ window.liveQuotes=(()=>{
       if(!packet||packet.revision!==revision||packet.version!==version||
          packet.hours?.[0]!==session.day||packet.hours[1]!==session.open||packet.hours[2]!==session.close||
          !Array.isArray(packet.items)||packet.items.length>requested.length)return null;
-      const ids=new Set();
+      const ids=new Map();
       for(const row of packet.items){
         if(!Array.isArray(row)||row.length!==2)return null;
         const [id,sid]=row,t=lookup(id);
         if(!requested.includes(id)||ids.has(id)||!supported(t)||sid!==(t.securityId??null))return null;
-        ids.add(id);
+        ids.set(id,sid);
       }
       return ids;
     }
@@ -32,11 +37,13 @@ window.liveQuotes=(()=>{
       if(!allowed?.has(id)||!supported(t)||!Number.isSafeInteger(at)||at<session.open||at>=session.close||
          !Number.isSafeInteger(tick.ts)||tick.ts<session.open||tick.ts>=session.close||tick.ts>at+2||
          !positive(tick.price)||typeof tick.delayed!=='boolean')return false;
-      const old=prices.get(id),{ts,range}=tick;
+      const securityId=t.securityId??null,saved=prices.get(id),{ts,range}=tick;
+      if(allowed.get?.(id)!==securityId)return false;
+      const old=saved?.securityId===securityId?saved:null;
       // A slower snapshot may supply today's session range, never rewind price.
       const older=old&&(old.ts>ts||old.ts===ts&&(old.source==='stream'&&source!=='stream'||
         (old.volume&&tick.volume&&tick.volume<old.volume)));
-      const next=older?{...old}:{id,ts,source,price:decimal(tick.price),prev:positive(tick.prev)?tick.prev:null,
+      const next=older?{...old}:{id,securityId,ts,source,price:decimal(tick.price),prev:positive(tick.prev)?tick.prev:null,
         delayed:tick.delayed,volume:old?.volume,volumeTime:old?.volumeTime,range:old?.range,rangeTime:old?.rangeTime};
       if(Number.isSafeInteger(tick.volume)&&tick.volume>0&&t.category!=='index'&&
           (ts>(next.volumeTime||0)||ts===next.volumeTime&&tick.volume>=next.volume)){
@@ -61,7 +68,7 @@ window.liveQuotes=(()=>{
     }
     function read(t,at,connected){
       const q=prices.get(t?.id);
-      if(!q||at<session.open||at>=session.close||q.ts>at+2)return null;
+      if(!q||q.securityId!==(t.securityId??null)||at<session.open||at>=session.close||q.ts>at+2)return null;
       const age=Math.max(0,at-q.ts),stamp=clock(session,q.ts);
       const live=connected&&q.source==='stream'&&age<=15&&!q.delayed;
       const label=q.delayed?'延迟'+Math.max(1,Math.floor(age/60))+'分':
@@ -85,7 +92,7 @@ window.liveQuotes=(()=>{
   function create({lookup,disputed,indices,repaint,transition,refresh}){
     let dates=[],version,revision='',session,values,selected='',visible=[],ids=[],socket,request;
     let stopped=false,ready=false,drift=0,attempt=0,retry=0,lastFrame=0,lastTick=0;
-    let nextRead=0,failures=0,timer,debounce,frame,picked=false;
+    let nextRead=0,failures=0,timer,debounce,frame,picked=false,resuming=false;
     const checked=new Map(),received=new Set();
     const now=()=>Math.floor((Date.now()+drift)/1000);
     const awake=()=>!stopped&&!document.hidden&&navigator.onLine!==false;
@@ -103,7 +110,8 @@ window.liveQuotes=(()=>{
       retry=nextRead=attempt=failures=0;
     }
     function lost(){
-      stopped=true;cancel();values=null;location.replace('/');
+      stopped=true;cancel();values=null;
+      if(window.dreamProfile)window.dreamProfile.close();else location.replace('/');
     }
     function stale(){
       cancel();values=null;session=null;revision='';
@@ -195,8 +203,9 @@ window.liveQuotes=(()=>{
       if(!awake()||!session||!values)return;
       const next=[...new Set([selected,...indices,...visible])].filter(id=>supported(lookup(id))).slice(0,32);
       if(next.length!==ids.length||next.some(id=>!ids.includes(id))){
-        cancel();ids=next;values.retain(ids);
-        for(const id of checked.keys())if(!ids.includes(id))checked.delete(id);
+        // Subscription membership follows the viewport. A sort still needs
+        // the last timestamped prices of rows outside it for this session.
+        cancel();ids=next;
       }
       if(selected&&picked){checked.delete(selected);nextRead=0;picked=false}
       connect();snapshots();paint();
@@ -209,7 +218,7 @@ window.liveQuotes=(()=>{
       clearTimeout(timer);
       if(stopped||!revision)return;
       if(!awake()){
-        cancel();paint();
+        resuming=true;cancel();paint();
         if(!document.hidden)timer=setTimeout(tick,5000);
         return;
       }
@@ -220,7 +229,8 @@ window.liveQuotes=(()=>{
         transition(!!active);paint();
       }
       if(active){
-        if(!ids.length)plan();
+        if(resuming){resuming=false;subscribe()}
+        else if(!ids.length)plan();
         else{
           if(socket&&(Date.now()-lastFrame>(ready?35000:16000)||Date.now()-lastTick>75000)){
             disconnect();retry=Date.now()+3000;
@@ -251,7 +261,11 @@ window.liveQuotes=(()=>{
       if(failures>0||attempt>0)return '重连中';
       return '连接中';
     }
-    return {reset,status,active:()=>!!session,quote:t=>values?.read(t,now(),ready&&received.has(t?.id)&&awake())||null,
+    return {reset,status,active:()=>!!session,
+      quote(t,includeLast=false){
+        if(!includeLast&&!ids.includes(t?.id))return null;
+        return values?.read(t,now(),ready&&received.has(t?.id)&&awake())||null;
+      },
       pick(id){if(selected!==id){selected=id;picked=true;plan()}},
       watch(list){visible=list;plan()}};
   }

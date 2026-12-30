@@ -187,11 +187,11 @@ class DailyChart{
     this.bind();
   }
   install(item,dailyRows){
-    if(this.item?.securityId!==item.securityId)this.signals=null;
+    if(!item||this.item?.securityId!==item.securityId)this.signals=null;
     this.marketMarker=null;
     this.item=item;this.dailyRows=dailyRows;this.legendKey='';
     this.cycle??='day';
-    this.index=item.category==='index';
+    this.index=item?.category==='index';
     // Some archives repeat yesterday's price throughout halts. Keep those
     // source records for audit, never draw them as traded candles.
     const traded=!this.index&&dailyRows.some(r=>r[5]===0)?dailyRows.filter(r=>r[5]>0):dailyRows;

@@ -114,6 +114,80 @@ function terminal(t,start=at){
 }
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 
+test('all built-in index capabilities agree with the worker, with unsupported rows omitted from the batch',async t=>{
+  const {liveDirectory}=await import('./cloud/live.mjs');
+  const names=vm.runInNewContext(readFileSync('web/names.js','utf8')+'\nwindow.securityNames',{window:{}});
+  const tracked=Object.keys(names).filter(id=>id.startsWith('i:'));
+  const snapshot={revision:'same',info:{version:2,liveHours:hours}};
+  const check=ids=>liveDirectory(snapshot,ids,id=>({id}),at);
+  const available=id=>market.liveQuotes.supported({...index,id});
+  assert.equal(tracked.length,39);
+  for(const id of [...tracked,'i:UNKNOWN']){
+    assert.equal(available(id),!check([id]).code,id);
+  }
+  assert.equal(check(['i:COR9M',index.id]).code,400);
+  assert.equal(available('i:COR9M'),false);
+  const app=terminal(t),unsupported={...index,id:'i:COR9M'};
+  symbols.set(unsupported.id,unsupported);
+  t.after(()=>{symbols.delete(unsupported.id);app.stop()});
+  app.api.pick(unsupported.id);app.api.watch([index.id,unsupported.id]);app.advance(200);
+  app.sockets.at(-1).ready();
+  assert.deepEqual(app.sockets.at(-1).ids,[index.id]);
+  assert.ok(app.requests.every(r=>!r.ids.includes(unsupported.id)));
+});
+
+test('offline and hidden selections are recomputed before the first resumed subscription',t=>{
+  const app=terminal(t),{api,window,navigator,advance,sockets,hide}=app;
+  const next=equity('s:NEW');
+  symbols.set(next.id,next);
+  t.after(()=>{symbols.delete(next.id);app.stop()});
+  sockets[0].ready();
+  navigator.onLine=false;window.dispatchEvent(new Event('offline'));
+  api.watch([]);api.pick(b.id);api.pick(next.id);advance(500);
+  assert.equal(sockets.length,1);
+  navigator.onLine=true;window.dispatchEvent(new Event('online'));advance(300);
+  sockets[1].ready();
+  assert.deepEqual(sockets[1].ids,[next.id,index.id]);
+  assert.ok(app.requests.at(-1).ids.includes(next.id));
+  hide(true);api.pick(a.id);api.watch([b.id]);advance(1000);hide(false);advance(300);
+  sockets[2].ready();
+  assert.deepEqual(sockets[2].ids,[a.id,index.id,b.id]);
+});
+
+test('scrolling a sorted static watchlist retains timed prices and settles its subscription',t=>{
+  const app=terminal(t),{api,advance,sockets,requests}=app;
+  const extras=['C','D','E','F'].map(s=>equity('s:'+s));
+  for(const item of extras)symbols.set(item.id,item);
+  t.after(()=>{for(const item of extras)symbols.delete(item.id);app.stop()});
+  const watch=[a,b,...extras];
+  const price=t=>api.quote(t,true)?.price??Infinity;
+  const order=()=>watch.slice().sort((x,y)=>price(x)-price(y));
+  let seen=0;
+  function update(first){
+    api.watch(order().slice(first,first+2).map(t=>t.id));advance(300);
+    for(;seen<sockets.length;seen++){
+      const ws=sockets[seen];
+      if(ws.closed)continue;
+      ws.ready();
+      for(const item of watch)if(ws.ids.includes(item.id))
+        ws.push({...tick,id:item.id,price:20-watch.indexOf(item),prev:item.close});
+    }
+  }
+  update(0);
+  for(let i=0;i<6;i++)update(2);
+  const total=[sockets.length,requests.length];
+  for(let i=0;i<18;i++)update(2);
+  assert.deepEqual([sockets.length,requests.length],total);
+  assert.equal(api.quote(extras[0],true).price,18);
+  assert.equal(api.quote(extras[0],true).label,'末次');
+  assert.equal(api.quote(extras[0]),null);
+  assert.equal(api.quote({...a,securityId:'former'},true),null);
+  sockets.at(-1).push({...tick,id:b.id,price:14,ts:at+2});
+  assert.equal(order()[0],b);
+  api.reset(hours,3,'next');
+  assert.equal(api.quote(a,true),null);
+});
+
 test('one same-origin connection for visible rows, cancellation on selection, hidden page and sign-out',async t=>{
   const app=terminal(t),{api,sockets,requests,answers,advance,hide}=app;
   assert.equal(sockets.length,1);
@@ -167,6 +241,21 @@ test('no requests beyond an early close or on a weekend',async t=>{
   assert.equal(app.sockets[0].closed,true);assert.equal(app.requests[0].options.signal.aborted,true);
   app.api.reset(hours,2,'same');app.advance(90000);
   assert.equal(app.sockets.length,1);
+  app.stop();
+});
+for(const cause of ['HTTP 401','WebSocket 4001'])test(cause+' closes the account before the browser prompts about unsaved changes',async t=>{
+  const app=terminal(t);
+  let closed=0;
+  app.window.dreamProfile={close(){closed++}};
+  if(cause==='HTTP 401'){
+    app.answers[0]([],401);await flush();
+    assert.equal(app.sockets[0].closed,true);
+  }else{
+    app.sockets[0].onclose({code:4001});
+    assert.equal(app.requests[0].options.signal.aborted,true);
+  }
+  assert.equal(closed,1);
+  assert.deepEqual(app.exits,[]);
   app.stop();
 });
 test('POST 401 cancels the socket even if a quote just arrived',async t=>{

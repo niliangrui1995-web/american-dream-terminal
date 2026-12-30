@@ -1,6 +1,6 @@
 """Historical day must be verified against the original identities on that day."""
 import csv
-from datetime import date,timedelta
+from datetime import date,datetime,timedelta
 import hashlib
 import json
 from pathlib import Path
@@ -23,7 +23,7 @@ class HistoricalIssueTests(unittest.TestCase):
                    "s:QAB":dict(name="B Inc Common Stock",category="equity_candidate",exchange_code="Q"),
                    "s:QAC":dict(name="C Inc Common Stock",category="equity_candidate",exchange_code="Q")}
 
-    def load(self, originals):
+    def load(self, originals, *, available_at=None):
         source=self.root/"day.csv"; spec=self.root/"manifest.json"
         with source.open("w",encoding="utf-8",newline="") as stream:
             sink=csv.writer(stream);sink.writerow(archive.HEADINGS)
@@ -32,10 +32,18 @@ class HistoricalIssueTests(unittest.TestCase):
         start=(date.fromisoformat(self.day)-timedelta(days=440)).isoformat()
         days=[d for d,_ in sessions(start,2025) if d<=self.day]
         spec.write_text(json.dumps(dict(sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
-            count=len(originals),date_et=self.day,available_at=self.day+"T17:00:00-04:00",
+            count=len(originals),date_et=self.day,available_at=available_at or self.day+"T17:00:00-04:00",
             source_url="https://example.invalid/history",price_basis="forward_to_day",
             universe="us_equities_as_of",dates={str(n):days[-n-1] for n in history.PERIODS})),encoding="utf-8")
         return archive.load(self.root,source,spec,dbfile=self.db)
+
+    def test_fractional_source_time_is_not_visible_at_the_start_of_its_second(self):
+        original = ids.observe(self.db, self.day, self.rows)
+        value = self.day + "T17:00:00.800-04:00"
+        self.load(original, available_at=value)
+        before = int(datetime.fromisoformat(value).timestamp())
+        self.assertIsNone(history.replay(self.root, self.day, known_at=before))
+        self.assertEqual(history.replay(self.root, self.day, known_at=before+1)["available"], before+1)
 
     def test_new_security_or_rename_after_the_cutoff_does_not_change_old_identity(self):
         original=ids.observe(self.db,self.day,self.rows)

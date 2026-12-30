@@ -73,7 +73,19 @@ window.marketSessions=(()=>{
       }
     }
   }
-  function bases(t,s,series,feed,received,daily){
+  // Five-day responses have no dated historical previousClose. Only compare
+  // two published raw bars when the selected issue's ledger covers both
+  // and no change of share units or disputed interval separates them.
+  function comparableArchive(s,daily,ledger){
+    if(!daily.has(s.day)||!daily.has(s.previous)||!(ledger?.through>=s.day)||
+      ledger.first>s.previous||ledger.usableFrom>s.previous||ledger.earningsFrom>s.previous||
+      !Array.isArray(ledger.events))return false;
+    const blocked=ledger.blocked??ledger.issues;
+    return Array.isArray(blocked)&&!blocked.some(([d])=>s.previous<=d&&d<=s.day)&&
+      !ledger.events.some(e=>e[3]!=='cash'&&e[4]>s.previous&&e[4]<=s.day)&&
+      !ledger.earningsSplits?.some(([d])=>d>s.previous&&d<=s.day);
+  }
+  function bases(t,s,series,feed,received,daily,ledger){
     const last=t.quoteDay||(!t.pair?t.last:null);
     const at=d=>daily?.get(d)??(last===d?t.close:null);
     const published=s.close<=received?at(s.day):null;
@@ -82,16 +94,17 @@ window.marketSessions=(()=>{
     if(positive(published)&&official&&!agree(published,official))throw Error('两份收盘价不符');
     const close=cleanPrice(published)??cleanPrice(official);
     if(!s.previous||s.previous<(t.issueStart||'')||s.previous<(t.first||''))
-      return {close,previous:null,conflict:false};
+      return {close,previous:null,conflict:false,confirmedPrevious:false};
     // A five-day chart's previousClose refers only to its newest day. Do not
     // apply it to earlier sessions. During pre-market the quote can be yesterday's.
     const stamp=series.regularTime;
+    const priorBell=feed==='yahoo'&&Number.isSafeInteger(stamp)&&received<s.open&&
+      stamp>=s.priorBell&&stamp<=s.priorBell+1800;
     let feedPrev=null;
     if(feed==='nasdaq')feedPrev=money(series.previous);
-    else if(feed==='yahoo'&&Number.isSafeInteger(stamp)&&stamp<=received){
-      if(stamp>=s.priorBell&&stamp<=s.priorBell+1800)feedPrev=money(series.regular);
-      else if(stamp>=s.open&&stamp<=s.close+1800)feedPrev=money(series.previous);
-    }
+    else if(priorBell)feedPrev=money(series.regular);
+    else if(feed==='yahoo'&&Number.isSafeInteger(stamp)&&stamp>=s.open&&stamp<=Math.min(received,s.close+1800))
+      feedPrev=money(series.previous);
     const previous=cleanPrice(at(s.previous)??(last===s.day&&!t.quoteNote?(t.pair?t.pair[2]:t.prev):null));
     const compared=positive(previous)&&positive(feedPrev);
     const conflict=compared&&!agree(previous,feedPrev);
@@ -101,8 +114,13 @@ window.marketSessions=(()=>{
     const matchesOlder=received<s.open&&compared&&last===s.previous&&pair?.[0]===s.previous&&
       !t.quoteNote&&!pair[4]&&positive(pair[1])&&agree(previous,pair[1])&&positive(pair[2])&&
       positive(undated)&&agree(undated,pair[2])&&!agree(undated,previous);
-    return {close,previous:conflict?null:previous??cleanPrice(feedPrev),conflict,
-      confirmedPrevious:compared&&!conflict,matchesOlder};
+    // An uncorroborated daily close may be on the other side of a split.
+    // Historical charts can use two dated bars. A dated prior-bell quote
+    // alone is only a pre-market reference, never a valuation input.
+    const confirmedPrevious=compared&&!conflict;
+    const archived=feed==='recent'&&s.close<=received&&comparableArchive(s,daily,ledger);
+    const ref=confirmedPrevious||archived?previous:priorBell&&!conflict?cleanPrice(feedPrev):null;
+    return {close,previous:ref,conflict,confirmedPrevious,matchesOlder};
   }
   function summarize(points,base){
     const summaries={};
@@ -126,7 +144,7 @@ window.marketSessions=(()=>{
     markReturns(points.pre,base.previous);
     return {...primary,points,base,summaries:summarize(points,base),verifiedAlternate:true};
   }
-  function decode(reply,t,s,version,dayRows){
+  function decode(reply,t,s,version,dayRows,ledger){
     if(!usable(t)||reply.id!==t.id||reply.securityId!==t.securityId||reply.version!==version)
       throw Error('分时与证券身份或行情批次不一致');
     const {feed,series,received}=reply,nasdaq=feed==='nasdaq';
@@ -158,7 +176,7 @@ window.marketSessions=(()=>{
     if(dayRows)for(const row of dayRows){
       if((row[0]===s.day||row[0]===s.previous)&&row[5]>0&&positive(row[4]))daily.set(row[0],row[4]);
     }
-    const base=bases(t,s,series,feed,received,daily);
+    const base=bases(t,s,series,feed,received,daily,ledger);
     const points={pre:[],regular:[],post:[]};
     for(const p of [...raw.values()].sort((a,b)=>a.ts-b.ts)){
       const phase=activity(s,p.ts);
@@ -180,7 +198,7 @@ window.marketSessions=(()=>{
   function regularPrice(t,s,data){
     const p=data?.summaries.regular?.last;
     if(!p||p.phase!=='regular'||s.day<=t.quoteDay||s.previous!==t.quoteDay||
-      data.s!==s||data.base.conflict||!positive(data.base.previous)||!positive(t.close)||
+      data.s!==s||!data.base.confirmedPrevious||data.base.conflict||!positive(data.base.previous)||!positive(t.close)||
       !agree(data.base.previous,t.close)||!positive(p.value)||!Number.isSafeInteger(p.ts)||
       p.ts<s.open||p.ts>s.close||p.ts===s.close&&!p.official)return null;
     return {day:s.day,price:p.value,ts:p.ts,stamp:s.day+' 美东 '+clock(p.m)+' · '+data.source+

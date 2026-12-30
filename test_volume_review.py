@@ -125,6 +125,15 @@ class VolumeReviewTests(unittest.TestCase):
                 self.confirm()
         self.assertEqual(store.volume_version(self.db), 0)
 
+    def test_recheck_cannot_bind_another_issuer_share_class_or_instrument_type(self):
+        for fields in ({"1": "Other Corp."}, {"1": "Apple Inc. Class B"}, {"56": "ETF"}):
+            with self.subTest(fields=fields):
+                self.feed.get.return_value = (observation(**fields), {})
+                self.assertEqual(self.confirm(), 0)
+                self.assertEqual(store.volume_version(self.db), 0)
+        self.feed.get.return_value = (observation(**{"1": "Apple Inc."}), {})
+        self.assertEqual(self.confirm(), 1)
+
     def test_only_live_overnight_check_can_fetch_and_confirm_volume(self):
         review = {}
         plan = Mock(references=[self.ref])

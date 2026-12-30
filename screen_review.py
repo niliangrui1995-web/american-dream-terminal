@@ -47,6 +47,21 @@ def record(db, report):
                        (edition["edition"],)).fetchone()
     if saved[0] != key or json.loads(saved[1]) != picks or saved[2] != proof:
         raise ValueError("同一批次的历史入选信号不一致")
+    return key, picks, proof
+
+
+def bind_availability(db, report, signal, available):
+    """Bind the verified picks to the final timestamp within the same transaction."""
+    if signal is None:
+        return
+    key, picks, provisional = signal
+    edition = report["history"]
+    number = edition["edition"]
+    proof = history.checksum([number, report["day"], available, edition["digest"], key, picks])
+    result = db.execute("UPDATE review_editions SET proof=? WHERE edition=? AND proof=?",
+                        (proof, number, provisional))
+    if result.rowcount != 1:
+        raise ValueError("选股发布时间与入选信号无法绑定")
 
 
 def _positions(values):

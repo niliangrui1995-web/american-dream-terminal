@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS decisions(
 ABSENT = "当期交易所目录未列出"
 RETURNED = "代码重新出现，证券身份待核实"
 DIFFERENT = "同代码的证券名称、股类或交易所变更，待核实"
+CATALOG_CONFLICT = "增量证券身份与已核实目录不一致，请核对同一版本的证券主档"
 CIK_CHANGE = "同代码的发行人 CIK 改变，待核实"
 UNRESOLVED = "交易所目录未就绪，暂停合并新日线"
 
@@ -61,6 +62,21 @@ def stamp(dbfile):
 
 def clean(s):
     return " ".join(unicodedata.normalize("NFKC", s).casefold().split())
+
+
+def same_listing(left, right):
+    return (clean(left["name"]) == clean(right["name"])
+            and left["category"] == right["category"] and left["exchange_code"] == right["exchange_code"])
+
+
+def listing_conflict(listing, directory_day, issue, previous):
+    """An older restored master cannot authenticate a later, different issue."""
+    if not listing:
+        return False
+    if issue:
+        # Earlier names may have been explicitly confirmed by a later edition.
+        return listing["first_seen"] >= directory_day and not issue.matches(listing)
+    return previous is not None and not same_listing(listing, previous)
 
 
 def trading_category(issue):
@@ -332,6 +348,8 @@ def install_windows(db, book):
 
 
 def identify(items, book):
+    from universe import US_DEPOSITARY
+
     for key, row in list(items.items()):
         if not key.startswith("s:"):
             continue
@@ -346,6 +364,8 @@ def identify(items, book):
             items[key] = dict(row, securityId=issue_id(key, row.get("name", ""), row["category"],
                                                      venue, start),
                               issuerCik=None, issueStart=start, identityIssue=UNRESOLVED if book else "")
+        # Derive this on each edition, after a verified rename or reissue.
+        items[key]["depositary"] = bool(US_DEPOSITARY.search(items[key].get("name") or ""))
 
 
 def blocked(book, key, day):

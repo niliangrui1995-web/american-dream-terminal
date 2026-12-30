@@ -8,7 +8,9 @@ from datetime import date, datetime, time
 import hashlib
 import json
 import math
+from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -33,6 +35,11 @@ CREATE TABLE IF NOT EXISTS members(
 ) WITHOUT ROWID;
 """
 PERIODS = (50, 120, 250)
+MEMBER_FIELDS = ("edition", "sid", "symbol", "name", "status", "volume", "close",
+                 "r50", "r120", "r250", "stamp", "source", "reason")
+# An explicitly declared external universe is usable for historical observations
+# without being passed off as an independently checked exchange directory.
+OBSERVABLE = "(directory_day=day OR (directory_day='' AND signature LIKE 'import:external:%'))"
 
 
 def path(root):
@@ -80,11 +87,13 @@ def check_membership(snapshot, day, pool, *, preview=False, pending=()):
         return 0
     confirmed = set()
     if snapshot.dbfile.is_file():
+        import market_cap
         import session_evidence
         with store.connect(snapshot.dbfile) as db:
-            confirmed = {r[0] for r in db.execute(
-                "SELECT ticker FROM checked WHERE day=? AND source='quote' AND result='empty'", (day,))}
-            confirmed.update(session_evidence.confirmed(db, day, snapshot.issues))
+            empty, halted = session_evidence.no_trade(db, day, snapshot.issues)
+        # A validated positive print can arrive after the last updater pass.
+        # It vetoes an absence but never manufactures the missing daily bar.
+        confirmed = (empty | halted) - market_cap.screen_closes(snapshot, day).keys()
     gaps = sorted(set(missing) - confirmed)
     if gaps and not preview:
         raise ValueError(f"尚有 {len(gaps)} 只股票缺少当日日线且未确认无成交，暂停发布排名，"
@@ -118,6 +127,39 @@ def checksum(records):
     return hashlib.sha256(json.dumps(records, allow_nan=False, ensure_ascii=False).encode()).hexdigest()
 
 
+def _legacy(db):
+    fields = tuple(r[1] for r in db.execute("PRAGMA table_info(members)"))
+    if fields == MEMBER_FIELDS:
+        return False
+    if len(fields) != 14 or fields[:5] + fields[6:] != MEMBER_FIELDS:
+        raise ValueError("无法识别历史行情的表结构")
+    return True
+
+
+def ensure_current(root):
+    """Run under the existing writer lock, before even a preview reads historical ranks."""
+    target = path(root)
+    if not target.is_file():
+        return
+    try:
+        with closing(read(root)) as source:
+            if not _legacy(source):
+                return
+            # SQLite backup includes committed WAL pages. Preserve the exact
+            # pre-migration database before any schema or record is changed.
+            with TemporaryDirectory(dir=root, prefix=".history-") as tmp:
+                backup = Path(tmp) / target.name
+                with closing(sqlite3.connect(backup)) as dest:
+                    source.backup(dest)
+                with backup.open("rb") as f:
+                    digest = hashlib.file_digest(f, "sha256").hexdigest()
+                backup.replace(target.with_name(f"{target.stem}.legacy-{digest}.sqlite3"))
+        with closing(sqlite3.connect(target, timeout=10)) as db:
+            initialize(db)
+    except (OSError, sqlite3.OperationalError) as error:
+        raise ValueError("旧历史档案升级受阻，请关闭占用程序，在可写目录运行 screener.py --offline") from error
+
+
 def initialize(db):
     """Migrate legacy signals into observations, preserving dated prices and ranks.
 
@@ -125,13 +167,8 @@ def initialize(db):
     never a new digest certifying the damaged observations.
     """
     db.executescript(SCHEMA + MEMBERS)
-    fields = tuple(r[1] for r in db.execute("PRAGMA table_info(members)"))
-    current = ("edition", "sid", "symbol", "name", "status", "volume", "close",
-               "r50", "r120", "r250", "stamp", "source", "reason")
-    if fields == current:
+    if not _legacy(db):
         return
-    if len(fields) != 14 or fields[:5] + fields[6:] != current:
-        raise ValueError("无法识别历史行情的表结构")
     db.execute("PRAGMA secure_delete=ON")
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -189,7 +226,33 @@ def archived(root, report):
         return True
 
 
-def publish(root, snapshot, pool, quotes, payload, *, before_commit=None):
+def _membership(signature, confirmed):
+    if signature.startswith("import:external:"):
+        return "external"
+    if signature.startswith("import:") and not signature.startswith("import:directory:"):
+        return "legacy-import"
+    return "directory" if confirmed else "unverified"
+
+
+def stage_release(db, index, report):
+    """Record generation and verification before sealing the first publication."""
+    generated, verified = report["generated"], report["verifiedAt"]
+    if verified < generated:
+        raise ValueError("终核完成时间早于计算时间")
+    db.execute("""CREATE TABLE IF NOT EXISTS release_times(
+        edition INTEGER PRIMARY KEY REFERENCES editions(id),
+        generated INTEGER NOT NULL, verified INTEGER NOT NULL)""")
+    db.execute("INSERT INTO release_times VALUES (?,?,?)", (index, generated, verified))
+
+
+def stamp_release(db, index, report, clock):
+    """Take the final timestamp after file replacement and signal verification."""
+    visible = max(report["verifiedAt"], math.ceil(clock()))
+    db.execute("UPDATE editions SET available=? WHERE id=?", (visible, index))
+    return visible
+
+
+def publish(root, snapshot, pool, quotes, payload, *, before_commit=None, seal=None):
     """Persist the full universe including rejected and nontrading constituents."""
     day, available = payload["day"], payload["generated"]
     edition = getattr(snapshot, "directory_day", "")
@@ -228,15 +291,20 @@ def publish(root, snapshot, pool, quotes, payload, *, before_commit=None):
     digest = checksum(records)
     target = path(root)
     target.parent.mkdir(parents=True, exist_ok=True)
+    ensure_current(root)
     with closing(sqlite3.connect(target, timeout=10)) as db:
         initialize(db)
         with db:
-            db.execute("BEGIN IMMEDIATE")
+            # Acquire the rollback-journal commit lock before choosing a local
+            # publication time. A concurrent reader must not backdate a release
+            # by making the commit wait after its timestamp was sampled.
+            db.execute("BEGIN EXCLUSIVE" if seal else "BEGIN IMMEDIATE")
             cur = db.execute("""INSERT OR IGNORE INTO editions
                     (day,available,signature,directory_day,action_day,size,eligible,digest)
                     VALUES (?,?,?,?,?,?,?,?)""", (day, available, payload["signature"], edition,
                     payload["eventsThrough"], len(records), eligible, digest))
-            if cur.rowcount:
+            created = bool(cur.rowcount)
+            if created:
                 index = cur.lastrowid
                 db.executemany("INSERT INTO members VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                ((index, *r) for r in records))
@@ -246,9 +314,12 @@ def publish(root, snapshot, pool, quotes, payload, *, before_commit=None):
             verified_members(db, index, len(records), digest)
             result = dict(edition=index, directoryDay=getattr(snapshot, "directory_day", ""),
                           traded=eligible, membershipVerified=day == edition,
+                          membershipSource=_membership(payload["signature"], day == edition),
                           pendingListings=pending, digest=digest)
             if before_commit:
                 before_commit(result, db)
+            if seal:
+                seal(db, index, created)
         return result
 
 
@@ -259,22 +330,33 @@ def replay(root, day, *, known_at=None):
     cutoff = end_of(day) if known_at is None else known_at
     with closing(read(root)) as db:
         db.row_factory = sqlite3.Row
-        edition = db.execute("""SELECT * FROM editions WHERE day=? AND directory_day=day
+        db.execute("BEGIN")
+        edition = db.execute(f"""SELECT * FROM editions WHERE day=? AND {OBSERVABLE}
               AND action_day>=day AND available<=? ORDER BY available DESC,id DESC LIMIT 1""",
                              (day, cutoff)).fetchone()
         if edition is None:
             return None
+        timing = None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='release_times'").fetchone():
+            timing = db.execute("SELECT generated,verified FROM release_times WHERE edition=?",
+                                (edition["id"],)).fetchone()
+        if timing and not timing["generated"] <= timing["verified"] <= edition["available"]:
+            raise ValueError("历史快照的计算、终核和发布时间不一致")
         members = verified_members(db, edition["id"], edition["size"], edition["digest"])
         rows = []
         for member in members:
             if len(member) != 13:
-                raise ValueError("请先运行一次最新选股以升级历史档案")
+                raise ValueError("旧历史档案请先在可写目录运行 screener.py --offline 升级")
             r = dict(member)
             for n in PERIODS:
                 v = r.pop("r"+str(n))
                 r["rps"+str(n)] = None if v is None else v / 10.
             rows.append(r)
-        return {**dict(edition), "rows": rows}
+        origin = _membership(edition["signature"], edition["directory_day"] == day)
+        basis = "publication" if timing else "source" if edition["signature"].startswith("import:") else "legacy-generated"
+        return dict(edition, rows=rows, membershipVerified=origin == "directory", membershipSource=origin,
+                    availabilityBasis=basis, generatedAt=timing["generated"] if timing else None,
+                    verifiedAt=timing["verified"] if timing else None)
 
 
 def history_span(dates, available):
@@ -296,8 +378,8 @@ def load_inputs(root, pool, rows, dates, t, cuts, x, ranks):
         return history_span(dates, days)
     positions = {d: i for i, d in enumerate(dates)}
     with closing(read(root)) as db:
-        archived = [r[0] for r in db.execute("""SELECT DISTINCT day FROM editions
-               WHERE day>=? AND day<? AND directory_day=day AND available<=? ORDER BY day""",
+        archived = [r[0] for r in db.execute(f"""SELECT DISTINCT day FROM editions
+               WHERE day>=? AND day<? AND {OBSERVABLE} AND available<=? ORDER BY day""",
                (dates[0], day, end_of(day)))]
     for d in archived:
         if d not in positions:

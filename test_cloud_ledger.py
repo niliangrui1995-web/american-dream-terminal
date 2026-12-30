@@ -121,6 +121,46 @@ class IncrementalLedgerTests(unittest.TestCase):
         self.book.cash["A"]["2026-03-31"] = 0.75
         self.compare({"s:A"})
 
+    def test_pre_chart_splits_are_published_only_for_the_current_issue(self):
+        self.book.splits["A"].update({"2025-12-01": .2, "2026-03-30": .5})
+        self.book.ratios["A", "2026-03-30"] = .25
+        self.snap.items["s:A"]["issueStart"] = "2026-01-01"
+        self.compare({"s:A"})
+        item = self.cache().before["s:A"][-1]
+        self.assertEqual(item["earningsSplits"], [["2026-03-30", .25]])
+        self.assertFalse(item["events"])
+        self.book.splits["A"]["2026-02-01"] = .1
+        self.compare({"s:A"})
+
+    def test_later_split_reprices_older_cash_in_individual_bar_units(self):
+        self.book.cash["A"]["2026-03-31"] = .5
+        self.compare({"s:A"})
+        self.book.splits["A"]["2026-04-01"] = .5
+        self.compare({"s:A"})
+        item = self.cache().before["s:A"][-1]
+        self.assertEqual(item["events"][0][-1], 1.)
+        self.add("s:A", close=5)
+        self.compare({"s:A"})
+        self.assertEqual(self.cache().before["s:A"][-1]["events"][0][-1], .5)
+
+    def test_unresolved_hold_before_first_bar_is_not_a_clearance_date(self):
+        hold = {"day": "2026-03-21", "severity": "hold", "first_safe_date": "", "reason": "review"}
+        self.book.flags["A"].append(hold)
+        self.compare({"s:A"})
+        item = self.cache().before["s:A"][-1]
+        self.assertEqual(item["earningsFrom"], "9999-12-31")
+        self.assertIsNone(item["pair"][3])
+        hold["first_safe_date"] = "2026-03-24"
+        self.compare({"s:A"})
+        self.assertEqual(self.cache().before["s:A"][-1]["earningsFrom"], "2026-03-24")
+        self.assertEqual(self.cache().before["s:A"][-1]["pair"][3], 10.)
+        hold["first_safe_date"] = ""
+        self.snap.items["s:A"]["issueStart"] = "2026-03-25"
+        self.compare({"s:A"})
+        item = self.cache().before["s:A"][-1]
+        self.assertEqual(item["earningsFrom"], "2026-03-25")
+        self.assertEqual(item["pair"][3], 10.)
+
     def test_history_repack_and_explicit_audit_never_substitute_a_cached_prefix(self):
         changed = self.marks.copy()
         part = blocks.bucket("s:G", blocks.HISTORY_PARTS)

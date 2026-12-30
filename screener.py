@@ -4,6 +4,7 @@ from collections import Counter
 import csv
 import io
 import logging
+from math import ceil
 import threading
 import time
 
@@ -27,8 +28,10 @@ from screen_data import HOME, atomic, read_json, stocks, sync_closing_quotes, sy
 from tdx_engine import evaluate
 from strategy_modes import strategies
 
-from screen_inputs import (INPUT, PERIODS, MIN_MARKET_CAP_USD, calendar_index, check_cutoff,
-                           fingerprint, market_rows, quality, stock_day, validate_rows)
+from screen_inputs import (ALL_FIELDS, ENDPOINT, FIELDS, INPUT, PERIODS, RANK_FIELDS,
+                           MIN_MARKET_CAP_USD, adjusted_prices, calendar_index, check_cutoff, disputed_inputs,
+                           current_prints, fingerprint, market_rows, quality, retained_print, save_late,
+                           screen_identity, stock_day, validate_rows)
 
 LOG = logging.getLogger("screener")
 RECHECK_QUOTES = {"两源收盘价不符", "两源成交量不符"}
@@ -87,12 +90,43 @@ def write_rps(root, names, dates, t, x, scores):
     tmp.replace(target)
 
 
-def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None):
+def _cash_dependencies(events, pending, volume, days, times):
+    """A disputed cash reference affects pre-ex prices and only ranks crossing the step."""
+    if not events or not np.any(pending & FIELDS["c"]):
+        return None
+    blocked = []
+    for i, _, _, kind, *_ in events:
+        if kind != "cash":
+            continue
+        # checked_plan can accept an unchanged zero-volume placeholder if
+        # the last traded close corroborates it. Both must be undisputed.
+        trade = i-1
+        while trade > 0 and volume[trade] == 0:
+            trade -= 1
+        if (pending[i-1] | pending[trade]) & FIELDS["c"]:
+            blocked.append(i)
+    if not blocked:
+        return None
+    # Capture actual source dates before marking derived price dependencies.
+    sources = [days[i] for i in np.flatnonzero(pending & ALL_FIELDS)]
+    cutoff = max(blocked)
+    prior = pending[:cutoff]
+    prior[volume[:cutoff] > 0] |= ALL_FIELDS ^ FIELDS["v"]
+    for step in blocked:
+        for n, bit in RANK_FIELDS.items():
+            end = np.searchsorted(times, times[step]+n)
+            pending[step:end] |= bit
+    return sources
+
+
+def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None, *, root=HOME, late_prints=None, receipts=None):
     x = market_rows(snapshot, pool, source)
     syms = list(pool)
     cuts = validate_rows(x, len(syms))
     day = stock_day(snapshot)
+    secondary, captured = current_prints(snapshot, day, late_prints, receipts)
     dates, t = calendar_index(x["d"], day)
+    x["pending"] = disputed_inputs(snapshot, root, pool, dates, x, t, cuts)
     n = len(syms)
     prices = np.full((len(dates), n), np.nan)
     gaps = np.zeros(prices.shape, dtype=np.uint16)
@@ -106,14 +140,17 @@ def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None):
         v = x["v"][lo:hi]
         if len(days) != item["count"] or days[-1] != item["last"] or c[-1] != item["close"]:
             raise ValueError(f"{sym} 行情快照发生变化")
-        plan = checked_plan(actions, sym, days, x["o"][lo:hi], c, v, snapshot.baseline["s"])
+        plan = checked_plan(actions, sym, days, x["o"][lo:hi], c, v, snapshot.baseline["s"],
+                            issue_start=item.get("issueStart"))
+        pending = x["pending"][lo:hi]
+        cash_sources = _cash_dependencies(plan.events, pending, v, days, times)
         if plan.events:
             pf, vf = plan.arrays(len(days))
             if not (np.isfinite(pf).all() and np.isfinite(vf).all() and pf.min() > 0
                     and vf.min() > 0 and pf[-1] == 1 and vf[-1] == 1):
                 raise ValueError(f"{sym} 复权因子错误")
             for field in ("o", "h", "l", "c"):
-                x[field][lo:hi] *= pf
+                x[field][lo:hi] = adjusted_prices(x[field][lo:hi], pf)
             v *= vf
         reasons, notes = [], []
         floor = max([plan.usable_from, *(d for d, _ in plan.issues)])
@@ -144,6 +181,23 @@ def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None):
         ref = quotes.get(sym) if days[-1] == day else None
         bad = quality(ref, c[-1], v[-1], day)
         discrepancy = (conflicts or {}).get(item["id"]) if days[-1] == day else None
+        if days[-1] == day:
+            key, sid = item["id"], history.sid_of(item)
+            observation = secondary.get(key) or retained_print(late_prints or {}, key, sid, c[-1], v[-1])
+            fields = close_review.nasdaq_fields(c[-1], v[-1], observation)
+            if late_prints is not None and observation:
+                if fields:
+                    record = dict(securityId=sid, captured=captured if key in secondary else late_prints[key]["captured"])
+                    if "c" in fields:
+                        record["c"] = [float(c[-1]), float(observation[0])]
+                    if "v" in fields:
+                        record["v"] = [float(v[-1]), int(observation[1])]
+                    late_prints[key] = record
+                else:
+                    late_prints.pop(key, None)
+            late = close_review.reason("Nasdaq ", fields)
+            if late and late not in (discrepancy or ""):
+                discrepancy = " / ".join(filter(None, (discrepancy, late)))
         identity_issue = item.get("identityIssue")
         if ref and ref.get("securityId") != history.sid_of(item):
             identity_issue = "收盘记录与当前证券身份不一致"
@@ -162,7 +216,7 @@ def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None):
             reasons.append(f"近 {recent} 根缺 {missing} 个交易日")
         if meta.get("requireAll") and np.any(v[-recent:-1] == 0):
             reasons.append(f"近 {recent} 根含零成交记录")
-        prices[times, j] = np.where(v > 0, c, np.nan)
+        prices[times, j] = np.where((v > 0) & ((pending & ENDPOINT) == 0), c, np.nan)
         if identity_issue:
             prices[times, j] = np.nan
         if usable:
@@ -180,12 +234,14 @@ def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None):
                    tradedBars=traded,
                    close=float(c[-1]), volume=float(v[-1]),
                    issues=list(dict.fromkeys(reasons)), notes=notes[-3:])
+        if cash_sources:
+            row["_cashSources"] = cash_sources
         rows.append(row)
     np.cumsum(gaps, axis=0, dtype=np.uint16, out=gaps)
     return x, t, cuts, dates, prices, gaps, rows, ledger
 
 
-def run_rules(rules, rows, x, t, cuts, ranks, progress, stop):
+def run_rules(rules, rows, x, t, cuts, ranks, progress, stop, *, strict=False):
     size = len(rows)
     # Left padding keeps every instrument's own bar offsets independent.
     for lo in range(0, size, 96):
@@ -197,6 +253,8 @@ def run_rules(rules, rows, x, t, cuts, ranks, progress, stop):
         # Do not let a vendor's zero-volume flat placeholder enter a variable
         # COUNT window. Keep an empty current position for non-trading names.
         present = x["v"][part] > 0
+        if "pending" in x:
+            present |= (x["v"][part] == 0) & ((x["pending"][part] & ALL_FIELDS) == ALL_FIELDS)
         present[cuts[lo+1:hi+1] - 1 - cuts[lo]] = True
         part = part[present]
         slots = x["slot"][part]
@@ -204,20 +262,35 @@ def run_rules(rules, rows, x, t, cuts, ranks, progress, stop):
         width = int(max(lengths))
         shape = (hi-lo, width)
         target = slots - lo, width + np.arange(len(slots)) - np.cumsum(lengths)[slots-lo]
+        available = x["v"][part] > 0
+        if "pending" in x:
+            available |= (x["pending"][part] & ALL_FIELDS) == ALL_FIELDS
 
         def pack(arr):
             a = np.full(shape, np.nan)
-            a[target] = np.where(x["v"][part] > 0, arr, np.nan)
+            a[target] = np.where(available, arr, np.nan)
             return a
 
         inputs = {k: pack(x[k.lower()][part]) for k in "OHLC"}
         inputs["VOL"] = pack(x["v"][part])
+        pending = {}
+        if "pending" in x and np.any(flags := x["pending"][part]):
+            fields = {k.upper() if k != "v" else "VOL": bit for k, bit in FIELDS.items()}
+            fields.update({("EXTDATA_USER", ch, 0): RANK_FIELDS[n] for ch, n in PERIODS.items()})
+            for key, bit in fields.items():
+                if np.any(flags & bit):
+                    mask = np.zeros(shape, dtype=bool)
+                    mask[target] = (flags & bit) != 0
+                    pending[key] = mask
         ext = {}
         for channel, period in PERIODS.items():
             vals = ranks[period][t[part], slots]
             ext[channel] = pack(np.where(vals < 0, np.nan, vals))
         cumulative = np.zeros(hi-lo, dtype=bool)
-        result = evaluate(rules, inputs, ext, cumulative=cumulative)
+        affected = np.zeros(hi-lo, dtype=bool)
+        coverage = {}
+        result = evaluate(rules, inputs, ext, cumulative=cumulative, pending=pending,
+                          affected=affected, strict=strict, coverage=coverage)
         numbers = np.array(list(result.values())).T
         for pos, row in enumerate(rows[lo:hi]):
             row["cumulativeCount"] = bool(cumulative[pos])
@@ -227,6 +300,16 @@ def run_rules(rules, rows, x, t, cuts, ranks, progress, stop):
                 row["rps" + str(n)] = float(v / 10.) if np.isfinite(v) and not (
                     "缺当日日线" in row["issues"]) else None
             signal = row["values"][-1]
+            sources = row.pop("_cashSources", None)
+            if affected[pos]:
+                if not sources:
+                    first, last = cuts[lo+pos:lo+pos+2]
+                    days = x["d"][first:last][(x["pending"][first:last] & ALL_FIELDS) != 0]
+                    sources = days.astype("datetime64[D]").astype(str)
+                row["historyRisk"] = True
+                row["issues"].append("规则依赖待核的历史价量，未结日期：" + "、".join(sources))
+            if strict and pos in coverage and None in row["values"]:
+                row["issues"].append(coverage[pos])
             if signal is None and not row["issues"]:
                 row["issues"].append("规则所需数据不足")
             row["status"] = "review" if row["issues"] else "pass" if signal == 1 else "fail"
@@ -247,7 +330,7 @@ def apply_market_cap(rows, caps):
 
 
 def decide(rules, meta, rows, caps, x, t, cuts, ranks, progress, stop):
-    run_rules(rules, rows, x, t, cuts, ranks, progress, stop)
+    run_rules(rules, rows, x, t, cuts, ranks, progress, stop, strict=meta["requireAll"])
     if meta["requireAll"]:
         for row in rows:
             if row["cumulativeCount"] and row["historyRisk"] and not row["issues"]:
@@ -266,9 +349,11 @@ def decide(rules, meta, rows, caps, x, t, cuts, ranks, progress, stop):
 
 def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     check_cutoff(snapshot)
-    signature = fingerprint(snapshot, root, source)
+    base, saved = screen_identity(snapshot, root, source)
+    signature = close_review.evidence_digest((base, saved))
     day = stock_day(snapshot)
     review = close_review.current(snapshot, day)
+    late = close_review.late_entries(saved, day, review.get("screenReceipts", {}))
     pending = history.unrepresented(snapshot, root)
     missing = history.check_membership(snapshot, day, pool, preview=True, pending=pending)
     pending_actions = review.get("step") == 4 and actions.info.get("finalCheck") != day
@@ -285,7 +370,13 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
         waiting.append("等待复权清单终核")
     (rules, meta), other = strategies(root)
     x, t, cuts, dates, prices, gaps, rows, ledger = prepare(
-        snapshot, pool, quotes, actions, meta, source, close_review.conflicts(review))
+        snapshot, pool, quotes, actions, meta, source, close_review.conflicts(review, items=snapshot.items),
+        root=root, late_prints=late, receipts=review.get("screenReceipts"))
+    if late != saved.get("entries", {}):
+        check_cutoff(snapshot)
+        if signature != fingerprint(snapshot, root, source):
+            raise ValueError("补充收盘证据期间行情发生变化，请重新选股")
+        signature = close_review.evidence_digest((base, save_late(root, day, review, late, saved)))
     day = dates[-1]
     count = len(rows)
     covered = sum(r["last"] == day and r["volume"] > 0 for r in rows)
@@ -304,6 +395,11 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
         samples[str(n)] = int((ranks[n][-1] >= 0).sum())
     del prices, gaps
     previous = history.load_inputs(root, pool, rows, dates, t, cuts, x, ranks)
+    # A dated correction can invalidate a previously archived endpoint. Keep
+    # the immutable archive intact and quarantine only dependent inputs here.
+    for n, bit in RANK_FIELDS.items():
+        indices = np.flatnonzero(x["pending"] & bit)
+        ranks[n][t[indices], x["slot"][indices]] = -1
     for row in rows:
         row.pop("shareSteps")
     caps, meta["capAsOf"], cap_source = market_cap.screen_data_source(snapshot, day)
@@ -352,6 +448,8 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     if comparison:
         payload["comparison"] = comparison
     payload["history"] = {**previous, "membershipVerified": False, "pendingListings": pending}
+    for field in ("h", "l", "v"):
+        x[field][(x["pending"] & FIELDS[field]) != 0] = np.nan
     payload["review"] = screen_review.build(root, payload, dates, x, cuts)
     exports(output, payload, ledger)
     if preview:
@@ -368,7 +466,8 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
             raise Paused()
         if signature != fingerprint(snapshot, root, source):
             raise ValueError("终核期间输入发生变化，保留上一版")
-        screen_publication.install(root, snapshot, pool, quotes, payload)
+        payload["verifiedAt"] = ceil(time.time())
+        screen_publication.install(root, snapshot, pool, quotes, payload, clock=time.time)
     return payload
 
 
@@ -381,11 +480,7 @@ def exports(root, payload, ledger):
         atomic(root / name, buf.getvalue().encode("utf-8-sig"))
 
     rows = payload["rows"]
-    header = ["美东日期", "代码", "结果", "路径", "收盘价", "成交股数",
-              "RPS50", "RPS120", "RPS250", "首根日线", "末日", "日线数", "参与计算的成交日", "待核查", "历史提示"]
-    header.extend(["证券 ID", "市值（美元）", "最低市值（美元）"])
-    header.extend(x["name"] or "技术公式输出" for x in payload["meta"]["rules"])
-    header.extend(["市值日期依据", "策略版本", "回撤模式", "核验状态", "生成时间（UTC）", "批次"])
+    header = screen_publication.csv_header(payload["meta"])
     run = [payload["meta"]["strategyId"], payload["meta"]["drawdownMode"],
            "初选" if payload["preliminary"] else "终核",
            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(payload["generated"])), payload["signature"]]
@@ -402,7 +497,7 @@ def exports(root, payload, ledger):
     csvfile("screen.csv", header, map(fields, rows))
     csvfile("selected.csv", header, (fields(r) for r in rows if r["status"] == "pass"))
     csvfile("review.csv", header, (fields(r) for r in rows if r["status"] == "review"))
-    csvfile("price_review.csv", ["代码", "日期", "提示", *header[-5:]], (r + run for r in ledger))
+    csvfile("price_review.csv", ["代码", "日期", "提示", *screen_publication.CSV_RUN], (r + run for r in ledger))
 
 
 class ActionsPending(ValueError):
@@ -416,11 +511,14 @@ class ActionsPending(ValueError):
 def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batches=(),
             progress=print, stop=None):
     root.mkdir(parents=True, exist_ok=True)
+    history.ensure_current(root)
     screen_publication.recover(root)
     stop = stop or threading.Event()
     pool = dict(sorted(stocks(snapshot, root).items()))
     day = stock_day(snapshot)
-    if online and not market_cap.screen_caps(snapshot, day):
+    # A validated fallback still allows an eligible primary retry. refresh()
+    # owns the session window, backoff and final-attempt budget.
+    if online and market_cap.screen_data_source(snapshot, day)[2] != "Nasdaq":
         market_cap.refresh(snapshot, progress=progress)
         market_cap.ensure_backup(snapshot, batches, stop=stop)
     progress(f"{day} · 核对拆合股和现金分红")
@@ -436,7 +534,8 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
         # never cause a second download of the whole market.
         recheck = quote_gaps(read_json(root / "latest.json"), day) if retry else set()
         quote_identity.migrate(snapshot, root, day, feeds)
-        quotes = sync_closing_quotes(root, day, pool, feeds, progress, batches, recheck=recheck)
+        quotes = sync_closing_quotes(root, day, pool, feeds, progress, batches,
+                                     recheck=recheck, snapshot=snapshot)
         quotes = volume_review.confirmed_quotes(snapshot, day, quotes)
         actions = Actions(root)
         if actions.through < day:

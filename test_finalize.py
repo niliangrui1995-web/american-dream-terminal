@@ -7,10 +7,12 @@ import close_review
 import cloud_once as cloud
 import daily_store as store
 import market_cap
+import screener
 import security_master
 from daily_sources import ET, Feeds, Unavailable
 import test_close_review as stages
 import test_market_cap as caps
+import test_tencent_caps as backup
 from test_updates import NEXT, utc
 
 
@@ -36,6 +38,28 @@ class FinalizationTests(unittest.TestCase):
         with store.connect(case.snap.dbfile, write=True) as db:
             close_review.save(db, caps.DAY, dict(step=4))
         return case
+
+    def test_standalone_screen_retries_the_primary_only_in_the_online_window(self):
+        f = self.fixture(backup.BackupTests)
+        f.fail()
+        self.assertEqual(market_cap.ensure_backup(f.snap, [backup.packet()]), 1)
+        f.case.request.side_effect = None
+
+        def read_source(online):
+            with patch.object(screener, "stocks", return_value={}), patch.object(screener, "Feeds"), \
+                    patch.object(screener, "sync_events", side_effect=RuntimeError("end of cap probe")), \
+                    self.assertRaisesRegex(RuntimeError, "end of cap probe"):
+                screener.execute(f.snap, root=f.case.root / "screening", online=online, progress=lambda _: None)
+            return market_cap.screen_data_source(f.snap, caps.DAY)[2]
+
+        self.assertEqual(read_source(True), "Tencent")  # Backoff is still in force.
+        f.case.now.return_value = f.case.now.return_value.replace(hour=15)
+        self.assertEqual(read_source(False), "Tencent")
+        self.assertEqual(f.case.request.call_count, 1)
+        self.assertEqual(read_source(True), "Nasdaq")
+        self.assertEqual(read_source(True), "Nasdaq")
+        self.assertEqual(f.case.request.call_count, 2)
+        f.get.assert_not_called()
 
     def test_final_attempt_survives_late_third_failure_and_reuses_success(self):
         case = self.before_final()

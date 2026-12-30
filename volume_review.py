@@ -12,7 +12,7 @@ import security_master as identities
 
 
 def _targets(owner, db, day, refs):
-    mapped = Counter(qq_code(key) for key in owner.universe["s"])
+    mapped = Counter(qq_code(key) for key in set(owner.universe["s"]).union(owner.identities))
     planned = {}
     for ref in refs:
         if ref.day != day or not ref.valid() or ref.ticker in planned:
@@ -62,7 +62,7 @@ def reconcile(owner, db, day, refs, client, stamp):
         except Unavailable:
             break
         prints = parse_closing_quotes(body, day, batch, with_listing=True)
-        rows, empty = parse_quotes(body, close, batch)
+        rows, empty = parse_quotes(body, close, batch, issues=book)
         counts = Counter(r.ticker for r in rows)
         for bar in rows:
             key = bar.ticker

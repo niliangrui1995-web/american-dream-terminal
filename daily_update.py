@@ -1,6 +1,7 @@
 """Post-close updates owned by the running local terminal, with restart catch-up."""
 
 import csv
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 import logging
 import threading
@@ -10,10 +11,10 @@ import duckdb
 
 import close_review
 import market_cap
-from daily_sources import CBOE, CNYES, KAGGLE, ET, Feeds, Paused, Unavailable, fetch_ciks
+from daily_sources import CBOE, CNYES, KAGGLE, ET, Feeds, Paused, Unavailable, fetch_ciks, qq_code
 import daily_store as store
 from listing_history import LISTINGS
-from market_sessions import DELAY, calendar, session_hours, sessions
+from market_sessions import DELAY, calendar, session_hours, sessions as sessions
 import security_master as identities
 import session_evidence
 import volume_review
@@ -63,13 +64,19 @@ class SessionPlan:
             (r["ticker"], r["source"]): (r["result"], r["retry"])
             for r in db.execute("SELECT * FROM checked WHERE day=?", (day,))
         }
+        empty = {k for (k, source), (result, _) in self.checked.items()
+                 if source == "quote" and result == "empty"}
+        if empty:
+            for key in empty - session_evidence.confirmed_empty(db, day, owner.identities):
+                # A receipt issued for a retired security cannot defer this one's retry.
+                self.checked[key, "quote"] = ("mismatch", 0)
 
     def want(self, source, kind="s"):
         return {
             key
             for key in self.missing - self.halted
             if key[0] == kind and (self.checked.get((key, source), ("", 0))[1] <= self.stamp or
-                                   self.checkpoint and self.checked.get((key, source), ("",))[0] == "absent")
+                                   self.checkpoint and self.checked.get((key, source), ("",))[0] in ("absent", "mismatch"))
             and not self.owner.blocked(key, self.day)
         }
 
@@ -86,12 +93,18 @@ class SessionPlan:
     def record(self, keys, source, result, seconds):
         keys = set(keys) & self.missing
         receipts = [(self.day, k, source, result, self.stamp + (
-            min(seconds, 1800) if result == "absent" and self.priority_gap(k) else seconds)) for k in keys]
+            min(seconds, 1800) if result in ("absent", "mismatch") and self.priority_gap(k) else seconds)) for k in keys]
         with self.db:
             self.db.executemany(
                 "INSERT OR REPLACE INTO checked VALUES(?,?,?,?,?)",
                 receipts,
             )
+            if source == "quote" and result == "empty":
+                # The companion uses the same key, expiry and transaction. A
+                # real bar clears both rows through the existing receipt cleanup.
+                self.db.executemany("INSERT OR REPLACE INTO checked VALUES(?,?,'quote_sid',?,?)",
+                                    [(d, k, getattr(self.owner.identities.get(k), "sid", ""), at)
+                                     for d, k, _, _, at in receipts])
         for _, k, _, _, at in receipts:
             self.checked[k, source] = result, at
 
@@ -131,16 +144,38 @@ class SessionPlan:
         if self.day != latest:
             return
         pending = sorted(self.want("quote"))
+        if not pending:
+            return
+        # Verify the full directory, including symbols outside this request.
+        # Two distinct securities can share a vendor code across batch boundaries.
+        stamp = identities.stamp(self.owner.path)
+        book = self.owner.identities
+        if self.owner.full_directory:
+            dated, book = identities.directory(self.owner.path, self.day, exact=True)
+            if dated != self.day or self.owner.identity_day != self.day or stamp != identities.stamp(self.owner.path):
+                self.failed("收盘证券目录", ValueError())
+                return
+        codes = Counter(qq_code(k) for k in self.universe["s"] | book.keys())
         for i in range(0, len(pending), 75):
             keys = pending[i : i + 75]
             if "腾讯收盘" in client.blocked:
                 break
             try:
-                rows, empty = client.quotes(keys, self.close)
+                batch = {key: book.get(key) for key in keys if codes[qq_code(key)] == 1 and
+                         (not self.owner.full_directory or
+                          (not identities.blocked(book, key, self.day)
+                           and book.get(key) == self.owner.identities.get(key)))}
+                rows, empty = client.quotes(batch, self.close) if batch else ([], set())
+                if stamp != identities.stamp(self.owner.path):
+                    raise ValueError("收盘复核期间证券身份已变化")
                 self.save(rows)
                 self.record(empty, "quote", "empty", 6 * 3600 if self.age < 10 * 3600 else 30 * 86400)
                 unresolved = (set(keys) & self.missing) - empty
-                self.record(unresolved, "quote", "absent", 3600 if self.age < 8 * 3600 else 12 * 3600)
+                retry = 3600 if self.age < 8 * 3600 else 12 * 3600
+                rejected = (unresolved - batch.keys()) | (unresolved & getattr(client, "rejected_quotes", set()))
+                self.record((k for k in rejected if self.checked.get((k, "quote"), ("",))[0] != "empty"),
+                            "quote", "mismatch", retry)
+                self.record(unresolved - rejected, "quote", "absent", retry)
             except ISSUES as exc:
                 self.failed("收盘报价", exc)
 
@@ -257,6 +292,7 @@ class DailyUpdater:
         self.on_change = on_change
         self.after_close = after_close
         self.prepare_closes = prepare_closes
+        self.checkpoint = None
         self.baseline = snapshot.baseline
         self.universe = {p: {k for k in snapshot.original if k.startswith(p + ":")} for p in ("s", "i")}
         self.covered = {
@@ -575,9 +611,7 @@ class DailyUpdater:
                         p.finish()
                     self.fill_one(db, client, schedule, now)
                     if times:
-                        repaired = zero_review.reconcile(self, db, latest, review, client, stamp,
-                                                         prepare=self.prepare_closes)
-                        repaired += zero_review.retry_previous(self, db, latest, client, stamp)
+                        repaired = zero_review.retry_previous(self, db, latest, client, stamp)
                         if repaired:
                             self.show(added=self.info["added"] + repaired)
                     self.refresh(True)
@@ -648,41 +682,87 @@ class DailyUpdater:
                 return day, key
         return None
 
+    def secondary_closes(self, day, review):
+        """Never sign a receipt for a retained dispute or a different issuer's quote."""
+        folder = self.path.parent / "market_caps"
+        path = close_review.late_path(self.data_root / "screening", day)
+        receipts, entries = review.get("screenReceipts", {}), {}
+        if path.is_file():
+            try:
+                entries = close_review.late_entries(close_review.read_late(path), day, receipts)
+            except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                LOG.warning("%s 补充收盘证据暂不可确认，保留争议", day)
+        try:
+            raw = (folder / "source.json").read_bytes()
+        except OSError:
+            return {}, None
+        fresh = market_cap.cached_closes(folder, day, self.directory, raw=raw)
+        batch = fresh and market_cap._source_record(folder, day, raw=raw)
+        if not batch:
+            return {}, None
+        captured = datetime.fromisoformat(batch[1]).timestamp()
+        fresh = close_review.current_observations(
+            fresh, captured, entries, receipts, lambda k: getattr(self.identities.get(k), "sid", None))
+        return fresh, (fresh, captured, entries) if self.identity_day == day else None
+
     def review_day(self, db, day, step, review, stamp, audit, plan, client, *, live=False):
-        # A late fill changes the evidence even on a day whose checkpoints
-        # have already run. Recompare locally without downloading the file again.
         prior = review.copy()
+        final = step == 4 and review.get("step") != 4
+        refs = []
+        if audit or review.get("market") in ("ready", "installed"):
+            refs = plan.references if plan else []
+            if not refs and not audit:
+                refs = close_review.references(self, client, day, self.universe["s"], download=False)
+        if live:
+            if refs and step >= 3 and (audit or final):
+                confirmed = volume_review.reconcile(self, db, day, refs, client, stamp)
+                if confirmed:
+                    LOG.info("%s 复核了 %d 条收盘后补报成交量，原始快照已保留", day, confirmed)
+                    self.refresh(True)
+                review["volumeConfirmed"] = db.execute(
+                    "SELECT count(*) FROM volume_proofs WHERE day=?", (day,)).fetchone()[0]
+            # The cap feed has a reserved final attempt. Give it this pass's
+            # stage and volume verdict without publishing a premature final.
+            self.checkpoint = dict(day=day, step=step, market="ready" if refs else review.get("market"),
+                                   volumeConfirmed=review.get("volumeConfirmed", 0))
+            try:
+                if self.prepare_closes:
+                    self.prepare_closes()
+                repaired = zero_review.reconcile(self, db, day, review, client, stamp)
+                if repaired:
+                    self.show(added=self.info["added"] + repaired)
+                    self.refresh(True)
+                    if self.prepare_closes:
+                        self.prepare_closes()
+            finally:
+                self.checkpoint = None
         seq = db.execute("SELECT coalesce(max(seq),0) FROM bars WHERE day=? AND ticker LIKE 's:%'",
                          (day,)).fetchone()[0]
         identity = identities.stamp(self.path)
         changed = seq != review.get("seq") or identity != review.get("identity")
-        final = step == 4 and review.get("step") != 4
-        if audit or ((changed or final) and review.get("market") in ("ready", "installed")):
-            refs = plan.references if plan else []
-            if not refs and not audit:
-                refs = close_review.references(self, client, day, self.universe["s"], download=False)
-            if refs:
-                if live and step >= 3 and (audit or final):
-                    confirmed = volume_review.reconcile(self, db, day, refs, client, stamp)
-                    if confirmed:
-                        LOG.info("%s 复核了 %d 条收盘后补报成交量，原始快照已保留", day, confirmed)
-                        self.refresh(True)
-                    review["volumeConfirmed"] = db.execute(
-                        "SELECT count(*) FROM volume_proofs WHERE day=?", (day,)).fetchone()[0]
-                secondary = market_cap.cached_closes(self.path.parent / "market_caps", day, self.directory)
-                review.update(close_review.compare(self, db, day, refs, secondary=secondary),
-                              market="ready", retry=0)
-            elif day <= self.baseline["s"]:
-                # An installed historical day is never re-fetched. Its original
-                # and any saved closing prints are checked by the screen.
+        secondary, fresh_late = {}, {}
+        if refs or audit or review.get("market") in ("ready", "installed") or review.get("conflicts"):
+            secondary, fresh_late = self.secondary_closes(day, review)
+            secondary = close_review.retain_disputes(self, review, secondary)
+        if refs or secondary:
+            version = close_review.evidence_version(refs, secondary, store.volume_version(db))
+            revisit = fresh_late and (fresh_late[2] or review.get("screenReceipts"))
+            if audit or changed or final or revisit or version != review.get("evidence"):
+                review.update(close_review.compare(self, db, day, refs, secondary=secondary, prior=review,
+                                                   fresh_late=fresh_late),
+                              evidence=version)
+                if refs:
+                    review.update(market="ready", retry=0)
+        if not refs and (audit or ((changed or final) and review.get("market") in ("ready", "installed"))):
+            if day <= self.baseline["s"]:
+                # Never re-fetch an installed historical day.
                 review.update(market="installed", retry=0)
             else:
                 review.update(market="waiting", retry=stamp + 3600)
         # A late "no trade" confirmation clears a pending constituent without
         # inserting a new bar or incrementing the price sequence.
-        empty = {r[0] for r in db.execute("""SELECT ticker FROM checked
-                     WHERE day=? AND source='quote' AND result='empty'""", (day,))}
-        empty.update(session_evidence.confirmed(db, day, self.identities) & self.gaps(db, day))
+        empty, halted = session_evidence.no_trade(db, day, self.identities, review)
+        empty.update(halted & self.gaps(db, day))
         if step > review.get("step", 0):
             skipped = range(review.get("step", 0) + 1, step)
             review["combined"] = [*review.get("combined", []), *skipped]
@@ -698,16 +778,12 @@ class DailyUpdater:
         stamp = int(now.timestamp())
         latest = latest or ""
         missing = self.gaps(db, latest) if latest else set()
-        empty = missing & {
-            r[0]
-            for r in db.execute(
-                "SELECT ticker FROM checked WHERE day=? AND source='quote' AND result='empty'", (latest,)
-            )
-        }
-        review = review or {}
+        if review is None:
+            review = close_review.read(db, latest)
+        empty, halted = session_evidence.no_trade(db, latest, self.identities, review)
+        empty &= missing
         disputed = set(review.get("zeroPending", {}))
-        empty -= disputed
-        halted = (session_evidence.confirmed(db, latest, self.identities) & missing) - empty - disputed
+        halted = (halted & missing) - empty
         open_keys = (missing - empty - halted) | disputed
         held = sorted(k for k in open_keys if self.blocked(k, latest))
         inactive = {k for k, rec in self.identities.items() if rec.status == identities.ABSENT
@@ -768,6 +844,7 @@ class DailyUpdater:
             backlog=backlog,
             step=review.get("step", 0),
             review=dict(market=review.get("market"), compared=review.get("compared", 0),
+                        comparison=review.get("comparison"),
                         volumeConfirmed=review.get("volumeConfirmed", 0),
                         combined=review.get("combined", []), primary=review.get("primary", 0),
                         zeroPending=sorted(disputed), conflicts=sorted(close_review.conflicts(review)),

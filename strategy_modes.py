@@ -59,8 +59,10 @@ def select(rules, layout):
 
 def describe(rules, mode, meta, labels, minimum):
     spec = [mode, [(r.name, r.tree) for r in rules], meta["history"], meta["requireAll"], minimum]
+    if meta["requireAll"]:
+        spec.append("complete-windows-v2")
     identifier = sha256(json.dumps(spec, ensure_ascii=False, allow_nan=False).encode()).hexdigest()[:16]
-    return dict(meta, strategyId=identifier, drawdownMode=mode,
+    return dict(meta, strategyId=identifier, drawdownMode=mode, completeWindows=meta["requireAll"],
                 minMarketCap=minimum, excludeUSDepositary=True,
                 rules=[dict(name=r.name, expr=r.source, label=labels.get(r.name, "")) for r in rules])
 

@@ -931,6 +931,8 @@ def build_snapshot(baseline, folder, *, download=False, holds=None, fills=None, 
         dest = release(db, folder, holds, paths["stock_split_events.parquet"], fills, corrections, aliases, partials)
         summary = verify(db)
     summary["sha256"] = sha256(dest)
+    summary["catalog_sha256"] = sha256(folder / "stocks.csv")
+    summary["baseline_sha256"] = sha256(baseline)
     summary["source_sha256"] = {name: spec[2] for name, spec in manifests.items()}
     if fills is not None:
         summary["source_sha256"]["gap_manifest"] = sha256(fills)

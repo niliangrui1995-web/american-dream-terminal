@@ -816,7 +816,7 @@ function setupProfiles(t){
   const code=readFileSync(new URL("../web/profile.js",import.meta.url),"utf8");
   const cycles=Object.fromEntries(["day","week","month","quarter","year"].map(
     (k,i)=>[k,{min:[1,3,6,12,36][i],span:[6,36,60,60,60][i]}]));
-  const build=new Script(code+"\ncreateAccountProfile").runInNewContext({CYCLES:cycles});
+  const build=new Script(code+"\ncreateAccountProfile").runInNewContext({CYCLES:cycles,TextEncoder});
   async function login(claims={}){
     const challengeInfo=await challenge(app.get);
     const r=await app.auth(challengeInfo.cookie,issue(challengeInfo.nonce,claims));
@@ -832,16 +832,21 @@ function setupProfiles(t){
       {origin,"Content-Type":"application/json",...headers,...extra});
     return {cookie,seed,headers,get,post,html};
   }
-  async function client(claims={},storage={},touchOnly=false){
+  async function client(claims={},storage={},touchOnly=false,adoptLegacy=true){
     const user=await login(claims);
-    const state={events:[],calls:[],changes:[],status:[],left:false,reads:[],timers:new Map(),source:user};
+    const state={events:[],calls:[],changes:[],status:[],left:false,reads:[],timers:new Map(),source:user,
+      notices:[],requests:[]};
     let n=0;
     const account=build(user.seed,{
       touchOnly,visible:()=>!state.hidden,later(fn,ms){state.timers.set(++n,{fn,ms});return n},cancel:id=>state.timers.delete(id),
       status:s=>state.status.push(s),leave:()=>state.left=true,id:()=>crypto.randomUUID(),
+      decide:()=>state.choice,notice:message=>state.notices.push(message),
+      replaceIssue:id=>state.replaceIssue===id,
+      adoptLegacy:ids=>{state.unbound=[...ids];return adoptLegacy},
       signal:(tag,version)=>state.events.push({tag,version}),
       legacy:key=>{state.reads.push(key);return storage[key]},
       async request(tag,revision,body){
+        if(body)state.requests.push(JSON.parse(body).request);
         if(state.offline)throw Error("offline");
         const result=body?await state.source.post(JSON.parse(body),{"X-Dream-Profile":tag}):
           await state.source.get({"X-Dream-Profile":tag,"X-Dream-Version":String(revision)});
@@ -1038,6 +1043,7 @@ test("only the original owner imports legacy data once, and a cleared watchlist 
   const old={watch:["i:SPX","s:SPCX","i:SPX","gone"],recent:["s:NVDA","s:XYZ"],prefs:{...prefs,grid:false},
     chartScale:scales,priceMode:"backward",screenCapRange:["200","500"]};
   const a=await client({},old);
+  assert.deepEqual(a.state.unbound,["s:SPCX","s:NVDA","s:XYZ"]);
   assert.deepEqual(a.watch(),["i:SPX","s:SPCX"]);
   await a.save();
   const b=await client(secondary,old);
@@ -1068,6 +1074,22 @@ test("only the original owner imports legacy data once, and a cleared watchlist 
   assert.deepEqual(again.recent(),[]);
   assert.equal(again.account.dirty(),false);
   assert.deepEqual((await login(secondary)).seed.fields,other.seed.fields);
+});
+
+test("declining unbound legacy codes preserves known identities even when absent from the directory",async t=>{
+  const {client,login}=setupProfiles(t);
+  const sid="US-"+"2".repeat(24),old={watch:["s:MISSING","i:SPX","s:XYZ"],recent:["s:XYZ"],
+    savedIssues:{"s:MISSING":sid}};
+  const a=await client({},old,false,false);
+  assert.deepEqual(a.state.unbound,["s:XYZ"]);
+  assert.deepEqual(a.watch(),["i:SPX"]);
+  await a.save();
+  const fields=(await login()).seed.fields;
+  assert.deepEqual(fields.watch,[["s:MISSING",sid],["i:SPX",""]]);
+  assert.deepEqual(fields.recent,[]);
+  a.attach(new Map(securities).set("s:MISSING",{securityId:sid}));
+  assert.deepEqual(a.watch(),["s:MISSING","i:SPX"]);
+  assert.equal((await client({},old)).state.unbound,undefined);
 });
 
 test("two devices retain concurrent pins, reordering, preferences and independent recent visits",async t=>{
@@ -1194,6 +1216,165 @@ test("offline retry and a lost acknowledgement do not resurrect a later deletion
   assert.deepEqual((await client()).watch(),b.watch());
 });
 
+for(const later of [63,64,65]){
+  test("lost save receipt followed by "+later+" newer writes never restores a deletion automatically",async t=>{
+    const {client,login}=setupProfiles(t),a=await client(),b=await client();
+    a.state.loseReply=true;
+    a.account.pin("s:BRK.B",false);
+    assert.equal(await a.account.sync(),false);
+    await b.save();
+    assert.equal(b.watch()[0],"s:BRK.B");
+    b.account.pin("s:BRK.B",true);
+    await b.save();
+    for(let i=1;i<later;i++){
+      b.account.put("showSignals",i%2===0);
+      await b.save();
+    }
+    a.account.put("priceMode","source");
+    assert.equal(await a.account.sync(),later===63);
+    assert.equal(a.state.requests[0],a.state.requests[1]);
+    if(later>=64){
+      assert.match(a.account.problem(),/无法确认/);
+      assert.equal(a.account.status(),"pending");
+      assert.equal(a.state.timers.size,0);
+      assert.equal(await a.account.check(),false);
+      assert.equal(await a.account.resolve(),false);
+      assert.equal(a.account.dirty(),true);
+      assert.equal(a.state.requests.length,2);
+      const cloud=(await login()).seed.fields;
+      assert.ok(!cloud.watch.some(r=>r[0]==="s:BRK.B"));
+      a.state.choice="cloud";
+      assert.equal(await a.account.resolve(),true);
+    }
+    const final=(await login()).seed.fields;
+    assert.equal(final.priceMode,"source");
+    assert.ok(!final.watch.some(r=>r[0]==="s:BRK.B"));
+    assert.deepEqual(a.watch(),b.watch());
+    assert.equal(a.account.dirty(),false);
+  });
+}
+
+test("a long offline edit can be explicitly reapplied after checking the receipt conflict",async t=>{
+  const {client,login}=setupProfiles(t),a=await client(),b=await client();
+  a.state.offline=true;
+  a.account.pin("s:SPCX",false);
+  assert.equal(await a.account.sync(),false);
+  for(let i=0;i<65;i++){
+    b.account.put("showSignals",i%2===0);
+    await b.save();
+  }
+  a.state.offline=false;
+  assert.equal(await a.account.sync(),false);
+  assert.equal(a.account.dirty(),true);
+  assert.equal((await login()).seed.fields.watch,undefined);
+  a.state.choice="retry";
+  assert.equal(await a.account.resolve(),true);
+  assert.notEqual(a.state.requests[1],a.state.requests[2]);
+  assert.deepEqual((await login()).seed.fields.watch[0],row("s:SPCX"));
+  assert.equal(a.account.get("showSignals"),true);
+});
+
+test("an offline device cannot displace a later issuer's watch or recent record",async t=>{
+  const {client,login}=setupProfiles(t),a=await client(),b=await client();
+  a.state.offline=true;
+  a.account.pin("s:XYZ",false);
+  a.account.visit("s:XYZ");
+  a.account.put("showSignals",true);
+  assert.equal(await a.account.sync(),false);
+  const sid="US-"+"7".repeat(24),next=new Map(securities).set("s:XYZ",{securityId:sid});
+  b.attach(next);
+  b.account.pin("s:XYZ",false);
+  b.account.visit("s:XYZ");
+  await b.save();
+  a.state.offline=false;
+  await a.save();
+  assert.ok(a.state.calls.includes(409));
+  assert.ok(a.state.notices.some(s=>s.includes("身份")));
+  assert.ok(!a.watch().includes("s:XYZ"));
+  assert.ok(!a.recent().includes("s:XYZ"));
+  a.account.visit("s:XYZ"); // an automatic visit from the stale tab must not override the new record
+  a.account.pin("s:XYZ",false); // a hidden row needs an explicit identity decision
+  assert.equal(a.account.dirty(),false);
+  a.account.order(["s:AAPL","s:NVDA","s:XYZ"],"s:XYZ",true);
+  a.account.pin("s:XYZ",true);
+  await a.save();
+  const fields=(await login()).seed.fields;
+  assert.deepEqual(fields.watch[0],["s:XYZ",sid]);
+  assert.deepEqual(fields.recent,[["s:XYZ",sid]]);
+  assert.equal(fields.showSignals,true);
+  a.attach(next);
+  assert.deepEqual(a.watch(),b.watch());
+  assert.deepEqual(a.recent(),b.recent());
+});
+
+test("rejecting oversized watchlists locally does not freeze the next valid save",async t=>{
+  const {client,login}=setupProfiles(t),user=await login();
+  const rows=Array.from({length:8191},(_,i)=>["s:Q"+i,"US-"+i.toString(16).padStart(24,"0")]);
+  const result=await user.post({revision:0,request:crypto.randomUUID(),fields:{watch:rows}});
+  assert.equal(result.status,200);
+  const a=await client();
+  a.attach(new Map([...securities,...rows.map(([id,securityId])=>[id,{securityId}])]));
+  assert.equal(a.watch().length,8191);
+  a.account.pin("s:SPCX",false);
+  await a.save();
+  assert.equal(a.watch().length,8192);
+  a.account.pin("s:XYZ",false);
+  assert.equal(await a.account.sync(),false);
+  assert.match(a.account.problem(),/8192/);
+  assert.equal(a.state.requests.length,1);
+  a.account.pin("s:XYZ",true);
+  a.account.put("priceMode","source");
+  await a.save();
+  assert.equal(a.account.dirty(),false);
+  assert.equal(a.account.problem(),"");
+  assert.equal(a.watch().length,8192);
+  assert.equal((await login()).seed.fields.priceMode,"source");
+});
+
+test("a definite rejection abandons its body and an interrupted write keeps its request ID",async t=>{
+  const {client,login}=setupProfiles(t),a=await client();
+  a.account.put("priceMode","invalid");
+  assert.equal(await a.account.sync(),false);
+  assert.deepEqual(a.state.calls,[422]);
+  assert.equal(a.account.dirty(),true);
+  assert.equal(await a.account.sync(),false);
+  assert.equal(a.state.requests.length,1);
+  assert.equal(a.state.timers.size,0);
+  a.account.put("priceMode","量".repeat(220000));
+  assert.equal(await a.account.sync(),false);
+  assert.match(a.account.problem(),/640/);
+  assert.equal(a.state.requests.length,1);
+  a.account.put("priceMode","backward");
+  a.state.loseReply=true;
+  assert.equal(await a.account.sync(),false);
+  await a.save();
+  assert.notEqual(a.state.requests[0],a.state.requests[1]);
+  assert.equal(a.state.requests[1],a.state.requests[2]);
+  assert.equal((await login()).seed.fields.priceMode,"backward");
+  assert.equal(a.account.dirty(),false);
+});
+
+test("watching an old issuer cannot authorize a silent replacement in recent visits",async t=>{
+  const {client,login}=setupProfiles(t),a=await client(),b=await client();
+  const key="s:XYZ",sid="US-"+"7".repeat(24);
+  a.account.pin(key,false);
+  await a.save();
+  b.attach(new Map(securities).set(key,{securityId:sid}));
+  await b.save();
+  b.account.visit(key);
+  await b.save();
+  await a.save();
+  a.account.visit(key);
+  await a.save();
+  await b.save();
+  const fields=(await login()).seed.fields;
+  assert.deepEqual(fields.watch[0],[key,securities.get(key).securityId]);
+  assert.deepEqual(fields.recent,[[key,sid]]);
+  assert.ok(a.state.notices.some(s=>s.includes("身份")));
+  assert.ok(!a.recent().includes(key));
+  assert.ok(b.recent().includes(key));
+});
+
 test("a different cookie or account notification retires the old page without leaking data",async t=>{
   const {client,login}=setupProfiles(t);
   const a=await client(),b=await client(secondary);
@@ -1232,6 +1413,7 @@ test("watchlists preserve issuer identity through ticker reuse or temporary symb
   assert.deepEqual(a.watch(),["s:AAPL","i:SPX","s:XYZ"]);
   const snapshot=(await login()).seed.fields;
   assert.deepEqual(snapshot.watch[1],["s:SPCX","US-"+"0".repeat(24)]);
+  a.state.replaceIssue="s:SPCX";
   a.account.pin("s:SPCX",false);
   await a.save();
   assert.deepEqual((await login()).seed.fields.watch,a.watch().map(row));
@@ -1668,43 +1850,63 @@ test("seven-day session deadline is fixed and expires on the exact second",async
 
 test("published tabs recheck restored pages and sync logout only after confirmation",async ()=>{
   const source=readFileSync(new URL("../web/app.js",import.meta.url),"utf8");
-  const code=source.slice(source.indexOf("const publishedTerminal="),source.indexOf("const updatePanel="));
-  const logout={},events={},sent=[],navigation=[],notice=[];
+  const sync=readFileSync(new URL("../web/market-sync.js",import.meta.url),"utf8");
+  const code=new Script(sync+"\n"+source.slice(source.indexOf("const publishedTerminal="),source.indexOf("const updatePanel=")));
+  const sent=[],navigation=[],notice=[],suspended=[];
   let bus,status=204;
   class Channel {
     constructor(name){assert.equal(name,"dream-session");bus=this;}
     postMessage(x){sent.push(x);}
   }
-  const root={hasAttribute:key=>key==="data-published"};
-  new Script(code).runInNewContext({
-    document:{documentElement:root},
-    window:{BroadcastChannel:Channel},BroadcastChannel:Channel,
-    addEventListener:(key,cb)=>{events[key]=cb;},
-    $:id=>{assert.equal(id,"cloudLogout");return logout;},
-    location:{hash:"#s%3AAAPL",reload:()=>navigation.push("reload"),replace:x=>navigation.push(x)},
-    notify:x=>notice.push(x),
-    fetch:async(path,opts)=>{
-      assert.equal(path,"/logout");
-      assert.equal(opts.method,"POST");
-      assert.equal(opts.headers["X-Atlas-Request"],"update");
-      return new Response(null,{status});
-    }
-  });
-  events.pageshow({persisted:false});
+  function mount(withProfile){
+    const root={hasAttribute:key=>key==="data-published"},body={inert:false},logout={},events={};
+    const location={hash:"#s%3AAAPL",reload:()=>navigation.push("reload"),replace:x=>navigation.push(x)};
+    const dreamProfile=withProfile?{
+      tag:"test",dirty:()=>false,suspendLogout:on=>suspended.push(on),
+      close(){root.hidden=true;body.inert=true;location.replace("/")}
+    }:undefined;
+    code.runInNewContext({
+      document:{documentElement:root,body},location,AbortController,setTimeout,clearTimeout,
+      window:{BroadcastChannel:Channel,dreamProfile},BroadcastChannel:Channel,
+      addEventListener:(key,cb)=>{events[key]=cb;},
+      $:id=>{assert.equal(id,"cloudLogout");return logout;},
+      notify:x=>notice.push(x),
+      fetch:async(path,opts)=>{
+        assert.equal(path,"/logout");
+        assert.equal(opts.method,"POST");
+        assert.equal(opts.signal.aborted,false);
+        assert.equal(opts.headers["X-Atlas-Request"],"update");
+        assert.equal(opts.headers["X-Dream-Profile"],dreamProfile?.tag);
+        assert.equal(body.inert,true);
+        if(withProfile)assert.equal(suspended.at(-1),true);
+        return new Response(null,{status});
+      }
+    });
+    return {root,body,logout,events};
+  }
+  const cached=mount(true);
+  cached.events.pageshow({persisted:false});
   assert.deepEqual(navigation,[]);
-  events.pagehide({persisted:true});
-  assert.equal(root.hidden,true);
-  events.pageshow({persisted:true});
+  cached.events.pagehide({persisted:true});
+  assert.equal(cached.root.hidden,true);
+  cached.events.pageshow({persisted:true});
   assert.deepEqual(navigation,["reload"]);
+  const {body,logout}=mount(true);
   status=503;
   await logout.onclick();
+  assert.deepEqual(suspended,[true,false]);
+  assert.equal(body.inert,false);
+  assert.equal(logout.disabled,false);
   assert.equal(notice.length,1);
   assert.deepEqual(sent,[]);
   assert.deepEqual(navigation,["reload"]);
   status=204;
   await logout.onclick();
+  assert.deepEqual(suspended,[true,false,true]);
+  assert.equal(body.inert,true);
   assert.deepEqual(sent,["signed-out"]);
   assert.deepEqual(navigation,["reload","/"]);
+  const {events}=mount(false); // previously opened tab without an account profile
   bus.onmessage({data:"signed-out"});
   assert.deepEqual(navigation,["reload","/","/"]);
   events.hashchange();

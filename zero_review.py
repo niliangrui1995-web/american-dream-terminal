@@ -7,6 +7,7 @@ from daily_sources import Unavailable, qq_code
 import daily_store as store
 import market_cap
 import security_master as identities
+import session_evidence
 
 
 def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None):
@@ -16,6 +17,8 @@ def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None
     base = day == owner.baseline["s"]
     empty = {r[0] for r in db.execute(
         "SELECT ticker FROM checked WHERE day=? AND source='quote' AND result='empty'", (day,))}
+    # A halt receipt is subject to the same veto as a zero-volume quote.
+    empty.update(session_evidence.confirmed(db, day, owner.identities))
     previous = review.get("zeroPending", {})
     if not base and not empty and not previous:
         return 0
@@ -108,6 +111,8 @@ def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None
     if pending != previous or retry != review.get("zeroNext", 0):
         review["zeroPending"] = pending
         review["zeroNext"] = retry
+        if "empty" in review:
+            review["empty"] = sorted(set(review["empty"]) - pending.keys())
         close_review.save(db, day, review)
     return n
 

@@ -83,7 +83,7 @@ html[data-theme="light"]{--stream:#126997}
 #minuteTools i{display:flex;position:absolute;right:4px;pointer-events:none;color:var(--label)}
 #minuteTools svg{width:14px;height:14px}
 .minute-mode :is(#ranges,#shortRange,#dateWindow,#flags,#chartPanel),
-.minute-mode .actions>:not(#expand){display:none!important}
+.minute-mode .actions>:not(#expand,#adjustTools),.minute-mode .basisChoice{display:none!important}
 .minute-mode #cycles button.on{background:transparent;color:var(--label);font-weight:500}
 .minute-mode #cycles button:hover{background:var(--raise);color:var(--emphasis)}
 :where(html[data-theme="light"]) #sessionStrip{background:var(--base)}
@@ -133,7 +133,6 @@ html[data-theme="light"]{--stream:#126997}
  #minuteTools #minuteRanges{display:none}
  #minuteTab{font-size:12px}
  #minuteTools{justify-content:flex-end}
- #minuteTab:not([hidden])~.actions #eventsOpen{display:none}
 }
 @media(max-width:760px){
  #sessionStrip{gap:9px;padding:0 10px}
@@ -141,6 +140,8 @@ html[data-theme="light"]{--stream:#126997}
  #minuteReadout .basis{display:none}
 }
 @media(max-width:660px){
+ #eventsOpen{min-height:36px;padding-inline:5px}
+ #eventsOpen,#basis{font-size:12px}
  #sessionStrip{height:46px;gap:3px}
  #minuteTab{margin-right:0}
  .minute-mode #minuteTools{justify-content:flex-start}

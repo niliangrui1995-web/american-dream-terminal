@@ -25,7 +25,7 @@ test('the standalone terminal restricts resources before loading its first asset
   }
 });
 
-function fixture(n=1,dreamProfile,published=false){
+function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBoot}={}){
   const parts = new Map(), documentListeners = {}, windowListeners={};
   class Node {
     constructor(id) {
@@ -64,12 +64,14 @@ function fixture(n=1,dreamProfile,published=false){
     addEventListener:(name,fn)=>documentListeners[name]=fn,querySelectorAll:()=>[],
     querySelector:q=>q==='dialog[open]'?null:el(q)};
   const errors=[], log=[], state={version:1, status:true, count:n, failBars:false, forReview:false, generation:1};
+  el('html').hidden=false;
   if(published)el('html')['data-published']=true;
   const day='2026-11-27', first='2026-11-25';
   const name=i=>'QA'+String(i).padStart(3,'0');
   const all=Array.from({length:n},(_,i)=>name(i));
+  const issue=symbol=>state.issues?.[symbol]??'ID'+symbol;
   const stock=symbol=>({id:'s:'+symbol, symbol,name:symbol+' Common Stock',category:'equity_candidate',
-      securityId:'ID'+symbol,first,last:day,close:12,count:2,
+      securityId:issue(symbol),first,last:day,close:12,count:2,
       identityIssue:state.forReview?'待核实':'',repairedZeroDay:state.repairedDay});
   const row=(symbol,i)=>({symbol,last:day,first,bars:2,tradedBars:2,volume:100,close:12,rps120:100-i/10,
     securityId:state.wrongIssue?'retired':stock(symbol).securityId,issues:[],notes:[],marketCap:1e10+i*1e8,
@@ -78,7 +80,7 @@ function fixture(n=1,dreamProfile,published=false){
     log.push(url);
     const {version}=state;
     const id=decodeURIComponent(url.split('?id=')[1]||'');
-    const symbol=id.slice(2),securityId='ID'+symbol;
+    const symbol=id.slice(2),securityId=issue(symbol);
     const basis={version,revision:'events',identityRevision:'issuer',through:day};
     const signature='sig'+state.generation, generated=state.generation;
     const screening={version,day,generated,signature,ready:state.status,step:state.step,preliminary:state.preliminary,
@@ -86,13 +88,13 @@ function fixture(n=1,dreamProfile,published=false){
       reportVersion:state.reportVersion??version,running:false,stale:!!state.stale,cloud:{revision:state.revision}};
     switch(url.split('?')[0]){
       case '/api/instruments':{
-        const reply={version,asof:day,identityRevision:'issuer',volumeRevision:state.volumeRevision,items:all.map(stock)};
+        const reply={version,asof:day,identityRevision:'issuer',volumeRevision:state.volumeRevision,items:all.filter(s=>s!==state.missing).map(stock)};
         if(state.paused)return new Promise(resolve=>{state.resume=()=>resolve(reply)});
         return reply;
       }
       case '/api/quotes':return {...basis,quotes:Object.fromEntries(all.map(s=>['s:'+s,[day,12,
-        state.forReview?null:10,state.forReview?null:10,state.forReview?'待核实':'']]))};
-      case '/api/market-caps':return {version,identityRevision:'issuer',day,caps:{},revision:'caps'};
+        state.forReview?null:10,state.forReview?null:state.adjusted??10,state.forReview?'待核实':'']]))};
+      case '/api/market-caps':return {version,identityRevision:'issuer',day,caps:{},revision:'caps',...state.marketCaps};
       case '/api/close-preview':return {...state.preview};
       case '/api/sparks':return {};
       case '/api/bars':
@@ -100,7 +102,7 @@ function fixture(n=1,dreamProfile,published=false){
         return {version,id,securityId,rows:[[first,10,10,10,10,100,'mock',false],[day,12,12,12,12,100,'mock',false]]};
       case '/api/actions':
         if(state.failActions)throw Error('mock unavailable action plan');
-        return {...basis,id,securityId,first,count:2,issues:[],events:[]};
+        return {...basis,id,securityId,first,count:2,issues:state.actionIssues||[],events:state.events||[]};
       case '/api/update/status':
         if(state.failStatus)throw Error('update service unavailable');
         return {version,day,screening,stocks:n,stockTotal:n,indices:0,indexTotal:0,running:false,queued:false,
@@ -112,27 +114,29 @@ function fixture(n=1,dreamProfile,published=false){
         step:state.step,preliminary:state.preliminary,review:state.review,waitingFor:state.waitingFor,
         history:state.review?{membershipVerified:!state.preliminary,priorDays:1}:undefined,audit:{day,signature},
         comparison:state.comparison,counts:{pass:n},covered:n,total:n,eventsThrough:day,meta:{title:'QA',rules:['MRGC','SXHCG',''].map(name=>({name,expr:'C>0'})),
-          branches:{MRGC:[],SXHCG:[]},percent:[],minMarketCap:1e10}};
+          branches:{MRGC:[],SXHCG:[]},percent:[],minMarketCap:1e10,completeWindows:state.completeWindows,...state.capMeta}};
       default: throw Error(url)
     }
   }
   const matchMedia=()=>({addEventListener(){},matches:false});
-  const env=vm.createContext({document:doc,window:{matchMedia,dreamProfile,addEventListener:(name,cb)=>windowListeners[name]=cb,
+  const env=vm.createContext({document:doc,window:{matchMedia,dreamProfile,navigator:{locks},addEventListener:(name,cb)=>windowListeners[name]=cb,
     dispatchEvent:ev=>windowListeners[ev.type]?.(ev),
     companySearch:{load:()=>({}),labels:t=>[t.name]}}, matchMedia,CustomEvent:class{constructor(type){this.type=type}},
     icon:()=>'',logo:()=>'',setupWatchlist:()=>()=>{}, ResizeObserver:class{observe(){}},
     requestAnimationFrame:()=>1,setTimeout:()=>1,clearTimeout(){}, Option:class{},AbortController,
     addEventListener(){},getComputedStyle:()=>({display:'none'}),
-    location:{hash:'',protocol:'mock:'},localStorage:{},history:{replaceState(){}},
+    location:{hash,protocol:'mock:'},localStorage:storage,history:{replaceState(){}},
     console:{error:e=>errors.push(String(e))},fetch:async url=>({ok:true,json:()=>reply(url),
       headers:{get:key=>key==='X-Dream-Preview'?state.preview?.day:
         url==='/api/close-preview'&&state.previewRevision||url==='/api/screen'&&state.nextRevision||state.revision}})});
   const run=code=>vm.runInContext(code,env);
   Object.assign(env,vm.runInNewContext(readFileSync(join(__dirname,'web','profile.js'),'utf8')+
     '\n({sameReview,advanceReview})'));
-  for(const name of ['names.js','chart.js','quotes.js','market-sync.js','updates.js','app.js','review.js','screen.js']){
+  for(const name of ['names.js','chart.js','quotes.js','watchlist.js','market-sync.js','updates.js','app.js','review.js','screen.js']){
     const source=readFileSync(join(__dirname,'web',name),'utf8');
-    run(source.replace(/^boot\(\);$/m,''));
+    if(name==='app.js'&&onBoot)onBoot(env,run);
+    run(onBoot?source:source.replace(/^boot\(\);$/m,''));
+    if(name==='watchlist.js')env.setupWatchlist=(_list,commit)=>{env.reorder=commit;return ()=>{}};
     if(name==='names.js')env.window.companySearch.load=()=>({});
   }
   const settle=()=>new Promise(resolve=>setImmediate(resolve));
@@ -179,6 +183,548 @@ function publishedFixture(){
   app.state.revision='current';
   return {...app,checks:()=>checks};
 }
+
+test('a mixed published page preserves edits and requests a manual reload before fetching anything',async()=>{
+  for(const missing of ['unsyncedLogout','marketRead','suspendLogout','visibleRows','capBasis',null]){
+    const actions=[];
+    const account={
+      attach(){},put(){actions.push('put')},get:(key,fallback)=>fallback,replaced:()=>[],list:()=>[],
+      status:()=>'pending',dirty:()=>true,suspendLogout(){actions.push('suspend')},
+      sync(){actions.push('sync')},close(){actions.push('close')}
+    };
+    const app=fixture(1,account,true,{onBoot(env,run){
+      env.location.reload=env.location.replace=()=>actions.push('leave');
+      env.window.startWorldClocks=()=>actions.push('clock');
+      for(const name of ['sessions.js','intraday.js'])run(readFileSync(join(__dirname,'web',name),'utf8'));
+      if(missing==='unsyncedLogout'){
+        const find=env.document.getElementById;
+        env.document.getElementById=id=>id===missing?null:find(id);
+      }
+      if(missing==='marketRead')run('marketRead=undefined');
+      if(missing==='suspendLogout')delete account.suspendLogout;
+      if(missing==='visibleRows')env.window.createMinuteView=()=>({});
+      if(missing==='capBasis')delete env.window.quoteView.capBasis;
+    }});
+    await app.settle();
+    assert.deepEqual(app.errors,[],missing);
+    if(!missing){
+      assert.ok(app.log.includes('/api/instruments'));
+      assert.ok(app.log.includes('/api/screen'));
+      assert.deepEqual(actions,['clock']);
+      assert.equal(app.el('notice').hidden,true);
+      continue;
+    }
+    app.run("window.dispatchEvent({type:'online'});window.dispatchEvent({type:'market-ready'})");
+    await app.settle();
+    assert.deepEqual(app.log,[],missing);
+    assert.deepEqual(actions,[],missing);
+    assert.equal(app.el('query').disabled,true);
+    assert.equal(app.el('notice').hidden,false);
+    assert.match(app.el('notice').textContent,/保存.*刷新.*登录/);
+  }
+});
+
+test('screening and export remain usable on a page without the optional scope note',async()=>{
+  const {run,ready,el,settle}=publishedFixture();
+  run("const findNode=document.getElementById;document.getElementById=id=>id==='screenScope'?null:findNode(id)");
+  await ready();
+  el('screenOpen').click();await settle();
+  el('screenFind').value='QA001';el('screenFind').oninput();
+  assert.equal(el('screenSave').disabled,false);
+  assert.match(el('screenSave').title,/1 只.*仅匹配结果/);
+});
+
+test('screening preserves the cap source across a release and does not relabel fallback amounts',async()=>{
+  for(const legacy of [true,false])for(const source of ['Nasdaq','Tencent']){
+    const {run,state,ready,el,settle}=publishedFixture();
+    const day='2026-11-27',fallback=source==='Tencent';
+    state.marketCaps={source,asOf:day,caps:{'s:QA000':1e10}};
+    state.capMeta=fallback?{capAsOf:day,capSource:source}:{capAsOf:day};
+    // An already loaded entry script uses the previous Nasdaq-only helper.
+    if(legacy)run(`delete view.capBasis;
+      const cap=view.marketCap;
+      view.marketCap=(t,b,...args)=>b?.source==='Nasdaq'?cap(t,b,...args):null;
+      view.capTitle=v=>v==null?'暂无':'Nasdaq'`);
+    await ready();el('screenOpen').click();await settle();
+    el('screenFind').value='QA000';el('screenFind').oninput();
+    assert.equal(el('screenSave').disabled,false);
+    run(`let output;const URL={createObjectURL:parts=>{output=parts.join('');return 'memory'}};
+      const Blob=class{constructor(parts){return parts}};
+      document.createElement=()=>({click(){}})`);
+    el('screenSave').click();
+    const [header,row]=run('output').replace(/^\uFEFF/,'').split('\r\n').map(line=>line.slice(1,-1).split('","'));
+    const values=Object.fromEntries(header.map((key,i)=>[key,row[i]]));
+    const hidden=legacy&&fallback;
+    assert.equal(values['市值（美元）'],hidden?'':'10000000000');
+    assert.equal(values['市值日期依据'],hidden?'':fallback?'腾讯美股收盘':'Nasdaq 标注');
+    for(const id of ['quote','screenList','screenDetail']){
+      if(!hidden)assert.match(el(id).innerHTML,fallback?/腾讯/:/Nasdaq/);
+      if(fallback)assert.doesNotMatch(el(id).innerHTML,/Nasdaq/);
+    }
+    if(hidden)assert.match(el('screenSub').textContent,/腾讯.*保存.*刷新/);
+  }
+});
+
+test('local tabs bind identities to each list and rebase overlapping edits onto the latest stored version',async()=>{
+  for(const serialize of [false,true]){
+    const writes=[],locks=serialize?{request(name,fn){writes.push(fn);return Promise.resolve()}}:null;
+    const storage={'atlas.watch':'[]'};
+    const flush=()=>{while(writes.length)writes.shift()()};
+    const tab=()=>fixture(3,null,false,{storage,locks});
+    const a=tab(),b=tab(),read=()=>JSON.parse(storage['atlas.localLists']);
+    const refresh=app=>app.run("window.dispatchEvent({type:'storage',key:'atlas.localLists'})");
+    await a.ready();await b.ready();flush();
+    a.run("addOrRemove('s:QA001')");
+    await b.run("select('s:QA000')");
+    b.run("addOrRemove('s:QA002')");
+    flush();refresh(a);refresh(b);
+    const before=read();
+    assert.deepEqual(before.watch,[['s:QA002','IDQA002'],['s:QA001','IDQA001']]);
+    assert.deepEqual(before.recent,[['s:QA000','IDQA000']]);
+    assert.deepEqual(Array.from(a.run('watch')),['s:QA002','s:QA001']);
+    a.run("addOrRemove('s:QA001')");
+    b.run("reorder(['s:QA001','s:QA002'],'s:QA001',0)");
+    await b.run("select('s:QA001')");
+    flush();refresh(a);refresh(b);
+    assert.ok(read().revision>before.revision);
+    assert.deepEqual(read().watch,[['s:QA002','IDQA002']]);
+    assert.deepEqual(read().recent,[['s:QA001','IDQA001'],['s:QA000','IDQA000']]);
+    a.run("tab='history';$('editList').click()");
+    await b.run("select('s:QA002')");flush();refresh(a);
+    assert.deepEqual(read().recent,[['s:QA002','IDQA002']]);
+    assert.deepEqual(read().watch,[['s:QA002','IDQA002']]);
+  }
+});
+
+test('local migration preserves missing issues and quarantines an unbound legacy stock',async()=>{
+  const storage={'atlas.watch':'["s:QA001","s:QA002"]','atlas.savedIssues':'{"s:QA001":"IDQA001"}'};
+  const app=fixture(3,null,false,{storage});
+  app.state.missing='QA001';
+  await app.ready();
+  assert.deepEqual(Array.from(app.run('watch')),[]);
+  app.state.missing=null;await app.run('refreshCatalog()');
+  assert.deepEqual(Array.from(app.run('watch')),['s:QA001']);
+  app.state.issues={QA001:'NEW'};await app.run('refreshCatalog()');
+  assert.deepEqual(Array.from(app.run('watch')),[]);
+  assert.match(app.el('toast').textContent,/证券身份/);
+  await app.run("select('s:QA001')");
+  assert.deepEqual(Array.from(app.run('watch')),[]);
+  const stored=JSON.parse(storage['atlas.localLists']);
+  assert.deepEqual(stored.watch,[['s:QA001','IDQA001'],['s:QA002',null]]);
+  assert.deepEqual(stored.recent,[['s:QA001','NEW']]);
+  app.run("addOrRemove('s:QA001')");
+  assert.deepEqual(Array.from(app.run('watch')),['s:QA001']);
+});
+
+test('a stale desktop cannot discard another tab’s newly bound issue under the same symbol',async()=>{
+  const storage={'atlas.watch':'["s:QA001"]','atlas.savedIssues':'{"s:QA001":"IDQA001"}'};
+  const old=fixture(2,null,false,{storage}),current=fixture(2,null,false,{storage});
+  await old.ready();
+  current.state.issues={QA001:'NEW'};
+  await current.ready();current.run("addOrRemove('s:QA001')");
+  old.run("addOrRemove('s:QA001')");
+  await old.run("select('s:QA000')");
+  assert.deepEqual(JSON.parse(storage['atlas.localLists']).watch,[['s:QA001','NEW']]);
+  assert.deepEqual(Array.from(old.run('watch')),[]);
+  // A storage event updates the list, not the stale tab's security directory.
+  old.run("window.dispatchEvent({type:'storage',key:'atlas.localLists'});addOrRemove('s:QA001')");
+  assert.deepEqual(JSON.parse(storage['atlas.localLists']).watch,[['s:QA001','NEW']]);
+});
+
+test('a direct chart cannot silently change issuer even outside all saved lists',async()=>{
+  for(const cloud of [true,false]){
+    const app=cloud?publishedFixture():fixture(2);
+    app.run("location.hash='#s%3AQA001';if(account)account.visit=id=>[id]");
+    await app.ready();
+    assert.equal(app.run('chart.item.securityId'),'IDQA001');
+    const reads=()=>app.log.filter(x=>x==='/api/bars?id=s%3AQA001').length;
+    app.state.issues={QA001:'NEXT'};app.state.version++;
+    await app.run('marketSync.check()');await app.settle();
+    assert.equal(app.run('chart.rows.length'),0);
+    assert.equal(app.run('selected'),'');
+    assert.equal(app.el('notice').hidden,false);
+    assert.match(app.el('notice').innerHTML,/证券身份/);
+    assert.equal(app.el('photo').disabled,true);
+    await app.run('refreshCatalog()');
+    assert.equal(reads(),1);
+    app.el('notice').querySelector('button').click();await app.settle();
+    assert.equal(app.run('chart.item.securityId'),'NEXT');
+    assert.equal(reads(),2);
+    await app.run('refreshCatalog()');
+    assert.equal(app.run('chart.item.securityId'),'NEXT');
+    assert.equal(app.el('notice').hidden,true);
+  }
+});
+
+test('acquiring a verified identity does not retroactively identify a chart with no binding',async()=>{
+  const {run,state,ready,el}=fixture(2);
+  state.issues={QA000:''};
+  await ready();
+  state.issues={QA000:'new-issue'};
+  await run('refreshCatalog()');
+  assert.equal(run('selected'),'');
+  assert.equal(run('chart.rows.length'),0);
+  assert.match(el('notice').innerHTML,/证券身份/);
+});
+
+test('a blocked account explains why and only the manual sync action invokes resolution',async()=>{
+  const {run,el,ready}=publishedFixture();
+  await ready();
+  run(`let resolutions=0;
+    Object.assign(window.dreamProfile,{
+      status:()=>'pending',dirty:()=>true,problem:()=>'本次修改超过上限',
+      resolve:async()=>{resolutions++;return false}
+    });
+    window.dispatchEvent(new CustomEvent('profile-status'))`);
+  assert.equal(el('watchSync').textContent,'待处理');
+  assert.match(el('watchSync').title,/超过上限/);
+  assert.match(el('watchSync')['aria-label'],/超过上限/);
+  run('checkAccountList()');
+  assert.equal(run('resolutions'),0);
+  await el('watchSync').onclick();
+  assert.equal(run('resolutions'),1);
+  assert.equal(el('toast').textContent,'本次修改超过上限');
+  run("window.dispatchEvent({type:'profile-notice',detail:'证券身份已变化'})");
+  assert.equal(el('toast').textContent,'证券身份已变化');
+});
+
+function browserProfile(){
+  const seed={fields:{watch:[]},revision:1,tag:'1'.repeat(36)};
+  const events={},posts=[],leaving=[];
+  function warns(){
+    let blocked=false;
+    events.beforeunload({preventDefault(){blocked=true}});
+    return blocked;
+  }
+  const env={window:{dispatchEvent(){}},Event:class{},CustomEvent:class{},
+    document:{documentElement:{hasAttribute:()=>true},body:{},addEventListener(){},
+      querySelector:()=>({content:encodeURIComponent(JSON.stringify(seed)),remove(){}})},
+    addEventListener:(name,cb)=>events[name]=cb,matchMedia:()=>({matches:false}),
+    setTimeout(){},clearTimeout(){},crypto:{randomUUID:()=>String(posts.length+1)},
+    location:{replace:url=>leaving.push([url,warns()])},AbortController,TextEncoder,CYCLES:{day:{span:12,min:1}},
+    fetch:(url,options)=>new Promise(resolve=>posts.push({url,options,resolve}))};
+  vm.runInNewContext(readFileSync(join(__dirname,'web','profile.js'),'utf8'),env);
+  const account=env.window.dreamProfile;
+  account.attach(new Map([['s:ABC',{securityId:'US-'+'a'.repeat(24)}]]),[],{},()=>null,()=>{});
+  function answer(i,status=200){
+    const {options,resolve}=posts[i];
+    const fields=JSON.parse(options.body).fields;
+    Object.assign(seed.fields,fields);seed.revision++;
+    resolve({status,json:async()=>structuredClone(seed)});
+  }
+  return {account,events,posts,warns,leaving,answer};
+}
+
+test('unloading warns throughout a save, including a queued edit and an in-flight pagehide',async()=>{
+  const {account,events,posts,warns,answer,leaving}=browserProfile();
+  assert.equal(warns(),false);
+  account.pin('s:ABC',false);
+  account.put('priceMode','source');
+  assert.equal(account.status(),'saving');
+  assert.equal(warns(),true);
+  events.pagehide();
+  assert.equal(posts.length,1);
+  assert.equal(posts[0].options.keepalive,true);
+  answer(0);await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(warns(),true);
+  assert.equal(JSON.parse(posts[1].options.body).fields.priceMode,'source');
+  answer(1);assert.equal(await account.check(),true);
+  assert.equal(warns(),false);
+  account.close();
+  assert.deepEqual(leaving,[['/',false]]);
+});
+
+test('confirmed discard and passive session loss release the unload guard before navigating',async()=>{
+  for(const cause of ['discard','account',401,403,412]){
+    const {account,warns,answer,leaving}=browserProfile();
+    account.pin('s:ABC',false);
+    assert.equal(warns(),true);
+    if(cause==='discard'){account.suspendLogout(true);account.close()}
+    else if(cause==='account')account.event('a different session',2);
+    else {answer(0,cause);await account.check()}
+    assert.equal(account.dirty(),false);
+    assert.deepEqual(leaving,[['/',false]]);
+  }
+});
+
+test('profile keepalive uses UTF-8 bytes and a rejected save still warns',async()=>{
+  const {account,warns,posts,answer}=browserProfile();
+  account.put('screenCapRange',['中'.repeat(21000),'']);
+  const saving=account.sync();
+  const {body,keepalive}=posts[0].options;
+  assert.ok(body.length<60000&&Buffer.byteLength(body)>60000);
+  assert.equal(keepalive,false);
+  answer(0,422);assert.equal(await saving,false);
+  assert.equal(warns(),true);
+});
+
+test('an expired market request closes the active profile before redirecting',async()=>{
+  const {run}=publishedFixture();
+  run(`let closed=0, redirects=0;
+    account.close=()=>closed++;
+    location.protocol='https:'; location.replace=()=>redirects++;
+    fetch=async()=>({status:401,ok:false})`);
+  await assert.rejects(run("load('/api/instruments')"),/401/);
+  assert.equal(run('closed'),1);
+  assert.equal(run('redirects'),0);
+});
+
+test('logout keeps unsaved edits after refusal or exception until retry or explicit discard',async()=>{
+  for(const choice of ['retry','discard','expired','success']){
+    const {run,el,ready}=publishedFixture();
+    await ready();
+    run(`const priorFetch=fetch;
+      let dirty=true,locked=false,closed=0,syncs=0,logouts=0,reason='本次修改超过上限';
+      Object.assign(window.dreamProfile,{
+        dirty:()=>dirty,problem:()=>reason,tag:'same',close(){closed++;dirty=false},
+        async resolve(){throw Error('wrong operation')},
+        async sync(){
+          syncs++;
+          if(locked){this.close();document.documentElement.hidden=true;return false}
+          if(reason==='throw')throw Error('network');
+          if(reason)return false;
+          dirty=false;return true;
+        }
+      });
+      fetch=async(url,options)=>{
+        if(url!=='/logout')return priorFetch(url,options);
+        if(options.headers['X-Dream-Profile']!=='same')throw Error('wrong profile');
+        logouts++;return {ok:true,status:204};
+      }`);
+    if(choice==='expired')run('locked=true');
+    if(choice==='success')run("reason=''");
+    const button=el('cloudLogout'),dialog=el('unsyncedLogout');
+    await button.onclick();
+    if(choice==='expired'||choice==='success'){
+      assert.equal(run('closed'),1);
+      assert.equal(run('logouts'),choice==='success'?1:0);
+      assert.ok(!dialog.open);
+      continue;
+    }
+    assert.equal(run('dirty&&logouts===0&&closed===0'),true);
+    assert.equal(dialog.open,true);
+    assert.match(el('logoutReason').textContent,/超过上限/);
+    el('logoutStay').click();
+    assert.equal(dialog.open,false);
+    run("reason='throw'");await button.onclick();
+    assert.equal(dialog.open,true);
+    assert.equal(run('dirty&&logouts===0&&closed===0'),true);
+    if(choice==='retry')run("reason=''");
+    await el(choice==='retry'?'logoutRetry':'logoutDiscard').onclick();
+    assert.equal(run('syncs'),choice==='retry'?3:2);
+    assert.equal(run('logouts'),1);
+    assert.equal(run('closed'),1);
+    assert.equal(run('dirty'),false);
+    assert.equal(dialog.open,false);
+  }
+});
+
+test('logout pauses automatic retries until the user stays or retries, even if the network returns',async()=>{
+  const profile=vm.runInNewContext(readFileSync(join(__dirname,'web','profile.js'),'utf8')+'\ncreateAccountProfile',
+    {CYCLES:{day:{span:12,min:1}}});
+  for(const choice of ['stay','escape','discard','timeout']){
+    let online=false,closed=false;
+    const timers=new Map(),writes=[];
+    const account=profile({fields:{},tag:'test',revision:0},{
+      visible:()=>true,signal(){},status(){},id:()=>'id',leave(){closed=true},
+      cancel:key=>timers.delete(key),later(fn,ms){timers.set(fn,ms);return fn},
+      async request(tag,revision,body){
+        if(!online)throw Error('offline');
+        if(!body)return {status:204};
+        const {fields}=JSON.parse(body);writes.push(fields);
+        return {status:200,json:()=>({tag,revision:revision+1,fields})};
+      }
+    });
+    const {ready,run,state,el,settle}=fixture(2,account,true);
+    state.revision='current';await ready();
+    run(`let finishLogout,timeoutLogout,logoutSignal;
+      setTimeout=(fn,ms)=>{if(ms===10000)timeoutLogout=fn;return 1};
+      const beforeLogout=fetch;
+      fetch=(url,opts)=>url!=='/logout'?beforeLogout(url,opts):new Promise(resolve=>{
+        logoutSignal=opts.signal;finishLogout=()=>resolve({ok:true,status:204})
+      })`);
+    account.put('priceMode','source');
+    await el('cloudLogout').onclick();
+    assert.equal(el('unsyncedLogout').open,true);
+    online=true;
+    assert.equal(timers.size,0);
+    await account.wake();await account.check();account.event('test',4);await settle();
+    assert.deepEqual(writes,[]);
+    if(choice==='stay')el('logoutStay').click();
+    else if(choice==='escape')el('unsyncedLogout').close();
+    else{
+      const pending=el('logoutDiscard').onclick();
+      assert.equal(el('body').inert,true);
+      await account.wake();await account.check();await settle();
+      assert.deepEqual(writes,[]);
+      if(choice==='discard'){
+        run('finishLogout()');await pending;
+        assert.equal(closed,true);
+        assert.equal(account.dirty(),false);
+        assert.deepEqual(writes,[]);
+        continue;
+      }
+      run('timeoutLogout()');await pending;
+      assert.equal(run('logoutSignal.aborted'),true);
+      assert.equal(el('body').inert,false);
+      run('finishLogout()');await settle();
+    }
+    assert.equal(closed,false);
+    assert.equal(account.dirty(),true);
+    assert.equal(await account.sync(),true);
+    assert.deepEqual(writes,[{priceMode:'source'}]);
+  }
+});
+
+test('an old profile poll cannot submit a late chart visit while signing out',async()=>{
+  const profile=vm.runInNewContext(readFileSync(join(__dirname,'web','profile.js'),'utf8')+'\ncreateAccountProfile',
+    {CYCLES:{day:{span:12,min:1}}});
+  let finishPoll;
+  const writes=[];
+  const account=profile({fields:{},tag:'test',revision:0},{
+    visible:()=>true,signal(){},status(){},id:()=>'id',leave(){},cancel(){},later(){},
+    async request(tag,revision,body){
+      if(!body)return new Promise(resolve=>{finishPoll=()=>resolve({status:204})});
+      const {fields}=JSON.parse(body);writes.push(fields);
+      return {status:200,json:()=>({tag,revision:revision+1,fields})};
+    }
+  });
+  const {ready,run,state,el}=fixture(2,account,true);
+  state.revision='current';await ready();
+  run(`let finishLogout;const beforeLogout=fetch;
+    fetch=(url,opts)=>url!=='/logout'?beforeLogout(url,opts):new Promise(resolve=>{
+      finishLogout=()=>resolve({ok:true,status:204})
+    })`);
+  const poll=account.check(),logout=el('cloudLogout').onclick();
+  account.visit('s:QA001');finishPoll();await poll;
+  assert.deepEqual(writes,[]);
+  run('finishLogout()');await logout;
+  assert.equal(account.dirty(),false);
+});
+
+test('a migrated price mode applies to both the directory and chart on the first boot',async()=>{
+  const profile=vm.runInNewContext(readFileSync(join(__dirname,'web','profile.js'),'utf8')+'\ncreateAccountProfile',
+    {CYCLES:{day:{span:12,min:1}}});
+  for(const migrate of [true,false]){
+    const account=profile({fields:{},tag:'test',revision:0,legacy:migrate},{
+      visible:()=>true,signal(){},status(){},id:()=>'id',cancel(){},later:()=>0,leave(){},
+      legacy:k=>k==='priceMode'?'source':null});
+    const {ready,run,state,el,errors}=fixture(2,account,true);
+    Object.assign(state,{revision:'same',adjusted:5,events:[[1,.5,2,'split','2026-11-27',.5]]});
+    await ready();
+    for(const mode of [migrate?'source':'forward','backward','source']){
+      if(run('priceMode')!==mode)await run("priceMode='"+mode+"';select(selected,false,true)");
+      for(const reload of [false,true]){
+        if(reload)await run('refreshCatalog()');
+        assert.equal(run('appliedMode'),mode);
+        assert.equal(run('byId.get(selected).pct'),mode==='source'?20:140);
+        assert.equal(run('chart.rows[0][4]'),mode==='forward'?5:10);
+        assert.match(el('.listHead [data-key="pct"]').title,mode==='source'?/源行情/:/复权/);
+        assert.equal(el('notice').hidden,true);
+        assert.deepEqual(errors,[]);
+      }
+    }
+  }
+});
+
+test('the daily volume warning is bound to the issue, base day and verified batch',async()=>{
+  const {ready,el,run}=fixture(2);
+  await ready();
+  run(`const review={source:'Nasdaq',volumeDay:'2026-11-27',
+    volumeReview:{[selected]:[chart.item.securityId,'2026-11-27 核验 "待补" <保留源行情>']}};
+    const displayVolume=patch=>{capBatch={...capBatch,version:catalogVersion,identityRevision,...review,...patch};
+      drawQuote(chart.item)}`);
+  run('displayVolume()');
+  const quote=()=>el('quote').innerHTML;
+  assert.match(quote(),/0\.01万股 · 2026-11-27 核验 &quot;待补&quot; &lt;保留源行情&gt;/);
+  run("displayVolume({volumeDay:'2026-11-25',volumeReview:{[selected]:[chart.item.securityId,'2026-11-25 保留源行情']}})");
+  assert.match(quote(),/历史成交量.*2026-11-25 保留源行情/);
+  for(const patch of ["version:-1","identityRevision:'old'","volumeDay:'2026-11-30'","volumeDay:''",
+    "source:'other'","volumeReview:{[selected]:['old','待补']}","volumeReview:{[selected]:['','待补']}"]){
+    run('displayVolume({'+patch+'})');
+    assert.doesNotMatch(quote(),/待补/);
+  }
+  run("chart.changeCycle('week');displayVolume()");
+  assert.doesNotMatch(quote(),/待补/);
+});
+
+test('remote price preferences also update the list when no chart can be installed',async()=>{
+  const {ready,run,state,el}=publishedFixture();
+  Object.assign(state,{adjusted:5,events:[[1,.5,2,'split','2026-11-27',.5]]});
+  await ready();
+  state.issues={QA000:'NEW'};state.version++;
+  await run('refreshCatalog()');
+  assert.equal(run('isolatedSelection'),'s:QA000');
+  assert.equal(run("byId.get('s:QA001').pct"),140);
+  run("account.get=k=>k==='priceMode'?'source':null;applyAccount(['priceMode'])");
+  assert.equal(run('appliedMode'),'source');
+  assert.equal(run("byId.get('s:QA001').pct"),20);
+  assert.match(el('.listHead [data-key="pct"]').title,/源行情/);
+  assert.equal(run('selected'),'');
+  assert.equal(run('chart.rows.length'),0);
+});
+
+test('hung child reads respect the refresh deadline, allow retry and cannot install a late response',async()=>{
+  for(const endpoint of ['bars','actions']){
+    const {ready,run,state,el,settle}=publishedFixture();
+    await ready();state.version++;
+    run(`const baseFetch=fetch, deadlines=[];
+      setTimeout=(fn,ms)=>{deadlines.push({fn,ms});return deadlines.length};
+      let stalled,attempts=0;
+      fetch=(url,opts)=>{
+        if(!url.startsWith('/api/${endpoint}?')||++attempts>1)return baseFetch(url,opts);
+        return new Promise(resolve=>{stalled={signal:opts?.signal,finish:()=>resolve(baseFetch(url,opts))}});
+      }`);
+    const first=run('marketSync.check({manual:true})');
+    await settle();run('deadlines.find(t=>t.ms===20000).fn()');await settle();
+    assert.equal(run('stalled.signal?.aborted'),true,endpoint);
+    assert.equal(el('notice').hidden,false);
+    assert.doesNotMatch(el('toast').textContent||'',/已加载新|已是最新/);
+    const retry=run('marketSync.check({manual:true})');
+    assert.notEqual(first,retry);
+    await retry;
+    assert.equal(run('attempts'),2);
+    assert.equal(el('notice').hidden,true);
+    await run("select('s:QA001',false)");
+    run('stalled.finish()');await first;await settle();
+    assert.equal(run('chart.item.id'),'s:QA001');
+  }
+});
+
+test('a chart failure leaves the same catalog eligible for another manual refresh',async()=>{
+  for(const failure of ['failBars','failActions']){
+    const {ready,run,state,el,log}=publishedFixture();
+    await ready();state.version++;state[failure]=true;
+    await run('marketSync.check({manual:true})');
+    assert.equal(el('notice').hidden,false);
+    assert.match(el('toast').textContent,/图表.*重试/);
+    assert.equal(run('chart.item===byId.get(selected)'),false);
+    state[failure]=false;
+    await run('marketSync.check({manual:true})');
+    assert.equal(run('chart.item===byId.get(selected)'),true);
+    assert.equal(el('notice').hidden,true);
+    const path=failure==='failBars'?'/api/bars?':'/api/actions?';
+    assert.equal(log.filter(url=>url.startsWith(path)).length,3);
+  }
+});
+
+test('switching symbols cancels a never-ending body without waiting for the catalog deadline',async()=>{
+  const {ready,run,state,settle,el}=publishedFixture();
+  await ready();state.version++;
+  run(`const before=fetch;let stuck;
+    fetch=async(url,opts)=>{
+      const response=await before(url,opts);
+      if(!url.startsWith('/api/bars?')||stuck)return response;
+      return {...response,json:()=>new Promise(resolve=>{stuck={signal:opts.signal,finish:()=>resolve(response.json())}})};
+    }`);
+  const pending=run('marketSync.check({manual:true})');await settle();
+  await run("select('s:QA001',false)");await settle();
+  assert.equal(run('stuck.signal.aborted'),true);
+  assert.notEqual(run('marketSync.check()'),pending);
+  run('stuck.finish()');await pending;await settle();
+  assert.equal(run('chart.item.id'),'s:QA001');
+  assert.equal(el('notice').hidden,true);
+});
 
 function previewFixture(){
   const app=publishedFixture();
@@ -451,6 +997,24 @@ test('the clock shares popup dismissal, Escape focus return and search shortcuts
   assert.equal(el('dropdown').hidden,false);
 });
 
+test('search and CSV explicitly describe the active scope after group and market cap changes',async()=>{
+  const {el,state,ready,settle}=fixture(82);
+  state.changes={QA000:{status:'review',hits:[],issues:['缺当日日线']}};
+  await ready();el('screenOpen').click();await settle();
+  const group=value=>el('screenGroups').onclick({target:{closest:()=>({dataset:{group:value}})}});
+  group('review');
+  assert.match(el('screenSave').title,/待核查.*1 只/);
+  el('screenFind').value='QA';el('screenFind').oninput();
+  assert.equal(el('screenScope').hidden,false);
+  assert.match(el('screenScope').textContent,/搜索.*导出.*股票池.*82 只/);
+  assert.match(el('screenSave')['aria-label'],/股票池.*82 只/);
+  el('screenCapMin').value='100';el('screenCapMin').oninput();
+  group('review');el('screenFind').value='QA00';el('screenFind').oninput();
+  assert.match(el('screenScope').textContent,/待核查.*市值.*1 只/);
+  el('screenFind').value='';el('screenFind').oninput();
+  assert.equal(el('screenScope').hidden,true);
+});
+
 test('a missing session and a disputed zero stay blank in the screen and CSV, with a separate zero filter',async()=>{
   const {el,state,ready,run,settle}=fixture(3);
   const pending={status:'review',hits:[],marketCap:null};
@@ -481,6 +1045,28 @@ test('a missing session and a disputed zero stay blank in the screen and CSV, wi
   assert.deepEqual(rows.map(row=>[row[1],row[4],row[10]]),[
     ['QA002','45','0.0194'],['QA000','',''],['QA001','','']
   ]);
+});
+
+test('strict windows are visible and CSV preserves share units, ranks, branch labels and dollar amounts',async()=>{
+  const {el,state,ready,run,settle}=fixture(1);
+  state.completeWindows=true;
+  state.changes={QA000:{volume:12345,marketCap:10000000001,close:12.81,rps50:0,rps120:87.6,rps250:null}};
+  await ready();el('screenOpen').click();await settle();
+  assert.match(el('screenInfo').textContent,/严格窗口.*待核查/);
+  run(`let output;const URL={createObjectURL:parts=>{output=parts.join('');return 'memory'}};
+    const Blob=class{constructor(parts){return parts}};
+    document.createElement=()=>({click(){}})`);
+  el('screenSave').click();
+  const [header,row]=run('output').replace(/^\uFEFF/,'').split('\r\n').map(line=>line.slice(1,-1).split('","'));
+  assert.equal(row.length,header.length);
+  const values=Object.fromEntries(header.map((name,i)=>[name,row[i]]));
+  assert.equal(values['证券 ID'],'IDQA000');
+  assert.equal(values['收盘价'],'12.81');
+  assert.equal(values['成交量（万股）'],'1.2345');
+  assert.equal(values['市值（美元）'],'10000000001');
+  assert.equal(values['市值（亿美元）'],'100.00000001');
+  assert.deepEqual([values.RPS50,values.RPS120,values.RPS250],['0','87.6','']);
+  assert.deepEqual([values['状态'],values['路径'],values['技术公式输出']],['入选','双强股','1']);
 });
 
 test('a verified day explains its repaired volume only on the correct daily candle',async()=>{
@@ -636,6 +1222,52 @@ function addReview(state){
     series:{IDQA000:[['2026-11-25',1,920,994,912,state.generation-1],
       ['2026-11-24',2,980,950,960,state.generation-1],['2026-11-26',2,999,999,999,state.generation+1]]}};
 }
+test('the list and review drawers are mutually exclusive, keep progress and restore keyboard focus',async()=>{
+  const {state,el,ready,settle,run,documentListeners}=fixture(4);
+  addReview(state);
+  run('matchMedia=q=>({matches:q.includes("max-width"),addEventListener(){}})');
+  await ready();el('screenOpen').click();await settle();el('screenReview').click();await settle();
+  const before=el('reviewProgress').textContent;
+  assert.equal(el('reviewPane').hidden,false);
+  el('instruments').scrollTop=57;
+  for(const dismiss of ['escape','shade']){
+    el('showList').click();
+    assert.equal(el('reviewPane').hidden,true);
+    assert.equal(el('side').classList.contains('shown'),true);
+    assert.equal(el('shade').hidden,false);
+    assert.equal(run('document.activeElement.id'),'side');
+    assert.equal(el('instruments').scrollTop,57);
+    if(dismiss==='shade')el('shade').click();
+    else documentListeners.keydown({key:'Escape',target:el('side')});
+    assert.equal(el('side').classList.contains('shown'),false);
+    assert.equal(el('shade').hidden,true);
+    assert.equal(run('document.activeElement.id'),'showList');
+    el('reviewToggle').click();
+    assert.equal(el('reviewPane').hidden,false);
+    assert.equal(el('reviewProgress').textContent,before);
+  }
+  documentListeners.keydown({key:'Escape',target:el('reviewClose')});
+  assert.equal(run('document.activeElement.id'),'reviewToggle');
+  el('showList').click();el('reviewToggle').click();
+  assert.equal(el('reviewPane').hidden,false);
+  assert.equal(el('shade').hidden,true);
+});
+test('corporate action warnings retain an accessible entry point beside the minute tools',async()=>{
+  const {state,ready,el}=fixture();
+  state.actionIssues=[['2026-11-27','待核实']];
+  await ready();
+  const styles=readFileSync(join(__dirname,'web','intraday.css'),'utf8');
+  assert.doesNotMatch(styles,/#eventsOpen\s*\{\s*display\s*:\s*none/);
+  for(const active of [false,true]){
+    el('minuteTab').hidden=!active;
+    assert.equal(el('adjustTools').hidden,false);
+    assert.match(el('eventsOpen')['aria-label'],/除权记录.*待核/);
+    el('eventsOpen').click();
+    assert.equal(el('actionDlg').open,true);
+    assert.match(el('actionBody').innerHTML,/待核实/);
+    el('actionDlg').close();
+  }
+});
 test('a missing cap batch cannot turn the last official list into apparent exits',async()=>{
   const {state,el,ready,settle,run}=fixture(4);addReview(state);
   const recover=state.changes;

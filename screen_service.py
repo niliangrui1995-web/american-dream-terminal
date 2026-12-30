@@ -86,10 +86,18 @@ class ScreenService:
         source = snapshot.files["s"][0] if hasattr(snapshot, "files") else INPUT
         return fingerprint(snapshot, self.root, source)
 
+    def published_result(self):
+        """Refresh the on-disk publication even when a client skips the status request."""
+        with self.lock:
+            self._read_published()
+            if self.running and screen_publication.journal(self.root).is_file():
+                return None
+            return self.result
+
     def state(self, snapshot, expected_day=None):
         with self.lock:
             self._read_published()
-            result = self.result
+            result = None if self.running and screen_publication.journal(self.root).is_file() else self.result
             latest = stock_day(snapshot)
             waiting = bool(expected_day and expected_day > latest)
             return dict(running=self.running, note=self.note, error=self.error,
@@ -102,7 +110,8 @@ class ScreenService:
                         signature=result["signature"] if result else None, version=snapshot.version,
                         reportVersion=result.get("version") if result else None,
                         generated=result["generated"] if result else None,
-                        stale=waiting or not result or result["signature"] != self._signature(snapshot))
+                        stale=waiting or not result or result["day"] != latest
+                        or result["signature"] != self._signature(snapshot))
 
     def request(self, snapshot, *, batches=(), force=False):
         with self.lock:

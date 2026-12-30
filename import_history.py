@@ -7,6 +7,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 import re
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from market_sessions import sessions
 import point_in_time as history
 from screen_data import stocks
 import security_master as ids
+from universe import security_class
 
 HEADINGS = ["security_id", "symbol", "name", "close", "volume",
             "close_50", "close_120", "close_250"]
@@ -68,7 +70,7 @@ def load(root, source, manifest, *, dbfile=DB):
     same_day = ids.directory(dbfile,key,exact=True)[1]
     known = {} if same_day else {r.sid:r for r in ids.directory(dbfile)[1].values()}
     if same_day:
-        listed = {k: dict(id=k, symbol=k[2:], name=r.name, category=r.category)
+        listed = {k: dict(id=k, symbol=k[2:], name=r.name, category=ids.trading_category(r))
                   for k, r in same_day.items() if not r.status}
         expected = stocks(SimpleNamespace(items=listed), root)
     observed = {}
@@ -101,17 +103,22 @@ def load(root, source, manifest, *, dbfile=DB):
                 if not c:
                     raise ValueError("无当日成交却有跨期比较值")
                 samples[n][sym] = c/base
-        pool[sym] = dict(id=ticker,securityId=sid,name=name,
-                         category=issue.category if issue else "equity_candidate")
+        pool[sym] = dict(id=ticker, symbol=sym, securityId=sid, name=name,
+                         category=ids.trading_category(issue) if issue else security_class(sym, name, "N"))
         quotes[sym] = dict(asof=key,securityId=sid,time=spec["available_at"],
                            source=spec["source_url"])
         result.append(dict(symbol=sym, securityId=sid, last=key, volume=v or 0, close=float(c) if c else None,
                            status="observed", issues=[]))
     if (not result or len(result) != spec["count"] or not all(len(x) > 1 for x in samples.values())):
         raise ValueError("历史截面条数不符或比较样本不足")
+    qualified = stocks(SimpleNamespace(items=pool), root)
+    if pool.keys() != qualified.keys():
+        rejected = "、".join(sorted(pool.keys()-qualified.keys())[:5])
+        raise ValueError(f"{rejected} 不符合历史普通股票池要求")
+    history.ensure_current(root)
     if same_day:
         prior = history.replay(root, key, known_at=int(datetime.now(timezone.utc).timestamp()))
-        if prior and observed != {r["sid"]:r["symbol"] for r in prior["rows"]}:
+        if prior and prior["membershipVerified"] and observed != {r["sid"]:r["symbol"] for r in prior["rows"]}:
             raise ValueError("导入股票池与同日已验证股票池不一致")
         if pool.keys() != expected.keys():
             raise ValueError("导入清单与当日交易所已确认普通股票池不一致")
@@ -120,9 +127,11 @@ def load(root, source, manifest, *, dbfile=DB):
         for n in history.PERIODS:
             r["rps"+str(n)]=scores[n].get(r["symbol"])
     signature = hashlib.sha256(json.dumps(spec, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    payload = dict(day=key,generated=int(stamp.timestamp()),eventsThrough=key,
-                   signature="import:"+signature,rows=result)
-    return history.publish(root, SimpleNamespace(directory_day=key), pool, quotes, payload)
+    basis = "directory" if same_day else "external"
+    # The archive has one-second resolution, so never round a later observation down.
+    payload = dict(day=key,generated=math.ceil(stamp.timestamp()),eventsThrough=key,
+                   signature=f"import:{basis}:"+signature,rows=result)
+    return history.publish(root, SimpleNamespace(directory_day=key if same_day else ""), pool, quotes, payload)
 
 
 if __name__ == "__main__":

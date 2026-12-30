@@ -9,24 +9,75 @@ from math import isfinite
 from pathlib import Path
 import os
 import sqlite3
+import time
 from listing_history import valid_identity
 from market_sessions import session_close
 import security_master as identities
 
-from market_paths import DB, ROOT
+from market_paths import DB, ROOT as ROOT
 
 
-@lru_cache(maxsize=48)
+@lru_cache(maxsize=4096)
 def _file_hash(path, identity):
     # identity is the cache key, never part of the digest sent across machines.
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    # FILE_BASIC_INFO.ChangeTime tracks changes that restoring LastWriteTime
+    # cannot conceal. Python's Windows st_ctime is the creation timestamp.
+    class _BasicInfo(ctypes.Structure):
+        _fields_ = [("creation", ctypes.c_int64), ("access", ctypes.c_int64),
+                    ("write", ctypes.c_int64), ("change", ctypes.c_int64),
+                    ("attributes", wintypes.DWORD)]
+
+    _read_info = ctypes.WinDLL("kernel32").GetFileInformationByHandleEx
+    _read_info.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    _read_info.restype = wintypes.BOOL
+
+
 def file_hash(path):
-    """Cache immutable base files and feeds replaced atomically by the importer."""
-    info = path.stat()
-    return _file_hash(path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    """Reuse digests for unchanged base files and historical quote batches."""
+    if os.name == "nt":
+        with path.open("rb") as source:
+            info = os.fstat(source.fileno())
+            basic = _BasicInfo()
+            handle = msvcrt.get_osfhandle(source.fileno())
+            if (not _read_info(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic))
+                    or not basic.change or not info.st_ino):
+                return hashlib.file_digest(source, "sha256").hexdigest()
+            # FILETIME is in 100 ns ticks since 1601, not Unix epoch ns.
+            changed = (basic.change - 116444736000000000) * 100
+    else:
+        info = path.stat()
+        changed = info.st_ctime_ns
+    # Several writes can share the same filesystem clock tick. Never enter
+    # a digest into the long-lived cache while the file is still that fresh.
+    if time.time_ns() - changed < 1_000_000_000:
+        with path.open("rb") as source:
+            return hashlib.file_digest(source, "sha256").hexdigest()
+    return _file_hash(path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed))
+
+
+def index_evidence(db, start, end):
+    """Fingerprint the exact SQLite candles a portable index snapshot omits."""
+    result = {}
+    for ticker, day, o, h, low, c, source in db.execute("""
+            SELECT ticker,day,open,high,low,close,source FROM bars
+            WHERE ticker LIKE 'i:%' AND day BETWEEN ? AND ? ORDER BY ticker,day""", (start, end)):
+        key = ticker[2:], day
+        if (key in result or not source or not all(x is not None and isfinite(x) for x in (o, h, low, c))
+                or not low <= min(o, c) <= max(o, c) <= h):
+            raise ValueError(f"{ticker} {day} 指数增量无法核实")
+        values = [float(x).hex() for x in (o, h, low, c)]
+        raw = json.dumps([ticker, day, source, *values], separators=(",", ":")).encode()
+        result[key] = [source, hashlib.sha256(raw).hexdigest()]
+    return result
 
 
 SCHEMA = """
@@ -350,19 +401,25 @@ def new_closes(path, version=0, *, book=None):
         return seq, values
 
 
-def traded_closes(path, version, book):
-    """Latest two actual transactions per issue, including late gap fills."""
+def traded_closes(path, version, book, *, keys=None):
+    """Seek the last two actual prints for the affected issues, including late fills."""
     result = {}
     if not version or not path.is_file():
         return result
     with connect(path) as db:
-        for key, day, price, opening in db.execute("""
-            SELECT ticker,day,close,open FROM (
-              SELECT ticker,day,close,open,row_number() OVER (PARTITION BY ticker ORDER BY day DESC) rn
-              FROM bars WHERE seq<=? AND volume>0 AND ticker LIKE 's:%'
-            ) WHERE rn<=2 ORDER BY ticker,day""", (version,)):
-            if day >= identities.effective_start(key, book):
-                result.setdefault(key, []).append((day, price, opening))
+        db.execute("BEGIN")
+        if keys is None:
+            keys = (r[0] for r in db.execute("SELECT DISTINCT ticker FROM bars WHERE seq<=?", (version,)))
+        for key in keys:
+            if not key.startswith("s:"):
+                continue
+            # UNIQUE(ticker,day) serves this backwards scan. Re-read the
+            # whole two-print tail, not just rows appended after the last UI refresh.
+            rows = db.execute("""SELECT day,close,open FROM bars
+                  WHERE ticker=? AND day>=? AND seq<=? AND volume>0
+                  ORDER BY day DESC LIMIT 2""", (key, identities.effective_start(key, book), version)).fetchall()
+            if rows:
+                result[key] = [tuple(r) for r in reversed(rows)]
     return result
 
 

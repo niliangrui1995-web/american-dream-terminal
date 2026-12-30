@@ -1,6 +1,6 @@
 """Deterministic offline differential checks for ranking, dates, actions, identity filters and SQL."""
 import math
-from datetime import datetime, timedelta
+from datetime import timedelta
 from fractions import Fraction
 import random
 import unittest
@@ -89,6 +89,12 @@ class DifferentialTests(unittest.TestCase):
                 pf,vf=plan.arrays(len(a))
                 np.testing.assert_allclose(a*pf,p[-1],rtol=1e-12)
                 np.testing.assert_allclose(vf,[math.prod(1/f for j,f in steps.items() if j>i) for i in range(len(p))],rtol=1e-12)
+                # A frozen earlier snapshot with a newer action ledger must
+                # conserve returns in its own last observation's share units.
+                for n in (10, 21, 35):
+                    prefix=price_basis.checked_plan(book,'QA',days[:n],a[:n],a[:n],np.full(n,100.),days[0])
+                    self.assertFalse(prefix.issues)
+                    np.testing.assert_allclose(a[:n]*prefix.arrays(n)[0],a[n-1],rtol=1e-12)
 
     def test_sql_retries_and_late_writes_match_sorted_reference(self):
         rng=random.Random(424)

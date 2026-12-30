@@ -16,12 +16,22 @@ import numpy as np
 
 from universe import source_symbol
 import daily_store as store
+from listing_history import first_trade
 
 
-def checked_plan(actions, symbol, days, opens, closes, volumes, baseline):
+def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, issue_start=""):
     if not days or len({len(days), len(opens), len(closes), len(volumes)}) != 1:
         raise ValueError("日线与复权日历长度不符")
     plan = actions.factors(symbol, days, opens, closes, baseline)
+    # Truncating a chart or exporting a short base cannot release an active
+    # hold. Earlier issuers and holds that already ended are independent.
+    for flag in getattr(actions, "flags", {}).get(symbol, ()):
+        if (flag.get("severity") == "hold" and
+                max(issue_start or "", first_trade(symbol)) <= flag["day"] < days[0]):
+            bound = flag.get("first_safe_date") or "9999-12-31"
+            if bound > days[0]:
+                plan.usable_from = max(plan.usable_from, bound)
+                plan.issues.append([flag["day"], flag["reason"]])
     failures = []
     seen = set()
     valid = []
@@ -68,10 +78,11 @@ def checked_plan(actions, symbol, days, opens, closes, volumes, baseline):
     return plan
 
 
-def checked_rows(book, symbol, rows, baseline):
+def checked_rows(book, symbol, rows, baseline, *, issue_start=""):
     """Apply the same event and gap checks to a series or a verified continuation."""
     return checked_plan(book, symbol, [r[0] for r in rows], np.asarray([r[1] for r in rows]),
-                        np.asarray([r[4] for r in rows]), np.asarray([r[5] for r in rows]), baseline)
+                        np.asarray([r[4] for r in rows]), np.asarray([r[5] for r in rows]), baseline,
+                        issue_start=issue_start)
 
 
 def last_pair(rows, plan=None):
@@ -186,7 +197,8 @@ class QuoteBasis:
         if (not rows or len(rows) != snapshot.items[key]["count"]
                 or rows[-1][0] != snapshot.items[key]["last"]):
             raise ValueError("报价与当前日线不一致")
-        return rows, checked_rows(self.book, key[2:], rows, snapshot.baseline["s"])
+        return rows, checked_rows(self.book, key[2:], rows, snapshot.baseline["s"],
+                                  issue_start=snapshot.items[key].get("issueStart"))
 
     def ledger(self, snapshot, key, *, rows=None):
         with self.lock:
@@ -199,6 +211,25 @@ class QuoteBasis:
                 return dict(**fields, events=[], issues=[[item["last"], self.error or "缺少公司行动"]])
             rows, plan = self._plan(snapshot, key, rows)
             result = plan.response()
+            # The chart deliberately drops events on or before its first bar.
+            # EPS can predate that bar. Use the complete, hash-checked action
+            # file for the current issue, independent of the chart window.
+            symbol = key[2:]
+            name = source_symbol(symbol)
+            since = max("2000-01-01", first_trade(symbol), item.get("issueStart") or "")
+            result["earningsSplits"] = sorted(
+                [d, book.ratios.get((name, d), ratio)]
+                for d, ratio in book.splits.get(name, {}).items()
+                if since <= d <= min(item["last"], book.through))
+            safe = max(since, plan.usable_from)
+            for flag in book.flags.get(symbol, ()):
+                if not since <= flag["day"] < rows[0][0] or flag.get("severity") == "warn":
+                    continue
+                bound = flag["day"]
+                if flag.get("severity") == "hold":
+                    bound = flag.get("first_safe_date") or "9999-12-31"
+                safe = max(safe, bound)
+            result["earningsFrom"] = safe
             if item.get("identityIssue"):
                 result["issues"].append([item["last"], item["identityIssue"]])
             return dict(**fields, **result, usableFrom=plan.usable_from, blocked=plan.issues,

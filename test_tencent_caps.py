@@ -1,5 +1,5 @@
 """Synthetic US close packets. No network, live data or workspace credentials."""
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import unittest
 from unittest.mock import patch
@@ -9,6 +9,7 @@ import market_cap as market
 import security_master
 import tencent_caps as tc
 import test_market_cap as fixture
+import test_screen_boundaries as boundaries
 
 DAY = fixture.DAY  # XNYS 13:00 early close
 
@@ -197,6 +198,101 @@ class BackupTests(unittest.TestCase):
         self.assertFalse(tc.read(self.path, DAY))
         self.get.assert_not_called()
 
+    def test_wrong_issuer_or_class_in_the_display_label_never_binds_an_amount(self):
+        self.fail()
+        for name in ("Other Corp.", "Alpha Inc. Class B"):
+            with self.subTest(name=name), self.assertLogs("market_cap", "WARNING"):
+                self.assertEqual(market.ensure_backup(self.snap, [packet(**{"1": name})]), 0)
+                self.assertFalse(market.screen_caps(self.snap, DAY))
+        for name in ("阿尔法公司", "Alpha Inc."):
+            body = packet(**{"1": name}).decode().encode("gb18030")
+            self.assertEqual(market.ensure_backup(self.snap, [body]), 1)
+        self.get.assert_not_called()
+
+    def test_cached_amount_is_withdrawn_after_new_same_day_identity_or_price_evidence(self):
+        for fields in ({"1": "Other Corp."}, {"46": "Other Corp."}, {"56": "ETF"},
+                       {"2": "ABC.N"}, {"3": "25.45"}, {"6": "5000", "36": "5000"},
+                       {"45": "123.00000", "53": "123.00000", "62": "1200000000"}):
+            with self.subTest(fields=fields):
+                case = BackupTests()
+                case.setUp()
+                try:
+                    case.fail()
+                    self.assertEqual(market.ensure_backup(case.snap, [packet()]), 1)
+                    before = market.revision(case.snap)
+                    with self.assertLogs("market_cap", "WARNING"):
+                        self.assertEqual(market.ensure_backup(case.snap, [packet(**fields)]), 0)
+                        self.assertEqual(market.ensure_backup(case.snap, [packet(**fields)]), 0)
+                        self.assertEqual(market.ensure_backup(case.snap, [packet()]), 0)
+                    self.assertNotEqual(market.revision(case.snap), before)
+                    self.assertFalse(market.screen_caps(case.snap, DAY))
+                    case.get.assert_not_called()
+                    case.case.now.return_value += timedelta(minutes=31)
+                    case.get.side_effect = None
+                    case.get.return_value = packet(), {}
+                    self.assertEqual(market.ensure_backup(case.snap, ()), 1)
+                    case.get.assert_called_once()
+                finally:
+                    case.doCleanups()
+
+    def test_existing_legacy_packet_can_be_read_without_a_new_request(self):
+        self.fail()
+        columns = (0, 2, 3, 6, 30, 35, 36, 45, 46, 53, 56, 62, 42)
+        parts = packet().decode().split("~")
+        rows = {"s:ABC": ["s:ABC-issue", *(parts[i] for i in columns)]}
+        def save():
+            market.screen_data.save_json(self.path, dict(
+                source="Tencent", day=DAY, schema=1, sha256=tc.fingerprint(rows), rows=rows))
+        save()
+        original = self.path.read_bytes()
+        self.assertEqual(market.screen_caps(self.snap, DAY), {"s:ABC": 10_250_000_000})
+        self.assertEqual(self.path.read_bytes(), original)
+        rows["s:ABC"][9] = "Other Corp."
+        save()
+        self.assertFalse(market.screen_caps(self.snap, DAY))
+        self.get.assert_not_called()
+
+    def test_live_price_conflict_alone_invalidates_a_backup_revision(self):
+        self.fail()
+        self.assertEqual(market.ensure_backup(self.snap, [packet()]), 1)
+        before = market.revision(self.snap)
+        issue = {"conflicts": {"s:ABC": "price"}, "conflictFields": {"s:ABC": ["c"]}}
+        with patch.object(market.close_review, "current", return_value=issue):
+            self.assertFalse(market.catalog(self.snap)["caps"])
+            self.assertNotEqual(before, market.revision(self.snap))
+        self.assertEqual(market.revision(self.snap), before)
+        self.assertTrue(market.catalog(self.snap)["caps"])
+
+    def test_another_issue_cannot_revoke_the_current_cap_or_change_its_revision(self):
+        self.fail()
+        self.assertEqual(market.ensure_backup(self.snap, [packet()]), 1)
+        before = market.revision(self.snap)
+        key = "s:ABC"
+        current = self.snap.items[key]["securityId"]
+        for identity in ("former", current, None):
+            for proof in (dict(conflicts={key: "price"}, conflictIds={key: identity}),
+                          dict(zeroPending={key: {"securityId": identity}})):
+                with self.subTest(proof=proof), patch.object(market.close_review, "current", return_value=proof):
+                    self.assertEqual(bool(market.catalog(self.snap)["caps"]), identity == "former")
+                    self.assertEqual(market.revision(self.snap) == before, identity == "former")
+        mixed = dict(conflicts={key: "price"}, conflictIds={key: "former"},
+                     zeroPending={key: {"securityId": current}})
+        self.assertIn(key, market.close_review.conflicts(mixed, items=self.snap.items))
+        mixed["conflictIds"][key] = current
+        mixed["zeroPending"][key]["securityId"] = "former"
+        self.assertEqual(market.close_review.conflicts(mixed, items=self.snap.items), {key: "price"})
+
+    def test_wait_for_the_actual_print_time_on_a_warm_cache(self):
+        self.fail()
+        moment = self.case.now.return_value
+        self.case.now.return_value = moment.replace(minute=55)
+        self.assertEqual(market.ensure_backup(self.snap, [packet(**{"30": DAY+" 13:45:00"})]), 1)
+        self.case.now.return_value = moment
+        self.assertFalse(market.catalog(self.snap)["caps"])
+        self.case.now.return_value = moment.replace(minute=45)
+        self.assertTrue(market.catalog(self.snap)["caps"])
+        self.get.assert_not_called()
+
     def test_rounded_price_and_correct_cap_field(self):
         self.fail()
         self.assertEqual(market.ensure_backup(self.snap, [packet(**{"45":"102.47000","53":"102.47000"})]), 1)
@@ -219,3 +315,35 @@ class BackupTests(unittest.TestCase):
         with self.assertLogs("market_cap", "WARNING"):
             self.assertEqual(market.ensure_backup(self.snap, [packet()]), 0)
         self.assertFalse(market.screen_caps(self.snap, DAY))
+
+
+class BackupScreenTests(unittest.TestCase):
+    def test_wrong_issuer_is_held_at_three_quarters_coverage_but_valid_peers_can_pass(self):
+        f = boundaries.DatedEvidenceTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        snap, day = f.snap, f.case.day
+        snap.issues = {k: security_master.Security(
+            k, item["securityId"], item["name"], item["category"], "Q", None, f.case.days[0], "")
+            for k, item in snap.items.items()}
+        f.formula("C>0;")
+        for key in (day, "source", "base-source"):
+            market.cache_path(snap, key).unlink(missing_ok=True)
+        (f.root / "closing_quotes" / (day + ".json")).unlink(missing_ok=True)
+        now = market.session_close(day) + timedelta(minutes=35)
+        self.enterContext(patch.object(market, "_now", return_value=now))
+        self.enterContext(patch.object(market, "_download", side_effect=market.FeedUnavailable("503")))
+        self.enterContext(patch.object(tc.Feeds, "get", side_effect=AssertionError("unexpected request")))
+        with self.assertLogs("market_cap", "WARNING"):
+            market.refresh(snap)
+        packets = [packet(item["symbol"], **{
+            "1": "Other Corp." if key == "s:ZZXA" else item["name"], "46": item["name"],
+            "3": format(item["close"], ".2f"), "6": "4000", "36": "4000", "30": day + " 16:00:01",
+            "45": format(item["close"], ".5f"), "53": format(item["close"], ".5f"), "62": "100000000"})
+            for key, item in snap.items.items()]
+        self.assertEqual(market.ensure_backup(snap, packets), 3)
+        report = f.result()
+        self.assertEqual(report["meta"]["capSource"], "Tencent")
+        self.assertEqual(report["rows"][0]["status"], "review")
+        self.assertIsNone(report["rows"][0]["marketCap"])
+        self.assertEqual(report["rows"][2]["status"], "pass")

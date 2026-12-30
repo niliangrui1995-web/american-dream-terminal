@@ -47,6 +47,12 @@ test('腾讯备用市值限当日收盘、同版行情和同一证券，提示�
   assert.match(title,/2025-04-03.*美东.*腾讯.*备用.*123,456,789 美元.*证券口径.*请勿跨代码相加/);
   assert.doesNotMatch(title,/Nasdaq|未标日期/);
   assert.match(view.capTitle(123,t.last,null,'Tencent'),/暂无/);
+  // Older app and screen scripts did not pass the source. A dated batch
+  // could now be either provider, so a three-argument call must stay neutral.
+  const legacy=view.capTitle(cap(),t.last,batch.asOf);
+  assert.doesNotMatch(legacy,/Nasdaq|腾讯/);
+  assert.match(legacy,/来源.*刷新/);
+  assert.match(view.capTitle(cap(),t.last,batch.asOf,'Nasdaq'),/Nasdaq 标注日期/);
   assert.equal(view.capBasis(t.last,t.last,'Tencent'),'腾讯美股收盘');
   assert.equal(view.capBasis(t.last,null,'Tencent'),'');
   assert.equal(view.capBasis(t.last,t.last,'Nasdaq'),'Nasdaq 标注');

@@ -17,7 +17,7 @@ import company_logos
 import intraday
 import market_cap
 from price_basis import QuoteBasis, version as basis_version
-from market_paths import DATA, FILES, ROOT, SERVICE, WEB
+from market_paths import DATA, FILES as FILES, ROOT as ROOT, SERVICE, WEB
 from market_snapshot import Snapshot, compressed, encode
 import valuation
 
@@ -117,7 +117,8 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/logo":
             if set(query) != {"id", "v"} or any(len(v) != 1 for v in query.values()):
                 return self.problem(400, "请选择一只股票和图标版本")
-            asset = self.server.logos.read(data, market_cap.revision(data), query["id"][0], query["v"][0])
+            asset = self.server.logos.read(data, market_cap.revision(data, allow_cached=True),
+                                           query["id"][0], query["v"][0])
             if not asset:
                 return self.problem(404, "无可核实的公司图标")
             return self.respond(encode(asset))
@@ -129,14 +130,23 @@ class Handler(BaseHTTPRequestHandler):
         if route in ("/api/screen", "/api/screen/status"):
             if query:
                 return self.problem(400, "选股结果不接受查询参数")
+            screen = self.server.screen
+            if route == "/api/screen":
+                result = screen.published_result()
+                if not result:
+                    return self.problem(503, "选股结果尚未生成")
+                payload = encode(result)
+                zipped = compressed(payload)
+            # Check after serialization, since the market generation, rules or
+            # publication can change while a large report is being compressed.
+            target = self.server.updater.status().get("day") if self.server.updater else None
+            state = screen.state(data, target)
             if route.endswith("/status"):
-                target = self.server.updater.status().get("day") if self.server.updater else None
-                return self.respond(encode(self.server.screen.state(data, target)))
-            result = self.server.screen.result
-            if not result:
-                return self.problem(503, "选股结果尚未生成")
-            payload = encode(result)
-            return self.respond(payload, compressed(payload))
+                return self.respond(encode(state))
+            if (state["stale"] or data is not self.server.snapshot or result is not screen.result
+                    or state["signature"] != result["signature"]):
+                return self.problem(409, "选股结果已过期或正在切换，请查询最新状态")
+            return self.respond(payload, zipped)
         if route == "/api/actions":
             if set(query) != {"id"} or len(query["id"]) != 1:
                 return self.problem(400, "请选择一个股票代码")
@@ -308,15 +318,14 @@ def main(*, desktop=False):
 
         def post_close(batches):
             current = server.snapshot
-            # Publish the matching cap batch before the screen takes its input fingerprint.
-            market_cap.refresh(current)
             market_cap.ensure_backup(current, batches)
             # Do not recalculate yesterday against today's directory if quotes are delayed.
             if server.updater.status()["day"] == stock_day(current):
                 server.screen.request(current, batches=batches)
 
         server.updater = DailyUpdater(snapshot, refresh, after_close=post_close,
-                                      prepare_closes=lambda: market_cap.refresh(server.snapshot))
+                                      prepare_closes=lambda: market_cap.refresh(
+                                          server.snapshot, checkpoint=server.updater.checkpoint))
         tray = None
         if desktop:
             from tray_windows import Tray

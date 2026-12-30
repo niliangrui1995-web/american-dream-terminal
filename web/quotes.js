@@ -151,8 +151,12 @@ window.quoteView = (() => {
     }
     return value.toLocaleString('en-US');
   }
-  function capTitle(value, day, asOf, source='Nasdaq') {
-    const basis = capBasis(day,asOf,source);
+  function capTitle(value, day, asOf, source) {
+    // A previous page script may omit the source. A date alone no longer
+    // distinguishes the two providers.
+    if (source === undefined && asOf && day === asOf && value != null)
+      return day + ' 美东收盘 · 市值来源待核对，请确认修改已保存后刷新网页';
+    const basis = capBasis(day,asOf,source === undefined ? 'Nasdaq' : source);
     if (!basis || value == null) return '暂无可核实的当日市值';
     const provider = source === 'Tencent' ? '腾讯美股（备用）' :
       (asOf ? 'Nasdaq 标注日期' : '来源未标日期，按收盘价量匹配') + ' · Nasdaq';

@@ -1,5 +1,6 @@
 """Durable post-close checkpoints and a read-only comparison of independent daily bars."""
 from datetime import timedelta
+import hashlib
 import json
 from math import ulp
 
@@ -40,13 +41,80 @@ def save(db, day, review):
 def inputs(review):
     """Ignore clock and retry counters. A new verdict matters even without a new bar."""
     return (review.get("step", 0), review.get("market"), review.get("empty", []),
-            review.get("conflicts", {}), sorted(review.get("zeroPending", {})))
+            review.get("conflicts", {}), sorted(review.get("zeroPending", {})),
+            review.get("evidence"), review.get("conflictFields", {}), review.get("conflictIds", {}),
+            evidence_digest(review.get("screenReceipts", {})))
 
 
-def conflicts(review):
-    return {**review.get("conflicts", {}), **{
-        key: "零成交记录与同日成交证据不符，等待日线复核"
-        for key in review.get("zeroPending", {})}}
+def late_path(root, day):
+    return root / "closing_quotes" / "nasdaq" / (day + ".json")
+
+
+def evidence_digest(data):
+    """Receipt identities must survive a change of JSON member order."""
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def read_late(path):
+    try:
+        proof = json.loads(path.read_bytes())
+    except ValueError as exc:
+        raise ValueError(path.stem + " 补充收盘证据格式错误") from exc
+    if not isinstance(proof, dict) or not proof:
+        raise ValueError(path.stem + " 补充收盘证据格式错误")
+    return proof
+
+
+def late_entries(saved, day, receipts):
+    """Only an acknowledgement for this exact dated issue and observation can retire it."""
+    if not isinstance(saved, dict):
+        raise ValueError(day + " 补充收盘证据格式错误")
+    if not saved:
+        return {}
+    entries = saved.get("entries")
+    if (saved.get("day") != day or not isinstance(entries, dict)
+            or saved.get("digest") != evidence_digest([day, entries])):
+        raise ValueError(day + " 补充收盘证据校验失败")
+    return {key: record for key, record in entries.items()
+            if receipts.get(key, {}).get("proof") != evidence_digest([day, key, record])}
+
+
+def current_observations(prices, captured, entries, receipts, security_id):
+    """Reject restored batches. Equal timestamps may only repeat the same evidence."""
+    if not entries and not receipts:
+        return prices
+    accepted = prices.copy()
+    for key in prices.keys() & (entries.keys() | receipts.keys()):
+        sid, observed = security_id(key), prices[key]
+        entry = entries.get(key)
+        if entry and sid == entry["securityId"]:
+            if captured < entry["captured"] or (captured == entry["captured"] and
+                    any(entry[f][1] != observed[i] for i, f in enumerate("cv") if f in entry)):
+                del accepted[key]
+                continue
+        receipt = receipts.get(key)
+        if receipt and sid == receipt["securityId"]:
+            if captured < receipt["captured"] or (captured == receipt["captured"] and
+                    receipt["quote"] != evidence_digest(observed)):
+                del accepted[key]
+    return accepted
+
+
+def conflicts(review, *, items=None):
+    """Discard a finding only when both issuer IDs prove it belongs to another listing."""
+    def relevant(key, sid):
+        current = items.get(key, {}).get("securityId") if items is not None else None
+        return not sid or not current or sid == current
+
+    ids = review.get("conflictIds", {})
+    result = {key: reason for key, reason in review.get("conflicts", {}).items()
+              if relevant(key, ids.get(key))}
+    for key, proof in review.get("zeroPending", {}).items():
+        sid = proof.get("securityId") if isinstance(proof, dict) else None
+        if relevant(key, sid):
+            result[key] = "零成交记录与同日成交证据不符，等待日线复核"
+    return result
 
 
 def references(owner, client, day, keys, *, download):
@@ -89,45 +157,134 @@ def price_conflict(price, other):
     return abs(price - other) > max(.01, .005 * price) + ulp(price) + ulp(other)
 
 
-def difference(bar, ref):
-    reasons = []
-    for label, a, b in zip(("开盘价", "最高价", "最低价", "收盘价"), bar[:4],
-                           (ref.open, ref.high, ref.low, ref.close), strict=True):
+LABELS = dict(o="开盘价", h="最高价", l="最低价", c="收盘价", v="成交量")
+
+
+def volume_conflict(volume, other):
+    # A tolerance for late prints cannot turn no trading into a trading day.
+    return (volume == 0) != (other == 0) or abs(other - volume) > max(100, .03 * volume)
+
+
+def differing_fields(bar, ref):
+    fields = []
+    for key, a, b in zip("ohlc", bar[:4], (ref.open, ref.high, ref.low, ref.close), strict=True):
         if price_conflict(a, b):
-            reasons.append(label)
-    if abs(bar[4] - ref.volume) > max(100, .03 * bar[4]):
-        reasons.append("成交量")
-    return "日文件与本地" + "、".join(reasons) + "不符" if reasons else ""
+            fields.append(key)
+    if volume_conflict(bar[4], ref.volume):
+        fields.append("v")
+    return fields
 
 
-def compare(owner, db, day, refs, *, secondary=None):
+def nasdaq_fields(close, volume, observation):
+    """Apply the same close and share tolerances to both early and late observations."""
+    if not observation:
+        return []
+    fields = []
+    if price_conflict(close, observation[0]):
+        fields.append("c")
+    if volume_conflict(volume, observation[1]):
+        fields.append("v")
+    return fields
+
+
+def reason(source, fields):
+    return source + "与本地" + "、".join(LABELS[k] for k in fields) + "不符" if fields else ""
+
+
+def difference(bar, ref):
+    return reason("日文件", differing_fields(bar, ref))
+
+
+def evidence_version(refs, secondary, volume_revision):
+    """Version the actual dated price/volume inputs, independently of fetch times."""
+    primary = sorted((r.ticker, r.day, r.source, r.open, r.high, r.low, r.close, r.volume) for r in refs)
+    inputs = "source-fields-v2", primary, sorted(secondary.items()), volume_revision
+    return hashlib.sha256(json.dumps(inputs, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def retain_disputes(owner, review, secondary):
+    """The rolling Nasdaq cache may lose yesterday's response, not its unresolved objections."""
+    result = secondary.copy()
+    for key, observation in review.get("nasdaqDisputes", {}).items():
+        issue = owner.identities.get(key)
+        if (issue and not issue.status and issue.sid == review.get("conflictIds", {}).get(key)):
+            result.setdefault(key, observation)
+    return result
+
+
+def _unresolved(review, key, security):
+    """A missing source cannot retract a field-specific objection made by that source."""
+    sid = review.get("conflictIds", {}).get(key)
+    if sid and (not security or sid != security.sid):
+        return {}
+    previous = review.get("sourceFields", {}).get(key)
+    if previous:
+        return previous.copy()
+    # Earlier editions only retained the source label and field names.
+    previous = {}
+    for section in review.get("conflicts", {}).get(key, "").split(" / "):
+        if not section:
+            continue
+        source = "nasdaq" if section.startswith("Nasdaq") else "market"
+        names = [k for k, name in LABELS.items() if name in section]
+        previous[source] = names or review.get("conflictFields", {}).get(key) or list(LABELS)
+    return previous
+
+
+def compare(owner, db, day, refs, *, secondary=None, prior=None, fresh_late=None):
     local = local_day(owner, db, day)
-    conflicts = {}
+    conflicts, fields, issues, disputes, sources = {}, {}, {}, {}, {}
     compared = primary = 0
     secondary = secondary or {}
-    seen = set()
+    prior = prior or {}
+    receipts = prior.get("screenReceipts", {}).copy()
+    fresh, captured, entries = fresh_late or ({}, None, {})
+    by_key = {}
     for ref in refs:
         key = ref.ticker
-        if key in seen or ref.day != day or not ref.valid():
+        if key in by_key or ref.day != day or not ref.valid():
             raise ValueError("全市场核验文件重复、日期或价格异常")
-        seen.add(key)
-        if key not in local or owner.blocked(key, day):
+        by_key[key] = ref
+    for key in sorted(local.keys() & (by_key.keys() | secondary.keys() | prior.get("conflicts", {}).keys())):
+        if owner.blocked(key, day):
             continue
         bar = local[key]
-        issue = difference(bar, ref)
-        if bar[5] == ref.source:
-            primary += 1
-            # Never count a comparison against the source of the original bar.
-            # The cached Nasdaq snapshot can independently verify close and volume.
-            if key in secondary:
-                price, volume = secondary[key]
-                compared += 1
-                if price_conflict(bar[3], price):
-                    issue = "Nasdaq 与本地收盘价不符"
-                elif abs(volume - bar[4]) > max(100, .03 * bar[4]):
-                    issue = "Nasdaq 与本地成交量不符"
-        else:
-            compared += 1
+        security = owner.identities.get(key)
+        previous = _unresolved(prior, key, security)
+        ref = by_key.get(key)
+        if ref:
+            primary += int(bar[5] == ref.source)
+            previous["market"] = differing_fields(bar, ref)
+        if key in secondary:
+            disagreement = nasdaq_fields(bar[3], bar[4], secondary[key])
+            previous["nasdaq"] = disagreement
+            if disagreement:
+                disputes[key] = list(secondary[key])
+            # A genuine new quote has now been compared with the local bar.
+            # Any remaining objection is in this official, source-specific result.
+            if key in fresh and security and not security.status:
+                entry, receipt = entries.get(key), receipts.get(key)
+                if entry and entry["securityId"] != security.sid:
+                    entry = None
+                if receipt and receipt["securityId"] != security.sid:
+                    receipt = None
+                if entry or receipt or disagreement or key in prior.get("nasdaqDisputes", {}):
+                    proof = evidence_digest([day, key, entry]) if entry else (receipt or {}).get("proof")
+                    receipts[key] = dict(securityId=security.sid, captured=captured, proof=proof,
+                                         quote=evidence_digest(secondary[key]))
+        # Count securities once and never count a comparison to the original feed.
+        compared += int(key in secondary or (ref is not None and bar[5] != ref.source))
+        issue = " / ".join(filter(None, (reason("日文件", previous.get("market")),
+                                         reason("Nasdaq ", previous.get("nasdaq")))))
         if issue:
             conflicts[key] = issue
-    return dict(compared=compared, primary=primary, conflicts=conflicts)
+            sources[key] = {k: v for k, v in previous.items() if v}
+            fields[key] = [k for k in LABELS if any(k in v for v in sources[key].values())]
+            if security:
+                issues[key] = security.sid
+    result = dict(compared=compared, primary=primary, conflicts=conflicts,
+                  comparison="compared" if compared else "unavailable",
+                  conflictFields=fields, conflictIds=issues, nasdaqDisputes=disputes, sourceFields=sources)
+    if receipts:
+        result["screenReceipts"] = receipts
+    return result

@@ -191,6 +191,26 @@ class TestUpdates(unittest.TestCase):
         with dbs.connect(self.path) as con:
             return [tuple(r) for r in con.execute(sql)]
 
+    def test_only_changed_issues_need_trade_queries_even_for_late_fills(self):
+        key, other = "s:AAPL", "s:ABR$D"
+        latest, flat = "2026-12-29", "2026-12-30"
+        with dbs.connect(self.path, write=True) as db:
+            dbs.append(db, latest, [make_bar(key, latest, 15), make_bar(other, latest, 40)], {key, other})
+        self.refresh()
+        earlier = self.ss
+        with dbs.connect(self.path, write=True) as db:
+            dbs.append(db, flat, [dbs.DailyBar(key, flat, 15, 15, 15, 15, 0, "halt")], {key})
+            dbs.append(db, NEXT, [make_bar(key, NEXT, 13), make_bar("i:VIX", NEXT)], {key, "i:VIX"})
+        with patch.object(dbs, "traded_closes", wraps=dbs.traded_closes) as read:
+            self.refresh()
+            self.assertEqual(set(read.call_args.kwargs["keys"]), {key, "i:VIX"})
+        self.assertEqual(self.ss.trades[key], [(NEXT, 13, 12), (latest, 15, 14)])
+        self.assertEqual(earlier.trades[key], [(BASE, 10, 9), (latest, 15, 14)])
+        self.assertEqual(self.ss.trades[other], earlier.trades[other])
+        self.assertEqual(self.ss.trades, terminal.Snapshot(self.path).trades)
+        self.assertEqual(dbs.traded_closes(self.path, earlier.version, {})[key], [(latest, 15, 14)])
+        self.assertEqual(dbs.traded_closes(self.path, self.ss.version, {}, keys=[]), {})
+
     def test_early_noop_full_update_and_restart(self):
         before = self.ss
         first = before.bars("s:AAPL")[0]

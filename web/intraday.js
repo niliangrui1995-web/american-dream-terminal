@@ -13,7 +13,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   const detailPrice=v=>v==null?'—':price(v,v>=1?4:6).replace(/(\.\d\d)0+$/,'$1').replace(/(\.\d{3,}?)0+$/,'$1');
   const cursorTime=p=>clock(p.m);
   const supported=t=>model.usable(t)&&!!latest;
-  let generation=0,version,revision,dates=[],latest,item,raw,active=false,phase='all',historyDay='';
+  let generation=0,version,revision,dates=[],latest,item,raw,ledger,active=false,phase='all',historyDay='';
   let watchMode='daily',showWatch=false,watchTimer,renderTimer,tickTimer,loadTimer;
   let offset=null,frame=0,selectedPoint=null;
   const records=new Map(),pending=new Set(),archive=new Map(),inflight=new Map();
@@ -62,7 +62,9 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     if(force||!reply||reply.received+ttl<=now()){
       let work=inflight.get(cacheKey);
       if(!work){
-        work=load('/api/intraday?id='+encodeURIComponent(t.id)+'&feed='+feed);
+        const url='/api/intraday?id='+encodeURIComponent(t.id)+'&feed='+feed;
+        // A tab opened across publication can still be using the old loader.
+        work=typeof marketRead==='function'?marketRead(signal=>load(url,{signal}),null,12000):load(url);
         inflight.set(cacheKey,work);
       }
       try{reply=await work}
@@ -70,7 +72,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
       if(seq!==generation||reply.feed!==feed||revision&&reply.cloudRevision!==revision)
         throw Error('行情批次已更新，请刷新');
     }
-    const result=model.decode(reply,t,d,version,item?.id===t.id?raw:null);
+    const result=model.decode(reply,t,d,version,item===t?raw:null,item===t&&d!==latest?ledger:null);
     if(seq===generation)put(archive,cacheKey,reply,feed==='recent'?12:36);
     return result;
   }
@@ -82,6 +84,9 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   function complete(data,d,mode){
     return data?.count&&needed(d,mode).every(p=>data.summaries[p].last&&(p!=='post'||data.base.close));
   }
+  function needsPrior(data,d,mode){
+    return !!data&&!data.base.previous&&needed(d,mode).some(p=>p!=='post'&&data.summaries[p].last);
+  }
   function coversTimes(candidate,prior,target){
     return target.every(p=>{
       const last=prior.summaries[p].last;
@@ -92,19 +97,22 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     if(!b?.count)return true;
     if(!a?.count)return false;
     const target=needed(d,mode),focus=mode==='all'?model.activity(d,now()):mode;
-    // A fallback accepted for one phase may be missing the end of another.
-    if(operation==='cache'&&mode==='all'&&!coversTimes(a,b,target))return false;
-    // If a new check disputes the same trade again, withdraw the old
-    // percentage. A stale response still cannot replace a newer trade.
-    const withdraw=operation==='refresh'&&a.base.conflict&&b.base.confirmedPrevious;
-    const dispute=operation==='cache'&&mode!=='post'&&(a.base.conflict||b.base.conflict);
+    // More phases do not compensate for rewinding any already displayed
+    // phase. Keep an intact series until its replacement covers those times.
+    if(operation!=='fetch'&&mode==='all'&&!coversTimes(a,b,target))return false;
+    // A new check can lose or dispute the reference for the same trade.
+    // Use receipt time to withdraw that comparison across cached views.
+    const dispute=operation!=='fetch'&&(needsPrior(a,d,mode)||needsPrior(b,d,mode));
     const score=data=>[
       target.filter(p=>data.summaries[p].last).length,
       Number(!!data.summaries[focus]?.last),
       Number(!!complete(data,d,mode)),
       Math.max(0,...target.map(p=>data.summaries[p].last?.ts||0)),
       dispute?data.received:0,
-      Number(mode!=='post'&&(withdraw?data===a:!!data.base.confirmedPrevious)),
+      // Receipts are rounded to one second. Keep the safer interpretation
+      // of an otherwise identical trade until a later check resolves it.
+      Number(dispute&&needsPrior(data,d,mode)),
+      Number(mode!=='post'&&!!data.base.confirmedPrevious),
       target.reduce((n,p)=>n+data.points[p].length,0),data.count,data.received
     ];
     const left=score(a),right=score(b);
@@ -115,7 +123,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   // an archived chart or an inaccurate device clock must not force a retry.
   function backupReason(data,d,mode,old){
     if(data.feed!=='nasdaq')return null;
-    if(data.base.conflict&&needed(d,mode).some(p=>p!=='post'&&data.summaries[p].last))return 'prior';
+    if(needsPrior(data,d,mode))return 'prior';
     const live=model.activity(d,data.received);
     if(!live||live!==model.activity(d,now())||mode!=='all'&&mode!==live)return null;
     const last=data.summaries[live].last;
@@ -177,9 +185,10 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     pending.delete(k);
     // A tab's first refresh may already have a quote from a sibling request.
     // Keep exactly what was visible and report its age if this attempt fails.
-    if(visible?.count&&(mode==='all'||visible.summaries[mode].last)&&!prefer(data,visible,d,mode,'refresh')){
+    const shown=entry(t,d,mode)?.data||visible;
+    if(shown?.count&&(mode==='all'||shown.summaries[mode].last)&&!prefer(data,shown,d,mode,'refresh')){
       retained=!failed;
-      data=visible;
+      data=shown;
     }
     put(records,k,{data,failed,retained,checked:now(),until:nextLoad(d,failed,data,mode)},96);
     if(t===item&&day()===d)render();
@@ -195,16 +204,27 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     clearTimeout(watchTimer);
     if(showWatch&&watchMode!=='daily')watchTimer=setTimeout(loadVisible,135);
   }
+  function visibleRows(){
+    const list=$('instruments'),box=list.getBoundingClientRect();
+    if(box.width<=0||box.right<=0||box.height<=0)return [];
+    // Both the subscription and the quote renderer use the same viewport.
+    // Rows can have different heights, so search their actual boundaries.
+    const rows=list.querySelectorAll('.listRow'),visible=[];
+    let lo=0,hi=rows.length;
+    while(lo<hi){
+      const mid=(lo+hi)>>1;
+      if(rows[mid].getBoundingClientRect().bottom<=box.top)lo=mid+1;
+      else hi=mid;
+    }
+    for(;lo<rows.length&&rows[lo].getBoundingClientRect().top<box.bottom;lo++)visible.push(rows[lo]);
+    return visible;
+  }
   function loadVisible(){
     if(document.hidden||!latest||!showWatch||watchMode==='daily'||watchBox.hidden)return;
-    const box=$('instruments').getBoundingClientRect();
-    if(box.width<=0||box.right<=0||box.height<=0){live?.watch([]);return}
     const regular=watchMode==='regular',visible=[];
     // Only request visible rows. Completed and missing segments have distinct retry intervals.
-    for(const row of $('instruments').querySelectorAll('.listRow')){
+    for(const row of visibleRows()){
       if(regular?visible.length>=26:pending.size>=3)break;
-      const rect=row.getBoundingClientRect();
-      if(rect.bottom<=box.top||rect.top>=box.bottom)continue;
       const t=lookup(row.dataset.id);
       if(regular){if(window.liveQuotes.supported(t))visible.push(t.id);continue}
       if(!supported(t))continue;
@@ -239,12 +259,12 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     if(mode!=='daily'){
       pctColumn.title=mode==='post'?'盘后相对当日收盘价':labels[mode]+'相对前收盘价';
       scheduleWatch();
-    }else pctColumn.title='常规交易时段的日涨跌幅';
+    }else pctColumn.title=pctColumn.dataset.dailyTitle||'常规交易时段的日涨跌幅';
   }
   function watch(t){
     if(!showWatch||watchMode==='daily')return null;
     if(watchMode==='regular'){
-      const tick=live?.quote(t);
+      const tick=live?.quote(t,true);
       const label=tick?.label||(window.liveQuotes.supported(t)?live.status()||'待报价':'不适用');
       return {close:tick?.price??null,pct:tick?.pct??null,name:t.short,stamp:tick?.stamp||'',label,
         title:t.name+' · '+(tick?.title||label)};
@@ -289,7 +309,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   });
   function reset(hours,v,r){
     generation++;records.clear();archive.clear();inflight.clear();pending.clear();clearTimeout(loadTimer);
-    version=v;revision=r;latest=null;historyDay='';item=null;raw=null;
+    version=v;revision=r;latest=null;historyDay='';item=null;raw=null;ledger=null;
     try{dates=model.calendar(hours)}catch{dates=[]}
     latest=model.latest(dates,now());tick();
   }
@@ -300,18 +320,18 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   }
   function loading(t){
     clearTimeout(loadTimer);
-    if(t.id!==item?.id){historyDay='';selectedPoint=null}
+    if(t?.id!==item?.id){historyDay='';selectedPoint=null}
     clearPlot();
     $('minuteFoot').textContent=$('minuteHint').textContent='';
     $('minuteHint').hidden=true;
-    document.title=t.symbol+' · 美国梦';
-    item=null;raw=null;strip.hidden=true;tab.hidden=true;
+    if(t)document.title=t.symbol+' · 美国梦';
+    item=null;raw=null;ledger=null;strip.hidden=true;tab.hidden=true;
     if(!supported(t))active=false;
     toggle(false);
   }
-  function install(t,rows){
+  function install(t,rows,actions){
     if(!supported(t))return;
-    item=t;raw=rows;
+    item=t;raw=rows;ledger=actions;
     updateDates();strip.hidden=false;tab.hidden=false;
     toggle(active);render();
     const d=day();
@@ -421,21 +441,24 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
         (sum.ref?' · 相对'+(name==='post'?'收盘':'前收')+' '+detailPrice(sum.ref):' · 比较基准待核对')+
         ' · '+quote.data.source+(quote.failed||quote.retained?' · 保留上次报价':''):'')+' · 点击看分时';
     }
-    const warning=saved?.failed?(data?'更新失败 · 保留上次':'获取失败'):data?.base.conflict?'前收待核':
+    const pendingPrior=needsPrior(data,d,requested());
+    const warning=saved?.failed?(data?'更新失败 · 保留上次':'获取失败'):pendingPrior?'前收待核':
       saved?.retained?'暂无新报价 · 保留上次':'';
     const source=data?.source||'';
     const stamp=data?.points&&(active?scope():phases).flatMap(p=>data.points[p]).at(-1);
     const note=[d.day+' 美东',source,'1 分钟 · 未复权','报价可能延迟',warning,
-      data?.verifiedAlternate&&'Nasdaq 图表前收有分歧，已用日线与 Yahoo Finance 核对前收',
+      data?.verifiedAlternate&&'已用日线与 Yahoo Finance 核对前收',
       data?.fresherAlternate&&'本时段 Yahoo Finance 报价较新，已采用整段分时',
       saved?.retained&&'本次报价较早或不完整，未覆盖已有记录',
       stamp&&('末点 '+clock(stamp.m)), '盘前较前收，盘后较当日收盘','不合并隔夜和收盘整点原始记录'].filter(Boolean).join(' · ');
     refresh.title=note+' · 点击刷新';
-    refresh.dataset.error=String(!!(saved?.failed||data?.base.conflict));
+    refresh.dataset.error=String(!!(saved?.failed||pendingPrior));
     refresh.setAttribute('aria-busy',String(busy));
     refresh.querySelector('span').textContent=warning||(source?'分钟线 · '+source:busy?'读取中':'分时');
-    if(d===latest&&regular?.data&&!regular.failed&&!regular.retained)
-      regularQuote?.(item,model.regularPrice(item,d,regular.data));
+    if(d===latest&&regular?.data&&!regular.failed&&!regular.retained){
+      const point=model.regularPrice(item,d,regular.data);
+      if(point)regularQuote?.(item,point);
+    }
     if(live)pulse();
     if(!active)return;
     redrawQuote();
@@ -604,7 +627,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     else return;
     e.preventDefault();paint();
   });
-  return {reset,loading,install,leave,list,watch,header,paint,scheduleWatch,regular,liveHeader,pulse,
+  return {reset,loading,install,leave,list,watch,header,paint,scheduleWatch,visibleRows,regular,liveHeader,pulse,
     current:q=>!item||!latest||day()!==latest||!(entry(item,latest,'regular')?.data?.summaries.regular.last?.ts>q.ts),
     watchingLive:()=>showWatch&&watchMode==='regular'};
 };

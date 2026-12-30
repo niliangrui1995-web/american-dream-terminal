@@ -1,5 +1,109 @@
 'use strict';
 
+// Keep symbol and issue together, independently for favorites and visits.
+// Apply the user's intent to the latest stored revision under the origin lock.
+// Missing issues stay in storage but cannot follow a reused symbol.
+function createLocalLists({get,put,locks,changed,notify}){
+  const key='localLists';
+  let catalog,base,data,attached,edits=[],scheduled=false,persistent=true;
+  const pair=id=>[id,catalog.get(id)?.securityId||null];
+  const same=([a,x],[b,y])=>a===b&&x===y;
+  const visible=([id,sid])=>catalog.has(id)&&(id.startsWith('i:')||!!sid&&catalog.get(id).securityId===sid);
+  const valid=rows=>Array.isArray(rows)&&rows.every(r=>Array.isArray(r)&&r.length===2&&
+    typeof r[0]==='string'&&(r[1]===null||typeof r[1]==='string'));
+  const list=name=>data[name].filter(visible).map(([id])=>id);
+  function read(){
+    const value=get(key,null);
+    return value?.version===1&&Number.isSafeInteger(value.revision)&&value.revision>=(base?.revision||0)&&
+      valid(value.watch)&&valid(value.recent)?value:base;
+  }
+  function legacy(defaults){
+    const saved=get('savedIssues',{}),old=get('watch',null);
+    const migrate=ids=>[...new Set(Array.isArray(ids)?ids:[])].filter(id=>typeof id==='string')
+      .map(id=>[id,typeof saved?.[id]==='string'?saved[id]:null]);
+    return {version:1,revision:0,watch:old===null?defaults.filter(id=>catalog.has(id)).map(pair):migrate(old),
+      recent:migrate(get('recent',[]))};
+  }
+  const project=prior=>edits.reduce((value,edit)=>edit(value),prior);
+  function install(next){
+    const prior=data;
+    data=next;
+    if(prior&&JSON.stringify([prior.watch,prior.recent])!==JSON.stringify([data.watch,data.recent]))changed();
+  }
+  function commit(){
+    scheduled=false;
+    const current=read(),next=project(current);
+    edits=[];
+    base=current;
+    if(!current.revision||next!==current){
+      base={...next,revision:current.revision+1};
+      put(key,base);
+      persistent=JSON.stringify(get(key,null))===JSON.stringify(base);
+      if(!persistent)notify('浏览器未保存本机自选或记录，仅本次有效');
+    }
+    install(base);
+  }
+  function edit(change){
+    data=change(data);
+    edits.push(change);
+    if(scheduled)return;
+    scheduled=true;
+    if(locks?.request)locks.request('atlas.'+key,commit).catch(()=>{if(scheduled)commit()});
+    else commit();
+  }
+  function attach(items,defaults){
+    catalog=items;
+    base=read()||legacy(defaults);
+    // Only an explicit action against the binding seen when this catalog
+    // arrived may replace it. Storage events do not refresh the catalog.
+    attached=data=project(base);
+    if(!base.revision&&!scheduled)edit(value=>value);
+  }
+  function reload(){
+    if(!catalog)return;
+    base=read();
+    install(project(base));
+  }
+  function replaced(){
+    return [...new Set([...data.watch,...data.recent].filter(row=>catalog.has(row[0])&&!visible(row)).map(r=>r[0]))];
+  }
+  function promote(name,id){
+    const row=pair(id),known=attached[name].find(r=>r[0]===id);
+    if(!visible(row))return;
+    edit(value=>{
+      const prior=value[name].find(r=>r[0]===id);
+      if(prior&&!same(row,prior)&&(!known||!same(known,prior)))return value;
+      const rows=[row,...value[name].filter(r=>r[0]!==id)];
+      return {...value,[name]:name==='recent'?rows.slice(0,30):rows};
+    });
+  }
+  function pin(id,remove){
+    const row=pair(id);
+    if(remove)edit(value=>({...value,watch:value.watch.filter(r=>!same(r,row))}));
+    else promote('watch',id);
+    return list('watch');
+  }
+  function visit(id){
+    if(id)promote('recent',id);
+    else{
+      const known=new Map(data.recent.filter(visible));
+      edit(value=>({...value,recent:value.recent.filter(([k,sid])=>known.get(k)!==sid)}));
+    }
+    return list('recent');
+  }
+  function order(ids){
+    const rows=ids.map(pair),known=new Map(rows);
+    edit(value=>{
+      const current=new Map(value.watch);
+      const ordered=rows.filter(([id,sid])=>current.get(id)===sid);
+      let i=0;
+      return {...value,watch:value.watch.map(r=>known.get(r[0])===r[1]?ordered[i++]:r)};
+    });
+    return list('watch');
+  }
+  return {attach,reload,list,replaced,pin,visit,order,persistent:()=>persistent};
+}
+
 // Reorder a copy of the visible list. Never change a filtered or stale watchlist.
 function moveWatchItem(ids, id, to) {
   const from = ids.indexOf(id);

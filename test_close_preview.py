@@ -68,7 +68,8 @@ class ClosePreviewTests(unittest.TestCase):
         for name in ("stocks", "Feeds", "stock_day", "sync_closing_quotes", "sync_events", "Actions", "screening"):
             self.enterContext(patch.object(screener, name))
         self.enterContext(patch.object(screener.quote_identity, "migrate"))
-        self.enterContext(patch.object(screener.market_cap, "screen_caps", return_value=True))
+        self.enterContext(patch.object(screener.market_cap, "screen_data_source",
+                                       return_value=({}, self.day, "Nasdaq")))
         self.enterContext(patch.object(screener.screen_publication, "recover"))
         screener.stock_day.return_value = self.day
         screener.stocks.return_value = {}

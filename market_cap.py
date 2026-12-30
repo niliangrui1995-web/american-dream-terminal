@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
+from time import monotonic
 import unicodedata
 
 import duckdb
@@ -220,7 +221,7 @@ def daily_observations(snapshot, day):
         source = "source" if "source" in db.table("daily_base").columns else "NULL"
         rows = db.execute(f"""SELECT 's:' || symbol, close, volume, {source} FROM daily_base
                               WHERE date_et=?::DATE""", [day]).fetchall()
-    if snapshot.version and Path(snapshot.dbfile).is_file():
+    if getattr(snapshot, "version", 0) and Path(snapshot.dbfile).is_file():
         with store.connect(snapshot.dbfile) as db:
             table = store.snapshot_bars(db, snapshot)
             rows.extend(db.execute(f"""SELECT ticker,close,volume,NULL FROM {table}
@@ -342,8 +343,10 @@ def _session_matches(data, day):
 
 
 def _cache_read(snapshot, day):
+    path = cache_path(snapshot, day)
     try:
-        data = screen_data.read_json(cache_path(snapshot, day))
+        derived = path.read_bytes()
+        data = json.loads(derived)
     except (ValueError, OSError):
         return None
     if (isinstance(data, dict) and isinstance(data.get("entries"), dict) and data["entries"]
@@ -352,6 +355,32 @@ def _cache_read(snapshot, day):
             and data.get("volumeRevision", 0) == getattr(snapshot, "volume_revision", 0)
             and data.get("identityRevision") == str(snapshot.issue_stamp)
             and all(_entry_valid(k, v) for k, v in data["entries"].items())):
+        # The original format predates share corrections. The guard above
+        # accepts an absent counter only for the uncorrected generation.
+        data.setdefault("volumeRevision", 0)
+        try:
+            raw = (path.parent / "source.json").read_bytes()
+            # Snapshot is one immutable generation. Reproduce the publication
+            # once per pair of file contents, including equal-size rewrites.
+            pair = (hashlib.sha256(derived).digest(), hashlib.sha256(raw).digest())
+            if getattr(snapshot, "_verified_caps", None) != pair:
+                batch = _source_record(path.parent, day, raw=raw)
+                if not batch:
+                    LOG.warning("%s 原始市值批次无法验证，暂停使用派生表", day)
+                    return None
+                payload, captured = batch
+                expected = _validate(snapshot, day, payload, captured=captured)
+                # Older offline rebuilds omitted the acquisition time only
+                # when the provider itself supplied the exact session date.
+                if expected["asOf"] and data.get("captured") is None:
+                    expected["captured"] = None
+                if data != expected:
+                    LOG.warning("%s 市值派生表与原始批次重算结果不符，需重建", day)
+                    return None
+                snapshot._verified_caps = pair
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, duckdb.Error, sqlite3.Error):
+            LOG.warning("%s 市值原始批次或本地行情不可用，暂停使用派生表", day)
+            return None
         return data
 
 
@@ -364,46 +393,128 @@ def _entry_valid(key, entry):
             and type(amount) is int and 0 < amount <= MAX_USD)
 
 
-def revision(snapshot):
-    """Only notify a running terminal when the visible cap/volume inputs change."""
+def _json_hash(path):
+    # In-place edits can preserve file size and mtime. On Windows ctime is
+    # also usually unchanged, so the immutable-Parquet hash cache cannot help.
+    try:
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def _volume_disputes(snapshot, day):
+    """Only an explicit price-only finding leaves a verified share count untouched."""
+    review = close_review.current(snapshot, day)
+    pending = set()
+    for key in review.get("conflicts", {}):
+        sid = review.get("conflictIds", {}).get(key)
+        if sid and sid != snapshot.items.get(key, {}).get("securityId"):
+            continue
+        fields = review.get("conflictFields", {}).get(key)
+        if (not isinstance(fields, list) or not fields
+                or any(field not in ("o", "h", "l", "c") for field in fields)):
+            pending.add(key)
+    for key, receipt in review.get("zeroPending", {}).items():
+        sid = receipt.get("securityId") if isinstance(receipt, dict) else None
+        if not sid or sid == snapshot.items.get(key, {}).get("securityId"):
+            pending.add(key)
+    return pending
+
+
+def revision(snapshot, *, allow_cached=False):
+    """Market reads always check content. Only an artwork burst can reuse a recent check."""
     day = _day(snapshot)
     baseline = getattr(snapshot, "baseline", {}).get("s")
-    def digest(key):
+    paths = [cache_path(snapshot, key) for key in
+             (day, "source", "base-source", "tencent-" + day, baseline if day != baseline else None) if key]
+    state = (day, snapshot.version, getattr(snapshot, "volume_revision", 0), str(snapshot.issue_stamp),
+             _current(snapshot, day), _stamp(snapshot))
+
+    def stamp(path):
         try:
-            return store.file_hash(cache_path(snapshot, key)) if key else None
+            info = path.stat()
+            return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
         except FileNotFoundError:
             return None
-    state = (day, snapshot.version, getattr(snapshot, "volume_revision", 0), str(snapshot.issue_stamp), _current(snapshot, day),
-             _stamp(snapshot), digest(day), digest(baseline) if day != baseline else None)
-    return hashlib.sha256(json.dumps((*state, digest("tencent-" + day))).encode()).hexdigest()[:24]
+
+    marks = state, [(p, stamp(p)) for p in paths]
+    prior = getattr(snapshot, "_artwork_revision", None)
+    if allow_cached and prior and monotonic() < prior[0] and prior[1] == marks:
+        return prior[2]
+    disputes = sorted(_volume_disputes(snapshot, baseline)) if baseline else []
+    # A price-only conflict leaves base shares intact but removes that issue's
+    # backup market cap, even when neither file nor SQLite bar version changed.
+    excluded = (sorted(close_review.conflicts(close_review.current(snapshot, day), items=snapshot.items))
+                if day and backup_path(snapshot, day).is_file() else [])
+    body = json.dumps((state, [(p.name, _json_hash(p)) for p in paths], disputes, excluded)).encode()
+    current = hashlib.sha256(body).hexdigest()[:24]
+    snapshot._artwork_revision = monotonic() + 3, marks, current
+    return current
 
 
-def _stored_batch(folder, day):
+def _source_record(folder, day, *, raw=None):
     try:
-        batch = screen_data.read_json(folder / "source.json", {})
+        batch = json.loads(raw) if raw is not None else screen_data.read_json(folder / "source.json", {})
         if batch.get("day") != day:
             return None
         payload = batch["payload"].encode("utf-8")
-        if hashlib.sha256(payload).hexdigest() != batch["sha256"]:
+        if len(payload) > MAX_FEED_BYTES or hashlib.sha256(payload).hexdigest() != batch["sha256"]:
             return None
         stamp = datetime.fromisoformat(batch["captured"])
         if stamp.tzinfo is None or not _fetch_window(stamp, day):
             return None
         # Older caches did not mark a batch verified. Only reuse one if a
         # validated publication exists for the very same response.
-        if not batch.get("verified"):
+        if "verified" not in batch:
             prior = screen_data.read_json(folder / f"{day}.json", {})
             if prior.get("sourceSHA256") != batch["sha256"]:
                 return None
-        return payload
-    except (OSError, KeyError, ValueError, AttributeError, TypeError):
+        elif batch["verified"] is not True:
+            return None
+        return payload, batch["captured"]
+    except (OSError, KeyError, ValueError, AttributeError, TypeError, OverflowError):
         return None
 
 
-def cached_closes(folder, day, directory):
+def _stored_batch(folder, day, *, raw=None):
+    record = _source_record(folder, day, raw=raw)
+    return record[0] if record else None
+
+
+def _save_source(snapshot, batch, validated):
+    """Keep one extra original for the immutable base, including on a legacy upgrade."""
+    folder = _folder(snapshot)
+    baseline = getattr(snapshot, "baseline", {}).get("s")
+    path = folder / "source.json"
+    retained = folder / "base-source.json"
+    if batch["day"] == baseline:
+        # Remember which issues relied on an exact count independently of
+        # the derived file. A missing row must not silently release a signal.
+        batch = dict(batch, baseClaims={k: v[0] for k, v in sorted(validated["volumes"].items())})
+        screen_data.save_json(retained, batch)
+    elif baseline and path.is_file():
+        # Copy before replacing the rolling source. An interrupted write must
+        # never lose the only evidence of the base's rounded share counts.
+        previous = path.read_bytes()
+        if _source_record(folder, baseline, raw=previous):
+            prior = json.loads(previous)
+            if "baseClaims" not in prior:
+                try:
+                    legacy = screen_data.read_json(cache_path(snapshot, baseline), {})
+                    if legacy.get("sourceSHA256") == prior["sha256"]:
+                        prior["baseClaims"] = {k: v[0] for k, v in sorted(legacy.get("volumes", {}).items())
+                                               if isinstance(v, list) and v}
+                except (ValueError, TypeError, AttributeError, OSError):
+                    LOG.warning("%s 旧成交量校验记录不可用，仍保留原始批次", baseline)
+            screen_data.save_json(retained, prior)
+    screen_data.save_json(path, batch)
+
+
+def cached_closes(folder, day, directory, *, raw=None):
     """Read corroborating close and volume from an already validated Nasdaq response."""
     try:
-        payload = _stored_batch(folder, day)
+        payload = _stored_batch(folder, day, raw=raw)
         if payload is None:
             return {}
         _, rows = _feed(payload, day)
@@ -421,6 +532,43 @@ def cached_closes(folder, day, directory):
         return prices
     except (KeyError, ValueError, TypeError, AttributeError, OSError):
         return {}
+
+
+def screen_closes(snapshot, day):
+    """Recheck late prints against this dated directory, including IPOs without bars.
+
+    The publication omits rows with conflicting prices or volumes. Consult its
+    original response even if no matching cap entry survived. Compute the name
+    matches once per immutable snapshot and pair of source/publication files.
+    """
+    if not day or getattr(snapshot, "directory_day", "") != day:
+        return {}
+    path = cache_path(snapshot, day)
+    try:
+        raw = path.with_name("source.json").read_bytes()
+        # The dated publication is evidence for batches predating 'verified'.
+        token = (day, getattr(snapshot, "issue_stamp", 0), hashlib.sha256(raw).digest(),
+                 _json_hash(path))
+    except OSError:
+        return {}
+    prior = getattr(snapshot, "_screen_closes", None)
+    if prior and prior[0] == token:
+        return prior[1]
+    directory = {}
+    items = getattr(snapshot, "items", {})
+    for key, issue in getattr(snapshot, "issues", {}).items():
+        item = items.get(key)
+        if (issue.status or not issue.sid or getattr(issue, "ticker", key) != key
+                or getattr(issue, "start", "") > day
+                or item and (item.get("identityIssue") or item.get("securityId") != issue.sid
+                             or item.get("issueStart", "") > day)):
+            continue
+        name = getattr(issue, "name", None) or (item or {}).get("name")
+        if name:
+            directory[key] = {"name": name}
+    matches = cached_closes(path.parent, day, directory, raw=raw)
+    snapshot._screen_closes = token, matches
+    return matches
 
 
 def _retry_allowed(day, stamp, previous, count, retry_at, final):
@@ -469,18 +617,18 @@ def _recheck_pending(snapshot, day, folder):
         return None
     if not _current(snapshot, day):
         return None
-    screen_data.save_json(folder / "source.json", dict(batch, verified=True, volumeRevision=revision))
+    _save_source(snapshot, dict(batch, verified=True, volumeRevision=revision), result)
     return result
 
 
-def _fetch_validated(snapshot, day, folder, secondary=None):
+def _fetch_validated(snapshot, day, folder, secondary=None, *, checkpoint=None):
     """No timer or sleep. Retry only when the existing update loop calls us."""
     now = _now()
     if not _fetch_window(now, day):
         return None
     attempt = folder / "attempt.json"
     previous = screen_data.read_json(attempt, {})
-    review = close_review.current(snapshot, day)
+    review = checkpoint if checkpoint and checkpoint.get("day") == day else close_review.current(snapshot, day)
     final = review.get("step") == 4
     count = 0
     relay = False
@@ -526,9 +674,9 @@ def _fetch_validated(snapshot, day, folder, secondary=None):
             raise
         if not _current(snapshot, day):
             raise ValueError("证券目录或交易日已变更")
-        screen_data.save_json(folder / "source.json", dict(
+        _save_source(snapshot, dict(
             day=day, captured=captured.isoformat(), sha256=result["sourceSHA256"],
-            verified=True, transport=transport, payload=payload.decode("utf-8")))
+            verified=True, transport=transport, payload=payload.decode("utf-8")), result)
         return result
     except Exception:
         record["retryAfter"] = _now().timestamp() + RETRY_SECONDS
@@ -546,12 +694,13 @@ def revalidate_stored(snapshot, day):
             raise RuntimeError("市值数据正在更新")
         if _cache_read(snapshot, day):
             return
-        payload = _stored_batch(folder, day)
-        if payload is not None:
-            screen_data.save_json(cache_path(snapshot, day), _validate(snapshot, day, payload))
+        record = _source_record(folder, day)
+        if record:
+            payload, captured = record
+            screen_data.save_json(cache_path(snapshot, day), _validate(snapshot, day, payload, captured=captured))
 
 
-def _refresh(snapshot, day, secondary=None):
+def _refresh(snapshot, day, secondary=None, *, checkpoint=None):
     folder = _folder(snapshot)
     with _LOCK, store.writer_lock(folder / "refresh") as locked:
         if not locked or not _current(snapshot, day):
@@ -559,31 +708,33 @@ def _refresh(snapshot, day, secondary=None):
         cached = _cache_read(snapshot, day)
         if cached:
             return len(cached["entries"])
-        payload = _stored_batch(folder, day)
+        record = _source_record(folder, day)
         result = None
-        if payload is not None:
+        if record:
+            payload, captured = record
             try:
-                result = _validate(snapshot, day, payload)
+                result = _validate(snapshot, day, payload, captured=captured)
             except ValueError:
                 # Late bars can enlarge the quorum. The normal time and retry
                 # limits still apply, and historical/offline runs never fetch.
                 LOG.info("%s 已存市值批次未通过新行情复核，检查是否允许重新取数", day)
-        if result is None and payload is None:
+        if result is None and not record:
             result = _recheck_pending(snapshot, day, folder)
         if result is None:
-            result = _fetch_validated(snapshot, day, folder, secondary if payload is None else None)
+            result = _fetch_validated(snapshot, day, folder, secondary if not record else None,
+                                      checkpoint=checkpoint)
         if result and _current(snapshot, day):
             screen_data.save_json(cache_path(snapshot, day), result)
             return len(result["entries"])
 
 
-def refresh(snapshot, *, progress=None, secondary=None):
+def refresh(snapshot, *, progress=None, secondary=None, checkpoint=None):
     """Run from the existing post-close worker. Market caps must not block quote updates."""
     try:
         day = _day(snapshot)
         if progress:
             progress("核对 Nasdaq 美元市值")
-        count = _refresh(snapshot, day, secondary)
+        count = _refresh(snapshot, day, secondary, checkpoint=checkpoint)
         if count is not None:
             LOG.info("%s Nasdaq 市值已核对 %d 只", day, count)
         return count
@@ -602,7 +753,11 @@ def _backup(snapshot, day, *, batches=None, stop=None):
     # A snapshot's ID, bars and cutoffs are immutable. Revalidate again after
     # a corrected close, a listing change or even a same-size source rewrite.
     rows = tencent_caps.read(path, day)
-    conflicts = close_review.conflicts(close_review.current(snapshot, day))
+    # A cached result may have been validated before a clock correction.
+    # Keep future packets out of the cache key until their regular print time.
+    visible = _now().astimezone(ET).strftime("%Y-%m-%d %H:%M:%S")
+    rows = {key: row for key, row in rows.items() if row[5] <= visible}
+    conflicts = close_review.conflicts(close_review.current(snapshot, day), items=snapshot.items)
     generation = (day, snapshot.version, snapshot.issue_stamp, getattr(snapshot, "volume_revision", 0),
                   _stamp(snapshot), frozenset(conflicts))
     digest = tencent_caps.fingerprint(rows)
@@ -621,18 +776,22 @@ def _backup(snapshot, day, *, batches=None, stop=None):
                 and all(v is not None and math.isfinite(v) and v > 0 for v in bar[:2])):
             candidates[key] = item
     mapping = tencent_caps.listings(snapshot, day, candidates)
-    caps = tencent_caps.verified(rows, mapping, day, candidates, daily, _same_listing, _now())
+
+    def verify(packets):
+        return tencent_caps.verified(packets, mapping, day, candidates, daily, _same_listing, _now())
+
+    caps = verify(rows)
     if batches is not None:
         saved = {key: rows[key] for key in caps}
-        rows = tencent_caps.collect(path, day, mapping, batches, saved, _now(), stop)
+        rows = tencent_caps.collect(path, day, mapping, batches, saved, _now(), verify, stop)
         if not _current(snapshot, day) or not _fetch_window(_now(), day):
             return {}
         if rows != saved:
-            caps = tencent_caps.verified(rows, mapping, day, candidates, daily, _same_listing, _now())
+            caps = verify(rows)
             accepted = {key: rows[key] for key in caps}
             if accepted != saved:
                 digest = tencent_caps.fingerprint(accepted)
-                screen_data.save_json(path, dict(source="Tencent", day=day, schema=1, sha256=digest, rows=accepted))
+                screen_data.save_json(path, dict(source="Tencent", day=day, schema=2, sha256=digest, rows=accepted))
     # Dated rows still need broad coverage. Preserve good packets after an
     # interrupted fetch, without publishing a screen based on a tiny subset.
     if len(caps) < len(candidates) * tencent_caps.MIN_COVERAGE:
@@ -745,31 +904,124 @@ def previous_logo_ids(snapshot, day, minimum):
         return None, {}
 
 
-def base_volumes(snapshot):
-    """Keep the baseline correction when new sessions arrive. Never edit raw bars."""
+def _rebuild_volumes(snapshot, day, data, record, bindings):
+    """Use the original quote for exact shares and the base bar for source and rounding."""
+    # A restored file can have a different timestamp. Use its stamp to invalidate
+    # the cache in base_volume_batch, then verify the actual bars below.
+    if not record or not _session_matches(data, day):
+        return {}
+    payload, captured = record
+    if (data.get("sourceSHA256") != hashlib.sha256(payload).hexdigest()
+            or (not data.get("asOf") and data.get("captured") != captured)):
+        return {}
+    asof, quotes = _feed(payload, day)
+    if asof != data.get("asOf"):
+        return {}
+    daily = daily_observations(snapshot, day)
+    _, directory = security_master.directory(snapshot.dbfile, day, exact=True)
+    result = {}
+    for key, entry in data["volumes"].items():
+        item = snapshot.items.get(key)
+        bar = daily.get(key)
+        quote = quotes.get(key[2:])
+        issue = directory.get(key)
+        if not (item and bar and quote and isinstance(entry, list) and len(entry) == 4
+                and bar[2] == "ayush" and bar[0] == entry[1] and bar[1] == entry[2]
+                and type(entry[2]) is int and entry[2] > 0 and entry[2] % 100 == 0
+                 and entry[0] and entry[0] == item.get("securityId")
+                 and (bindings is None or bindings.get(key) == entry[0])):
+            continue
+        if directory and (not issue or issue.status or issue.sid != entry[0] or issue.start > day):
+            continue
+        name = issue.name if issue else item.get("name")
+        if (not name or not isinstance(quote["name"], str) or not _same_listing(name, quote["name"])
+                or not str(quote["lastsale"]).strip().startswith("$")):
+            continue
+        price, exact = _amount(quote["lastsale"]), _amount(quote["volume"])
+        if (price and abs(float(price) - bar[0]) <= .0101 and exact and int(exact) == exact
+                and 0 < abs(int(exact) - bar[1]) <= 50):
+            result[key] = [entry[0], bar[0], int(bar[1]), int(exact)]
+    return result
+
+
+def _base_evidence(snapshot, day, derived, originals):
+    claimed = set()
+    try:
+        data = json.loads(derived) if derived else {}
+        if isinstance(data, dict) and isinstance(data.get("volumes"), dict):
+            claimed.update(data["volumes"])
+        else:
+            data = {}
+    except ValueError:
+        data = {}
+    for raw in originals:
+        if not raw:
+            continue
+        try:
+            batch = json.loads(raw)
+            if batch.get("day") != day:
+                continue
+            bindings = batch.get("baseClaims")
+            if isinstance(bindings, dict):
+                claimed.update(bindings)
+            if not claimed or not data or data.get("sourceSHA256") != batch.get("sha256"):
+                continue
+            record = _source_record(_folder(snapshot), day, raw=raw)
+            if record:
+                return claimed, _rebuild_volumes(snapshot, day, data, record, bindings)
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError,
+                OSError, duckdb.Error, sqlite3.Error):
+            LOG.warning("%s 成交量原始批次校验失败", day, exc_info=True)
+    return claimed, {}
+
+
+def base_volume_batch(snapshot):
+    """Return independently verified corrections and per-issue warnings for missing evidence."""
     day = getattr(snapshot, "baseline", {}).get("s")
     if not day:
-        return {}
+        return {}, {}
+    path = cache_path(snapshot, day)
+    claimed, confirmed = set(), {}
     try:
-        # The base file remains fixed while the incremental sequence advances.
-        data = screen_data.read_json(cache_path(snapshot, day), {})
-        if (not _session_matches(data, day) or not data.get("volumes")
-                or data["files"][0] != _stamp(snapshot)[0]):
-            return {}
-        conflicts = close_review.conflicts(close_review.current(snapshot, day))
-        result = {}
-        for key, entry in data["volumes"].items():
-            sid, _, original, exact = entry
-            item = snapshot.items.get(key)
-            if (item and key not in conflicts and sid and item.get("securityId") == sid
-                    and not item.get("identityIssue") and item["first"] <= day <= item["last"]
-                    and type(original) is int and original > 0 and original % 100 == 0
-                    and type(exact) is int and 0 < exact <= MAX_USD and 0 < abs(original - exact) <= 50):
-                result[key] = entry
-        return result
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
-        LOG.warning("成交量校验记录不可用，保留源行情", exc_info=True)
-        return {}
+        retained = path.with_name("base-source.json")
+        if not path.is_file() and not retained.is_file():
+            return {}, {}
+        records = [p.read_bytes() if p.is_file() else b"" for p in (path, retained, path.with_name("source.json"))]
+        key = (day, *(hashlib.sha256(raw).digest() for raw in records),
+               _stamp(snapshot)[0], getattr(snapshot, "issue_stamp", None), getattr(snapshot, "version", 0))
+        previous = getattr(snapshot, "_verified_base_volume", None)
+        if previous and key == previous[0]:
+            claimed, confirmed = previous[1:]
+        else:
+            claimed, confirmed = _base_evidence(snapshot, day, records[0], records[1:])
+            snapshot._verified_base_volume = key, claimed, confirmed
+            if (claimed & snapshot.items.keys()) - confirmed.keys():
+                LOG.warning("%s 基础日成交量缺少可核验的原始批次或身份，保留源行情", day)
+    except OSError:
+        # Never turn a transient read error into an apparently clean input.
+        LOG.warning("无法读取成交量校验记录", exc_info=True)
+        raise
+    if not claimed:
+        return {}, {}
+    conflicts = _volume_disputes(snapshot, day)
+    result, pending = {}, {}
+    for key in sorted(claimed):
+        item = snapshot.items.get(key)
+        if (not item or item.get("identityIssue") or not item.get("securityId")
+                or not item["first"] <= day <= item["last"] or item.get("issueStart", "") > day):
+            continue
+        entry = confirmed.get(key)
+        if key in conflicts:
+            pending[key] = [item["securityId"], f"{day} 基础日成交量存在未解决的核验分歧，保留源行情"]
+        elif entry and entry[0] == item["securityId"]:
+            result[key] = entry
+        else:
+            pending[key] = [item["securityId"], f"{day} 基础日逐股成交量未通过原始批次核验，保留源行情"]
+    return result, pending
+
+
+def base_volumes(snapshot):
+    return base_volume_batch(snapshot)[0]
 
 
 def catalog(snapshot):
@@ -786,9 +1038,13 @@ def catalog(snapshot):
                 notes[key] = [item["securityId"], note]
         if notes:
             result["capReview"] = notes
-    volumes = base_volumes(snapshot)
-    if volumes:
+    volumes, pending = base_volume_batch(snapshot)
+    if volumes or pending:
         if provider == "Tencent":
             result["volumeSource"] = "Nasdaq"
-        result.update(volumeDay=snapshot.baseline["s"], volumes=volumes)
+        result["volumeDay"] = snapshot.baseline["s"]
+    if volumes:
+        result["volumes"] = volumes
+    if pending:
+        result["volumeReview"] = pending
     return result

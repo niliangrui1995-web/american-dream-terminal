@@ -231,6 +231,13 @@ aside{width:var(--side);flex:none;background:var(--pane);border-right:1px solid 
 .sideFoot,#chartFoot{border-top:1px solid var(--stroke);height:var(--foot);flex:none;justify-content:space-between;font-size:12px;color:var(--muted);background:var(--pane);padding:0 17px}
 .sideFoot button{color:var(--label);line-height:26px}
 .sideFoot button:hover{color:var(--main)}
+#unsyncedLogout{width:min(440px,calc(100vw - 28px));padding:20px;overflow:auto}
+#unsyncedLogout p{line-height:1.6;color:var(--label);font-size:14px}
+#unsyncedLogout div{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+#unsyncedLogout button{font-size:13px;padding:0 10px;min-height:40px;border:1px solid var(--stroke);border-radius:6px}
+#unsyncedLogout button:hover{background:var(--raise)}
+#logoutDiscard{color:var(--red)}
+@media(max-width:435px){#unsyncedLogout button{width:100%;min-height:44px}}
 .sideFoot svg{margin-right:6px}
 #watchSync{font-size:11px;color:var(--muted);white-space:nowrap;padding:0 4px}
 #watchSync::before{content:"";display:inline-block;width:5px;height:5px;border-radius:50%;margin:0 5px 2px 0;background:var(--sea)}
@@ -533,7 +540,8 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
  .work{position:relative}
  .top{padding:0 13px;gap:10px}
  #dock,.brand span{display:none}
- #showList{display:flex;margin-left:-6px}
+ #showList{display:flex;margin-left:-6px;min-width:36px;min-height:36px}
+ #side:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
  .brand{gap:7px;padding:0;margin-right:6px;width:auto}
  .wordmark{width:65px}
  .brand img{width:28px;height:24px}

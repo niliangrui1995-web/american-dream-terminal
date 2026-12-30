@@ -12,7 +12,7 @@ import duckdb
 import daily_store as store
 import security_master
 from listing_history import valid_identity
-from market_sessions import session_close
+from market_sessions import session_close, sessions
 from daily_sources import CBOE, CNYES, KAGGLE, Feeds, Unavailable
 from daily_update import calendar, ISSUES
 
@@ -34,7 +34,46 @@ INDEX = {
 }
 
 
-def save(folder, directory, quotes):
+def _reports(path, directory, grouped, session_days):
+    """Retain the requested window, including sessions missing from every feed."""
+    observed = {day for rows in grouped.values() for day in rows}
+    if session_days is None:
+        first, last = min(observed), max(observed)
+        session_days = [d for d, _ in sessions(first, int(last[:4])) if first <= d <= last]
+    days = sorted(set(session_days))
+    if not observed.issubset(days):
+        raise ValueError("初装行情超出请求的交易日范围")
+    with (path / "sessions.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["date_et"])
+        writer.writerows((day,) for day in days)
+    common = ["symbol", "name", "source", "first_day", "last_day", "bars", "status"]
+    with (path / "stocks.csv").open("w", encoding="utf-8-sig", newline="") as stocks, \
+         (path / "indices.csv").open("w", encoding="utf-8-sig", newline="") as indices:
+        stock, index = csv.writer(stocks), csv.writer(indices)
+        stock.writerow(common + ["category", "exchange_code", "traded_days", "zero_volume"])
+        index.writerow(common + ["market_sessions", "missing_sessions"])
+        for key in sorted(directory):
+            item, rows = directory[key], grouped.get(key, {})
+            first, last = min(rows, default=""), max(rows, default="")
+            if not rows:
+                status = "missing"
+            elif len(rows) == len(days):
+                status = "all_sessions"
+            elif last < days[-1]:
+                status = "ends_early"
+            else:
+                status = "gaps" if len(rows) < len(days) - days.index(first) else "starts_later"
+            sources = "+".join(sorted({b.source for b in rows.values()}))
+            record = [key[2:], item["name"], sources, first, last, len(rows), status]
+            if key.startswith("i:"):
+                index.writerow(record + [len(rows), len(days) - len(rows)])
+            else:
+                traded = sum(b.volume > 0 for b in rows.values())
+                stock.writerow(record + [item["category"], item["exchange_code"], traded, len(rows) - traded])
+
+
+def save(folder, directory, quotes, *, session_days=None):
     """Write checked snapshots and register unpriced tickers for future targeted updates."""
     if not quotes:
         raise ValueError("没有可用行情")
@@ -50,24 +89,7 @@ def save(folder, directory, quotes):
         raise ValueError("缺少股票或指数数据，请稍后重试")
     path = folder / "reports"
     path.mkdir(parents=True, exist_ok=True)
-    with (path / "stocks.csv").open("w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(["symbol", "category", "name", "exchange_code", "first_day", "last_day", "bars"])
-        for k in sorted(directory):
-            if k.startswith("s:"):
-                r = directory[k]
-                days = grouped.get(k, {})
-                writer.writerow(
-                    [
-                        k[2:],
-                        r["category"],
-                        r["name"],
-                        r["exchange_code"],
-                        min(days, default=""),
-                        max(days, default=""),
-                        len(days),
-                    ]
-                )
+    _reports(path, directory, grouped, session_days)
     with (folder / "代码覆盖表.csv").open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["代码", "类型", "证券名称", "首日", "末日", "日线条数"])
@@ -198,7 +220,7 @@ def bootstrap(root, days=3, now=None, provider=Feeds):
                 rows.extend(series)
         finally:
             feed.close()
-        stats = save(folder, directory, rows)
+        stats = save(folder, directory, rows, session_days=targets)
         if dest.exists():
             raise FileExistsError("为防止覆盖，已停止初始化")
         folder.rename(dest)

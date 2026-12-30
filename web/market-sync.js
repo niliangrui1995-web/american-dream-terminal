@@ -1,5 +1,25 @@
 'use strict';
 
+// A catalog refresh shares one deadline. Standalone reads get their own.
+// Reject on cancellation even if a response body never settles, so pending
+// entries are released and any eventual late result is ignored.
+async function marketRead(read,parent,ms=20000){
+  const controller=parent?null:new AbortController();
+  const signal=parent||controller.signal;
+  if(signal.aborted)throw signal.reason;
+  const timer=controller&&setTimeout(()=>controller.abort(),ms);
+  let abort;
+  const cancelled=new Promise((_,reject)=>{
+    abort=()=>reject(signal.reason||Error('行情读取已取消'));
+    signal.addEventListener('abort',abort,{once:true});
+  });
+  try{return await Promise.race([read(signal),cancelled])}
+  finally{
+    if(controller)clearTimeout(timer);
+    signal.removeEventListener('abort',abort);
+  }
+}
+
 // One in-flight status request and one timer per terminal. The screening
 // service consumes the exact snapshot that drove the catalog refresh.
 function createMarketSync(io){

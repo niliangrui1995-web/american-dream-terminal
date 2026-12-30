@@ -11,6 +11,7 @@ import duckdb
 import numpy as np
 
 from corporate_actions import Actions, Factors
+import security_master as identities
 from screen_data import EVENT_FILES, parse_closing_quotes, save_json, stocks, sync_closing_quotes, sync_events
 from verify_actions import check_actions, events, implied_cash, write_csv
 
@@ -108,7 +109,16 @@ class ClosingQuoteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             snapshot = SimpleNamespace(items={k: dict(id="s:"+k, symbol=k, name=n, category="equity_candidate")
                                              for k, n in names.items()})
-            self.assertEqual(set(stocks(snapshot, Path(name))), {"ADSE", "ADS", "ACN"})
+            allowed = set(stocks(snapshot, Path(name)))
+            self.assertEqual(allowed, {"ADSE", "ADS", "ACN"})
+            listing = {item["id"]: item for item in snapshot.items.values()}
+            identities.identify(listing, {})
+            self.assertEqual({row["symbol"] for row in listing.values() if not row["depositary"]}, allowed)
+            # A cached label from an earlier edition must not survive a verified name change.
+            issue = identities.make_issue("s:ADSE", dict(name="Bank A.D.R.s", category="equity_candidate",
+                                                         exchange_code="Q"))
+            identities.identify(listing, {"s:ADSE": issue})
+            self.assertTrue(listing["s:ADSE"]["depositary"])
 
     def test_reject_intraday_snapshot_and_recognize_early_close(self):
         early = "2025-07-03"
@@ -156,6 +166,28 @@ class ActionTests(unittest.TestCase):
         np.testing.assert_allclose(p, [.49, .5, 1., 1.])
         np.testing.assert_allclose(v, [2, 2, 1, 1])
         self.assertFalse(live.issues)
+
+    def test_cash_and_previous_close_use_the_same_share_basis_at_each_cutoff(self):
+        folder = save_events(self.root, [("ZZ", DAYS[2], "2:1")])
+        write_csv(folder / "cash_confirmed.csv", "symbol day declared share_basis evidence",
+                  [["ZZ", DAYS[1], 2, "after", "issuer"]])
+        book = Actions(self.root)
+        for n in (2, 3, 4):
+            close = np.array([100., 98., 49., 49.])[:n]
+            plan = book.factors("ZZ", DAYS[:n], close, close, DAYS[1])
+            self.assertFalse(plan.issues)
+            np.testing.assert_allclose(close * plan.arrays(n)[0], close[-1])
+            self.assertEqual(next(e[-1] for e in plan.events if e[3] == "cash"), 2 if n == 2 else 1)
+
+    def test_cash_subset_uses_actual_later_ratios_and_ignores_future_notices(self):
+        folder = save_events(self.root, [("ZZ", DAY, "2:1"), ("ZZ", "2025-06-10", "1:5")])
+        write_csv(folder / "split_overrides.csv", "symbol day price_ratio actual_ratio evidence",
+                  [["ZZ", DAYS[2], 1.5, 3, "notice"]])
+        write_csv(folder / "cash_confirmed.csv", "symbol day declared share_basis evidence",
+                  [["ZZ", DAYS[1], 2, "after", "issuer"]])
+        close = np.array([100., 98.])
+        plan = Actions(self.root).factors("ZZ", DAYS[:2], close, close, DAYS[1])
+        self.assertEqual(plan.events, [[1, .98, 1., "cash", DAYS[1], 2.]])
 
     def test_guard_unverified_events_and_checksum(self):
         folder = save_events(self.root, [], [("ZZ", DAYS[1], 0), ("ZZ", DAYS[2], 55.)])

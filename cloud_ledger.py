@@ -13,7 +13,7 @@ from universe import source_symbol
 
 LOG = logging.getLogger("once")
 MAX_BYTES = 64 * 1024 * 1024
-REQUIRED_FIELDS = {"events", "issues", "blocked", "usableFrom", "pair"}
+REQUIRED_FIELDS = {"events", "issues", "blocked", "usableFrom", "pair", "earningsSplits", "earningsFrom"}
 
 
 def _read(path, builder):
@@ -61,6 +61,7 @@ class LedgerCache:
         cash = [(day, amount) for day, amount in book.cash.get(name, {}).items() if day <= end]
         inputs = [key, mark, self.snapshot.baseline["s"], item["first"], item["securityId"],
                   item.get("issueStart"), item.get("identityIssue"), extra, splits, cash,
+                  book.cash_units(name, end) if cash else 1,
                   book.segments.get(symbol), book.flags.get(symbol), self.approved.get(symbol)]
         return hashlib.sha256(encode(inputs)).hexdigest()
 
@@ -99,7 +100,8 @@ class LedgerCache:
                 or not any(r[5] is not None and r[5] > 0 for r in extra[n:])):
             return None
         rows = [tail, *extra[n:]]
-        plan = checked_rows(self.book, key[2:], rows, self.snapshot.baseline["s"])
+        plan = checked_rows(self.book, key[2:], rows, self.snapshot.baseline["s"],
+                            issue_start=item.get("issueStart"))
         if plan.events or plan.issues or plan.warnings or plan.usable_from:
             return None
         updated = dict(ledger, count=item["count"], pair=last_pair(rows, plan))

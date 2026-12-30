@@ -15,7 +15,7 @@ import requests
 
 from daily_store import DailyBar
 from market_sessions import ET
-from security_master import SEC, parse_listings, parse_sec
+from security_master import SEC, clean, parse_listings, parse_sec
 
 UTC = timezone.utc
 LOG = logging.getLogger("feeds")
@@ -109,10 +109,25 @@ def qq_code(ticker):
     return symbol.replace("$", "-")
 
 
-def parse_quotes(data, close, mapping):
+def quote_matches(issue, day, key, code, suffix, label):
+    """A vendor symbol alone cannot identify a dated US listing."""
+    if (not issue or not issue.sid or issue.status or issue.start > day or issue.ticker != key
+            or not key.startswith("s:") or qq_code(key) != code or suffix != SUFFIX.get(issue.exchange_code)):
+        return False
+    # Tencent may supply a localized display label, not an English legal name.
+    # Never infer an issuer from it. Reject contradictory English names / share
+    # classes in addition to requiring the dated symbol and exact market above.
+    if not label.strip() or re.search(r"[\u3400-\u9fff]", label):
+        return True
+    local, remote = (re.sub(r"[^\w]+", " ", clean(value)).strip() for value in (issue.name, label))
+    return bool(remote) and (remote == local or (len(remote) >= 8 and local.startswith(remote + " ")))
+
+
+def parse_quotes(data, close, mapping, *, issues=None, rejected=None):
     """Use only the regular close fields and its ET timestamp, never after-hours prices."""
     day = close.astimezone(ET).date().isoformat()
     bars, empty = [], set()
+    rejected = set() if rejected is None else rejected
     for line in data.decode("gb18030", errors="replace").splitlines():
         fields = line.split("~")
         if len(fields) < 37 or fields[35] != "USD":
@@ -123,15 +138,17 @@ def parse_quotes(data, close, mapping):
         code = label[4:]
         key = mapping.get(code)
         name, _, exchange = fields[2].rpartition(".")
-        if (
-            not key
-            or name != code
-            or exchange not in ("N", "OQ", "AM", "A", "P", "Z", "F", "OB", "B", "O")
-        ):
+        if not key:
             continue
         try:
             stamp = datetime.strptime(fields[30], "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
             if stamp.date().isoformat() != day or stamp < close or float(fields[6]) != float(fields[36]):
+                continue
+            if (name != code or exchange not in ("N", "OQ", "AM", "A", "P", "Z", "F", "OB", "B", "O")
+                    or (len(fields) > 56 and fields[56] != "GP")
+                    or (issues is not None and not quote_matches(
+                        issues.get(key), day, key, code, exchange, fields[1]))):
+                rejected.add(key)
                 continue
             if float(fields[6]) == 0 and float(fields[5]) == float(fields[33]) == float(fields[34]) == 0:
                 empty.add(key)
@@ -141,7 +158,7 @@ def parse_quotes(data, close, mapping):
         b = make_bar(key, day, fields[5], fields[33], fields[34], fields[3], fields[6], "tencent_close")
         if b:
             bars.append(b)
-    return bars, empty.difference(b.ticker for b in bars)
+    return [b for b in bars if b.ticker not in rejected], empty.difference(rejected, (b.ticker for b in bars))
 
 
 def parse_kline(data, key, code, day):
@@ -241,6 +258,7 @@ class Feeds:
         self.failures = {}
         self.blocked = set()
         self.closing_batches = []
+        self.rejected_quotes = set()
 
     def close(self):
         self.client.close()
@@ -329,9 +347,9 @@ class Feeds:
         body, _ = self.get("Nasdaq 停牌", url, delay=61)
         return body
 
-    def quotes(self, keys, close):
-        mapping = {code: key for key in keys if (code := qq_code(key))}
-        if len(mapping) != sum(bool(qq_code(key)) for key in keys):
+    def quotes(self, issues, close):
+        mapping = {code: key for key in issues if (code := qq_code(key))}
+        if len(mapping) != sum(bool(qq_code(key)) for key in issues):
             raise ValueError("不同证券映射到相同腾讯代码")
         if not mapping:
             return [], set()
@@ -341,7 +359,7 @@ class Feeds:
             raise Unavailable("收盘字段格式不符")
         # Retain the in-memory US quote for the post-close price and volume checks.
         self.closing_batches.append(data)
-        return parse_quotes(data, close, mapping)
+        return parse_quotes(data, close, mapping, issues=issues, rejected=self.rejected_quotes)
 
     def kline(self, key, day, exchange=None, *, raw=False):
         code = CNYES.get(key[2:]) if key.startswith("i:") else qq_code(key)

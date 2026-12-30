@@ -208,6 +208,17 @@ class Actions:
             for r in read_table(folder / file):
                 self.flags[r["symbol"]].append(r)
 
+    def cash_units(self, key, last):
+        """Convert per-share cash at the ledger horizon to the final bar's units.
+
+        An export or an inactive instrument can end before the next split.
+        This conversion uses the actual share ratio, not a correction made
+        to an already partially adjusted series. Never project a future event.
+        """
+        return prod(self.ratios.get((key, day), ratio)
+                    for day, ratio in self.splits.get(key, {}).items()
+                    if last < day <= self.through)
+
     def factors(self, symbol, days, opens, closes, baseline):
         """Calculate forward factors. Keep the actual calculation dates in the ledger."""
         first, last = days[0], days[-1]
@@ -270,9 +281,14 @@ class Actions:
             events.append([i, mult, 1. / mult, "split", when, actual])
         split = np.cumprod(split_step[::-1])[::-1]
         cash_step = np.ones(len(days))
+        units = self.cash_units(key, last)
         for when, amount in self.cash.get(key, {}).items():
             if not (first < when <= last):
                 continue
+            if not isfinite(units) or units <= 0:
+                issues.append([when, "无法核实股息与前收的股数口径"])
+                continue
+            amount /= units
             i = bisect_left(days, when)
             prev = closes[i - 1] * split[i - 1]
             if days[i] != when:
