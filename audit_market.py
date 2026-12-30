@@ -9,7 +9,7 @@ import duckdb
 import numpy as np
 
 import daily_store as store
-from price_basis import QuoteBasis, checked_plan, version
+from price_basis import QuoteBasis, checked_plan, held_days, version
 from security_master import effective_start, stamp
 
 
@@ -42,9 +42,16 @@ def audit(snapshot, root, source):
         require(dates[0] >= effective_start(key, snapshot.issues), symbol + " 越过证券生效日")
         require((dates[0], dates[-1], len(dates), raw[-1]) ==
                 (item["first"], item["last"], item["count"], item["close"]), symbol + " 目录与行情不一致")
-        prior_days = item.get("priorCloseDays", ())
+        prior_days = held_days(item)
+        missing_days = item.get("missingTradeDays", ())
+        if missing_days:
+            missing = set(missing_days)
+            require(list(missing_days) == sorted(missing)
+                    and all(snapshot.baseline["s"] < d < snapshot.asof for d in missing)
+                    and missing.isdisjoint(dates) and missing.isdisjoint(item.get("priorCloseDays", ())),
+                    symbol + " 缺失日线标记与日期、源行情或 CTA 证据不符")
         plan = checked_plan(book, symbol, dates, x["o"][lo:hi], raw, vol, snapshot.baseline["s"],
-                            issue_start=item.get("issueStart"), prior_days=prior_days)
+                            issue_start=item.get("issueStart"), prior_days=prior_days, missing_days=missing_days)
         if plan.issues or item.get("identityIssue"):
             issues[symbol] = dict(identity=item.get("identityIssue"), action=plan.issues)
         events.update(e[3] for e in plan.events)
@@ -60,13 +67,13 @@ def audit(snapshot, root, source):
         totals["traded"] += len(traded)
         last, close, prev, adjusted, warning = result["quotes"][key]
         if not len(traded):
-            require(close is None and adjusted is None, symbol + " 无成交仍显示报价")
+            require(last is None and close is None and prev is None and adjusted is None, symbol + " 无成交仍显示报价")
             totals["noTrades"] += 1
             insufficient.append(symbol)
             continue
         b = int(traded[-1])
         require(dates[b] == last, symbol + " 实际成交日期不匹配")
-        if last in prior_days:
+        if last in item.get("priorCloseDays", ()):
             require(close is None and prev is None and adjusted is None and warning,
                     symbol + " CTA 仅有前收仍显示当日价格或涨跌")
             totals["priorCloseOnly"] += 1
@@ -87,7 +94,9 @@ def audit(snapshot, root, source):
             continue
         a = int(traded[-2])
         if any(dates[a] <= d <= last for d in prior_days):
-            require(prev is None and adjusted is None and warning, symbol + " CTA 仅有前收仍进行跨日比较")
+            require(prev is None and adjusted is None and warning, symbol + " 缺失日线或 CTA 仅有前收仍进行跨日比较")
+            if close is not None and any(dates[a] <= d < last for d in missing_days):
+                require("缺失日线" in warning, symbol + " 缺失日线未正确标注")
             totals["blockedReturns"] += 1
             blocked_symbols.append(symbol)
             continue
@@ -118,6 +127,8 @@ def audit(snapshot, root, source):
             "核对过程中基准变更")
     require(result["priorRevision"] == snapshot.prior_revision and snapshot._prior_dates() == snapshot.prior_dates,
             "核对过程中 CTA 前收证据已变化，等待新快照")
+    require(snapshot._missing_trade_dates() == snapshot.missing_trade_dates,
+            "核对过程中缺失日线证据已变化，等待新快照")
     return dict(asof=day, securities=len(pool), first=days[0], sessions=len(days),
                 dataset=dict(asof=snapshot.asof, version=snapshot.version,
                              directoryDay=snapshot.directory_day, volumeRevision=snapshot.volume_revision,

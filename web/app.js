@@ -78,12 +78,12 @@ function priorCloseOnly(t,day=t?.quoteDay||t?.last){
 }
 // Mask only the daily readout. The source bar and its volume remain available for inspection.
 function priorQuote(t){
-  const day=t.quoteDay||t.last,later=view.laterPrior?.(t,window.asof);
-  const note=later?' · '+later+' CTA 仅有前收，缺少该日 K 线':'';
-  if(later&&t.pair&&!t.quoteDay)return {close:null,pct:null,note:'仅有前收',title:t.name+note};
+  const day=t.quoteDay||t.last,later=(view.laterGap??view.laterPrior)?.(t,window.asof);
+  const note=later?' · '+(view.gapText?.(t,later)??later+' CTA 仅有前收，缺少该日 K 线'):'';
+  if(later&&t.pair&&!t.quoteDay)return {close:null,pct:null,note:view.missingDay?.(t,later)?'缺日线':'仅有前收',title:t.name+note};
   if(priorCloseOnly(t))return {close:null,pct:null,note:'仅有前收',title:t.name+' · '+day+' · 有成交量，CTA 仅有前收'+note};
   if(later)return {close:t.close,pct:null,note:'末次',title:t.name+' · '+view.title(t,quoteMode())+note};
-  if(t.close>0&&t.pct==null&&t.quoteNote?.includes('CTA'))
+  if(t.close>0&&t.pct==null&&t.quoteNote&&(t.quoteNote.includes('CTA')||t.missingTradeDays?.length))
     return {close:t.close,pct:null,note:'涨跌待核',title:t.name+' · '+view.title(t,quoteMode())};
   return null;
 }
@@ -613,8 +613,9 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
       conflictDay===t.last&&conflicts.has(t.id)||priorCloseOnly(t),ledger);
     minutes?.install(t,t.previewRow?[...raw,t.previewRow]:raw,ledger);
     if(!chart.rows.length){
-      const pending=view.laterPrior?.(shown,window.asof);
-      $('notice').textContent=pending?pending+' 有成交量，CTA 仅有前收，暂无可核实的 K 线。':
+      const pending=(view.laterGap??view.laterPrior)?.(shown,window.asof);
+      $('notice').textContent=pending&&view.missingDay?.(shown,pending)?view.gapText(shown,pending)+'。':
+        pending?pending+' 有成交量，CTA 仅有前收，暂无可核实的 K 线。':
         ledger?.usableFrom?'证券或复权资料待核实，暂不绘制存疑区间。':'当前仅有零成交记录，暂无可核实的 K 线。';
       $('volumeCheck').disabled=true;return;
     }

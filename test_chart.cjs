@@ -5,7 +5,7 @@ const { join } = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
 
-const code = readFileSync(join(__dirname, 'web', 'chart.js'), 'utf8');
+const code = ['chart','quotes'].map(name=>readFileSync(join(__dirname,'web',name+'.js'),'utf8')).join('\n');
 const parts = new Map();
 const windowListeners={};
 const getElementById = (id) => {
@@ -343,6 +343,26 @@ function plot(width=1000,height=410,isIndex=false){
   }
   return {chart,box,palette,events,text,rects,chips,strokes,paint};
 }
+
+test('only a dated missing trade breaks the price and volume lines without changing the averages',()=>{
+  const {chart,paint}=plot();
+  const rows=chart.rows.slice(),gap=rows.splice(70,1)[0][0];
+  const item={...chart.item,id:'s:QA',securityId:'new',count:rows.length};
+  const starts=[];
+  chart.ctx.moveTo=function(){if([1.45,1.8].includes(this.lineWidth))starts.push(this.lineWidth)};
+  function draw(extra={},source=item){
+    chart.install({...item,...extra},rows,{...source,rows});
+    starts.length=0;paint();
+    return [starts.filter(w=>w===1.45).length,starts.filter(w=>w===1.8).length];
+  }
+  assert.deepEqual(draw(),[3,1]);
+  const samples=JSON.stringify([chart.ma[5],chart.volMA]);
+  assert.deepEqual(draw({missingTradeDays:[gap]}),[6,2]);
+  assert.equal(JSON.stringify([chart.ma[5],chart.volMA]),samples);
+  assert.deepEqual(draw({missingTradeDays:[gap]},{...item,securityId:'old'}),[3,1]);
+  assert.deepEqual(draw({priorCloseDays:[gap]}),[3,1]);
+  assert.deepEqual(draw(),[3,1]);
+});
 
 test('a trading price guide never changes archived candles, moving averages, volume or older windows',()=>{
   const {chart,paint,text}=plot();

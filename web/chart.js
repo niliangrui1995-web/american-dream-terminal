@@ -212,11 +212,16 @@ class DailyChart{
     this.unchanged=unchangedCloses(item,source);
     // A missing first or last daily bar still belongs to its calendar period.
     this.priorPeriods=null;
-    if(this.cycle!=='day'&&Array.isArray(item?.priorCloseDays)){
+    if(this.cycle!=='day'&&(item?.priorCloseDays?.length||item?.missingTradeDays?.length)){
       this.priorPeriods=new Map();
-      for(const day of item.priorCloseDays){
-        if(window.quoteView?.priorDay?.(item,day)&&Number.isFinite(Date.parse(day)))
-          this.priorPeriods.set(periodKey(day,this.cycle),day);
+      const lookup=window.quoteView?.comparisonDay??window.quoteView?.priorDay;
+      for(const dates of [item.priorCloseDays,item.missingTradeDays]){
+        if(!Array.isArray(dates))continue;
+        for(const day of dates){
+          if(!lookup?.(item,day)||!Number.isFinite(Date.parse(day)))continue;
+          const key=periodKey(day,this.cycle);
+          if(day>(this.priorPeriods.get(key)||''))this.priorPeriods.set(key,day);
+        }
       }
     }
     // Some archives repeat yesterday's price throughout halts. Keep those
@@ -224,6 +229,15 @@ class DailyChart{
     const traded=!this.index&&dailyRows.some(r=>r[5]===0)?dailyRows.filter(r=>r[5]>0):dailyRows;
     this.omitted=dailyRows.length-traded.length;
     const rows=this.rows=groupSessions(traded,this.cycle);
+    // Keep the existing bar-count averages, but don't join samples across
+    // a known missing trade. Calendar gaps alone are not evidence.
+    this.gapBreaks=null;
+    if(item?.missingTradeDays?.length&&this.priorBound()){
+      this.gapBreaks=new Set();
+      for(let i=1;i<rows.length;i++){
+        if(window.quoteView?.missingDay?.(item,rows[i-1][0],rows[i][0]))this.gapBreaks.add(i);
+      }
+    }
     this.geom=null;this.drag=null;this.contacts?.clear();
     if(!rows.length){
       this.start=this.n=0;this.defaultStart=0;this.pointer=null;
@@ -469,7 +483,7 @@ class DailyChart{
       ctx.fillStyle=bg;ctx.beginPath();ctx.roundRect(snap(x),snap(y-10.5),width,21,3);ctx.fill();
       label(str,x+width/2,y,fg,'center',true);
     }
-    const {rows,prefs,start,n}=this,end=start+n-1;
+    const {rows,prefs,start,n,gapBreaks}=this,end=start+n-1;
     const enabled=MA_PERIODS.filter(p=>prefs.ma.includes(p));
     const hasVol=!this.index&&prefs.volume&&H>=200;
     const tickY=H-28,panels=panelHeights(tickY,prefs.priceShare),split=hasVol?panels.split:tickY;
@@ -592,7 +606,7 @@ class DailyChart{
       let ongoing=false;
       for(let i=start;i<=end;i++){
         if(data[i]==null){ongoing=false;continue}
-        if(ongoing)ctx.lineTo(x(i),map(data[i]));else ctx.moveTo(x(i),map(data[i]));
+        if(ongoing&&!gapBreaks?.has(i))ctx.lineTo(x(i),map(data[i]));else ctx.moveTo(x(i),map(data[i]));
         ongoing=true;
       }
       ctx.stroke();
@@ -696,23 +710,30 @@ class DailyChart{
     return !review.identityRevision||typeof identityRevision!=='undefined'&&identityRevision===review.identityRevision;
   }
   priorSpan(i){
-    if(!this.item?.priorCloseDays?.length&&!this.priorCloseOnly?.ids.has(this.item?.id))return '';
+    if(!this.item?.priorCloseDays?.length&&!this.item?.missingTradeDays?.length&&
+       !this.priorCloseOnly?.ids.has(this.item?.id))return '';
     if(!this.priorBound())return '';
     const r=this.rows[i],day=r[0];
     if(this.hasPriorCloseOnly(day))return day;
     return this.priorPeriods?.get(periodKey(day,this.cycle))||
-      window.quoteView?.priorDay?.(this.item,this.rows[i-1]?.[0]||firstDate(r),day)||'';
+      (window.quoteView?.comparisonDay??window.quoteView?.priorDay)?.(this.item,this.rows[i-1]?.[0]||firstDate(r),day)||'';
   }
   laterPrior(i){
     if(i!==this.rows.length-1||!this.priorBound())return '';
-    return window.quoteView?.laterPrior?.(this.item,window.asof)||'';
+    return (window.quoteView?.laterGap??window.quoteView?.laterPrior)?.(this.item,window.asof)||'';
   }
   dailyNote(i){
     const r=this.rows[i],held=this.priorSpan(i),later=this.laterPrior(i);
     const notes=[];
-    if(held===r[0])notes.push(this.cycle==='day'?'CTA 仅有前收，不能当作当日成交价':'本期含 CTA 仅前收的源日线，价格待核');
+    const missing=held&&window.quoteView?.missingDay?.(this.item,held);
+    if(held&&this.cycle!=='day'&&periodKey(held,this.cycle)!==periodKey(r[0],this.cycle)){
+      const reason=missing?window.quoteView.gapText(this.item,held):held+' CTA 仅有前收';
+      notes.push(reason+'，上期收盘待核，暂不比较涨跌');
+    }else if(missing)
+      notes.push(window.quoteView.gapText(this.item,held)+(this.cycle==='day'?'，暂不比较涨跌':'，本期价量不完整'));
+    else if(held===r[0])notes.push(this.cycle==='day'?'CTA 仅有前收，不能当作当日成交价':'本期含 CTA 仅前收的源日线，价格待核');
     else if(held)notes.push(held+' CTA 仅有前收，'+(this.cycle==='day'?'暂不比较涨跌':'本期价格待核'));
-    if(later&&later!==held)notes.push(later+' CTA 仅有前收，缺少该日 K 线');
+    if(later&&later!==held)notes.push(window.quoteView?.gapText?.(this.item,later)??later+' CTA 仅有前收，缺少该日 K 线');
     if(!this.index&&this.cycle==='day'){
       if(r[6]==='cta_nyse')notes.push('纽交所开盘，CTA 综合高低收及全天成交量');
       else if(!held&&i>0&&this.unchanged?.get(r[0])===this.rows[i-1][0])notes.push('源日线四价同前收，逐笔成交价可能不同');

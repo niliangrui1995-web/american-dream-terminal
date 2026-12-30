@@ -105,8 +105,13 @@ class Snapshot:
         seq, updates = store.new_closes(self.dbfile, self.version, book=self.issues)
         # Evidence can change in a transaction with no new bar (and no
         # volume correction). Do not reuse the old quote or action cache.
-        if seq == self.version and self._prior_dates() == self.prior_dates:
-            return self
+        if seq == self.version:
+            if (self._prior_dates() == self.prior_dates
+                    and self._missing_trade_dates() == self.missing_trade_dates):
+                return self
+            # A restored database can cover a previously missing date at the
+            # same sequence. An empty append cannot refresh its count or tail.
+            return Snapshot(self.dbfile, data_dir=self.data_dir)
         if seq < self.version or store.replacement_keys(self.dbfile, seq, self.issues) != self.repaired:
             return Snapshot(self.dbfile, data_dir=self.data_dir)
         other = object.__new__(Snapshot)
@@ -127,6 +132,11 @@ class Snapshot:
 
     def _prior_dates(self):
         return close_review.prior_dates(self.dbfile, self.issues, min(self.asof, self.directory_day or ""))
+
+    def _missing_trade_dates(self):
+        return close_review.missing_trade_dates(
+            self.dbfile, (self.data_dir or DATA) / "screening", self.issues, self.baseline.get("s"),
+            min(self.asof, self.directory_day or ""), self.prior_dates, version=self.version)
 
     def _build(self, updates):
         additions = store.listings(self.dbfile) if updates else {}
@@ -174,16 +184,25 @@ class Snapshot:
             self.trades[key] = sorted(self.base_trades.get(key, []) + latest)[-2:]
         self.asof = max(item["last"] for item in self.items.values())
         self.prior_dates = self._prior_dates()
-        self.prior_revision = close_review.evidence_digest({
+        self.missing_trade_dates = self._missing_trade_dates()
+        evidence = {
             k: [self.issues[k].sid, days] for k, days in self.prior_dates.items()
-        }) if self.prior_dates else ""
+        }
+        if self.missing_trade_dates:
+            evidence["missingTradeDays"] = {
+                k: [self.issues[k].sid, days] for k, days in self.missing_trade_dates.items()
+            }
+        self.prior_revision = close_review.evidence_digest(evidence) if evidence else ""
         # identify() copied every stock item. Retire old evidence on an
         # identity switch or correction without mutating previous snapshots.
         for key, item in self.items.items():
-            if key in self.prior_dates:
-                item["priorCloseDays"] = self.prior_dates[key]
-            elif key.startswith("s:"):
-                item.pop("priorCloseDays", None)
+            if key.startswith("s:"):
+                for field, dates in (("priorCloseDays", self.prior_dates),
+                                     ("missingTradeDays", self.missing_trade_dates)):
+                    if key in dates:
+                        item[field] = dates[key]
+                    else:
+                        item.pop(field, None)
         payload = encode(dict(asof=self.asof, items=list(self.items.values()), version=self.version,
                               priorRevision=self.prior_revision,
                               volumeRevision=getattr(self, "volume_revision", 0),

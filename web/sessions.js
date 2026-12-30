@@ -86,7 +86,7 @@ window.marketSessions=(()=>{
       !ledger.earningsSplits?.some(([d])=>d>s.previous&&d<=s.day);
   }
   function held(t,day,through=day){
-    return window.quoteView?.priorDay?.(t,day,through)||
+    return (window.quoteView?.comparisonDay??window.quoteView?.priorDay)?.(t,day,through)||
       typeof priorCloseOnly==='function'&&priorCloseOnly(t,day);
   }
   function bases(t,s,series,feed,received,daily,ledger){

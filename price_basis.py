@@ -19,10 +19,33 @@ import daily_store as store
 from listing_history import first_trade
 
 
-def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, issue_start="", prior_days=()):
+def held_days(item):
+    """Both kinds of evidence break a price reference, even without a stored bar."""
+    prior, missing = item.get("priorCloseDays", ()), item.get("missingTradeDays", ())
+    return tuple(sorted(set(prior).union(missing))) if prior or missing else ()
+
+
+def _held_reason(start, end, prior_days, missing_days, *, include_end=False):
+    # prior_days may already include missing_days. Prefer the more specific
+    # reason and also honour callers supplying only missing_days.
+    for dates, reason in ((missing_days, "缺失日线"), (prior_days, " CTA 仅有前收的交易日")):
+        if dates and any(start <= d < end or (include_end and d == end) for d in dates):
+            return reason
+    return ""
+
+
+def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, issue_start="", prior_days=(),
+                 missing_days=()):
     if not days or len({len(days), len(opens), len(closes), len(volumes)}) != 1:
         raise ValueError("日线与复权日历长度不符")
     plan = actions.factors(symbol, days, opens, closes, baseline)
+    # A dividend without an ex-date row produces an issue but no factor.
+    # A confirmed trade on that missing date still breaks archived returns.
+    held_steps = set(getattr(plan, "held_steps", ()))
+    if plan.issues and (prior_days or missing_days):
+        cash = getattr(actions, "cash", {}).get(source_symbol(symbol), ())
+        held_steps.update(d for d, _ in plan.issues if d in cash and days[0] < d < days[-1]
+                          and (d in prior_days or d in missing_days) and d not in days)
     # Truncating a chart or exporting a short base cannot release an active
     # hold. Earlier issuers and holds that already ended are independent.
     for flag in getattr(actions, "flags", {}).get(symbol, ()):
@@ -49,15 +72,17 @@ def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, iss
         seen.add((kind, day))
         # A cash factor consumes the preceding close. A split also compares the
         # ex-date open. Check the interval, including missing and zero-volume rows.
-        if kind == "cash" or (kind == "split" and prior_days):
+        if kind == "cash" or (kind == "split" and (prior_days or missing_days)):
             previous = i - 1
             while previous >= 0 and volumes[previous] <= 0:
                 previous -= 1
-            if prior_days and any(days[max(0, previous)] <= d <= days[i] and
-                                  (kind == "split" or d < day) for d in prior_days):
+            reason = _held_reason(days[max(0, previous)], days[i] if kind == "split" else day,
+                                  prior_days, missing_days, include_end=kind == "split")
+            if reason:
+                held_steps.add(day)
                 if kind == "split":
                     uncertain_split = max(uncertain_split, i)
-                failures.append([day, "复权依赖 CTA 仅有前收的交易日，价格待核"])
+                failures.append([day, f"复权依赖{reason}，价格待核"])
                 continue
         if kind != "segment" and days[i] != day:
             failures.append([day, "除权日与日线不匹配，禁止跨日套用"])
@@ -80,6 +105,8 @@ def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, iss
                     continue
         valid.append(event)
     plan.events = valid
+    if held_steps:
+        plan.held_steps = tuple(sorted(held_steps))
     if failures:
         # Actions.factors converts earlier cash references through the cumulative
         # split multiplier, including every later split up to the chart cutoff.
@@ -89,29 +116,30 @@ def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, iss
     return plan
 
 
-def checked_rows(book, symbol, rows, baseline, *, issue_start="", prior_days=()):
+def checked_rows(book, symbol, rows, baseline, *, issue_start="", prior_days=(), missing_days=()):
     """Apply the same event and gap checks to a series or a verified continuation."""
     return checked_plan(book, symbol, [r[0] for r in rows], np.asarray([r[1] for r in rows]),
                         np.asarray([r[4] for r in rows]), np.asarray([r[5] for r in rows]), baseline,
-                        issue_start=issue_start, prior_days=prior_days)
+                        issue_start=issue_start, prior_days=prior_days, missing_days=missing_days)
 
 
-def _prior_pair(last, close, previous, prior_days):
-    if last in prior_days:
+def _prior_pair(last, close, previous, prior_days, missing_days):
+    if last in prior_days and last not in missing_days:
         return [last, None, None, None, "有成交量，CTA 仅有前收，不能当作当日成交价"]
-    if previous and any(previous <= day < last for day in prior_days):
-        return [last, close, None, None, "比较区间含 CTA 仅有前收的交易日，涨跌待核"]
+    if previous and (reason := _held_reason(previous, last, prior_days, missing_days)):
+        return [last, close, None, None, f"比较区间含{reason}，涨跌待核"]
 
 
-def last_pair(rows, plan=None, *, prior_days=()):
+def last_pair(rows, plan=None, *, prior_days=(), missing_days=()):
     indices = [i for i, row in enumerate(rows) if row[5] is None or row[5] > 0]
     if not indices:
         return [None, None, None, None, "无成交"]
     i = indices[-1]
     last = rows[i][0]
     close = rows[i][4]
-    if prior_days:
-        held = _prior_pair(last, close, rows[indices[-2]][0] if len(indices) > 1 else None, prior_days)
+    if prior_days or missing_days:
+        held = _prior_pair(last, close, rows[indices[-2]][0] if len(indices) > 1 else None,
+                           prior_days, missing_days)
         if held:
             return held
     if plan and plan.usable_from and last < plan.usable_from:
@@ -221,7 +249,8 @@ class QuoteBasis:
             raise ValueError("报价与当前日线不一致")
         item = snapshot.items[key]
         return rows, checked_rows(self.book, key[2:], rows, snapshot.baseline["s"],
-                                  issue_start=item.get("issueStart"), prior_days=item.get("priorCloseDays", ()))
+                                  issue_start=item.get("issueStart"), prior_days=held_days(item),
+                                  missing_days=item.get("missingTradeDays", ()))
 
     def ledger(self, snapshot, key, *, rows=None):
         with self.lock:
@@ -230,9 +259,9 @@ class QuoteBasis:
             fields = dict(version=snapshot.version, id=key, securityId=item.get("securityId"),
                           revision=self.generation, through=book.through if book else "",
                           identityRevision=str(snapshot.issue_stamp))
-            prior_days = item.get("priorCloseDays", ())
-            if prior_days:
-                fields["priorCloseDays"] = list(prior_days)
+            for name in ("priorCloseDays", "missingTradeDays"):
+                if item.get(name):
+                    fields[name] = list(item[name])
             if not book:
                 return dict(**fields, events=[], issues=[[item["last"], self.error or "缺少公司行动"]])
             rows, plan = self._plan(snapshot, key, rows)
@@ -258,8 +287,9 @@ class QuoteBasis:
             result["earningsFrom"] = safe
             if item.get("identityIssue"):
                 result["issues"].append([item["last"], item["identityIssue"]])
+            pair = last_pair(rows, plan, prior_days=held_days(item), missing_days=item.get("missingTradeDays", ()))
             return dict(**fields, **result, usableFrom=plan.usable_from, blocked=plan.issues,
-                        pair=last_pair(rows, plan, prior_days=prior_days), first=rows[0][0], count=len(rows))
+                        pair=pair, first=rows[0][0], count=len(rows))
 
     def quotes(self, snapshot):
         with self.lock:
@@ -279,8 +309,8 @@ class QuoteBasis:
                     continue
                 last, close, opening = trades[-1]
                 old, prev, _ = trades[-2] if len(trades) > 1 else (last, None, None)
-                if prior_days := item.get("priorCloseDays"):
-                    held = _prior_pair(last, close, old, prior_days)
+                if prior_days := held_days(item):
+                    held = _prior_pair(last, close, old, prior_days, item.get("missingTradeDays", ()))
                     if held:
                         quotes[key] = held
                         continue
@@ -299,8 +329,9 @@ class QuoteBasis:
             bars = histories(snapshot, pending)
             for key in pending:
                 try:
-                    quotes[key] = last_pair(*self._plan(snapshot, key, bars[key]),
-                                            prior_days=snapshot.items[key].get("priorCloseDays", ()))
+                    item = snapshot.items[key]
+                    quotes[key] = last_pair(*self._plan(snapshot, key, bars[key]), prior_days=held_days(item),
+                                            missing_days=item.get("missingTradeDays", ()))
                 except ValueError:
                     continue
             if version(self.root) != self.generation:

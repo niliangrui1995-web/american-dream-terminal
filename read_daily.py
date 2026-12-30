@@ -14,18 +14,23 @@ import security_master as identities
 IDENTITY_FIELDS = ["security_id", "identity_issue"]
 
 
+def _bar_version(dbfile):
+    if not dbfile.is_file():
+        return 0
+    with store.connect(dbfile) as updates:
+        return updates.execute("SELECT coalesce(max(seq),0) FROM bars").fetchone()[0]
+
+
 def source_bars(
     symbol, start="0001-01-01", end=None, index=False, *, dbfile=None, data_dir=store.ROOT / "data",
-    precise=False, _directory=None
+    precise=False, _directory=None, _version=None
 ):
     end = end or date.max
     require_ready(data_dir)
     dbfile = updates_db(data_dir, dbfile)
     symbol = symbol.strip().upper()
-    book, masked, version = {}, (), 0
-    if dbfile.is_file():
-        with store.connect(dbfile) as updates:
-            version = updates.execute("SELECT coalesce(max(seq),0) FROM bars").fetchone()[0]
+    book, masked = {}, ()
+    version = _bar_version(dbfile) if _version is None else _version
     if not index:
         directory_day, book = identities.directory(dbfile) if _directory is None else _directory
         start = max(str(start), identities.effective_start("s:" + symbol, book))
@@ -132,7 +137,11 @@ def bars(symbol, start="0001-01-01", end=None, index=False, *, dbfile=None,
     dbfile = updates_db(data_dir, dbfile)
     directory = identities.directory(dbfile)
     book = directory[1]
-    columns, rows = source_bars(symbol, dbfile=dbfile, data_dir=data_dir, precise=True, _directory=directory)
+    # The source series and absence checks must agree even if a backfill
+    # commits while a long adjusted export is reading the base file.
+    version = _bar_version(dbfile)
+    columns, rows = source_bars(symbol, dbfile=dbfile, data_dir=data_dir, precise=True,
+                                _directory=directory, _version=version)
     if not rows:
         return columns, rows
     with duckdb.connect() as db:
@@ -145,11 +154,16 @@ def bars(symbol, start="0001-01-01", end=None, index=False, *, dbfile=None,
         raise ValueError("公司行动数据尚未覆盖末日")
     from price_basis import checked_plan
     key = "s:" + symbol
-    prior = close_review.prior_dates(dbfile, book, min(directory[0] or "", dates[-1])).get(key, ())
+    through = min(directory[0] or "", dates[-1])
+    prior_dates = close_review.prior_dates(dbfile, book, through)
+    prior = prior_dates.get(key, ())
+    missing = close_review.missing_trade_dates(
+        dbfile, data_dir / "screening", book, str(baseline), through, prior_dates, version=version).get(key, ())
     plan = checked_plan(ledger, symbol, dates, np.array([r[offsets["open"]] for r in rows]),
                         np.array([r[offsets["close"]] for r in rows]),
                         np.array([r[offsets["volume"]] for r in rows]), str(baseline),
-                        issue_start=identities.effective_start(key, book), prior_days=prior)
+                        issue_start=identities.effective_start(key, book),
+                        prior_days=sorted(set(prior).union(missing)), missing_days=missing)
     start = max([str(start), plan.usable_from, *(d for d, _ in plan.issues)])
     price, volume = plan.arrays(len(rows))
     if basis == "backward":

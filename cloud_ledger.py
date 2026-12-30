@@ -7,7 +7,7 @@ import logging
 import zlib
 
 from market_snapshot import encode
-from price_basis import checked_rows, last_pair
+from price_basis import checked_rows, held_days, last_pair
 from screen_data import atomic
 from universe import source_symbol
 
@@ -65,6 +65,8 @@ class LedgerCache:
                   book.segments.get(symbol), book.flags.get(symbol), self.approved.get(symbol)]
         if item.get("priorCloseDays"):
             inputs.append(item["priorCloseDays"])
+        if item.get("missingTradeDays"):
+            inputs.append({"missingTradeDays": item["missingTradeDays"]})
         return hashlib.sha256(encode(inputs)).hexdigest()
 
     def remember(self, key, mark, extra, tail, local):
@@ -81,14 +83,15 @@ class LedgerCache:
             return None
         stamp, n, tail, ledger = record
         original = self.snapshot.original[key]
-        prior_days = item.get("priorCloseDays", ())
+        missing_days = item.get("missingTradeDays", ())
         if (type(n) is not int or not 0 <= n <= len(extra)
                 or not isinstance(tail, list) or len(tail) != 8
                 or tail[0] != (extra[n - 1][0] if n else original["last"])
                 or not isinstance(ledger, dict) or ledger.get("id") != key
                 or ledger.get("securityId") != item["securityId"] or ledger.get("first") != item["first"]
                 or ledger.get("count") != original["count"] + n
-                or ledger.get("priorCloseDays", ()) != prior_days
+                or ledger.get("priorCloseDays", ()) != item.get("priorCloseDays", ())
+                or ledger.get("missingTradeDays", ()) != missing_days
                 or not REQUIRED_FIELDS.issubset(ledger)
                 or stamp != self._stamp(key, mark, extra[:n])):
             return None
@@ -104,11 +107,13 @@ class LedgerCache:
                 or not any(r[5] is not None and r[5] > 0 for r in extra[n:])):
             return None
         rows = [tail, *extra[n:]]
+        prior_days = held_days(item)
         plan = checked_rows(self.book, key[2:], rows, self.snapshot.baseline["s"],
-                            issue_start=item.get("issueStart"), prior_days=prior_days)
+                            issue_start=item.get("issueStart"), prior_days=prior_days, missing_days=missing_days)
         if plan.events or plan.issues or plan.warnings or plan.usable_from:
             return None
-        updated = dict(ledger, count=item["count"], pair=last_pair(rows, plan, prior_days=prior_days))
+        pair = last_pair(rows, plan, prior_days=prior_days, missing_days=missing_days)
+        updated = dict(ledger, count=item["count"], pair=pair)
         self.remember(key, mark, extra, rows[-1], updated)
         return updated
 

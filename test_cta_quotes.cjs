@@ -127,18 +127,18 @@ test('a live trade wins until it expires, then the daily quote stays masked',()=
   assert.doesNotMatch(html('quote'),/0\.00%/);
 });
 
-function rolled({missing=false,tail=false,extra=false}={}){
+function rolled({tradeGap=false,missing=tradeGap,tail=false,extra=false}={}){
   const f=fixture();
   f.run(`
     const prior='2026-12-29';
-    t.priorCloseDays=[prior];t.first=rows[0][0];
+    t.${tradeGap?'missingTradeDays':'priorCloseDays'}=[prior];t.first=rows[0][0];
     if(${missing})rows.pop();
     if(!${tail})rows.push(['2026-12-30',11,13,10,12,145,'test',false]);
     if(${extra})rows.push(['2026-12-31',12,16,11,15,166,'test',false]);
     t.count=rows.length;t.last=rows.at(-1)[0];window.asof='2026-12-31';
     const quote=${extra}?[t.last,15,12,12,'']:${tail}?
       (${missing}?[t.last,11,11,11,'']:[t.last,null,null,null,'CTA 仅有前收']):
-      [t.last,12,null,null,'CTA 仅有前收，比较待核'];
+      [t.last,12,null,null,'${tradeGap?'比较区间含缺失日线，涨跌待核':'CTA 仅有前收，比较待核'}'];
     const setup=()=>{
       view.apply(t,quote,'source');view.compare(t,rows,'source');
       chart.install(t,rows,{...chart.source,rows});drawQuote(t);drawList();renderResults()
@@ -210,10 +210,87 @@ test('a verified close after CTA remains visible without a misleading previous c
   }
 });
 
+test('a positive trade without a daily bar blocks only comparisons crossing that date',()=>{
+  const {run,html}=rolled({tradeGap:true});
+  assert.match(html('quote'),/2026-12-29.*缺少日线.*<strong>12\.00.*前收待核/);
+  assert.match(html('quote'),/成交量.*0\.0145万/);
+  assert.doesNotMatch(html('quote'),/CTA|9\.09%|昨收<\/small><b[^>]*>11\.00/);
+  for(const id of ['results','instruments']){
+    assert.match(html(id),/12\.00.*涨跌待核/);
+    assert.doesNotMatch(html(id),/CTA/);
+  }
+  assert.equal(run('priorCloseOnly(t,prior)||chart.hasPriorCloseOnly(prior)'),false);
+  for(const mode of ['source','forward','backward']){
+    run("view.apply(t,quote,'"+mode+"');view.compare(t,rows,'"+mode+"')");
+    assert.equal(run('t.pct'),null);
+    assert.equal(run('t.close'),12);
+  }
+  run("delete t.pair;t.pct=9;view.compare(t,rows,'source')");
+  assert.equal(run('t.pct'),null);
+  run("chart.source.securityId='former'");
+  assert.equal(run('chart.priorSpan(2)'),'');
+});
+
+test('the next real close restores the day comparison while the affected week through year stay marked',()=>{
+  const {run,html}=rolled({tradeGap:true,extra:true});
+  assert.match(html('quote'),/25\.00%/);
+  run('hover(2)');
+  assert.match(html('hover'),/收盘.*>12<.*涨跌幅.*>—<.*2026-12-29.*缺少日线/);
+  assert.doesNotMatch(html('hover'),/CTA/);
+  run('hover(3)');
+  assert.match(html('hover'),/25\.00%/);
+  for(const cycle of ['week','month','quarter','year']){
+    run("chart.changeCycle('"+cycle+"');drawQuote(t);hover(chart.rows.length-1)");
+    assert.match(html('quote'),/价格待核/);
+    assert.match(html('hover'),/涨跌幅.*>—<.*2026-12-29.*缺少日线/);
+    assert.doesNotMatch(html('hover'),/CTA/);
+  }
+  run("delete t.missingTradeDays;chart.changeCycle('day');setup();hover(2)");
+  assert.match(html('hover'),/9\.09%/);
+});
+
+test('a year-end gap affects its own period and only the comparison in the next period',()=>{
+  for(const tradeGap of [true,false]){
+    const {run,html}=rolled({tradeGap,missing:true});
+    run(`
+      t.${tradeGap?'missingTradeDays':'priorCloseDays'}=['2026-12-31'];
+      rows.push(['2027-01-04',14,15,13,14,112,'test',false]);
+      t.last=window.asof=rows.at(-1)[0];t.count=rows.length;
+      view.apply(t,[t.last,14,null,null,'涨跌待核'],'source');
+      view.compare(t,rows,'source');
+      chart.install(t,rows,{...chart.source,rows});
+    `);
+    for(const cycle of ['week','month','quarter','year']){
+      run("chart.changeCycle('"+cycle+"');drawQuote(t);hover(chart.rows.length-1)");
+      for(const id of ['quote','hover']){
+        assert.match(html(id),/2026-12-31 .*上期收盘待核，暂不比较涨跌/);
+        assert.doesNotMatch(html(id),/本期/);
+      }
+      assert.match(html('hover'),/收盘.*>14<.*涨跌幅.*>—</);
+      run('hover(chart.rows.length-2)');
+      assert.match(html('hover'),tradeGap?/本期价量不完整/:/本期价格待核/);
+      assert.doesNotMatch(html('hover'),/上期收盘待核/);
+    }
+  }
+});
+
+test('a later missing trade keeps the last available daily price dated separately',()=>{
+  const {run,html,el}=rolled({tradeGap:true,tail:true});
+  assert.equal(el('barStamp').dateTime,'2026-12-28');
+  run('hover(1)');
+  for(const id of ['quote','instruments','results','hover']){
+    assert.match(html(id),/2026-12-29.*缺少日线/);
+    assert.doesNotMatch(html(id),/CTA|无成交|2026-12-28 末次成交/);
+  }
+  assert.match(html('quote'),/<strong>11\.00/);
+});
+
 test('actions detail distinguishes a carried record, a missing session and a later verified close',()=>{
   for(const [args,expected] of [
     [{tail:true},/源行情记录 2026-12-29.*CTA 仅有前收/],
     [{tail:true,missing:true},/最近成交 2026-12-28 · 收盘 11\.00.*2026-12-29 CTA 仅有前收/],
+    [{tail:true,tradeGap:true},/末次日线 2026-12-28 · 收盘 11\.00.*2026-12-29.*缺少日线/],
+    [{tradeGap:true},/最近成交 2026-12-30 · 收盘 12\.00.*复权比较基准 —.*缺失日线/],
     [{missing:true},/最近成交 2026-12-30 · 收盘 12\.00.*复权比较基准 —.*CTA 仅有前收/]
   ]){
     const {run,html,el}=rolled(args);
@@ -226,6 +303,7 @@ test('actions detail distinguishes a carried record, a missing session and a lat
     el('eventsOpen').onclick();
     assert.match(html('actionBody'),expected);
     assert.doesNotMatch(html('actionBody'),/最近成交 2026-12-29/);
+    if(args.tradeGap)assert.doesNotMatch(html('actionBody'),/CTA/);
   }
 });
 
@@ -240,9 +318,11 @@ test('changing only priorRevision refreshes local catalogs and mismatched quotes
     const packet={version:2,identityRevision:'issuer',cloudRevision:'cloud',priorRevision:generation};
     if(url==='/api/instruments'){
       count++;
-      return {...packet,items:[{...t,priorCloseDays:generation?[window.asof]:undefined}],asof:window.asof}
+      return {...packet,items:[{...t,priorCloseDays:generation==='a'?[window.asof]:undefined,
+        missingTradeDays:generation==='b'?['2026-12-28']:undefined}],asof:window.asof}
     }
-    if(url==='/api/quotes')return {...packet,priorRevision:quotesGeneration,quotes:{[t.id]:generation?[window.asof,null,null,null,'CTA']:t.pair}};
+    if(url==='/api/quotes')return {...packet,priorRevision:quotesGeneration,quotes:{[t.id]:generation==='a'?
+      [window.asof,null,null,null,'CTA']:generation==='b'?[window.asof,11,null,null,'比较区间含缺失日线，涨跌待核']:t.pair}};
     return null;
   };
   const refresh=()=>applyMarketUpdate({day:window.asof,version:2,identityRevision:'issuer',cloud:{revision:'cloud'},priorRevision:generation,
@@ -256,7 +336,11 @@ test('changing only priorRevision refreshes local catalogs and mismatched quotes
   await assert.rejects(run("generation='';refresh()"),/行情目录和复权基准正在更新/);
   assert.equal(run('priorRevision'),'a');
   assert.match(html('instruments'),/CTA 仅有前收/);
-  await run("quotesGeneration='';refresh()");
+  await run("generation=quotesGeneration='b';refresh()");
+  assert.equal(run('priorRevision'),'b');
+  assert.match(html('instruments'),/缺失日线.*11\.00.*涨跌待核/);
+  assert.doesNotMatch(html('instruments'),/CTA/);
+  await run("generation=quotesGeneration='';refresh()");
   assert.equal(run('priorRevision'),'');
   assert.match(html('instruments'),/0\.00%/);
   assert.doesNotMatch(html('instruments'),/CTA/);
@@ -284,6 +368,67 @@ test('prior-only dates bind the action ledger and cannot validate a preview or a
   run("delete t.priorCloseDays");
   assert.equal(run("verify({})"),true);
   assert.equal(run("verify({priorCloseDays:[t.last]})"),false);
+});
+
+test('missing trades require the same dated ledger and listing, independently of CTA evidence',()=>{
+  const {run}=rolled({tradeGap:true,tail:true});
+  run(`
+    const ledger={id:t.id,securityId:t.securityId};
+    const verify=(days,patch={})=>view.verify(t,chart.source,{...ledger,missingTradeDays:days,...patch});
+    const preview={baseDay:t.last,day:'2026-12-30',rows:{
+      [t.id]:[t.securityId,t.first,t.count,11,11,12,10,12,100,'test']}};
+  `);
+  assert.equal(run("verify([prior])"),true);
+  assert.equal(run("verify()"),false);
+  assert.equal(run("verify(['2026-12-30'])"),false);
+  assert.equal(run("verify([prior],{securityId:'old'})"),false);
+  assert.equal(run("view.verify({...t,missingTradeDays:[t.last]},chart.source,{...ledger,missingTradeDays:[t.last]})"),false);
+  assert.equal(run("view.verify({...t,missingTradeDays:[prior,prior]},chart.source,{...ledger,missingTradeDays:[prior,prior]})"),false);
+  assert.equal(run("!!view.closingItem(t,preview).previewRow"),false);
+  assert.equal(run("view.laterPrior(t,window.asof)"),'');
+  assert.equal(run("view.laterGap(t,window.asof)"),'2026-12-29');
+  assert.equal(run("view.missingDay({...t,issueStart:'2026-12-30'},prior)"),'');
+  assert.equal(run("view.missingDay({...t,id:'i:QA'},prior)"),'');
+  run("t.priorCloseDays=[prior]");
+  assert.equal(run("verify([prior],{priorCloseDays:[prior]})"),false);
+  run("delete t.priorCloseDays;delete t.missingTradeDays");
+  assert.equal(run("verify([prior])"),false);
+  assert.equal(run("verify()"),true);
+  assert.equal(run("!!view.closingItem(t,preview).previewRow"),true);
+});
+
+test('a missing trade never supplies an intraday base, while the next close and valuation remain usable',()=>{
+  const {run,el}=rolled({tradeGap:true});
+  for(const script of ['sessions','live','valuation'])run(readFileSync(join(__dirname,'web',script+'.js'),'utf8'));
+  run(`
+    const model=window.marketSessions;
+    const [,gap,after,next]=model.calendar([28,29,30,31].map(n=>['2026-12-'+n,
+      ...['14:30','21:00'].map(s=>Date.parse('2026-12-'+n+'T'+s+':00Z')/1000)]));
+    const ledger={through:after.day,events:[],blocked:[],issues:[],missingTradeDays:[gap.day]};
+    const decode=(s,previous,feed='yahoo')=>model.decode({id:t.id,securityId:t.securityId,version:2,received:s.end,feed,series:{
+      symbol:'QA',rows:[[s.open+60,12.5],[s.close+60,13]],regular:12,regularTime:s.close,previous}},t,s,2,rows,ledger);
+    const tick=(s,previous)=>{
+      const book=window.liveQuotes.book(s,2,'cloud',id=>byId.get(id),()=>false);
+      book.add({id:t.id,price:13,prev:previous,ts:s.open+60,delayed:false},new Map([[t.id,t.securityId]]),'stream',s.open+60);
+      return book.read(t,s.open+60,true);
+    };
+    const pe=window.valuationView.create(()=>Promise.resolve({}));
+    pe.install(t,2,'cloud',after.day,priorCloseOnly(t),ledger);
+  `);
+  assert.equal(el('peSummary').hidden,false);
+  for(const feed of ['recent','yahoo']){
+    assert.equal(run("decode(gap,11,'"+feed+"').base.close"),null);
+    assert.equal(run("decode(after,11,'"+feed+"').summaries.regular.pct"),null);
+    assert.equal(run("decode(after,11,'"+feed+"').summaries.post.ref"),12);
+  }
+  assert.equal(run("decode(next,12).base.previous"),12);
+  assert.equal(run("tick(next,12).ref"),12);
+  run("t.quoteDay=t.last=gap.previous;t.close=11;t.pair=[t.last,11,11,11,''];t.quoteNote=''");
+  assert.equal(run('tick(gap,11).ref'),null);
+  assert.equal(run('decode(gap,11).base.confirmedPrevious'),false);
+  run('delete t.missingTradeDays');
+  assert.equal(run('tick(gap,11).ref'),11);
+  assert.equal(run('decode(gap,11).base.confirmedPrevious'),true);
 });
 
 test('a CTA-only date is never a session reference, even when archived, independently quoted or repeated live',()=>{

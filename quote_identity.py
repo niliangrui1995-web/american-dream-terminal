@@ -1,25 +1,11 @@
 """Bind legacy closing evidence only to a unique issue in the exact dated directory."""
 from collections import Counter
-from datetime import datetime
-from math import isfinite
 import re
 
 from daily_sources import Unavailable, qq_code, quote_matches
 import market_cap
-from screen_data import market_close, parse_closing_quotes, read_json, save_json
+from screen_data import parse_closing_quotes, read_json, save_json, valid_print
 import security_master as ids
-
-
-def valid_print(record, day):
-    try:
-        stamp = datetime.strptime(record["time"], "%Y-%m-%d %H:%M:%S")
-        return (record["source"] == "tencent_us" and record["asof"] == day
-                and stamp.date().isoformat() == day and record["time"] == stamp.isoformat(" ")
-                and record["time"] >= market_close(day)
-                and type(record["price"]) in (int, float) and isfinite(record["price"])
-                and record["price"] > 0 and type(record["volume"]) is int and record["volume"] >= 0)
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return False
 
 
 def same_print(record, observed, issue):

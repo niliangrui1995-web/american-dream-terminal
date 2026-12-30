@@ -177,7 +177,8 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         pending = disputed[lo:hi]
         held = prior_days.get(item["id"], ())
         plan = checked_plan(book, sym, ts, x["o"][lo:hi], prices, volumes, snapshot.baseline["s"],
-                            issue_start=item.get("issueStart"), prior_days=held)
+                            issue_start=item.get("issueStart"), prior_days=held,
+                            missing_days=item.get("missingTradeDays", ()))
         # Reconstruct uncertain dividend steps from the original observations,
         # independently of the batch's adjusted-price and rank masks.
         cash_steps = []
@@ -219,6 +220,7 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
             check(eligible, f"{sym} 不满足当日行情核验条件")
         floor_day = max([plan.usable_from, *(d for d, _ in plan.issues)])
         missing = [d for d in sorted(held) if (d == day or max(dates[0], floor_day) <= d < day) and d not in ts]
+        held_steps = getattr(plan, "held_steps", ())
         if (missing and ts[-1] > missing[-1] and volumes[-1] == 0
                 and pending[-1] & ALL_FIELDS != ALL_FIELDS):
             # A newer ordinary zero-volume tail has no formula output. The
@@ -228,7 +230,8 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
             missing = []
         # Check the held row even in an interim report. Reconstruct on dated
         # scalar sequences, independently of the batch's padded coordinates.
-        if must_check or missing:
+        replay_hold = missing or (held_steps and ts[-1] >= floor_day and volumes[-1] > 0)
+        if must_check or replay_hold:
             start = bisect_left(ts, floor_day)
             data, valid = verify_rules.adjusted_inputs(
                 {k:v[lo:hi] for k,v in x.items()}, start, len(ts), plan.events,
@@ -244,7 +247,7 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
                 rank_flags = rank_flags.tolist()
                 for when in missing:
                     index = bisect_left(dates, when)
-                    check(index < len(dates) and dates[index] == when, f"{sym} CTA 日期不在交易日历内")
+                    check(index < len(dates) and dates[index] == when, f"{sym} 待核成交日不在交易日历内")
                     pos = bisect_left(sessions, index)
                     sessions.insert(pos, index)
                     rank_flags.insert(pos, sum(RANK_FIELDS.values()))
@@ -252,7 +255,7 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
                         series.insert(pos, verify_rules.DISPUTED)
             prior = None
 
-            def external(channel, i):
+            def external(channel, i, *, sessions=sessions, held_steps=held_steps):
                 nonlocal prior, prior_start, prior_rows
                 n = PERIODS.get(channel)
                 if not n:
@@ -260,6 +263,9 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
                 if rank_flags[i] & RANK_FIELDS[n]:
                     return verify_rules.DISPUTED
                 if cash_steps and any(sessions[i]-n < t[lo+step] <= sessions[i] for step in cash_steps):
+                    return verify_rules.DISPUTED
+                if held_steps and any((sessions[i] < n or dates[sessions[i]-n] < d)
+                                      and d <= dates[sessions[i]] for d in held_steps):
                     return verify_rules.DISPUTED
                 if i == len(data["C"]) - 1:
                     value = r["rps"+str(n)]
@@ -277,13 +283,13 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
                     return None
                 return None if value is None else round(value*10)
 
-            if not r["issues"] or missing:
+            if not r["issues"] or replay_hold:
                 scalar_checks += verify_rules.compare(rules,r["values"],data,external,sym,
                                                       strict=meta["requireAll"])
             if not r["issues"]:
                 check(r["status"] == ("pass" if r["values"][-1] == 1 and cap is not None
                                        and cap >= MIN_MARKET_CAP_USD else "fail"), f"{sym} 选股状态不一致")
-            if alternate and (alt_status == "pass" or r["status"] == "pass" or missing):
+            if alternate and (alt_status == "pass" or r["status"] == "pass" or replay_hold):
                 alt = r["values"].copy()
                 for pos, value in changed.get("columns", ()):
                     alt[pos] = value

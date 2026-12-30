@@ -1,13 +1,17 @@
 """Durable post-close checkpoints and a read-only comparison of independent daily bars."""
+from collections import OrderedDict
 from datetime import date, timedelta
 import hashlib
 import json
 from math import ulp
+import threading
 
 import duckdb
 
 import daily_store as store
 from daily_sources import market_file
+from screen_data import valid_print
+import security_master as ids
 
 STEPS = ("收盘初选", "缺项补查", "日线交叉核验", "开盘前终核")
 
@@ -146,6 +150,80 @@ def prior_dates(path, book, through):
                 issue = book.get(key)
                 if (issue and issue.sid and issue.sid == proof["securityId"]
                         and issue.ticker == key and issue.start <= day):
+                    days.setdefault(key, []).append(day)
+    return days
+
+
+# Only the latest digest and unmatched results for each archive are useful.
+# Keep coverage out of the key storage: the full daily roster can be large.
+_print_cache = OrderedDict()
+_print_lock = threading.Lock()
+
+
+def _missing_prints(archive, digest, covered):
+    """Cache only unmatched, dated prints. A late bar changes the coverage key."""
+    signature = digest, hashlib.sha256(covered.encode()).digest()
+    with _print_lock:
+        cached = _print_cache.get(archive)
+        if cached and cached[0] == signature:
+            _print_cache.move_to_end(archive)
+            return cached[1]
+    payload = archive.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != digest:
+        raise ValueError("核验期间历史收盘记录发生变化")
+    records = json.loads(payload)
+    if not isinstance(records, dict):
+        raise ValueError("历史收盘记录格式错误")
+    missing = records.keys() - set(json.loads(covered))
+    result = tuple(("s:" + symbol, row["securityId"]) for symbol in sorted(missing)
+                   if valid_print(row := records[symbol], archive.stem)
+                   and row["volume"] > 0 and isinstance(row.get("securityId"), str) and row["securityId"])
+    with _print_lock:
+        _print_cache[archive] = signature, result
+        _print_cache.move_to_end(archive)
+        if len(_print_cache) > 4096:
+            _print_cache.popitem(last=False)
+    return result
+
+
+def missing_trade_dates(path, root, book, baseline, through, prior, *, version=None):
+    """Past positive prints without a bar interrupt comparisons, never create a candle.
+
+    The current session has a separate live review. Only inspect the incremental
+    period, where SQLite can prove a source row is absent. The immutable base
+    and zero-volume replacements have their own checks.
+    """
+    folder = root / "closing_quotes"
+    directory = ids.path_for(path)
+    if (not book or not baseline or not through or baseline >= through or not folder.is_dir()
+            or not path.is_file() or not directory.is_file()):
+        return {}
+    days = {}
+    cutoff = version if version is not None else 2**63 - 1
+    with store.connect(path) as db, store.connect(directory) as master:
+        for archive in sorted(folder.glob("????-??-??.json")):
+            day = archive.stem
+            if not baseline < day < through:
+                continue
+            # The key covers the actual set of bars, even after a database
+            # restore with an identical maximum sequence. Never cache SID joins.
+            covered = db.execute("""
+                SELECT json_group_array(symbol) FROM (
+                    SELECT substr(ticker,3) AS symbol FROM bars
+                    WHERE day=? AND seq<=? AND ticker LIKE 's:%' ORDER BY ticker)
+                """, (day, cutoff)).fetchone()[0]
+            for key, sid in _missing_prints(archive, store.file_hash(archive), covered):
+                issue = book.get(key)
+                if (not issue or key != issue.ticker or issue.sid != sid or issue.start > day
+                        or not store.valid_identity(key, day) or day in prior.get(key, ())):
+                    continue
+                dated = master.execute("""
+                    SELECT 1 FROM observations o JOIN firms f USING(sid)
+                    WHERE o.day=? AND o.ticker=? AND o.sid=? AND o.status=''
+                      AND f.ticker=o.ticker AND f.start<=o.day
+                      AND coalesce(o.observed_exchange,f.exchange_code)=?
+                    """, (day, key, sid, issue.exchange_code)).fetchone()
+                if dated:
                     days.setdefault(key, []).append(day)
     return days
 

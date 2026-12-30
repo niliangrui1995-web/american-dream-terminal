@@ -91,12 +91,13 @@ def write_rps(root, names, dates, t, x, scores):
     tmp.replace(target)
 
 
-def _cash_dependencies(events, pending, volume, days, times):
-    """A disputed cash reference affects pre-ex prices and only ranks crossing the step."""
-    if not events or not np.any(pending & FIELDS["c"]):
+def _action_dependencies(plan, pending, volume, days, times, dates):
+    """Hold derived prices and only the returns crossing a disputed step."""
+    held = getattr(plan, "held_steps", ())
+    if not held and (not plan.events or not np.any(pending & FIELDS["c"])):
         return None
     blocked = []
-    for i, _, _, kind, *_ in events:
+    for i, _, _, kind, *_ in plan.events:
         if kind != "cash":
             continue
         # checked_plan can accept an unchanged zero-volume placeholder if
@@ -106,17 +107,21 @@ def _cash_dependencies(events, pending, volume, days, times):
             trade -= 1
         if (pending[i-1] | pending[trade]) & FIELDS["c"]:
             blocked.append(i)
-    if not blocked:
+    if not blocked and not held:
         return None
-    # Capture actual source dates before marking derived price dependencies.
-    sources = [days[i] for i in np.flatnonzero(pending & ALL_FIELDS)]
-    cutoff = max(blocked)
-    prior = pending[:cutoff]
-    prior[volume[:cutoff] > 0] |= ALL_FIELDS ^ FIELDS["v"]
-    for step in blocked:
+    sources = sorted(set(held) | {days[i] for i in np.flatnonzero(pending & ALL_FIELDS)})
+    if blocked:
+        cutoff = max(blocked)
+        prior = pending[:cutoff]
+        prior[volume[:cutoff] > 0] |= ALL_FIELDS ^ FIELDS["v"]
+    # checked_plan removed the held events and cut off earlier prices. Ranks
+    # archived before the evidence arrived can still span those same steps.
+    steps = [times[i] for i in blocked] + [bisect_left(dates, day) for day in held]
+    for step in steps:
+        start = np.searchsorted(times, step)
         for n, bit in RANK_FIELDS.items():
-            end = np.searchsorted(times, times[step]+n)
-            pending[step:end] |= bit
+            end = np.searchsorted(times, step+n)
+            pending[start:end] |= bit
     return sources
 
 
@@ -145,9 +150,10 @@ def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None, *, ro
             raise ValueError(f"{sym} 行情快照发生变化")
         prior = prior_days.get(item["id"], ())
         plan = checked_plan(actions, sym, days, x["o"][lo:hi], c, v, snapshot.baseline["s"],
-                            issue_start=item.get("issueStart"), prior_days=prior)
+                            issue_start=item.get("issueStart"), prior_days=prior,
+                            missing_days=item.get("missingTradeDays", ()))
         pending = x["pending"][lo:hi]
-        cash_sources = _cash_dependencies(plan.events, pending, v, days, times)
+        action_sources = _action_dependencies(plan, pending, v, days, times, dates)
         if plan.events:
             pf, vf = plan.arrays(len(days))
             if not (np.isfinite(pf).all() and np.isfinite(vf).all() and pf.min() > 0
@@ -165,7 +171,7 @@ def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None, *, ro
             if when == day or max(dates[0], floor) <= when < day:
                 pos = bisect_left(days, when)
                 if pos == len(days) or days[pos] != when:
-                    x.setdefault("cta_slots", {}).setdefault(j, []).append((lo + pos, when))
+                    x.setdefault("held_slots", {}).setdefault(j, []).append((lo + pos, when))
         if usable:
             if len(days) - usable < meta["history"]:
                 reasons.append("经核实的连续历史不足" if usable < len(days) else "证券或公司行动待核实")
@@ -240,13 +246,13 @@ def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None, *, ro
                    securityId=history.sid_of(item), identityIssue=identity_issue or "",
                    continuityFrom=floor,
                    shareSteps=[[e[4], e[5]] for e in plan.events if e[3] == "split"],
-                   historyRisk=bool(usable or plan.issues or plan.warnings or j in x.get("cta_slots", {}) or
+                   historyRisk=bool(usable or plan.issues or plan.warnings or j in x.get("held_slots", {}) or
                                     times[-1] - times[0] + 1 != len(days) or np.any(v <= 0)),
                    tradedBars=traded,
                    close=float(c[-1]), volume=float(v[-1]),
                    issues=list(dict.fromkeys(reasons)), notes=notes[-3:])
-        if cash_sources:
-            row["_cashSources"] = cash_sources
+        if action_sources:
+            row["_actionSources"] = action_sources
         rows.append(row)
     np.cumsum(gaps, axis=0, dtype=np.uint16, out=gaps)
     return x, t, cuts, dates, prices, gaps, rows, ledger
@@ -254,7 +260,7 @@ def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None, *, ro
 
 def run_rules(rules, rows, x, t, cuts, ranks, progress, stop, *, strict=False):
     size = len(rows)
-    virtual = x.get("cta_slots", {})
+    virtual = x.get("held_slots", {})
     # Left padding keeps every instrument's own bar offsets independent.
     for lo in range(0, size, 96):
         if stop.is_set():
@@ -338,7 +344,7 @@ def run_rules(rules, rows, x, t, cuts, ranks, progress, stop, *, strict=False):
                 row["rps" + str(n)] = float(v / 10.) if np.isfinite(v) and not (
                     "缺当日日线" in row["issues"]) else None
             signal = row["values"][-1]
-            sources = row.pop("_cashSources", None)
+            sources = row.pop("_actionSources", None)
             if affected[pos]:
                 if not sources:
                     first, last = cuts[lo+pos:lo+pos+2]

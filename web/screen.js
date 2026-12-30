@@ -712,13 +712,14 @@
     const pair=t?.pair;
     const prior=pair?.[0]&&t.securityId&&typeof chart!=='undefined'&&
       chart.item?.id===selected&&chart.item.securityId===t.securityId&&chart.hasPriorCloseOnly?.(pair[0]);
-    const later=t&&window.quoteView?.laterPrior?.(t,window.asof);
+    const later=t&&(window.quoteView?.laterGap??window.quoteView?.laterPrior)?.(t,window.asof);
+    const label=later&&window.quoteView?.missingDay?.(t,later)?'末次日线 ':'最近成交 ';
     const comparison=pair&&pair[0]?'<p>'+(prior?
       '源行情记录 '+esc(pair[0])+'<br>CTA 仅有前收，不能当作当日成交价':
-      '最近成交 '+esc(pair[0])+' · 收盘 '+price(pair[1])+
+      label+esc(pair[0])+' · 收盘 '+price(pair[1])+
       '<br>源行情前收 '+price(pair[2])+' · 复权比较基准 '+price(pair[3],4))+
       (t.quoteNote&&(!prior||t.identityIssue)?'<br>'+esc(t.quoteNote):'')+'</p>':'';
-    const missing=later?'<p>'+esc(later)+' CTA 仅有前收，缺少该日 K 线</p>':'';
+    const missing=later?'<p>'+esc(window.quoteView?.gapText?.(t,later)??later+' CTA 仅有前收，缺少该日 K 线')+'</p>':'';
     $('actionTitle').textContent=selected.slice(2)+' · 除权与核验';
     const notes=ledger?.issues||[];
     const steps=[...(ledger?.events||[])].reverse();

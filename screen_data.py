@@ -94,6 +94,19 @@ def market_close(day):
     return session_close(day).astimezone(ET).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def valid_print(record, day):
+    """Only an authenticated listing may bind this dated close to a security."""
+    try:
+        stamp = datetime.strptime(record["time"], "%Y-%m-%d %H:%M:%S")
+        return (record["source"] == "tencent_us" and record["asof"] == day
+                and stamp.date().isoformat() == day and record["time"] == stamp.isoformat(" ")
+                and record["time"] >= market_close(day)
+                and type(record["price"]) in (int, float) and isfinite(record["price"])
+                and record["price"] > 0 and type(record["volume"]) is int and record["volume"] >= 0)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def parse_closing_quotes(body, day, wanted, *, with_listing=False, with_english=False, conflicts=None):
     """Keep just the closing trade and volume used for independent bar checks."""
     close = market_close(day)

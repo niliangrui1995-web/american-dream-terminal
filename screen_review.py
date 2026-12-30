@@ -164,7 +164,7 @@ def build(root, report, dates, x, cuts):
                     break
                 streak += 1
             details["streak"] = streak
-            missing = x.get("cta_slots", {}).get(j)
+            missing = x.get("held_slots", {}).get(j)
             start = missing[-1][0] if missing else cuts[j]
             details.update(_risks(x, start, cuts[j+1]))
         items[sid] = details

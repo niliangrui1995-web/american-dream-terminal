@@ -6,9 +6,8 @@ window.quoteView = (() => {
   // The catalog binds sorted dates to the current issue. A date can have no
   // source candle at all. Look up the whole interval without scanning every
   // prior receipt for each painted bar.
-  function priorDay(t,from,to=from) {
-    if(!t?.securityId||!t.id?.startsWith('s:')||!Array.isArray(t.priorCloseDays)||!from||!to)return '';
-    const days=t.priorCloseDays;
+  function receiptDay(t,days,from,to=from) {
+    if(!t?.securityId||!t.id?.startsWith('s:')||!Array.isArray(days)||!from||!to)return '';
     let lo=0,hi=days.length;
     while(lo<hi){
       const mid=(lo+hi)>>>1;
@@ -17,10 +16,20 @@ window.quoteView = (() => {
     const d=days[lo-1];
     return d>=from&&dated(t,d)?d:'';
   }
-  function laterPrior(t,asof) {
-    const last=t.pair&&!t.quoteDay?'0001-01-01':t.quoteDay||t.last,day=priorDay(t,last,asof);
+  const priorDay=(t,from,to)=>receiptDay(t,t?.priorCloseDays,from,to);
+  const missingDay=(t,from,to)=>receiptDay(t,t?.missingTradeDays,from,to);
+  function comparisonDay(t,from,to) {
+    const prior=priorDay(t,from,to),missing=missingDay(t,from,to);
+    return prior>missing?prior:missing;
+  }
+  function gapText(t,day) {
+    return day+(priorDay(t,day)?' CTA 仅有前收，缺少该日 K 线':' 有成交量，缺少日线');
+  }
+  function laterGap(t,asof,lookup=comparisonDay) {
+    const last=t.pair&&!t.quoteDay?'0001-01-01':t.quoteDay||t.last,day=lookup(t,last,asof);
     return day>last?day:'';
   }
+  const laterPrior=(t,asof)=>laterGap(t,asof,priorDay);
   function apply(t, pair, mode) {
     if (!t.id.startsWith('s:') || !pair) return;
     const [day, close, previous, adjusted, warning] = pair;
@@ -53,7 +62,7 @@ window.quoteView = (() => {
        (l<=0&&!t.id.startsWith('i:COR'))||typeof source!=='string'||!/^[a-z_]+$/.test(source))return t;
     if(stock){
       if(!sid||sid!==t.securityId||t.quoteDay!==packet.baseDay||!Number.isSafeInteger(v)||v<=0||
-         priorDay(t,t.last,packet.day))return t;
+         comparisonDay(t,t.last,packet.day))return t;
     }else if(!t.id.startsWith('i:')||t.category!=='index'||sid!==null||v!==null)return t;
     const note=stock?'收盘预览 · 待复权':'';
     return {...t,confirmed:t,previewRow:[packet.day,o,h,l,c,v,source,false],last:packet.day,
@@ -63,19 +72,25 @@ window.quoteView = (() => {
   function subtitle(t, asof) {
     if (!t.pair) return t.short;
     if (t.identityIssue) return '身份待核 · ' + t.short;
-    if (!t.quoteDay) return (laterPrior(t,asof)?'暂无有效日线':'无成交')+' · '+t.short;
+    if (!t.quoteDay) return (laterGap(t,asof)?'暂无有效日线':'无成交')+' · '+t.short;
     if (priorDay(t,t.quoteDay)) return t.quoteDay+' 源日线 · '+t.short;
+    if (missingDay(t,t.quoteDay,asof)) return t.quoteDay+' 末次日线 · '+t.short;
     return t.quoteDay < asof ? t.quoteDay + ' 末次成交 · ' + t.short : t.short;
+  }
+  function matchingDates(t,ledger,field) {
+    const days=t[field]??[],evidence=ledger[field]??[];
+    return Array.isArray(days)&&Array.isArray(evidence)&&days.length===evidence.length&&
+      days.every((d,i)=>t.securityId&&d===evidence[i]&&dated(t,d)&&(!i||d>days[i-1]));
   }
   function verify(t, response, ledger, revision, identityRevision) {
     if (response.id !== t.id || response.rows.length !== t.count ||
         response.rows[0]?.[0] !== t.first || response.rows.at(-1)?.[0] !== t.last ||
         (t.securityId && response.securityId !== t.securityId)) return false;
+    if(t.missingTradeDays?.length&&response.rows.some(r=>missingDay(t,r[0])))return false;
     if (!ledger) return true;
-    const dates=t.priorCloseDays??[],evidence=ledger.priorCloseDays??[];
     return ledger.id === t.id && (!t.securityId || ledger.securityId === t.securityId) &&
-      Array.isArray(dates)&&Array.isArray(evidence)&&dates.length===evidence.length&&
-      dates.every((d,i)=>t.securityId&&d===evidence[i]&&dated(t,d)&&(!i||d>dates[i-1]))&&
+      matchingDates(t,ledger,'priorCloseDays')&&matchingDates(t,ledger,'missingTradeDays')&&
+      !t.missingTradeDays?.some(d=>priorDay(t,d))&&
       (!identityRevision || ledger.identityRevision === identityRevision) &&
       (!ledger.first || ledger.first === t.first) && (ledger.count == null || ledger.count === t.count) &&
       (!revision || ledger.revision === revision);
@@ -110,10 +125,10 @@ window.quoteView = (() => {
     const last = traded.at(-1), prev = traded.at(-2);
     if (!last) return;
     if(t.pair&&t.quoteDay!==last[0])throw Error('实际成交日期不一致');
-    const held=priorDay(t,prev?.[0]||last[0],last[0]);
+    const held=comparisonDay(t,prev?.[0]||last[0],last[0]);
     if(held){
       t.quoteDay=last[0];
-      if(held===last[0])t.close=null;
+      if(priorDay(t,last[0]))t.close=null;
       else if(!t.pair&&mode!=='backward')t.close=last[4];
       t.pct=null;
       return;
@@ -230,6 +245,7 @@ window.quoteView = (() => {
       return item && (!identities[id] || !item.securityId || identities[id] === item.securityId);
     });
   }
-  return {apply, title, subtitle, closingItem, verify, series, compare, priorDay, laterPrior, sameIssue, marketCap, priorLogoDay, verifiedVolume, capText, capTitle, capBasis,
+  return {apply, title, subtitle, closingItem, verify, series, compare, priorDay, missingDay, comparisonDay, laterPrior, laterGap, gapText,
+    sameIssue, marketCap, priorLogoDay, verifiedVolume, capText, capTitle, capBasis,
     capRange, inCapRange, capInYi};
 })();

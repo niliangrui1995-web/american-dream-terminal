@@ -25,6 +25,9 @@ class Factors:
     issues: list
     warnings: list = field(default_factory=list)
     usable_from: str = ""
+    # An archived return spanning one of these unverified steps is unusable
+    # even when the endpoints are outside the original price hold.
+    held_steps: tuple = ()
 
     def arrays(self, size):
         price = np.ones(size)

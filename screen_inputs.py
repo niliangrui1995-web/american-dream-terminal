@@ -17,6 +17,7 @@ import daily_store as store
 import market_cap
 from market_sessions import sessions
 import point_in_time as history
+from price_basis import held_days
 from screen_data import HOME, market_close, read_json, save_json
 import security_master as identities
 import session_evidence
@@ -242,6 +243,16 @@ def disputed_inputs(snapshot, root, pool, dates, x, t, cuts, *, prior_days=None)
     current = close_review.current(snapshot, dates[-1])
     for key in close_review.prior_only(current, items=snapshot.items):
         prior_days.setdefault(key, set()).add(dates[-1])
+    # Today's archive is written by the screen after the snapshot is loaded.
+    # Reserve its own position when a second consecutive trade has no bar.
+    # The quote is evidence of a trade, never a replacement OHLC or volume.
+    if getattr(snapshot, "directory_day", "") == dates[-1]:
+        missing = {item["id"] for item in pool.values() if item["last"] < dates[-1]}
+        if missing:
+            trades = session_evidence.dated_prints(root, dates[-1], getattr(snapshot, "issues", {}), missing)
+            for key, record in trades.items():
+                if record["volume"] > 0 and record["securityId"] == history.sid_of(pool[key[2:]]):
+                    prior_days.setdefault(key, set()).add(dates[-1])
     acknowledgements = {}
     for when, key, _, mask, _ in _dated_reviews(snapshot, dates[-1], acknowledgements, prior_days=prior_days):
         index = locate(key[2:], when)
@@ -256,12 +267,13 @@ def disputed_inputs(snapshot, root, pool, dates, x, t, cuts, *, prior_days=None)
                 flags[i] |= field
 
     # A missing source row still invalidates archived ranks whose N-session
-    # anchor is this date. Do not turn the receipt into a price or volume.
+    # anchor is this date. Only the snapshot's dated, same-issue evidence can
+    # reserve a non-CTA position. An absent quote alone is not a traded day.
     for symbol, item in pool.items():
         key = item["id"]
-        if item.get("priorCloseDays"):
+        if held := held_days(item):
             prior_days.setdefault(key, set()).update(
-                d for d in item["priorCloseDays"] if item.get("issueStart", "") <= d <= dates[-1])
+                d for d in held if item.get("issueStart", "") <= d <= dates[-1])
         for when in prior_days.get(key, ()):
             if when not in positions:
                 continue
@@ -269,6 +281,8 @@ def disputed_inputs(snapshot, root, pool, dates, x, t, cuts, *, prior_days=None)
             if index is None:
                 slot = slots[symbol]
                 block_ranks(cuts[slot], cuts[slot+1], positions[when])
+            elif when in item.get("missingTradeDays", ()):
+                raise ValueError(f"{symbol} {when} 已有日线，等待重新载入行情")
             else:
                 flags[index] |= (ALL_FIELDS ^ FIELDS["v"]) if x["v"][index] else ALL_FIELDS
     for path in _prior_late(root, dates[-1]):
@@ -320,6 +334,11 @@ def screen_identity(snapshot, root=HOME, source=INPUT):
         if prior != snapshot.prior_dates or any(
                 item.get("priorCloseDays", []) != prior.get(key, []) for key, item in snapshot.items.items()):
             raise ValueError("CTA 仅前收证据已变化，等待重新载入行情")
+    if hasattr(snapshot, "missing_trade_dates"):
+        missing = snapshot._missing_trade_dates()
+        if missing != snapshot.missing_trade_dates or any(
+                item.get("missingTradeDays", []) != missing.get(key, []) for key, item in snapshot.items.items()):
+            raise ValueError("历史成交缺口证据已变化，等待重新载入行情")
     files = [source, root / "strategy.tdx", root / "strategy.json", root / "closing_quotes" / (day + ".json"),
              root / "sources" / "funds.csv", *ledger_files(root), market_cap.cache_path(snapshot, day),
              market_cap.cache_path(snapshot, day).with_name("source.json"),

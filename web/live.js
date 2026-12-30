@@ -75,7 +75,8 @@ window.liveQuotes=(()=>{
         live?'实时':q.source==='snapshot'&&age<=20?'快照':'末次';
       const day=t.quoteDay||(!t.pair?t.last:null);
       const ref=day===session.previous&&day>=(t.issueStart||'')&&day>=(t.first||'')&&
-        !t.previewRow&&!t.identityIssue&&!disputed(t)&&!window.quoteView?.priorDay?.(t,day,session.day)&&
+        !t.previewRow&&!t.identityIssue&&!disputed(t)&&
+        !(window.quoteView?.comparisonDay??window.quoteView?.priorDay)?.(t,day,session.day)&&
         positive(t.close)&&positive(q.prev)&&
         model.agree(q.prev,t.close)?t.close:null;
       const pct=change(q.price,ref),source=q.source==='stream'?'推送':'快照';

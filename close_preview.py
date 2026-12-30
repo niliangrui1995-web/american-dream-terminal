@@ -22,6 +22,7 @@ def _row(snapshot, bar, prior, base, quotes):
     if key.startswith("s:"):
         if (not sid or key not in snapshot.issues or key not in prior
                 or any(base <= d <= day for d in item.get("priorCloseDays", ()))
+                or any(base <= d <= day for d in item.get("missingTradeDays", ()))
                 or prior[key].sid != sid or snapshot.issues[key].sid != sid
                 or ids.blocked(prior, key, base) or ids.blocked(snapshot.issues, key, day)
                 or not 0 < volume < 2**53 or int(volume) != volume
