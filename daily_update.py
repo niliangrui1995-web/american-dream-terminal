@@ -3,6 +3,7 @@
 import csv
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import logging
 import threading
 import time
@@ -11,7 +12,7 @@ import duckdb
 
 import close_review
 import market_cap
-from daily_sources import CBOE, CNYES, KAGGLE, ET, Feeds, Paused, Unavailable, fetch_ciks, qq_code
+from daily_sources import CBOE, CNYES, KAGGLE, ET, Feeds, Paused, Unavailable, fetch_ciks, mh_code, qq_code
 import daily_store as store
 from listing_history import LISTINGS
 from market_sessions import DELAY, calendar, session_hours, sessions as sessions
@@ -51,6 +52,7 @@ def priority_stock(owner, key):
     return category in ("equity_candidate", "other")
 
 
+@lru_cache(maxsize=64)
 def history_release(day):
     # https://getmarkethistory.com/docs/guides/historical-stock-market-data/
     # This is a retry hint, never a reason to accept a different session.
@@ -230,8 +232,8 @@ class SessionPlan:
         late = self.late_candidates(latest)
         if not keys and not late:
             return
-        prints = session_evidence.dated_prints(
-            self.owner.data_root / "screening", self.day, self.owner.identities, keys | late)
+        prints, disputes = session_evidence.recovery_prints(
+            self.owner, client, self.day, self.owner.identities, keys | late)
         keys.update(k for k in late & prints.keys() if prints[k]["volume"] > 0)
         eligible = []
         for key in keys:
@@ -251,7 +253,7 @@ class SessionPlan:
             if "腾讯日线" in client.blocked:
                 break
             try:
-                if qq_code(key) and codes[qq_code(key)] != 1:
+                if key in disputes or (qq_code(key) and codes[qq_code(key)] != 1):
                     self.record([key], "daily", "mismatch", DAILY_BACKOFF)
                     continue
                 issue = self.owner.identities.get(key)
@@ -728,6 +730,34 @@ class DailyUpdater:
             self.show(running=False)
             self.running.release()
 
+    def history_matches(self, client, key, day, rows):
+        """A fallback cannot supersede the issue or the closing prints of this session."""
+        if len(rows) != 1 or self.blocked(key, day):
+            return False
+        bar = rows[0]
+        if (bar.ticker != key or bar.day != day or not bar.valid() or not bar.volume
+                or isinstance(bar.volume, bool) or not float(bar.volume).is_integer()):
+            return False
+        book = self.identities
+        if self.full_directory and day > self.baseline["s"]:
+            dated, book = identities.directory(self.path, day, exact=True)
+            current, issue = self.identities.get(key), book.get(key)
+            if (dated != day or not current or not issue or issue.status or issue.start > day
+                    or issue.sid != current.sid or issue.exchange_code != current.exchange_code):
+                return False
+        code = mh_code(key)
+        if any(other != key and mh_code(other) == code for other in book.keys() | self.universe["s"]):
+            return False
+        prints, disputes = session_evidence.recovery_prints(self, client, day, book, {key})
+        if key in disputes:
+            return False
+        trade = prints.get(key)
+        if trade and (trade["volume"] != bar.volume or abs(trade["price"] - bar.close) > .0101):
+            return False
+        name = book[key].name if key in book else self.directory[key].get("name")
+        quote = market_cap.cached_closes(self.path.parent / "market_caps", day, {key: {"name": name}}).get(key)
+        return not quote or (quote[1] == bar.volume and abs(quote[0] - bar.close) <= .0101)
+
     def fill_one(self, db, client, schedule, now):
         """Date-limited fallback for thinly traded securities, at most one query per 31 s."""
         stamp = int(now.timestamp())
@@ -741,9 +771,13 @@ class DailyUpdater:
         requested = stamp + int(time.monotonic() - self.pass_start)
         remember(db, "next_preview", requested + 32)
         try:
+            identity = identities.stamp(self.path)
             rows = client.history(key, day)
-            if not store.append(db, day, rows, {key}):
+            if not rows:
                 result = "absent"
+            elif (not self.history_matches(client, key, day, rows) or identity != identities.stamp(self.path)
+                  or not store.append(db, day, rows, {key}, book=self.identities)):
+                result = "unconfirmed"
             else:
                 self.show(added=self.info["added"] + 1)
                 return
@@ -756,7 +790,9 @@ class DailyUpdater:
         ready = history_release(day)
         if result == "failed":
             retry = requested + 3600
-        elif requested < ready:
+        elif result == "unconfirmed":
+            retry = requested + DAILY_BACKOFF
+        elif requested < ready or (requested < ready + 3600 and priority_stock(self, key)):
             retry = max(ready, requested + 3600)
         else:
             retry = requested + 7 * 86400
@@ -766,45 +802,58 @@ class DailyUpdater:
             )
 
     def next_fallback(self, db, stamp, schedule):
+        slot = self._history_slot(db, stamp, schedule)
+        return slot[1:] if slot and slot[0] <= stamp else None
+
+    def _history_slot(self, db, stamp, schedule):
         # Use exactly the same eligibility check for waking and fetching. A
         # suspended issue must not block later symbols or cause a one-second loop.
         candidates = db.execute(
             """
-            SELECT c.day,c.ticker,h.retry,h.result FROM checked c
+            SELECT c.day,c.ticker,h.retry,h.result,q.result,i.result FROM checked c
             LEFT JOIN checked h ON h.day=c.day AND h.ticker=c.ticker AND h.source='history'
             LEFT JOIN checked q ON q.day=c.day AND q.ticker=c.ticker AND q.source='quote'
+            LEFT JOIN checked i ON i.day=c.day AND i.ticker=c.ticker AND i.source='quote_sid' AND i.retry=q.retry
             LEFT JOIN bars b ON b.day=c.day AND b.ticker=c.ticker
             WHERE c.source='daily' AND c.result='absent' AND b.seq IS NULL
-              AND coalesce(q.result,'')<>'empty' AND c.day>=?
-            ORDER BY c.day DESC, h.retry, c.ticker
+              AND coalesce(q.result,'') NOT IN ('invalid','mismatch') AND c.day>=?
         """,
             ((datetime.fromtimestamp(stamp, ET).date() - timedelta(days=30)).isoformat(),),
         )
-        last_day, gaps, best = None, set(), None
-        for day, key, due, result in candidates:
-            if best and day != last_day:
-                break
-            if day not in schedule or self.blocked(key, day):
+        ranked = []
+        for day, key, due, result, quote, empty_sid in candidates:
+            if day not in schedule or key not in self.universe["s"] or self.blocked(key, day):
                 continue
-            if due and due > stamp:
+            issue = self.identities.get(key)
+            if quote == "empty" and (not empty_sid or not issue or issue.sid == empty_sid):
+                # A disputed zero belongs to zero_review, unless the binding
+                # positively identifies a different, retired security.
+                continue
+            ready = history_release(day)
+            if due and due > stamp and result == "absent" and schedule[day]:
                 # Older clients kept even pre-publication misses for 180 days,
                 # longer than the entire recovery window. Honor all other waits.
                 attempted = due - 180 * 86400
-                if (result != "absent" or not schedule[day]
-                        or not schedule[day].timestamp() <= attempted < history_release(day)):
-                    continue
-                due = max(history_release(day), attempted + 3600)
-                if due > stamp:
-                    continue
-            if day != last_day:
-                _, halted = session_evidence.no_trade(db, day, self.identities, root=self.data_root / "screening")
-                last_day, gaps = day, self.gaps(db, day) - halted
-            if key in gaps:
-                # First serve untried securities, then the oldest due receipt.
-                rank = (due is not None, due or 0, not priority_stock(self, key), key)
-                if not best or rank < best:
-                    best = rank
-        return (last_day, best[-1]) if best else None
+                if schedule[day].timestamp() <= attempted < ready:
+                    due = max(ready, attempted + 3600)
+            priority = priority_stock(self, key)
+            # A pre-release miss shouldn't strand a tradable stock behind
+            # hundreds of warrants that have never been queried. Within each
+            # group retain the newest session, untried names and oldest retry.
+            at = max(stamp, due or 0)
+            ranked.append((at, not (priority and at >= ready), -ready,
+                           due is not None, due or 0, not priority, key, day))
+        eligible = {}
+        for at, *_, key, day in sorted(ranked):
+            if day not in eligible:
+                review = close_review.read(db, day)
+                _, halted = session_evidence.no_trade(db, day, self.identities, review, root=self.data_root / "screening")
+                disputed = review.get("conflicts", {}).keys() | review.get("zeroPending", {}).keys()
+                items = {k: {"securityId": self.identities[k].sid} for k in disputed if k in self.identities}
+                eligible[day] = self.gaps(db, day) - halted - close_review.conflicts(review, items=items).keys()
+            if key in eligible[day]:
+                return at, day, key
+        return None
 
     def secondary_closes(self, day, review):
         """Never sign a receipt for a retained dispute or a different issuer's quote."""
@@ -938,8 +987,9 @@ class DailyUpdater:
             issues.append("代码目录")
             directory_retry = int(metadata(db, "directory_retry", "0"))
             retry = min(retry or directory_retry, directory_retry)
-        if self.next_fallback(db, stamp, schedule):
-            preview = max(stamp + 1, int(metadata(db, "next_preview", "0")))
+        slot = self._history_slot(db, stamp, schedule)
+        if slot:
+            preview = max(stamp + 1, slot[0], int(metadata(db, "next_preview", "0")))
             retry = min(retry or preview, preview)
         next_time = int(next_close.timestamp())
         for at in (review.get("retry"), review.get("zeroNext")):

@@ -262,6 +262,20 @@ def _check_batches(client, day, book, mapping, prints, positive):
         prints.pop(key, None)
 
 
+def recovery_prints(owner, client, day, book, keys):
+    """Apply the in-flight close as well as previously archived evidence."""
+    prints = dated_prints(owner.data_root / "screening", day, book, keys)
+    if day != owner.identity_day or not book or not getattr(client, "closing_batches", ()):
+        return prints, set()
+    codes = Counter(qq_code(k) for k in book.keys() | owner.universe["s"])
+    mapping = {qq_code(k): k for k in keys if k in book and qq_code(k) and codes[qq_code(k)] == 1}
+    positive = set()
+    _check_batches(client, day, book, mapping, prints, positive)
+    # Rejected or contradictory rows were removed from prints. Never mistake
+    # that removal for a session without contrary evidence.
+    return prints, positive - prints.keys()
+
+
 def _check_feed(plan, client, missing, targets, excluded):
     db, day, book = plan.db, plan.day, plan.owner.identities
     state = _state(db, day)

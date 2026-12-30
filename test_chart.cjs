@@ -76,6 +76,70 @@ test('one volume legend, a matching hover value and no fabricated short average'
   assert.equal(sample(40, true).volMA.length,0);
 });
 
+test('日线同前收提示只跟随当前原始连续正量记录，切周期、换证券不串用', () => {
+  const chart=sample(3), note='源日线四价同前收，逐笔成交价可能不同';
+  const rows=[['2026-01-28',9,11,9,10,211,'a',false],
+    ['2026-01-29',10,10,10,10,1,'tencent',false],
+    ['2026-01-30',10,11,10,10,100,'tencent',false]];
+  const item={id:'s:AAA',securityId:'one',count:3,last:rows.at(-1)[0]};
+  const source={id:item.id,securityId:item.securityId,rows};
+  const hover=(i,cursor=true)=>{
+    chart.describe({active:i,enabled:[],hasVol:true,split:300,x:140,H:450,W:360,cursor,fmt:String});
+    return getElementById('hover').innerHTML;
+  };
+  chart.install(item,rows,source);
+  chart.conflictWarning='日线价量冲突 · 待核查';
+  chart.actionWarning='含待核记录';
+  assert.ok(hover(1).includes(note));
+  assert.match(getElementById('flags').textContent,/日线价量冲突.*含待核记录/);
+  assert.ok(!getElementById('flags').textContent.includes(note));
+  chart.prefs.tooltip=false;
+  hover(1);
+  assert.ok(getElementById('flags').textContent.includes(note));
+  chart.prefs.tooltip=true;
+  assert.ok(!hover(2).includes(note));
+  hover(2,false);
+  assert.ok(!getElementById('flags').textContent.includes(note));
+  chart.changeCycle('week');
+  assert.ok(!hover(0).includes(note));
+  chart.changeCycle('day');
+  assert.ok(hover(1).includes(note));
+  for(const changed of [{securityId:'two'},{identityIssue:'待核'},{category:'index'},
+      {id:'s:BBB'},{issueStart:rows[1][0]}]){
+    chart.install({...item,...changed},rows,source);
+    assert.ok(!hover(1).includes(note));
+  }
+  chart.install(item,rows);
+  assert.ok(!hover(1).includes(note));
+});
+
+test('同前收须使用未复权相邻日线，不跨零量、隔离区间或预览，保留原提示', () => {
+  const chart=sample(3), note=/源日线四价同前收/;
+  const prev=['2026-01-30',10,11,9,10,42,'a',false];
+  const flat=['2026-02-01',10,10,10,10,1,'tencent',false];
+  const item={id:'s:AAA',securityId:'one',count:2,last:flat[0],repairedZeroDay:flat[0]};
+  const display=(rows,shown=rows,cursor=true)=>{
+    chart.install(item,shown,{...item,rows});
+    chart.describe({active:chart.rows.length-1,enabled:[],hasVol:true,split:300,
+      x:140,H:450,W:360,cursor,fmt:String});
+    return cursor?getElementById('hover').innerHTML:getElementById('flags').textContent;
+  };
+  const pair=[prev,flat];
+  assert.match(display(pair),/零成交记录已订正.*源日线四价同前收/);
+  assert.match(display(pair,pair,false),note);
+  const adjust=rows=>adjustedDaily(rows,{events:[[1,.5,2]]},'forward');
+  assert.match(display(pair,adjust(pair)),note);
+  const split=[['2026-01-30',19,21,19,20,42,'a',false],flat];
+  assert.doesNotMatch(display(split,adjust(split)),note);
+  assert.doesNotMatch(display(pair,[flat]),note);
+  assert.doesNotMatch(display([prev],pair),note);
+  const earlier=['2026-01-29',...prev.slice(1)];
+  assert.doesNotMatch(display([earlier,prev.with(5,0),flat]),note);
+  assert.doesNotMatch(display([prev,flat.with(5,0)],pair),note);
+  for(const invalid of [prev.with(4,10.00000001),prev.with(7,true),prev.with(1,NaN),prev.with(6,'a_eod')])
+    assert.doesNotMatch(display([invalid,flat]),note);
+});
+
 const stock = Object.freeze([
   ['2025-12-29',10,13,9,12,100,'a',false],
   ['2025-12-31',12,16,8,13,200,'a',false],

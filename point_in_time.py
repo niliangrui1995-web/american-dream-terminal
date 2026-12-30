@@ -117,7 +117,8 @@ def unrepresented(snapshot, root):
         return []
     from types import SimpleNamespace
     from screen_data import stocks
-    return sorted(stocks(SimpleNamespace(items=pending), root))
+    return sorted(stocks(SimpleNamespace(items=pending, issues=snapshot.issues,
+                                        directory_day=getattr(snapshot, "directory_day", "")), root))
 
 
 def pack_ranks(row):

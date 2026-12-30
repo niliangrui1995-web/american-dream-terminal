@@ -581,7 +581,7 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     }
     const old=refresh&&chart.item?.id===id&&chart.rows.length?{n:chart.n,first:chart.rows[chart.start][0],
       latest:chart.start+chart.n===chart.rows.length,auto:chart.start===chart.defaultStart}:null;
-    chart.install(shown,rows);showConflict();drawQuote(shown);drawList();
+    chart.install(shown,rows,entry.reply);showConflict();drawQuote(shown);drawList();
     if(chart.rows.length)valuations?.install(t,catalogVersion,catalogRevision,window.asof,
       conflictDay===t.last&&conflicts.has(t.id),ledger);
     minutes?.install(t,t.previewRow?[...raw,t.previewRow]:raw,ledger);

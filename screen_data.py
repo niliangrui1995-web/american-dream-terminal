@@ -59,7 +59,7 @@ def read_json(path, default=None):
     return json.loads(path.read_bytes()) if path.is_file() else default
 
 
-def stock_listings(snapshot, root=HOME):
+def stock_listings(snapshot, root=HOME, *, include_pending=False):
     """Listings eligible for quote checks, including US depositary securities."""
     # A verified fund filing is bound to this particular security name.
     # A new issuer reusing its symbol must not inherit an old exclusion.
@@ -68,17 +68,25 @@ def stock_listings(snapshot, root=HOME):
     if path.is_file():
         with path.open("r", encoding="utf-8-sig", newline="") as f:
             excluded = {(r["symbol"], r["name"]) for r in csv.DictReader(f) if r["evidence"]}
-    from security_master import ABSENT
-    return {t["symbol"]: t for t in snapshot.items.values() if t["id"].startswith("s:")
-            and t.get("identityIssue") != ABSENT
+    items = snapshot.items
+    if include_pending and (book := getattr(snapshot, "issues", {})):
+        pending = {k: dict(id=k, symbol=k[2:]) for k, issue in book.items()
+                   if k.startswith("s:") and k not in items and not issue.status}
+        identities.identify(pending, book, day=getattr(snapshot, "directory_day", ""))
+        items = {**items, **pending}
+    return {t["symbol"]: t for t in items.values() if t["id"].startswith("s:")
+            and t.get("identityIssue") != identities.ABSENT
             and t["category"] in ("equity_candidate", "other") and not OTHER.search(t["name"])
             and (t["symbol"], t["name"]) not in excluded}
 
 
 def stocks(snapshot, root=HOME):
     """Exclude ADS/ADR before calculating returns, ranks and pending listings."""
+    book = getattr(snapshot, "issues", {})
+    day = getattr(snapshot, "directory_day", "")
     return {symbol: item for symbol, item in stock_listings(snapshot, root).items()
-            if not US_DEPOSITARY.search(item["name"])}
+            if not US_DEPOSITARY.search(item["name"])
+            and not identities.verified_ads(item["id"], book.get(item["id"]), day)}
 
 
 @lru_cache(maxsize=16)

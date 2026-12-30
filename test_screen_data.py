@@ -1,4 +1,5 @@
 """Synthetic event histories and dated liquidity snapshots, no internet access."""
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -12,7 +13,7 @@ import numpy as np
 
 from corporate_actions import Actions, Factors
 import security_master as identities
-from screen_data import EVENT_FILES, parse_closing_quotes, save_json, stocks, sync_closing_quotes, sync_events
+from screen_data import EVENT_FILES, parse_closing_quotes, save_json, stock_listings, stocks, sync_closing_quotes, sync_events
 from verify_actions import check_actions, events, implied_cash, write_csv
 
 
@@ -119,6 +120,64 @@ class ClosingQuoteTests(unittest.TestCase):
                                                          exchange_code="Q"))
             identities.identify(listing, {"s:ADSE": issue})
             self.assertTrue(listing["s:ADSE"]["depositary"])
+
+    def test_verified_nyse_depositary_classes_stay_in_quote_checks_not_in_ranks(self):
+        from point_in_time import unrepresented
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        label = "Embotelladora Andina S.A. Common Stock"
+        meta = dict(name=label, category="equity_candidate", exchange_code="N")
+        book = {"s:" + s: identities.make_issue("s:" + s, meta, 925261)
+                for s in ("AKO.A", "AKO.B", "OTHER")}
+        items = {k: dict(id=k, symbol=k[2:]) for k in book}
+        snap = SimpleNamespace(items=items, issues=book, directory_day="2026-12-29")
+        identities.identify(items, book, day=snap.directory_day)
+        self.assertEqual(set(stock_listings(snap, root)), {"AKO.A", "AKO.B", "OTHER"})
+        self.assertEqual(set(stocks(snap, root)), {"OTHER"})
+        self.assertEqual({v["symbol"] for v in items.values() if v["depositary"]}, {"AKO.A", "AKO.B"})
+        without_bars = SimpleNamespace(items={}, issues=book, directory_day=snap.directory_day)
+        self.assertEqual(unrepresented(without_bars, root), ["OTHER"])
+        # Existing editions and a different security must not inherit the correction.
+        snap.directory_day = "2026-12-28"
+        self.assertEqual(set(stocks(snap, root)), {"AKO.A", "AKO.B", "OTHER"})
+        snap.directory_day = "2026-12-30"
+        original = book["s:AKO.A"]
+        for change in (dict(cik=None), dict(cik=925262), dict(sid="replacement"),
+                       dict(status=identities.DIFFERENT), dict(exchange_code="Q"),
+                       dict(name="Other Company Common Stock"), dict(start="2026-12-30"),
+                       dict(ticker="s:AKO.B")):
+            book["s:AKO.A"] = replace(original, **change)
+            identities.identify(items, book, day=snap.directory_day)
+            self.assertFalse(items["s:AKO.A"]["depositary"], change)
+            self.assertIn("AKO.A", stocks(snap, root), change)
+            self.assertNotIn("AKO.B", stocks(snap, root), change)
+
+    def test_adr_and_unrepresented_closes_are_archived_outside_the_screen_pool(self):
+        import screener
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        day = "2026-12-29"
+        names = {"AKO.A": "Embotelladora Andina S.A. Common Stock",
+                 "NEW.V": "New Company Common Stock When-Issued",
+                 "HOLD": "Pending Company Common Stock"}
+        book = {"s:" + code: identities.make_issue("s:" + code,
+                dict(name=name, category="equity_candidate", exchange_code="N"),
+                925261 if code == "AKO.A" else None) for code, name in names.items()}
+        book["s:HOLD"] = replace(book["s:HOLD"], status=identities.DIFFERENT)
+        items = {"s:AKO.A": dict(id="s:AKO.A", symbol="AKO.A")}
+        identities.identify(items, book, day=day)
+        snap = SimpleNamespace(items=items, issues=book, directory_day=day, dbfile=root / "test.sqlite3")
+        batch = b"\n".join(feed_line(**{"0": 'v_us' + code + '="200', "1": name, "2": code + ".N",
+                                       "30": day + " 16:00:01", "46": name}) for code, name in names.items())
+        with patch.object(screener, "stock_day", return_value=day), \
+                patch.object(screener, "sync_events"), patch.object(screener, "Actions") as ledger, \
+                patch.object(screener, "screening") as rank:
+            ledger.return_value.through = day
+            screener.execute(snap, root=root, online=False, progress=str, batches=[batch])
+        self.assertEqual(rank.call_args.args[1], {})
+        saved = json.loads((root / "closing_quotes" / (day + ".json")).read_text(encoding="utf-8"))
+        self.assertEqual(set(saved), {"AKO.A", "NEW.V"})
+        for symbol, record in saved.items():
+            self.assertEqual(record["securityId"], book["s:" + symbol].sid)
+            self.assertEqual(record["volume"], 250000)
 
     def test_reject_intraday_snapshot_and_recognize_early_close(self):
         early = "2025-07-03"

@@ -160,7 +160,7 @@ class Snapshot:
             )
         # A directory or volume revision rebuilds the entire snapshot in refreshed().
         # An append only affects the tickers returned by new_closes.
-        identities.identify(self.items, self.issues)
+        identities.identify(self.items, self.issues, day=self.directory_day)
         for key, day in self.repaired:
             if key in self.items:
                 self.items[key] = dict(self.items[key], repairedZeroDay=day)

@@ -337,6 +337,126 @@ class RecoveryTests(unittest.TestCase):
         self.job.fill_one(self.db, self.feed, self.schedule, self.now + timedelta(days=1))
         self.assertNotIn(self.key, self.job.gaps(self.db, NEXT))
 
+    def test_history_after_publication_prioritizes_screen_gaps_over_untried_warrants(self):
+        self.plan().record([self.key, self.pref], "daily", "absent", 3600)
+        ready = int(utc("2026-12-29T12:00").timestamp())
+        with self.db:
+            self.db.execute("INSERT INTO checked VALUES(?,?,'history','absent',?)", (NEXT, self.key, ready))
+        self.assertEqual(self.job.next_fallback(self.db, ready - 1, self.schedule), (NEXT, self.pref))
+        self.assertEqual(self.job.next_fallback(self.db, ready, self.schedule), (NEXT, self.key))
+        # Allow one more look if the first request falls just inside the approximate release hour.
+        self.job.fill_one(self.db, self.feed, self.schedule, utc("2026-12-29T12:02"))
+        self.assertEqual(self.job.next_fallback(self.db, ready + 3700, self.schedule), (NEXT, self.pref))
+        self.assertEqual(self.job.next_fallback(self.db, ready + 3720, self.schedule), (NEXT, self.key))
+        self.job.fill_one(self.db, self.feed, self.schedule, utc("2026-12-29T13:02"))
+        self.assertEqual(self.job.next_fallback(self.db, ready + 7500, self.schedule), (NEXT, self.pref))
+
+    def test_history_only_gap_wakes_at_release_not_a_second_early(self):
+        self.plan().record([self.key], "daily", "absent", 3600)
+        self.job.fill_one(self.db, self.feed, self.schedule, self.now)
+        ready = int(utc("2026-12-29T12:00").timestamp())
+        final = int(utc("2026-12-29T13:30").timestamp())
+        self.job.report(self.db, NEXT, utc("2026-12-29T21:30"), self.now, 1,
+                        (final,), schedule=self.schedule)
+        self.assertEqual(self.job.next_tick, ready)
+        self.assertIsNone(self.job.next_fallback(self.db, ready - 1, self.schedule))
+        self.assertEqual(self.job.next_fallback(self.db, ready, self.schedule), (NEXT, self.key))
+
+    def test_ready_equity_from_prior_session_is_not_starved_by_new_preferred_stock(self):
+        later = "2026-12-29"
+        when = int(utc("2026-12-30T03:00").timestamp())
+        self.plan().record([self.key], "daily", "absent", 3600)
+        self.job.identity_day = later
+        with self.db:
+            self.db.execute("INSERT INTO checked VALUES(?,?,'daily','absent',?)", (later, self.pref, when))
+        self.schedule[later] = session_close(later)
+        self.assertEqual(self.job.next_fallback(self.db, when, self.schedule), (NEXT, self.key))
+
+    def test_history_does_not_overrule_open_dispute_or_reuse_other_security_receipts(self):
+        p = self.plan()
+        p.record([self.key], "daily", "absent", 3600)
+        sid = self.job.identities[self.key].sid
+
+        def candidate():
+            return self.job.next_fallback(self.db, self.stamp, self.schedule)
+
+        for value, allowed in [(sid, False), (None, False), ("retired", True)]:
+            for report in (dict(zeroPending={self.key: {"securityId": value}}),
+                           dict(conflicts={self.key: "price"}, conflictIds={self.key: value})):
+                close_review.save(self.db, NEXT, report)
+                self.assertEqual(candidate(), (NEXT, self.key) if allowed else None)
+        close_review.save(self.db, NEXT, {})
+        p.record([self.key], "quote", "mismatch", 300)
+        self.assertIsNone(candidate())
+        p.record([self.key], "quote", "empty", 86400)
+        self.write_close()
+        self.assertIsNone(candidate())  # The zero-volume review owns a bound, disputed absence.
+        with self.db:
+            self.db.execute("UPDATE checked SET result='retired' WHERE source='quote_sid'")
+        self.assertEqual(candidate(), (NEXT, self.key))
+
+    def test_history_checks_dated_closes_before_committing_even_one_share(self):
+        self.plan().record([self.key], "daily", "absent", 3600)
+        self.write_close()
+        bar = replace(make_bar(self.key, NEXT), source="market_history")
+        self.feed.history = Mock()
+        with patch("daily_update.market_cap.cached_closes") as secondary:
+            for rows, ref in [([replace(bar, close=10)], {}), ([replace(bar, volume=12344)], {}),
+                              ([bar], {self.key: (11, 12346)}), ([bar], {self.key: (10, 12345)}),
+                              ([bar, bar], {}), ([replace(bar, ticker=self.pref)], {}),
+                              ([replace(bar, day=BASE)], {})]:
+                self.feed.history.return_value = rows
+                secondary.return_value = ref
+                self.job.fill_one(self.db, self.feed, self.schedule, self.now)
+                self.assertIn(self.key, self.job.gaps(self.db, NEXT))
+                self.assertNotEqual(self.db.execute(
+                    "SELECT result FROM checked WHERE source='history'").fetchone()[0], "absent")
+                with self.db:
+                    self.db.execute("DELETE FROM checked WHERE source='history'")
+                remember(self.db, "next_preview", 0)
+            self.feed.history.return_value = [bar]
+            secondary.return_value = {self.key: (11.001, 12345)}
+            self.job.fill_one(self.db, self.feed, self.schedule, self.now)
+        self.assertNotIn(self.key, self.job.gaps(self.db, NEXT))
+
+    def test_history_rechecks_dated_security_and_live_edition_after_network(self):
+        self.plan().record([self.key], "daily", "absent", 3600)
+        bar = replace(make_bar(self.key, NEXT), source="market_history")
+        self.feed.history = Mock(return_value=[bar])
+        with patch.object(ids, "stamp", side_effect=[1, 2]):
+            self.job.fill_one(self.db, self.feed, self.schedule, self.now)
+        self.assertIn(self.key, self.job.gaps(self.db, NEXT))
+        self.job.identities[self.key] = replace(self.job.identities[self.key], sid="new")
+        self.job.fill_one(self.db, self.feed, self.schedule, self.now + timedelta(days=1))
+        self.assertIn(self.key, self.job.gaps(self.db, NEXT))
+
+    def test_fresh_partial_closes_veto_different_daily_prices_before_archive(self):
+        # The updater receives an incomplete trade print before the screener
+        # writes it to disk. Both recovery routes must see that same evidence.
+        fields = packet("AAPL.OQ", "Apple Inc.")["qt"]["usAAPL.OQ"]
+        fields[0], fields[3], fields[5], fields[33], fields[34] = 'v_usAAPL="200', "10", "0", "0", "0"
+        fields[6] = fields[36] = "120"
+        body = ("~".join(fields) + '";').encode()
+        self.feed.closing_batches = [body]
+        bar = replace(make_bar(self.key, NEXT, value=4), volume=1)
+        self.feed.kline = Mock(return_value=[bar])
+        self.feed.history = Mock(return_value=[bar])
+        p = self.plan()
+        p.record([self.key], "quote", "absent", 300)
+        p.record([self.pref], "quote", "empty", 300)
+        p.stock_history(self.feed, NEXT)
+        self.assertEqual(p.checked[self.key, "daily"][0], "mismatch")
+        self.assertIn(self.key, self.job.gaps(self.db, NEXT))
+        p.record([self.key], "daily", "absent", 300)
+        self.job.fill_one(self.db, self.feed, self.schedule, self.now)
+        self.assertIn(self.key, self.job.gaps(self.db, NEXT))
+        self.write_close(price=4, volume=1)
+        self.job.fill_one(self.db, self.feed, self.schedule, self.now + timedelta(hours=7))
+        self.assertIn(self.key, self.job.gaps(self.db, NEXT))
+        self.feed.closing_batches = [body.replace(b"2026-12-28", b"2026-12-29")]
+        self.job.fill_one(self.db, self.feed, self.schedule, self.now + timedelta(hours=14))
+        self.assertNotIn(self.key, self.job.gaps(self.db, NEXT))
+
     def test_old_six_month_wait_is_recovered_only_for_premature_absences(self):
         self.plan().record([self.key], "daily", "absent", 3600)
         ready = int(utc("2026-12-29T12:00").timestamp())

@@ -309,23 +309,62 @@ def mh_code(ticker):
     return symbol.replace("$", ".PR")
 
 
-def parse_mh(data, key, day):
-    rows = []
-    for line in data.splitlines():
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        if row.get("symbol") != mh_code(key) or row.get("is_gap") is not False:
-            continue
-        t = datetime.fromisoformat(row["timestamp"])
-        if not t.tzinfo or t.astimezone(ET).date().isoformat() != day:
-            continue
-        b = make_bar(
-            key, day, *(row[x] for x in ("open", "high", "low", "close", "volume")), "market_history"
-        )
-        if b and b.volume > 0:
-            rows.append(b)
-    return rows
+def parse_mh(data, key, day, *, strict=False):
+    """A one-day query can return an empty session or a single original daily bar."""
+    from decimal import Decimal, InvalidOperation
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("重复字段")
+        return fields
+
+    try:
+        lines = [line for line in data.splitlines() if line.strip()]
+        if not lines:
+            return []
+        # Validate the whole reply before dropping gaps or invalid rows.
+        if len(lines) != 1:
+            raise ValueError("单日日线条数不符")
+        row = json.loads(lines[0], object_pairs_hook=unique_fields, parse_float=Decimal)
+        if not isinstance(row, dict) or row["symbol"] != mh_code(key):
+            raise ValueError("证券代码不符")
+        # The 1d timestamp labels midnight in New York, including over DST.
+        stamp = row["timestamp"]
+        if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.0+)?(?:Z|[+-]\d\d:[0-5]\d)", stamp):
+            raise ValueError("缺少明确的日线时间")
+        local = datetime.fromisoformat(stamp).astimezone(ET)
+        if local.replace(tzinfo=None).isoformat() != day + "T00:00:00":
+            raise ValueError("交易日或日线时刻不符")
+        gap, method = row["is_gap"], row.get("gap_fill_method", 0)
+        if type(gap) is not bool or type(method) is not int or (not gap and method != 0):
+            raise ValueError("非原始日线")
+        volume = row.get("volume")
+        if gap and volume is None:
+            volume = 0
+        if type(volume) not in (int, Decimal) or not 0 <= volume < 2**53 or volume != int(volume):
+            raise ValueError("成交量不符")
+        if "trade_count" in row:
+            count = row["trade_count"]
+            if type(count) is not int or count < 0 or bool(count) != bool(volume):
+                raise ValueError("成交笔数与成交量不符")
+        if gap:
+            if volume:
+                raise ValueError("缺口标记与成交量不符")
+            return []
+        # Check original decimal values before converting to the daily store's doubles.
+        o, h, l, c = (row[k] for k in ("open", "high", "low", "close"))
+        if (not all(type(v) in (int, Decimal) for v in (o, h, l, c))
+                or not 0 < l <= min(o, c) or max(o, c) > h):
+            raise ValueError("日线价格不符")
+        bar = make_bar(key, day, o, h, l, c, volume, "market_history")
+        if not bar:
+            raise ValueError("日线价格不符")
+        return [bar] if volume else []
+    except (KeyError, ValueError, TypeError, OverflowError, RecursionError, InvalidOperation):
+        if strict:
+            raise Unavailable("Market History 单日日线无法核验") from None
+        return []
 
 
 class Feeds:
@@ -539,4 +578,8 @@ class Feeds:
         code = quote(mh_code(key), safe="")
         url = f"https://getmarkethistory.com/api/v1/bars/stocks/us/{code}/1d?start={day}&end={day}"
         data, headers = self.get("Market History", url, delay=31, limit=32768)
-        return parse_mh(data, key, day) if data and headers.get("x-hours") == "regular" else []
+        if not data.strip():
+            return []
+        if headers.get("x-hours") != "regular":
+            raise Unavailable("Market History 未确认常规交易时段")
+        return parse_mh(data, key, day, strict=True)

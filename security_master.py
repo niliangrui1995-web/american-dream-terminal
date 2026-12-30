@@ -99,6 +99,20 @@ def issue_id(ticker, name, category, exchange, start):
     return "US-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
 
 
+def verified_ads(key, issue, day):
+    """A dated correction to the issue description, never a ticker-only exclusion."""
+    # The issuer's Form 20-F cover (section 12(b)) identifies both NYSE lines
+    # as American Depositary Shares. The exchange calls both "Common Stock".
+    # https://www.sec.gov/Archives/edgar/data/925261/000110465926038506/akoa-20251231x20f.htm
+    # Apply from the reviewed edition. Don't reinterpret earlier archived pools.
+    if (key not in ("s:AKO.A", "s:AKO.B") or not issue or not day or day < "2026-12-29"
+            or issue.ticker != key or issue.status or issue.cik != 925261 or issue.exchange_code != "N"
+            or issue.start != "0001-01-01" or issue.category != "equity_candidate"
+            or clean(issue.name) != "embotelladora andina s.a. common stock"):
+        return False
+    return issue.sid == issue_id(key, issue.name, issue.category, issue.exchange_code, issue.start)
+
+
 def parse_sec(blob):
     data = json.loads(blob)
     if data.get("fields") != ["cik", "name", "ticker", "exchange"]:
@@ -404,7 +418,7 @@ def install_windows(db, book):
                           issuer=excluded.issuer,evidence=excluded.evidence""", values)
 
 
-def identify(items, book):
+def identify(items, book, *, day=""):
     from universe import US_DEPOSITARY
 
     for key, row in list(items.items()):
@@ -422,7 +436,8 @@ def identify(items, book):
                                                      venue, start),
                               issuerCik=None, issueStart=start, identityIssue=UNRESOLVED if book else "")
         # Derive this on each edition, after a verified rename or reissue.
-        items[key]["depositary"] = bool(US_DEPOSITARY.search(items[key].get("name") or ""))
+        items[key]["depositary"] = (bool(US_DEPOSITARY.search(items[key].get("name") or ""))
+                                    or verified_ads(key, issue, day))
 
 
 def blocked(book, key, day):

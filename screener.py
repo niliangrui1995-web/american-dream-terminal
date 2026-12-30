@@ -24,7 +24,7 @@ import volume_review
 from price_basis import checked_plan
 import daily_store as store
 from daily_sources import Feeds, Paused, Unavailable
-from screen_data import HOME, atomic, read_json, stocks, sync_closing_quotes, sync_events
+from screen_data import HOME, atomic, read_json, stock_listings, stocks, sync_closing_quotes, sync_events
 from tdx_engine import evaluate
 from strategy_modes import strategies
 
@@ -535,8 +535,11 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
         # never cause a second download of the whole market.
         recheck = quote_gaps(read_json(root / "latest.json"), day) if retry else set()
         quote_identity.migrate(snapshot, root, day, feeds)
-        quotes = sync_closing_quotes(root, day, pool, feeds, progress, batches,
-                                     recheck=recheck, snapshot=snapshot)
+        # Reuse the existing batch even for ADS and issues without a first
+        # candle. They still need dated trade evidence for daily recovery.
+        listings = stock_listings(snapshot, root, include_pending=True) if batches else pool
+        quotes = sync_closing_quotes(root, day, listings, feeds, progress, batches,
+                                     recheck=recheck & pool.keys(), snapshot=snapshot)
         quotes = volume_review.confirmed_quotes(snapshot, day, quotes)
         actions = Actions(root)
         if actions.through < day:

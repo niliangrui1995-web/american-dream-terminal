@@ -72,7 +72,7 @@ def load(root, source, manifest, *, dbfile=DB):
     if same_day:
         listed = {k: dict(id=k, symbol=k[2:], name=r.name, category=ids.trading_category(r))
                   for k, r in same_day.items() if not r.status}
-        expected = stocks(SimpleNamespace(items=listed), root)
+        expected = stocks(SimpleNamespace(items=listed, issues=same_day, directory_day=key), root)
     observed = {}
     samples = {n:{} for n in history.PERIODS}
     pool, quotes, result = {}, {}, []
@@ -111,7 +111,7 @@ def load(root, source, manifest, *, dbfile=DB):
                            status="observed", issues=[]))
     if (not result or len(result) != spec["count"] or not all(len(x) > 1 for x in samples.values())):
         raise ValueError("历史截面条数不符或比较样本不足")
-    qualified = stocks(SimpleNamespace(items=pool), root)
+    qualified = stocks(SimpleNamespace(items=pool, issues=same_day, directory_day=key), root)
     if pool.keys() != qualified.keys():
         rejected = "、".join(sorted(pool.keys()-qualified.keys())[:5])
         raise ValueError(f"{rejected} 不符合历史普通股票池要求")

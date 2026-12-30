@@ -30,6 +30,22 @@ const CYCLES={
 const firstDate=row=>row[8]??row[0];
 const quarterOf=day=>Math.ceil(Number(day.slice(5,7))/3);
 const onlyClose=row=>row[6]?.endsWith('_eod');
+// Check adjacent raw records before adjusting prices or skipping zero-volume days.
+function unchangedCloses(item,source){
+  if(item?.category==='index'||item?.identityIssue||!item?.securityId||
+      !source?.rows||source.id!==item.id||source.securityId!==item.securityId)return null;
+  const matches=new Map(),rows=source.rows;
+  const traded=r=>!r[7]&&!onlyClose(r)&&Number.isFinite(r[5])&&r[5]>0&&
+    Number.isFinite(r[1])&&Number.isFinite(r[2])&&Number.isFinite(r[3])&&r[3]>0&&
+    r[3]<=r[1]&&r[1]<=r[2]&&r[3]<=r[4]&&r[4]<=r[2];
+  for(let i=1;i<rows.length;i++){
+    const r=rows[i],prev=rows[i-1];
+    if(r[1]===r[4]&&r[2]===r[4]&&r[3]===r[4]&&r[4]===prev[4]&&
+        prev[0]<r[0]&&prev[0]>=(item.issueStart||'')&&traded(r)&&traded(prev))
+      matches.set(r[0],prev[0]);
+  }
+  return matches;
+}
 // Apply event factors to daily observations before aggregating or drawing MAs.
 // Entries take effect at the indicated index, so they never affect that day's bar.
 function adjustedDaily(original,ledger,mode){
@@ -186,12 +202,14 @@ class DailyChart{
     this.resize.observe(this.canvas);
     this.bind();
   }
-  install(item,dailyRows){
+  install(item,dailyRows,source){
     if(!item||this.item?.securityId!==item.securityId)this.signals=null;
     this.marketMarker=null;
     this.item=item;this.dailyRows=dailyRows;this.legendKey='';
     this.cycle??='day';
     this.index=item?.category==='index';
+    this.source=source;
+    this.unchanged=unchangedCloses(item,source);
     // Some archives repeat yesterday's price throughout halts. Keep those
     // source records for audit, never draw them as traded candles.
     const traded=!this.index&&dailyRows.some(r=>r[5]===0)?dailyRows.filter(r=>r[5]>0):dailyRows;
@@ -247,7 +265,7 @@ class DailyChart{
     if(!Object.hasOwn(CYCLES,next)||next===this.cycle)return false;
     this.cycle=next;
     this.months=this.ranges[next];
-    if(this.item)this.install(this.item,this.dailyRows);
+    if(this.item)this.install(this.item,this.dailyRows,this.source);
     return true;
   }
   range(months){
@@ -669,6 +687,8 @@ class DailyChart{
     const unit=CYCLES[this.cycle].unit;
     $('dateWindow').innerHTML=icon('calendar',14)+firstDate(this.rows[this.start])+' — '+end+'<span>·　'+this.n+' 根'+unit+'K</span>';
     const msg=[];
+    const note=this.cycle==='day'&&active>0&&this.unchanged?.get(r[0])===this.rows[active-1][0]?
+      '源日线四价同前收，逐笔成交价可能不同':'';
     if(this.index&&this.rows.slice(this.start,this.start+this.n).some(onlyClose))msg.push('含仅收盘点位');
     if(!this.index&&this.conflictWarning)msg.push(this.conflictWarning);
     if(!this.index&&this.actionWarning)msg.push(this.actionWarning);
@@ -676,10 +696,11 @@ class DailyChart{
     if(this.omitted)msg.push('已略过 '+this.omitted+' 条零成交记录');
     else if(this.index&&this.rows.some(b=>b[7]))msg.push('部分收盘待复核');
     else if(this.item.count<100)msg.push('历史 '+this.item.count+' 日');
-    const flags=$('flags');
-    flags.title=flags.textContent=msg.join(' · ');flags.classList.toggle('warn',!!msg.length);
     const tip=$('hover');
     tip.hidden=!cursor||!this.prefs.tooltip;
+    if(note&&tip.hidden&&(cursor||r[0]===this.item.last&&r[0]===window.asof))msg.push(note);
+    const flags=$('flags');
+    flags.title=flags.textContent=msg.join(' · ');flags.classList.toggle('warn',!!msg.length);
     if(!tip.hidden){
       const pair=(k,v,cls='')=>'<p><span>'+k+'</span><b class="'+cls+'">'+v+'</b></p>';
       const warning=onlyClose(r)?'仅收盘点位，缺完整四价':r[7]?(this.index?'收盘点位待复核':'零成交量记录'):
@@ -696,7 +717,7 @@ class DailyChart{
         pair('涨跌幅',percent(pct),trend(pct))+
         (this.index?'':pair('成交量',volume(r[5])))+
         (hasVol?pair('20'+unit+'均量',volume(this.volMA[active])):'')+
-        (warning?'<small>'+warning+'</small>':'')+signalInfo;
+        (warning?'<small>'+warning+'</small>':'')+(note?'<small>'+note+'</small>':'')+signalInfo;
       const margin=W<550?8:16;
       const onLeft=x>(right+margin)/2;
       const belowMA=($('maLegend').offsetHeight||20)+20;
