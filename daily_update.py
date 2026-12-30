@@ -55,6 +55,43 @@ def priority_stock(owner, key, *, issue=None):
     return category in ("equity_candidate", "other")
 
 
+def _gap_message(day, missing, empty, held, disputed):
+    if not day:
+        message = "尚无已收盘交易日"
+    elif missing:
+        message = f"{len(missing):,} 个标的暂无有效日线"
+    elif empty:
+        message = "已核对可用日线"
+    else:
+        message = "日线已更新至最近收盘"
+    if held:
+        message += f" · 其中 {len(held):,} 个证券身份待核实，已暂停写入"
+    if disputed:
+        message += f" · 零成交待核 {len(disputed):,} 个"
+    return message
+
+
+def recheck_absences(snapshot, status, root):
+    """The screen can archive a trade after report(), even in an offline migration."""
+    day = status.get("day")
+    empty, halted = set(status.get("emptySymbols", ())), set(status.get("haltedSymbols", ()))
+    if not (empty or halted) or not day or day != snapshot.directory_day:
+        return status
+    prints = session_evidence.dated_prints(root, day, snapshot.issues, empty | halted)
+    traded = {k for k, row in prints.items() if row["volume"] > 0}
+    if not traded:
+        return status
+    # Reopen only disputed absences. There is still no bar. Do not change the
+    # run timestamp, retry budget, coverage, or any other updater diagnostics.
+    missing = sorted(set(status["missingSymbols"]) | traded)
+    empty -= traded
+    message = _gap_message(day, missing, empty, status.get("identityHolds"),
+                           (status.get("review") or {}).get("zeroPending"))
+    return dict(status, emptySymbols=sorted(empty), empty=len(empty), haltedSymbols=sorted(halted - traded),
+                missingSymbols=missing, missing=len(missing), message=message,
+                phase="partial" if status["phase"] == "current" else status["phase"])
+
+
 @lru_cache(maxsize=64)
 def history_release(day):
     # https://getmarkethistory.com/docs/guides/historical-stock-market-data/
@@ -97,8 +134,9 @@ class SessionPlan:
             # A later positive close still reopens the retry and reporting path.
             self.disputed_empty = (bound - accepted) & self.missing
             for key in empty - bound:
-                # A receipt issued for a retired security cannot defer this one's retry.
-                self.checked[key, "quote"] = ("mismatch", 0)
+                # Retry this listing immediately. The previous issuer's zero
+                # is not a conflicting observation of the current security.
+                self.checked[key, "quote"] = ("unbound", 0)
 
     def want(self, source, kind="s"):
         def due(key):
@@ -138,6 +176,8 @@ class SessionPlan:
                                      for d, k, _, _, at in receipts])
         for _, k, _, _, at in receipts:
             self.checked[k, source] = result, at
+            if source == "quote" and result == "empty":
+                self.checked[k, "quote_sid"] = getattr(self.owner.identities.get(k), "sid", ""), at
 
     def save(self, rows, *, before_commit=None):
         return self._append((r for r in rows if r.ticker not in self.prior_only), before_commit)
@@ -159,7 +199,7 @@ class SessionPlan:
             LOG.warning("%s %s %s", self.day, name, type(exc).__name__)
         self.issues.add(name)
 
-    def stocks(self, client, latest, *, audit=False):
+    def stocks(self, client, latest, *, audit=False, next_check=None):
         targets = self.want("quote")
         cached = (self.day > self.owner.baseline["s"] and bool(self.missing & self.universe["s"])
                   and (client.cache / (self.day + ".parquet")).is_file())
@@ -215,9 +255,24 @@ class SessionPlan:
                 unresolved = (set(keys) & self.missing) - empty
                 retry = 3600 if self.age < 8 * 3600 else 12 * 3600
                 rejected = (unresolved - batch.keys()) | (unresolved & getattr(client, "rejected_quotes", set()))
-                self.record((k for k in rejected if self.checked.get((k, "quote"), ("",))[0] != "empty"),
-                            "quote", "mismatch", retry)
-                self.record(unresolved - rejected, "quote", "absent", retry)
+                # No answer for this date can only defer an existing, paired
+                # receipt. Never bind an old unverified zero to today's issuer.
+                retained = set()
+                if isinstance(client, Feeds):
+                    for k in (unresolved - rejected) & client.unanswered_quotes:
+                        result, at = self.checked.get((k, "quote"), ("", 0))
+                        if result == "mismatch":
+                            rejected.add(k)
+                        elif (result == "empty" and batch[k] and batch[k].sid
+                              and self.checked.get((k, "quote_sid")) == (batch[k].sid, at)):
+                            retained.add(k)
+                if retained:
+                    # An unanswered call is not a new zero. Keep the next
+                    # scheduled opportunity to receive a real correction.
+                    delay = min(retry, next_check - self.stamp) if next_check else retry
+                    self.record(retained, "quote", "empty", delay)
+                self.record(rejected, "quote", "mismatch", retry)
+                self.record(unresolved - rejected - retained, "quote", "absent", retry)
             except ISSUES as exc:
                 self.failed("收盘报价", exc)
 
@@ -233,7 +288,7 @@ class SessionPlan:
                 if source == "daily" and result in ("absent", "invalid") and k in self.missing
                 and self.stamp < retry < cutoff + DAILY_BACKOFF
                 and self.checked.get((k, "late_daily"), ("", 0))[1] <= self.stamp
-                and self.checked.get((k, "quote"), ("",))[0] in ("absent", "mismatch")
+                and self.checked.get((k, "quote"), ("",))[0] in ("absent", "mismatch", "unbound")
                 and k not in self.halted and not self.owner.blocked(k, self.day)}
 
     def stock_history(self, client, latest, *, late_only=False, expected=None):
@@ -757,7 +812,8 @@ class DailyUpdater:
                         cta_review.check(current_plan, client, review, step)
                     for p in plans:
                         self.show(phase="loading", message=f"{p.day} · 检查股票和指数")
-                        p.stocks(client, latest, audit=audit and p.day == latest)
+                        p.stocks(client, latest, audit=audit and p.day == latest,
+                                 next_check=times[step] if step < len(times) else None)
                         p.indices(client)
                     if plans:
                         self.show(message="正在核对指数发布情况")
@@ -1211,25 +1267,13 @@ class DailyUpdater:
                 retry = min(retry or at, at)
         upcoming = next((t for t in times if t > stamp), next_time)
         self.next_tick = min(upcoming, retry or next_time)
-        if not latest:
-            message = "尚无已收盘交易日"
-        elif open_keys:
-            message = f"{len(open_keys):,} 个标的暂无有效日线"
-        elif empty:
-            message = "已核对可用日线"
-        else:
-            message = "日线已更新至最近收盘"
-        if held:
-            message += f" · 其中 {len(held):,} 个证券身份待核实，已暂停写入"
-        if disputed:
-            message += f" · 零成交待核 {len(disputed):,} 个"
         self.show(
             day=latest,
             checked=stamp,
             retry=retry if retry and retry < next_time else None,
             phase="error" if issues else "partial" if open_keys else "current",
             error="、".join(issues[:3]) + " 暂不可用" if issues else "",
-            message=message,
+            message=_gap_message(latest, open_keys, empty, held, disputed),
             empty=len(empty),
             missing=len(open_keys),
             stocks=len(self.universe["s"] - missing - inactive - disputed),

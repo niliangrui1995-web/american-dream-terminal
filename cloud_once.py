@@ -24,7 +24,7 @@ import close_preview
 import close_review
 import company_logos
 import daily_store as store
-from daily_update import DailyUpdater, calendar, checkpoints
+from daily_update import DailyUpdater, calendar, checkpoints, recheck_absences
 from intraday import schedule as market_hours
 import market_cap
 from market_paths import DATA, ROOT
@@ -338,11 +338,11 @@ def update_once(snapshot, now, *, offline=False, cap_source=None):
         if offline:
             raise
         progress["pendingReviews"][status["day"]] = ["等待拆股和分红清单覆盖当日"]
-        status["pendingReviews"] = progress["pendingReviews"]
-        save_json(path, progress)
-        return snapshot, status, pending
+        screen = pending
+    else:
+        progress["pendingPublish"] = dict(day=status["day"], signature=screen.result["signature"])
+    status = recheck_absences(snapshot, status, DATA / "screening")
     status["pendingReviews"] = progress["pendingReviews"]
-    progress["pendingPublish"] = dict(day=status["day"], signature=screen.result["signature"])
     save_json(path, progress)
     return snapshot, status, screen
 

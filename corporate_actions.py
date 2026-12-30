@@ -14,7 +14,7 @@ from math import isclose, isfinite, log, prod
 import duckdb
 import numpy as np
 
-from screen_data import EVENT_FILES, HOME, read_json
+from screen_data import EVENT_FILES, HOME, cash_version_day, event_info
 from universe import source_symbol
 
 
@@ -64,8 +64,9 @@ class Actions:
         self.approved = set()
         self.manual, self.adjusted = set(), set()
         self.ratios = {}
-        self.info = read_json(folder / "events.json", {})
+        self.info = event_info(folder)
         self.through = self.info.get("through", "")
+        self.uncertain_cash = set()
         if not self.through:
             return
         with duckdb.connect(config={"threads": 2}) as db:
@@ -207,6 +208,12 @@ class Actions:
         for file in ("review.csv", "event_review.csv"):
             for r in read_table(folder / file):
                 self.flags[r["symbol"]].append(r)
+        # A legacy UTC date or a dividend file ahead of the split file can
+        # straddle a change in share units. Do not guess the cash multiplier.
+        cash_day = cash_version_day(self.info)
+        if cash_day > self.through:
+            self.uncertain_cash = {key for key, changes in self.splits.items()
+                                   if any(self.through < d <= cash_day for d in changes)}
 
     def cash_units(self, key, last):
         """Convert per-share cash at the ledger horizon to the final bar's units.
@@ -215,6 +222,8 @@ class Actions:
         This conversion uses the actual share ratio, not a correction made
         to an already partially adjusted series. Never project a future event.
         """
+        if key in self.uncertain_cash:
+            return 0.  # factors() holds only dividends that depend on these units.
         return prod(self.ratios.get((key, day), ratio)
                     for day, ratio in self.splits.get(key, {}).items()
                     if last < day <= self.through)

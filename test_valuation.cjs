@@ -264,6 +264,14 @@ test('the headline ignores stale promises, caches by ID and reprices only with n
   install(stock,true);tick();assert.ok(trigger.hidden);
   install(stock);view.reset();tick();
   assert.equal(calls.length,0);
+  // A prior snapshot can overstate the action cutoff across a reverse split.
+  const preview={...stock,quoteDay:'2026-12-30',last:'2026-12-30',close:3.17,
+    previewRow:['2026-12-30',3.29,3.29,3.17,3.17,1000,'tencent',false],
+    confirmed:{...stock,last:'2026-12-29',quoteDay:'2026-12-29',close:.16}};
+  const showPreview=()=>view.install(preview,11,'a',preview.last,false,{...ledger,through:preview.last});
+  install(stock);showPreview();tick();
+  assert.ok(trigger.hidden);
+  assert.equal(calls.length,0);
   const old={...stock,securityId:'old'};
   install(old);tick();view.reset();
   install(stock);tick();
@@ -297,6 +305,12 @@ test('the headline ignores stale promises, caches by ID and reprices only with n
   assert.match(calls[4].url,/reported$/);
   calls[4].resolve(reply(stock,'reported',apple));
   await drain();
+  showPreview();tick();await drain();
+  assert.ok(trigger.hidden);
+  assert.equal(calls.length,5);
+  install(stock);tick();await drain();
+  assert.equal(trigger.hidden,false);
+  assert.equal(show()[0],'38.54');
   view.reset();
   assert.ok(trigger.hidden);
 });

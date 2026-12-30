@@ -593,6 +593,44 @@ test('archive uses raw prices of requested day only, ignores newer regularMarket
   assert.equal(split.summaries.regular.last.value,1.5);
   assert.equal(split.summaries.regular.pct,null);
 });
+test('a legacy action cutoff cannot turn a raw closing preview into a historical comparison',()=>{
+  const [,base,day,later]=model.calendar([28,29,30,31].map(n=>hours('2026-12-'+n)));
+  const previewRow=[day.day,3.29,3.29,3.17,3.17,1000,'tencent',false];
+  const stock={...t,previewRow,last:day.day,quoteDay:day.day,close:3.17,pair:[day.day,3.17,null,null,'pending']};
+  const rows=[[base.previous,.15,.15,.15,.15,20],[base.day,.16,.16,.16,.16,30],previewRow];
+  const history=reply([[base.open,.16],[day.open-60,3.2],[day.open,3.29],[day.close+60,3.18]],
+    {regularTime:later.close,previous:3.17},'recent',later.end);
+  for(const through of [base.day,day.day]){
+    const ledger={through,events:[],blocked:[]};
+    const out=decode(history,stock,day,rows,ledger);
+    assert.equal(out.base.previous,null);
+    assert.equal(out.summaries.pre.pct,null);
+    assert.equal(out.summaries.regular.pct,null);
+    assert.equal(out.summaries.regular.last.value,3.17);
+    assert.equal(out.summaries.post.ref,3.17);
+    assert.equal(decode(history,stock,base,rows,ledger).base.previous,.15);
+  }
+});
+test('a preview cannot compare across a split even when the live feed repeats the old close',()=>{
+  const [base,day]=model.calendar([hours('2026-12-29'),hours('2026-12-30')]);
+  const previewRow=[day.day,3.29,3.29,3.17,3.17,1000,'tencent',false];
+  const stock={...t,previewRow,last:day.day,quoteDay:day.day,close:3.17,pair:[day.day,3.17,null,null,'pending']};
+  const rows=[[base.day,.16,.16,.16,.16,30],previewRow];
+  for(const feed of ['yahoo','nasdaq']){
+    const points=feed==='yahoo'?[[day.open-60,3.20],[day.open,3.29],[day.close+60,3.18]]:
+      [[(day.wall+34140)*1000,'9:29 AM ET',3.20],[(day.wall+34200)*1000,'9:30 AM ET',3.29],
+       [(day.wall+57660)*1000,'4:01 PM ET',3.18]];
+    const current=reply(points,{regularTime:day.close,regular:3.17,previous:.16},feed,day.close+120);
+    const out=decode(current,stock,day,rows);
+    assert.equal(out.base.confirmedPrevious,false);
+    assert.equal(out.summaries.pre.pct,null);
+    assert.equal(out.summaries.regular.pct,null);
+    assert.equal(out.points.regular[0].value,3.29);
+    assert.equal(out.summaries.regular.last.value,3.17);
+    assert.equal(out.summaries.post.ref,3.17);
+    assert.ok(out.summaries.post.pct>0);
+  }
+});
 test('penny price discrepancies and binary rounding are not reported as real price moves',()=>{
   const row=reply([[s.close+60,.02]],{regular:.02,regularTime:s.close,previous:.02});
   assert.throws(()=>decode(row,{...t,close:.01}),/收盘价/);

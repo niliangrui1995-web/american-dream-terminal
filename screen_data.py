@@ -1,6 +1,6 @@
 """Dated closing quotes and corporate actions for the US market."""
 import csv
-from datetime import date, datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 from functools import lru_cache
@@ -13,7 +13,7 @@ import time
 
 from daily_sources import ET, Unavailable, qq_code, quote_matches
 from market_paths import ROOT
-from market_sessions import session_close
+from market_sessions import session_close, sessions
 import security_master as identities
 from universe import US_DEPOSITARY
 
@@ -221,10 +221,66 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
     return records
 
 
+def _event_time(stamp):
+    """Old manifests kept just the UTC date. Only midnight is guaranteed."""
+    if not isinstance(stamp, str):
+        raise ValueError("公司行动文件时间无效")
+    if re.fullmatch(r"\d{4}-\d\d-\d\d", stamp):
+        return datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc)
+    if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?"
+                        r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", stamp):
+        raise ValueError("公司行动文件缺少有效时区或时间")
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+@lru_cache(maxsize=32)
+def _event_close(stamp):
+    instant = _event_time(stamp)
+    # sessions() includes the end of the preceding year. Use the actual
+    # exchange close here, not the extra delay for requesting daily bars.
+    for day, close in reversed(sessions(f"{instant.year:04d}-01-01", instant.year)):
+        if close <= instant:
+            return day
+    raise ValueError("公司行动时间超出交易日历")
+
+
+def _event_coverage(files, hashes):
+    # Only this exact, separately audited historical pair is known to cover
+    # the early close on Dec 24 even though the split file changed earlier.
+    if hashes == {
+        "stock_split_events": "ba55df05229508a282f610c8aa141c4070a799d84fd10027f2def79721446ea5",
+        "stock_dividend_events": "7cb5c05ffcd3df4be305482165acb044ff7dd14fb103c37c3d16e8bc7feef2cd",
+    } and all(files[k][:10] == d for k, d in zip(EVENT_FILES, ("2026-12-24", "2026-12-27"))):
+        return "2026-12-24"
+    return min(_event_close(files[key]) for key in EVENT_FILES)
+
+
+def event_info(folder):
+    """Apply the same coverage ceiling to live, cached and offline readers."""
+    info = read_json(folder / "events.json", {})
+    if "files" not in info:  # Independent ledgers specify their own audited through day.
+        return info
+    limit = _event_coverage(info["files"], info["hashes"])
+    info["through"] = min(info["through"], limit)
+    if info.get("finalCheck", "") > info["through"]:
+        info.pop("finalCheck")
+    return info
+
+
+def cash_version_day(info):
+    """Latest possible share basis of the dividend data, including old date-only files."""
+    if "files" not in info:
+        return info["through"]
+    stamp = info["files"]["stock_dividend_events"]
+    # A split may already be effective before that day's ledger is complete.
+    # This is an upper bound for withholding ambiguous cash, never for coverage.
+    return stamp if len(stamp) == 10 else _event_time(stamp).astimezone(ET).date().isoformat()
+
+
 def sync_events(root, day, feeds, *, final=False):
     """Only replace complete files verified against the supplier manifest."""
     source = root / "sources"
-    info = read_json(source / "events.json", {})
+    info = event_info(source)
     if not feeds:
         return info
     existing = {key: source / (key + ".parquet") for key in EVENT_FILES}
@@ -234,14 +290,17 @@ def sync_events(root, day, feeds, *, final=False):
             and hashes_now == info.get("hashes") and (not final or info.get("finalCheck") == day)):
         return info
     manifest = json.loads(feeds.get("公司行动清单", FEED + "spec.json")[0])
-    dates, hashes, changes = {}, {}, {}
+    stamps, hashes, changes = {}, {}, {}
     for key in EVENT_FILES:
         rel = "US/" + key + ".parquet"
         path = source / (key + ".parquet")
         checksum = manifest["hashes"][rel]
-        dates[key] = date.fromisoformat(manifest["files"][rel][:10]).isoformat()
-        if dates[key] < info.get("files", {}).get(key, ""):
+        stamp = manifest["files"][rel]
+        instant = _event_time(stamp)
+        old = info.get("files", {}).get(key)
+        if old and instant < _event_time(old):
             raise Unavailable("公司行动数据源版本回退")
+        stamps[key] = stamp if len(stamp) == 10 else instant.isoformat().replace("+00:00", "Z")
         hashes[key] = checksum
         if hashes_now.get(key) == checksum:
             continue
@@ -257,8 +316,8 @@ def sync_events(root, day, feeds, *, final=False):
         if not reuse:
             atomic(cached, blob)
         changes[path] = blob
-    through = min(dates.values())
-    verified = dict(through=through, files=dates, hashes=hashes)
+    through = _event_coverage(stamps, hashes)
+    verified = dict(through=through, files=stamps, hashes=hashes)
     if final and through >= day:
         verified["finalCheck"] = day
     if verified == info and not changes:

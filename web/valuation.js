@@ -338,7 +338,8 @@ window.valuationView=(()=>{
       if(state===selection)render();
     }
     function install(t,version,revision,asof,conflict,ledger){
-      if(!eligible(t)||!ledger||!ledger.through||ledger.through<t.last||t.last!==asof||t.quoteDay!==asof||!numeric(t.close)||t.close<=0||conflict){
+      if(!eligible(t)||t.previewRow||!ledger||!ledger.through||ledger.through<t.last||
+          t.last!==asof||t.quoteDay!==asof||!numeric(t.close)||t.close<=0||conflict){
         reset();return;
       }
       clearTimeout(timer);

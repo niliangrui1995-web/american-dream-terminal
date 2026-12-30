@@ -204,27 +204,41 @@ def quote_matches(issue, day, key, code, suffix, label, *, english=""):
             and (not english.strip() or _issuer_name(english) in (local, remote)))
 
 
-def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=None):
+def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=None, unanswered=None):
     """Use only the regular close fields and its ET timestamp, never after-hours prices."""
     day = close.astimezone(ET).date().isoformat()
     bars, empty, observed = [], set(), {}
     rejected = set() if rejected is None else rejected
+    if unanswered is not None:
+        unanswered.update(mapping.values())
     for line in data.decode("gb18030", errors="replace").splitlines():
         fields = line.split("~")
-        if len(fields) < 37 or fields[35] != "USD":
-            continue
         label = fields[0].partition('="')[0]
         if not label.startswith("v_us"):
             continue
         code = label[4:]
         key = mapping.get(code)
-        name, _, exchange = fields[2].rpartition(".")
         if not key:
             continue
+        # A rolling quote endpoint can omit the symbol or already report a
+        # different trading date. Neither is a correction of a prior receipt.
+        # Count even a partial or malformed target-day row, in either order.
         try:
             stamp = datetime.strptime(fields[30], "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
+        except (IndexError, ValueError):
+            if unanswered is not None:
+                unanswered.discard(key)
+            continue
+        if stamp.date().isoformat() != day:
+            continue
+        if unanswered is not None:
+            unanswered.discard(key)
+        if len(fields) < 37 or fields[35] != "USD":
+            continue
+        name, _, exchange = fields[2].rpartition(".")
+        try:
             volume = float(fields[6])
-            if stamp.date().isoformat() != day or stamp < close or volume != float(fields[36]):
+            if stamp < close or volume != float(fields[36]):
                 continue
             if (name != code or exchange not in ("N", "OQ", "AM", "A", "P", "Z", "F", "OB", "B", "O")
                     or (len(fields) > 56 and fields[56] != "GP")
@@ -429,6 +443,7 @@ class Feeds:
         self.blocked = set()
         self.closing_batches = []
         self.rejected_quotes = set()
+        self.unanswered_quotes = set()
         self.rejected_daily = set()
 
     def close(self):
@@ -537,6 +552,7 @@ class Feeds:
         return body
 
     def quotes(self, issues, close, *, archived=None):
+        self.unanswered_quotes.clear()
         mapping = {code: key for key in issues if (code := qq_code(key))}
         if len(mapping) != sum(bool(qq_code(key)) for key in issues):
             raise ValueError("不同证券映射到相同腾讯代码")
@@ -547,7 +563,7 @@ class Feeds:
         if not data.lstrip().startswith((b"v_us", b"v_pv_none_match")):
             raise Unavailable("收盘字段格式不符")
         result = parse_quotes(data, close, mapping, issues=issues, rejected=self.rejected_quotes,
-                              archived=archived)
+                              archived=archived, unanswered=self.unanswered_quotes)
         # Never replace the archived counterexample with the rejected line.
         # Keep the rest of the batch and the per-key veto for this pass.
         refused = {("v_us" + code).encode() for code, key in mapping.items() if key in self.rejected_quotes}

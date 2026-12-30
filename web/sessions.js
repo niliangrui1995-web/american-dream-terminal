@@ -100,7 +100,10 @@ window.marketSessions=(()=>{
       series.regularTime<=Math.min(s.close+1800,received)&&positive(series.regular)?series.regular:null;
     if(positive(published)&&official&&!agree(published,official))throw Error('两份收盘价不符');
     const close=cleanPrice(published)??cleanPrice(official);
-    if(!s.previous||s.previous<(t.issueStart||'')||s.previous<(t.first||'')||held(t,s.previous,s.day))
+    // A feed can repeat the unadjusted prior close and an old ledger can
+    // overstate coverage. Only the preview's same-day close is a safe reference.
+    if(s.day===t.previewRow?.[0]||!s.previous||s.previous<(t.issueStart||'')||
+       s.previous<(t.first||'')||held(t,s.previous,s.day))
       return {close,previous:null,conflict:false,confirmedPrevious:false};
     // A five-day chart's previousClose refers only to its newest day. Do not
     // apply it to earlier sessions. During pre-market the quote can be yesterday's.

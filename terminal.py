@@ -157,8 +157,14 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/update/status":
             if self.server.updater is None:
                 return self.problem(503, "自动更新未启用")
+            from daily_update import recheck_absences
             update = self.server.updater.status()
             state = self.server.screen.state(data, update.get("day"))
+            if not update.get("running"):
+                try:
+                    update = recheck_absences(data, update, self.server.screen.root)
+                except (OSError, ValueError, AttributeError, RecursionError):
+                    return self.problem(503, "收盘凭据暂不可读，无法确认无成交或停牌状态")
             return self.respond(encode(dict(update, version=data.version, screening=state,
                                     identityRevision=str(data.issue_stamp),
                                     priorRevision=getattr(data, "prior_revision", ""),

@@ -16,6 +16,10 @@ from unittest.mock import Mock, patch
 
 import cloud_blocks as blocks
 import cloud_once as once
+from daily_update import SessionPlan
+from market_sessions import session_close
+from screen_data import market_close
+import security_master as ids
 
 
 class BlockTests(unittest.TestCase):
@@ -525,6 +529,49 @@ class OneShotTests(unittest.TestCase):
                                dict(pendingReviews={}, lastSuccess=dict(saved, **change)))
                 _, status, _ = once.update_once(self.snap, now, offline=True)
                 self.assertEqual(status["checked"], stamp - expected)
+
+    def test_screen_archive_reopens_only_the_matching_no_trade_receipt(self):
+        now = self.offline_fixture()
+        prior = "2026-12-23"
+        gaps = ["s:B", "s:C", "s:D"]
+        self.snap.original.update({key: {"last": prior} for key in gaps})
+        self.snap.issues = ids.observe(self.snap.dbfile, self.day, {
+            key: dict(name="Example " + key[2:], category="equity_candidate", exchange_code="Q")
+            for key in self.snap.original})
+        self.snap.issue_stamp = ids.stamp(self.snap.dbfile)
+        for key, issue in self.snap.issues.items():
+            self.snap.items[key] = dict(self.snap.original[key], id=key, securityId=issue.sid)
+        with once.store.connect(self.snap.dbfile, write=True) as db:
+            plan = SessionPlan(once.DailyUpdater(self.snap, lambda: None), db, self.day,
+                               session_close(self.day), now, None)
+            plan.record(gaps, "quote", "empty", 6 * 3600)
+        before = once.closed_status(self.snap, now)
+        self.assertEqual(before["emptySymbols"], gaps)
+        stamp = int(now.timestamp())
+        counters = dict(requests=17, added=1, checked=stamp, retry=stamp + 900)
+
+        def update(job, at):
+            job.show(**dict(before, **counters))
+            return True
+
+        def screen(*args, **kwargs):
+            # The archive's filename and as-of date alone cannot date the last trade.
+            records = {key[2:]: dict(asof=self.day, time=market_close(self.day), price=11., volume=113,
+                                     source="tencent_us", securityId=self.snap.issues[key].sid)
+                       for key in gaps}
+            records["C"]["time"] = market_close(prior)
+            records["D"]["securityId"] = "retired"
+            once.save_json(self.screen.root / "closing_quotes" / (self.day + ".json"), records)
+            return self.screen
+
+        self.enterContext(patch.object(once.DailyUpdater, "run", autospec=True, side_effect=update))
+        self.enterContext(patch.object(once.market_cap, "ensure_backup"))
+        self.enterContext(patch.object(once, "screen_once", side_effect=screen))
+        _, status, _ = once.update_once(self.snap, now)
+        self.assertEqual((status["missingSymbols"], status["emptySymbols"]), (["s:B"], ["s:C", "s:D"]))
+        self.assertEqual((status["missing"], status["empty"], status["phase"]), (1, 2, "partial"))
+        self.assertEqual(status["message"], once.closed_status(self.snap, now)["message"])
+        self.assertEqual({k: status[k] for k in counters}, counters)
 
     def test_same_day_empty_cap_batch_cannot_displace_verified_values(self):
         sender = Mock()
