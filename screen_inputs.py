@@ -265,7 +265,8 @@ def screen_identity(snapshot, root=HOME, source=INPUT):
     files += [Path(__file__).with_name(n + ".py") for n in (
         "screener", "screen_inputs", "daily_store", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
         "tencent_caps",
-        "security_master", "price_basis", "point_in_time", "close_review", "volume_review", "verify_screen", "universe",
+        "security_master", "listing_continuity", "price_basis", "point_in_time", "close_review", "volume_review",
+        "verify_screen", "universe",
         "market_sessions", "session_evidence", "screen_publication", "screen_review", "zero_review", "strategy_modes",
         "quote_identity", "verify_rules")]
     # A Git checkout resets mtimes even on a UI-only release. Read editable

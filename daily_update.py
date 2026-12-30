@@ -23,6 +23,8 @@ import zero_review
 UTC = timezone.utc
 LOG = logging.getLogger("daily")
 RETRIES = (20 * 60, 45 * 60, 90 * 60, 3 * 3600, 6 * 3600, 12 * 3600, 24 * 3600)
+DAILY_BACKOFF = 6 * 3600
+RECHECK = ("absent", "mismatch", "invalid")
 ISSUES = (Unavailable, KeyError, ValueError, TypeError, IndexError, OverflowError, duckdb.Error)
 
 
@@ -42,6 +44,20 @@ def remember(db, name, value):
         db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (name, str(value)))
 
 
+def priority_stock(owner, key):
+    # The screen also admits ordinary issuers with an ambiguous description.
+    issue = getattr(owner, "identities", {}).get(key)
+    category = identities.trading_category(issue) if issue else owner.directory[key]["category"]
+    return category in ("equity_candidate", "other")
+
+
+def history_release(day):
+    # https://getmarkethistory.com/docs/guides/historical-stock-market-data/
+    # This is a retry hint, never a reason to accept a different session.
+    midnight = datetime.fromisoformat(day).replace(tzinfo=UTC)
+    return int((midnight + timedelta(days=1, hours=12)).timestamp())
+
+
 class SessionPlan:
     """Delivery receipts for one session. Never use 'latest day' as a global success marker."""
 
@@ -59,41 +75,49 @@ class SessionPlan:
         self.references = []
         self.universe = owner.universe
         self.missing = owner.gaps(db, day)
-        self.halted = session_evidence.confirmed(db, day, owner.identities) & self.missing
+        accepted, halted = session_evidence.no_trade(
+            db, day, owner.identities, root=owner.data_root / "screening")
+        self.halted = halted & self.missing
+        self.disputed_empty = set()
         self.checked = {
             (r["ticker"], r["source"]): (r["result"], r["retry"])
             for r in db.execute("SELECT * FROM checked WHERE day=?", (day,))
         }
         empty = {k for (k, source), (result, _) in self.checked.items()
                  if source == "quote" and result == "empty"}
-        if empty:
-            for key in empty - session_evidence.confirmed_empty(db, day, owner.identities):
+        if empty - accepted:
+            bound = session_evidence.confirmed_empty(db, day, owner.identities)
+            # Keep the original receipt for independent zero-volume review.
+            # A later positive close still reopens the retry and reporting path.
+            self.disputed_empty = (bound - accepted) & self.missing
+            for key in empty - bound:
                 # A receipt issued for a retired security cannot defer this one's retry.
                 self.checked[key, "quote"] = ("mismatch", 0)
 
     def want(self, source, kind="s"):
-        return {
-            key
-            for key in self.missing - self.halted
-            if key[0] == kind and (self.checked.get((key, source), ("", 0))[1] <= self.stamp or
-                                   self.checkpoint and self.checked.get((key, source), ("",))[0] in ("absent", "mismatch"))
-            and not self.owner.blocked(key, self.day)
-        }
+        def due(key):
+            if key in self.disputed_empty:
+                return source == "quote" and self.checkpoint
+            result, retry = self.checked.get((key, source), ("", 0))
+            return retry <= self.stamp or (self.checkpoint and result in RECHECK)
+
+        return {key for key in self.missing - self.halted
+                if key[0] == kind and due(key) and not self.owner.blocked(key, self.day)}
 
     def equity_candidate(self, key):
-        observed = getattr(self.owner, "identities", {}).get(key)
-        category = identities.trading_category(observed) if observed else self.owner.directory[key]["category"]
-        return category == "equity_candidate"
+        return priority_stock(self.owner, key)
 
     def priority_gap(self, key):
         return (self.finalizing and key not in self.halted and not self.owner.blocked(key, self.day) and
                 (key.startswith("i:") or self.equity_candidate(key))
-                and self.checked.get((key, "quote"), ("",))[0] != "empty")
+                and (key in self.disputed_empty or self.checked.get((key, "quote"), ("",))[0] != "empty"))
 
     def record(self, keys, source, result, seconds):
         keys = set(keys) & self.missing
+        if source == "quote":
+            keys -= self.disputed_empty
         receipts = [(self.day, k, source, result, self.stamp + (
-            min(seconds, 1800) if result in ("absent", "mismatch") and self.priority_gap(k) else seconds)) for k in keys]
+            min(seconds, 1800) if result in RECHECK and self.priority_gap(k) else seconds)) for k in keys]
         with self.db:
             self.db.executemany(
                 "INSERT OR REPLACE INTO checked VALUES(?,?,?,?,?)",
@@ -110,7 +134,8 @@ class SessionPlan:
 
     def save(self, rows):
         n = store.append(self.db, self.day,
-                         (r for r in rows if not self.owner.blocked(r.ticker, self.day)
+                         (r for r in rows if r.ticker not in self.disputed_empty
+                          and not self.owner.blocked(r.ticker, self.day)
                           and (r.volume is None or r.volume > 0)), self.missing,
                          book=self.owner.identities)
         self.added += n
@@ -126,17 +151,20 @@ class SessionPlan:
 
     def stocks(self, client, latest, *, audit=False):
         targets = self.want("quote")
-        if not targets and not audit:
+        cached = (self.day > self.owner.baseline["s"] and bool(self.missing & self.universe["s"])
+                  and (client.cache / (self.day + ".parquet")).is_file())
+        if not targets and not audit and not cached:
             return
         eligible = {k for k in self.universe["s"] if not self.owner.blocked(k, self.day)
                     and self.owner.first_seen.get(k, "") <= self.day}
-        # Outside the independent overnight check, only a completely new day
-        # may request a market file. Keep the successful file for later checks.
-        if eligible and (audit or (targets == eligible and self.attempt == 1)):
+        # A successful file can predate a reviewed identity or a newly listed
+        # symbol. Reuse the full mapping, even during a quote retry cooldown.
+        request_file = audit or (targets == eligible and self.attempt == 1)
+        if eligible and (request_file or cached):
             try:
                 self.references = close_review.references(
                     self.owner, client, self.day, eligible,
-                    download=self.day > self.owner.baseline["s"])
+                    download=request_file and self.day > self.owner.baseline["s"])
                 if self.references:
                     self.save(self.references)
             except ISSUES as exc:
@@ -179,11 +207,32 @@ class SessionPlan:
             except ISSUES as exc:
                 self.failed("收盘报价", exc)
 
-    def stock_history(self, client, latest):
+    def late_candidates(self, latest):
+        """Allow one earlier retry for partial closes as the provider rolls to historical bars."""
+        if (self.day != latest or not 6 * 3600 <= self.age < 9 * 3600
+                or self.owner.identity_day != self.day or self.checkpoint):
+            return set()
+        # Restrict the extra look to an absence recorded before close + 6h.
+        # Any new negative receipt will already be outside this window.
+        cutoff = int(self.close.timestamp()) + 6 * 3600
+        return {k for (k, source), (result, retry) in self.checked.items()
+                if source == "daily" and result in ("absent", "invalid") and k in self.missing
+                and self.stamp < retry < cutoff + DAILY_BACKOFF
+                and self.checked.get((k, "late_daily"), ("", 0))[1] <= self.stamp
+                and self.checked.get((k, "quote"), ("",))[0] in ("absent", "mismatch")
+                and k not in self.halted and not self.owner.blocked(k, self.day)}
+
+    def stock_history(self, client, latest, *, late_only=False):
         # Older sessions require explicitly dated bars. No prior day may stand in for this day.
-        keys = self.want("daily")
         if self.day == latest and self.age < 2 * 3600:
             return
+        keys = set() if late_only else self.want("daily")
+        late = self.late_candidates(latest)
+        if not keys and not late:
+            return
+        prints = session_evidence.dated_prints(
+            self.owner.data_root / "screening", self.day, self.owner.identities, keys | late)
+        keys.update(k for k in late & prints.keys() if prints[k]["volume"] > 0)
         eligible = []
         for key in keys:
             if self.checked.get((key, "quote"), ("", 0))[0] == "empty":
@@ -196,16 +245,43 @@ class SessionPlan:
                 continue
             eligible.append(key)
         eligible.sort(key=lambda k: (not self.equity_candidate(k), k))
+        stamp = identities.stamp(self.owner.path)
+        codes = Counter(qq_code(k) for k in self.universe["s"] | self.owner.identities.keys())
         for key in eligible:
             if "腾讯日线" in client.blocked:
                 break
             try:
-                rows = client.kline(key, self.day, self.owner.directory[key]["exchange_code"])
-                if not rows:
-                    self.record([key], "daily", "absent", 6 * 3600 if self.age < 10 * 3600 else 7 * 86400)
+                if qq_code(key) and codes[qq_code(key)] != 1:
+                    self.record([key], "daily", "mismatch", DAILY_BACKOFF)
+                    continue
+                issue = self.owner.identities.get(key)
+                kwargs = {"issue": issue} if issue and isinstance(client, Feeds) else {}
+                rows = client.kline(key, self.day, self.owner.directory[key]["exchange_code"], **kwargs)
+                if stamp != identities.stamp(self.owner.path):
+                    self.failed("个股日线", ValueError("个股日线复核期间证券身份已变化"))
+                    break
+                if rows and (len(rows) != 1 or rows[0].ticker != key or rows[0].day != self.day
+                             or not rows[0].valid()):
+                    raise ValueError("个股日线与请求的证券或日期不符")
+                # A zero-volume placeholder is neither a trade nor proof of
+                # an empty session. Allow the other sources to check it.
+                previous = self.checked.get((key, "daily"), ("",))[0]
+                if previous == "mismatch" and (key not in prints or not rows or not rows[0].volume):
+                    self.record([key], "daily", "mismatch", DAILY_BACKOFF)
+                elif not rows and isinstance(client, Feeds) and (key, self.day) in client.rejected_daily:
+                    self.record([key], "daily", "invalid", DAILY_BACKOFF)
+                elif not rows or rows[0].volume == 0:
+                    self.record([key], "daily", "absent", DAILY_BACKOFF if self.age < 10 * 3600 else 7 * 86400)
+                elif key in prints and (rows[0].close != prints[key]["price"]
+                                        or rows[0].volume != prints[key]["volume"]):
+                    self.record([key], "daily", "mismatch", DAILY_BACKOFF)
                 else:
                     self.save(rows)
             except ISSUES as exc:
+                if key in late:
+                    # Do not replace the original absence with a network error
+                    # or let frequent background ticks repeatedly hit the source.
+                    self.record([key], "late_daily", "failed", DAILY_BACKOFF)
                 self.failed("个股日线", exc)
 
     def indices(self, client):
@@ -224,8 +300,8 @@ class SessionPlan:
                     self.failed("备用指数", exc)
 
     def finish(self):
-        no_trade = len(self.halted) + sum(self.checked.get((key, "quote"), ("", 0))[0] == "empty"
-                                          for key in self.missing - self.halted)
+        no_trade = len(self.halted & self.missing) + sum(self.checked.get((key, "quote"), ("", 0))[0] == "empty"
+                                                        for key in self.missing - self.halted - self.disputed_empty)
         count = len(self.missing) - no_trade
         message = "、".join(sorted(self.issues)) if count else ""
         retry = None
@@ -360,21 +436,36 @@ class DailyUpdater:
             return True
         return identities.blocked(self.identities, key, day)
 
-    def new_listings(self, db, client, day, stamp, *, checkpoint=False):
-        self.directory_error = False
-        if not day or day <= self.baseline["s"]:
-            return
-        self.identity_day, self.identities = identities.directory(self.path)
-        self.identity_missing = self.full_directory and self.identity_day < day
+    def _apply_directory(self):
+        # New observations and previously installed listings can name the same
+        # security differently. Always use the effective, reviewed edition.
         for key, rec in self.identities.items():
             if key in self.directory and not rec.status:
                 self.directory[key] = dict(self.directory[key], name=rec.name,
                                            category=rec.category, exchange_code=rec.exchange_code)
                 if rec.start > self.baseline["s"]:
-                    # A reviewed reissue can have no eligible base bars yet,
-                    # even though the retired code exists in the old catalog.
                     self.universe["s"].add(key)
                     self.first_seen[key] = rec.start
+
+    def new_listings(self, db, client, day, stamp, *, checkpoint=False):
+        self.directory_error = False
+        if not day or day <= self.baseline["s"]:
+            return
+        if self.full_directory:
+            identities.review_continuity(self.path, day)
+            # The identity and bar ledgers are separate databases. Replay an
+            # approved transition after a crash, then acknowledge its retry
+            # atomically with the scheduling change, never on every launch.
+            for when, keys in identities.reviewed_continuity(self.path, day).items():
+                name = "identity_retry:" + when
+                value = ",".join(keys)
+                if metadata(db, name) != value:
+                    with db:
+                        db.execute("UPDATE runs SET retry=? WHERE day=?", (stamp, when))
+                        db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (name, value))
+        self.identity_day, self.identities = identities.directory(self.path)
+        self.identity_missing = self.full_directory and self.identity_day < day
+        self._apply_directory()
         if metadata(db, "directory_day") >= day and not self.identity_missing:
             return
         if not checkpoint and int(metadata(db, "directory_retry", "0")) > stamp:
@@ -417,6 +508,7 @@ class DailyUpdater:
                 with db:
                     db.execute("UPDATE runs SET retry=? WHERE day=?", (stamp, day))
                 LOG.info("交易所目录新增 %d 个代码", len(new))
+            self._apply_directory()
             remember(db, "directory_day", day)
         except ISSUES:
             self.directory_error = True
@@ -516,8 +608,7 @@ class DailyUpdater:
                 try:
                     plan = SessionPlan(self, db, day, schedule[day], now, None, finalizing=True)
                     audit = review.get("market") not in ("ready", "installed")
-                    if audit:
-                        plan.stocks(client, latest, audit=True)
+                    plan.stocks(client, latest, audit=audit)
                     zero_review.reconcile(self, db, day, review, client, int(now.timestamp()))
                     self.review_day(db, day, 4, review, int(now.timestamp()), audit, plan, client)
                 finally:
@@ -585,6 +676,11 @@ class DailyUpdater:
                             if not (force and (day == latest or retry)) and (
                                 not retry or retry > now.timestamp()
                             ):
+                                if day == latest and step == 2 and now >= close + timedelta(hours=6):
+                                    # Keep the regular session's cooldown intact. Only
+                                    # revisit partial quotes with a bound closing trade.
+                                    late = SessionPlan(self, db, day, close, now, previous)
+                                    late.stock_history(client, latest, late_only=True)
                                 continue
                         p = SessionPlan(self, db, day, close, now, previous, checkpoint=checkpoint,
                                         finalizing=day == latest and step == 4)
@@ -605,10 +701,8 @@ class DailyUpdater:
                     for p in plans:
                         self.show(message=f"{p.day} · 核对缺失的个股日线")
                         p.stock_history(client, latest)
-                        if (p.day == latest and step >= 3
-                                and (p.references or review.get("market") == "ready")):
-                            session_evidence.reconcile(p, client)
-                        p.finish()
+                        if p is not current_plan or not times:
+                            p.finish()
                     self.fill_one(db, client, schedule, now)
                     if times:
                         repaired = zero_review.retry_previous(self, db, latest, client, stamp)
@@ -618,6 +712,8 @@ class DailyUpdater:
                     if times:
                         self.review_day(db, latest, step, review, stamp, audit, current_plan, client,
                                         live=True)
+                        if current_plan in plans:
+                            current_plan.finish()
                     self.report(db, latest, next_close, now, client.attempts, times, review, schedule=schedule)
             if self.after_close and times:
                 self.after_close(tuple(getattr(client, "closing_batches", ())))
@@ -651,7 +747,15 @@ class DailyUpdater:
             result = "failed"
             LOG.warning("备用日线 %s %s %s", day, key, type(exc).__name__)
             remember(db, "next_preview", requested + 300)
-        retry = stamp + (3600 if result == "failed" else 180 * 86400)
+        # A provider can publish the day long after its first negative reply.
+        # Retry within the 30-day recovery window, never in a tight loop.
+        ready = history_release(day)
+        if result == "failed":
+            retry = requested + 3600
+        elif requested < ready:
+            retry = max(ready, requested + 3600)
+        else:
+            retry = requested + 7 * 86400
         with db:
             db.execute(
                 "INSERT OR REPLACE INTO checked VALUES(?,?,?,?,?)", (day, key, "history", result, retry)
@@ -662,25 +766,41 @@ class DailyUpdater:
         # suspended issue must not block later symbols or cause a one-second loop.
         candidates = db.execute(
             """
-            SELECT c.day,c.ticker FROM checked c
+            SELECT c.day,c.ticker,h.retry,h.result FROM checked c
             LEFT JOIN checked h ON h.day=c.day AND h.ticker=c.ticker AND h.source='history'
             LEFT JOIN checked q ON q.day=c.day AND q.ticker=c.ticker AND q.source='quote'
             LEFT JOIN bars b ON b.day=c.day AND b.ticker=c.ticker
             WHERE c.source='daily' AND c.result='absent' AND b.seq IS NULL
-              AND coalesce(q.result,'')<>'empty' AND c.day>=? AND coalesce(h.retry,0)<=?
-            ORDER BY c.day DESC, c.ticker
+              AND coalesce(q.result,'')<>'empty' AND c.day>=?
+            ORDER BY c.day DESC, h.retry, c.ticker
         """,
-            ((datetime.fromtimestamp(stamp, ET).date() - timedelta(days=30)).isoformat(), stamp),
+            ((datetime.fromtimestamp(stamp, ET).date() - timedelta(days=30)).isoformat(),),
         )
-        last_day, gaps = None, set()
-        for day, key in candidates:
+        last_day, gaps, best = None, set(), None
+        for day, key, due, result in candidates:
+            if best and day != last_day:
+                break
             if day not in schedule or self.blocked(key, day):
                 continue
+            if due and due > stamp:
+                # Older clients kept even pre-publication misses for 180 days,
+                # longer than the entire recovery window. Honor all other waits.
+                attempted = due - 180 * 86400
+                if (result != "absent" or not schedule[day]
+                        or not schedule[day].timestamp() <= attempted < history_release(day)):
+                    continue
+                due = max(history_release(day), attempted + 3600)
+                if due > stamp:
+                    continue
             if day != last_day:
-                last_day, gaps = day, self.gaps(db, day) - session_evidence.confirmed(db, day, self.identities)
+                _, halted = session_evidence.no_trade(db, day, self.identities, root=self.data_root / "screening")
+                last_day, gaps = day, self.gaps(db, day) - halted
             if key in gaps:
-                return day, key
-        return None
+                # First serve untried securities, then the oldest due receipt.
+                rank = (due is not None, due or 0, not priority_stock(self, key), key)
+                if not best or rank < best:
+                    best = rank
+        return (last_day, best[-1]) if best else None
 
     def secondary_closes(self, day, review):
         """Never sign a receipt for a retained dispute or a different issuer's quote."""
@@ -728,8 +848,20 @@ class DailyUpdater:
             try:
                 if self.prepare_closes:
                     self.prepare_closes()
+                # The independent batch can arrive in this very pass. Check it
+                # once, after refreshing the evidence and before sealing the
+                # stage, so the last check need not wait for another run.
+                added = 0
+                if plan and plan.missing:
+                    plan.missing.intersection_update(self.gaps(db, day))
+                    if step >= 3 and refs and plan.missing:
+                        before = plan.added
+                        session_evidence.reconcile(plan, client)
+                        added = plan.added - before
                 repaired = zero_review.reconcile(self, db, day, review, client, stamp)
-                if repaired:
+                if repaired or added:
+                    if plan and repaired:
+                        plan.missing.intersection_update(self.gaps(db, day))
                     self.show(added=self.info["added"] + repaired)
                     self.refresh(True)
                     if self.prepare_closes:
@@ -761,7 +893,7 @@ class DailyUpdater:
                 review.update(market="waiting", retry=stamp + 3600)
         # A late "no trade" confirmation clears a pending constituent without
         # inserting a new bar or incrementing the price sequence.
-        empty, halted = session_evidence.no_trade(db, day, self.identities, review)
+        empty, halted = session_evidence.no_trade(db, day, self.identities, review, root=self.data_root / "screening")
         empty.update(halted & self.gaps(db, day))
         if step > review.get("step", 0):
             skipped = range(review.get("step", 0) + 1, step)
@@ -780,7 +912,7 @@ class DailyUpdater:
         missing = self.gaps(db, latest) if latest else set()
         if review is None:
             review = close_review.read(db, latest)
-        empty, halted = session_evidence.no_trade(db, latest, self.identities, review)
+        empty, halted = session_evidence.no_trade(db, latest, self.identities, review, root=self.data_root / "screening")
         empty &= missing
         disputed = set(review.get("zeroPending", {}))
         halted = (halted & missing) - empty

@@ -5,13 +5,14 @@ from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import logging
+from pathlib import Path
 import re
 import time as clock
 from xml.etree import ElementTree
 
 import close_review
 import daily_store as store
-from daily_sources import SUFFIX, Unavailable, qq_code
+from daily_sources import Feeds, Unavailable, qq_code, quote_matches
 from market_sessions import ET as ET, session_close
 import market_cap
 from quote_identity import valid_print
@@ -21,6 +22,30 @@ import security_master as ids
 LOG = logging.getLogger("daily")
 NS = "{http://www.nasdaqtrader.com/}"
 
+# Dated T12 label pairs in the Nasdaq Trader halt RSS and nasdaqtraded.txt.
+# These labels omit or change an issuer/class term. Never reuse the exception
+# for a different event, market, registry entry, or security type.
+HALT_LABELS = {
+    # The former Class A shares converted to common stock under the same symbol.
+    # https://www.sec.gov/Archives/edgar/data/2058349/000121390026110502/ea0308323-8k12b_etoiles.htm
+    "s:EFTY": ("2025-10-03", "19:50:00", "equity_candidate", 2058349,
+               "Etoiles Capital Group Co., Ltd. - Common Stock", "Etoiles Capital Group Cl A OS"),
+    # HCHL is the listed Class A. Nasdaq's halt announcement uses the issuer alone.
+    # https://www.sec.gov/Archives/edgar/data/2046656/000121390025097727/ea0252074-02.htm
+    # https://ir.nasdaq.com/news-releases/news-release-details/nasdaq-halts-happy-city-holdings-ltd
+    "s:HCHL": ("2026-06-11", "19:50:00", "equity_candidate", 2046656,
+               "Happy City Holdings Limited - Class A Ordinary shares", "Happy City Holdings Limited"),
+    # https://www.sec.gov/Archives/edgar/data/1998056/000149315224038276/form424b5.htm
+    "s:PC": ("2025-10-16", "19:50:00", "equity_candidate", 1998056,
+             "Premium Catering (Holdings) Limited - Ordinary Shares", "Premium Catering Hold Ltd OS"),
+    # https://www.sec.gov/Archives/edgar/data/1084201/000119312526194394/sva-20241231.htm
+    "s:SVA": ("2019-02-22", "16:02:01", "equity_candidate", 1084201,
+              "Sinovac Biotech, Ltd. - Ordinary Shares (Antigua/Barbudo)", "Sinovac Biotech, Ltd Ord Shrs"),
+    # https://www.sec.gov/Archives/edgar/data/1901203/000121390026116411/ea0311046-10q_cnhealthy.htm
+    "s:UCFIW": ("2025-10-01", "11:28:10", "warrant", 1901203,
+                "CN Healthy Food Tech Group Corp. - Warrant", "CN Healthy Food Tech Warrant"),
+}
+
 
 def same_issuer(local, short):
     # Abbreviations in Nasdaq's halt feed are common. An identical opening
@@ -29,9 +54,26 @@ def same_issuer(local, short):
                "ltd": "limited", "incorporated": "inc", "corporation": "corp",
                "intl": "international", "finl": "financial", "co": "company"}
     classes = re.compile(r"\b(cl|class|series)\.?\s+([a-z0-9]+(?:-[a-z0-9]+)?)\b")
+    local, short = ids.clean(local), ids.clean(short)
+    # Interpret abbreviations only against the directory's explicit instrument
+    # type. Preserve the class letter, including when it follows the type.
+    if re.search(r"\bordinary shares$", local):
+        if not classes.search(short):
+            short = re.sub(r"\b([a-z]) ord sh(?:rs|s)?$", r"class \1 ordinary shares", short)
+            short = re.sub(r"\bord ([a-z])$", r"class \1 ordinary shares", short)
+        short = re.sub(r"\bord (?=cl [a-z] ord$)", "", short)
+        short = re.sub(r"\b(?:os|ord(?: sh(?:rs|s)?)?)$", "ordinary shares", short)
+        if re.search(r"\bcommon (?:stock|shares?)$", short):
+            return False
+    elif re.search(r"\bcommon (?:stock|shares)$", local):
+        short = re.sub(r"\bcmn ([a-z]) shares$", r"class \1 common shares", short)
+        short = re.sub(r"\b(?:cs|common stk)$", "common stock", short)
+        if re.search(r"\bordinary shares?$", short):
+            return False
+    elif ads := re.search(r"\bamerican deposit[oa]ry shares?$", local):
+        short = re.sub(r"\bads$", ads.group(), short)
 
     def words(name):
-        name = ids.clean(name)
         series = [(kind == "series", value) for kind, value in classes.findall(name)]
         name = re.sub(r"['’]", "", classes.sub(" ", name))
         tokens = [aliases.get(w, w) for w in re.findall(r"[^\W_]+", name) if w not in {"the", "and", "of"}]
@@ -102,16 +144,26 @@ def _state(db, day):
 
 
 def _matches(key, issue, proof, day):
-    return (issue and not issue.status and issue.exchange_code == "Q" and issue.ticker == key
-            and issue.sid and issue.start <= proof["start"] <= day and proof["day"] == day
-            and key == "s:" + proof["symbol"] and same_issuer(issue.name, proof["name"]))
+    if (not issue or issue.status or issue.exchange_code != "Q" or issue.ticker != key
+            or not issue.sid or proof.get("sid", issue.sid) != issue.sid
+            or not issue.start <= proof["start"] <= day or proof["day"] != day
+            or key != "s:" + proof["symbol"]):
+        return False
+    if same_issuer(issue.name, proof["name"]):
+        return True
+    if proof.get("code") != "T12" or key not in HALT_LABELS:
+        return False
+    start, at, category, cik, full, label = HALT_LABELS[key]
+    return (proof["start"] == start and proof.get("at") == at and issue.category == category
+            and issue.cik in (None, cik)
+            and ids.clean(issue.name) == ids.clean(full) and ids.clean(proof["name"]) == ids.clean(label))
 
 
 def confirmed(db, day, book):
     """Only attest to the observed identity on this date. Never create a price."""
     proofs = _state(db, day)["proofs"]
     return {k for k, proof in proofs.items() if _matches(k, book.get(k), proof, day)
-            and book[k].sid == proof["sid"]}
+            and book[k].sid == proof.get("sid")}
 
 
 def empty_receipts(db, day):
@@ -149,41 +201,111 @@ def confirmed_empty(db, day, book):
     return valid | legacy
 
 
-def no_trade(db, day, book, review=None):
+def dated_prints(root, day, book, keys):
+    """The archive filename alone does not date the vendor's last transaction."""
+    records = screen_data.read_json(Path(root) / "closing_quotes" / (day + ".json"), {})
+    return {k: records[k[2:]] for k in keys if k.startswith("s:") and k in book and book[k].sid
+            and not book[k].status and getattr(book[k], "start", "") <= day
+            and getattr(book[k], "ticker", k) == k
+            and valid_print(records.get(k[2:]), day) and records[k[2:]].get("securityId") == book[k].sid}
+
+
+def no_trade(db, day, book, review=None, *, root=None):
     """Keep the original receipts for audit and retry, but never certify a disputed absence."""
     if review is None:
         review = close_review.read(db, day)
     disputed = {k for k, item in review.get("zeroPending", {}).items()
-                if not item.get("securityId") or k not in book or item["securityId"] == book[k].sid}
+                if not isinstance(item, dict) or not item.get("securityId")
+                or k not in book or item["securityId"] == book[k].sid}
     empty = confirmed_empty(db, day, book)
-    return empty - disputed, confirmed(db, day, book) - disputed
+    halted = confirmed(db, day, book)
+    if (empty or halted) and book:
+        # A matching trade may arrive in the independent screen after the
+        # updater finished. Keep the receipt but never certify that absence.
+        if root is None:
+            filename = db.execute("PRAGMA database_list").fetchone()[2]
+            if filename:
+                folder = Path(filename).parent
+                root = folder.parent / "screening" if folder.name == "updates" else folder
+        if root is not None:
+            prints = dated_prints(root, day, book, empty | halted)
+            disputed.update(k for k, r in prints.items() if r["volume"] > 0)
+    return empty - disputed, halted - disputed
 
 
-def _check_feed(plan, client, targets, excluded):
+def _check_batches(client, day, book, mapping, prints, positive):
+    """Check this pass's closing prints in memory, before the screen archives them."""
+    conflicts = set(client.rejected_quotes) if isinstance(client, Feeds) else set()
+    observed = {k: (r["price"], r["volume"]) for k, r in prints.items()}
+    for batch in client.closing_batches:
+        fresh = screen_data.parse_closing_quotes(batch, day, mapping, with_listing=True,
+                                                  with_english=True, conflicts=conflicts)
+        for key, value in fresh.items():
+            issue = book[key]
+            labels = value["name"], value["english"]
+            if not all(quote_matches(issue, day, key, qq_code(key), value["suffix"], label)
+                       for label in labels):
+                conflicts.add(key)
+                continue
+            if value["volume"] > 0:
+                positive.add(key)
+            pair = value["price"], value["volume"]
+            if observed.setdefault(key, pair) != pair:
+                conflicts.add(key)
+            elif key not in prints and any(s.strip() and not re.search(r"[\u3400-\u9fff]", s) for s in labels):
+                # A fresh substitute for an archived print requires an actual
+                # issuer label, plus a unique dated code and the exact market.
+                prints[key] = dict(value, securityId=issue.sid)
+    # No ordering of the same batches may rescue contradictory receipts.
+    positive.update(conflicts)
+    for key in conflicts:
+        prints.pop(key, None)
+
+
+def _check_feed(plan, client, missing, targets, excluded):
     db, day, book = plan.db, plan.day, plan.owner.identities
     state = _state(db, day)
     proofs = state["proofs"]
-    for key in excluded.intersection(proofs):
-        del proofs[key]
+    candidates = state.get("candidates", {})
+    for key in excluded:
+        proofs.pop(key, None)
+        candidates.pop(key, None)
+
+    def promote():
+        # A successful feed is fetched only once. Another ticker can become
+        # eligible later, even after restart, but only for the same issue.
+        for key in targets & candidates.keys():
+            proof = candidates.pop(key)
+            if proof.get("sid") == book[key].sid and _matches(key, book[key], proof, day):
+                proofs[key] = proof
+
+    promote()
     now = int(clock.time())
     # One request at most per pass and at least a minute between RSS requests,
     # including across process restarts. Never re-download a completed query.
     last = db.execute("SELECT value FROM metadata WHERE name='halt_fetch'").fetchone()
+    unresolved = any(book[k].exchange_code == "Q" for k in targets - excluded - proofs.keys())
+    if unresolved and "candidates" not in state:
+        # Older successful downloads kept only the then-eligible tickers.
+        # Recheck the feed once for an actual gap without losing prior proofs.
+        state.pop("current", None)
+        state.pop("deletions", None)
+        state["candidates"] = candidates
     mode = next((name for name in ("current", "deletions") if not state.get(name)), None)
-    if (mode and any(book[k].exchange_code == "Q" for k in targets - excluded - proofs.keys())
-            and (not last or int(last[0]) + 61 <= now)):
+    if mode and unresolved and (not last or int(last[0]) + 61 <= now):
         with db:
             db.execute("INSERT OR REPLACE INTO metadata VALUES('halt_fetch',?)", (str(now),))
         try:
             body = client.halt_feed(day, deletions=mode == "deletions")
-            data = parse_halts(body, day, plan.stamp, deletions=mode == "deletions")
+            data = parse_halts(body, day, int(clock.time()), deletions=mode == "deletions")
         except (Unavailable, ValueError, TypeError, OverflowError, ElementTree.ParseError):
             LOG.info("%s Nasdaq 停牌资料暂不可核验，保留缺项", day)
         else:
             state[mode] = True
-            for key in (targets & data.keys()) - excluded:
+            for key in (missing & data.keys()) - excluded - proofs.keys():
                 if _matches(key, book[key], data[key], day):
-                    proofs[key] = dict(data[key], sid=book[key].sid)
+                    candidates[key] = dict(data[key], sid=book[key].sid)
+            promote()
     return state
 
 
@@ -194,48 +316,46 @@ def reconcile(plan, client):
             or owner.identity_missing or owner.directory_error or not owner.identities):
         return
     book = owner.identities
-    targets = {key for key in plan.missing if key.startswith("s:") and key in book
-               and not owner.blocked(key, day)
-               and all(plan.checked.get((key, source), ("",))[0] == "absent" for source in ("quote", "daily"))}
+    missing = {key for key in plan.missing if key.startswith("s:") and key in book
+               and not owner.blocked(key, day)}
+    targets = {key for key in missing
+               if all(plan.checked.get((key, source), ("",))[0] == "absent" for source in ("quote", "daily"))}
     if not targets:
-        return
+        # A late trade can invalidate an earlier proof or an unpromoted
+        # candidate even while one endpoint is unavailable this pass.
+        state = _state(db, day)
+        if not missing & (state["proofs"].keys() | state.get("candidates", {}).keys()):
+            return
     identity = ids.stamp(owner.path)
     dated, original = ids.directory(owner.path, day, exact=True)
-    if dated != day or any(original.get(k) != book[k] for k in targets):
+    if dated != day or any(original.get(k) != book[k] for k in missing):
         raise ValueError("补查日线时的交易日证券目录不一致")
-    quotes = screen_data.read_json(owner.data_root / "screening/closing_quotes" / (day + ".json"), {})
     references = market_cap.cached_closes(owner.path.parent / "market_caps", day,
-                                           {k: {"name": book[k].name} for k in targets})
-    prints = {k: quotes[k[2:]] for k in targets
-              if valid_print(quotes.get(k[2:]), day) and quotes[k[2:]].get("securityId") == book[k].sid}
+                                          {k: {"name": book[k].name} for k in missing})
+    prints = dated_prints(owner.data_root / "screening", day, book, missing)
     positive = {k for k, r in prints.items() if r["volume"] > 0} | references.keys()
     codes = Counter(qq_code(k) for k in book)
-    mapping = {qq_code(k): k for k in targets if qq_code(k) and codes[qq_code(k)] == 1}
-    for batch in client.closing_batches:
-        fresh = screen_data.parse_closing_quotes(batch, day, mapping, with_listing=True)
-        positive.update(k for k, p in fresh.items() if p["volume"] > 0)
-        for key, value in fresh.items():
-            old = prints.get(key)
-            if (old and (value["suffix"] != SUFFIX.get(book[key].exchange_code)
-                         or old["price"] != value["price"] or old["volume"] != value["volume"])):
-                del prints[key]
-    state = _check_feed(plan, client, targets, positive)
+    mapping = {qq_code(k): k for k in missing if qq_code(k) and codes[qq_code(k)] == 1}
+    _check_batches(client, day, book, mapping, prints, positive)
+    state = _check_feed(plan, client, missing, targets, positive)
     if identity != ids.stamp(owner.path):
         raise ValueError("交易暂停复核期间证券身份已变化")
     with db:
         db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", ("halts:" + day, json.dumps(state)))
-    plan.halted = confirmed(db, day, book) & plan.missing
+    _, halted = no_trade(db, day, book, root=owner.data_root / "screening")
+    plan.halted = halted & plan.missing
 
     # Some adjusted endpoints omit thin sessions. Only use a complete raw
     # candle when both dated closing records agree down to the share.
-    eligible = {k for k in references.keys() & prints.keys() if k not in plan.halted
-                and mapping.get(qq_code(k)) == k and prints[k]["volume"] == references[k][1]
+    eligible = {k for k in targets & references.keys() & prints.keys() if k not in plan.halted
+                and mapping.get(qq_code(k)) == k and prints[k]["volume"] == references[k][1] > 0
                 and abs(prints[k]["price"] - references[k][0]) <= .0101}
     for key in sorted(eligible & plan.want("raw"))[:32]:
         if "腾讯日线" in client.blocked:
             break
         try:
-            rows = client.kline(key, day, book[key].exchange_code, raw=True)
+            options = {"issue": book[key]} if isinstance(client, Feeds) else {}
+            rows = client.kline(key, day, book[key].exchange_code, raw=True, **options)
         except (Unavailable, ValueError, KeyError, TypeError, IndexError, OverflowError):
             plan.record([key], "raw", "failed", 3600)
             continue

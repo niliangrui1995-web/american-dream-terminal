@@ -127,7 +127,8 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     pool = dict(sorted(stocks(snapshot, root).items()))
     conflicts = close_review.conflicts(review, items=snapshot.items)
     late = close_review.late_entries(identity[1], day, review.get("screenReceipts", {}))
-    check_membership(snapshot, day, pool, preview=report["preliminary"], pending=unrepresented(snapshot, root))
+    check_membership(snapshot, day, pool, preview=report["preliminary"],
+                     pending=unrepresented(snapshot, root), root=root)
     secondary, _ = current_prints(snapshot, day, late, review.get("screenReceipts"))
     rows = {r["symbol"]: r for r in report["rows"]}
     check(len(rows) == len(pool) == len(report["rows"]) and set(rows) == set(pool), "股票池不一致")

@@ -15,6 +15,7 @@ import re
 import sqlite3
 import unicodedata
 
+import listing_continuity
 from listing_history import LISTINGS, first_trade
 
 SOURCE = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqtraded.txt"
@@ -149,7 +150,7 @@ def make_issue(ticker, row, cik=None, *, start=None, evidence=SOURCE):
     return Security(ticker, sid, name, cat, venue, cik, start, evidence)
 
 
-def _lookup(db, asof=None, exact=False):
+def _lookup(db, asof=None, exact=False, *, exchange_names=False):
     op = "=" if exact else "<="
     day = db.execute("SELECT max(day) FROM editions WHERE day " + op + " ?",
                      (asof or "9999-12-31",)).fetchone()[0]
@@ -163,6 +164,7 @@ def _lookup(db, asof=None, exact=False):
                                       f.start,f.evidence,o.status FROM observations o
                                JOIN firms f USING(sid) WHERE o.day=?""", (day,)):
             rows[r[0]] = Security(*r)
+        listing_continuity.project(db, day, rows, exchange_names=exchange_names)
     return day or "", rows
 
 
@@ -172,6 +174,52 @@ def directory(dbfile, asof=None, *, exact=False):
         return "", {}
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         return _lookup(db, asof, exact)
+
+
+def _continuity_days(db, day, *, release):
+    latest = db.execute("SELECT max(day) FROM editions").fetchone()[0]
+    if not latest or (release and latest > day):
+        return {}
+    changed = {}
+    for rule in listing_continuity.CHANGES:
+        reason = CIK_CHANGE if rule.old_cik != rule.cik else DIFFERENT
+        records = listing_continuity.decisions(db, rule, latest, SOURCE, issue_id,
+                                               pending_reason=reason if release else "")
+        for record in records:
+            observed, key, sid = record[:3]
+            if release:
+                db.execute("""INSERT INTO decisions(day,ticker,previous_id,new_id,effective,evidence)
+                              VALUES(?,?,?,?,?,?)""", record)
+                db.execute("UPDATE observations SET status='' WHERE day=? AND ticker=? AND sid=?",
+                           (observed, key, sid))
+            if observed <= day:
+                changed.setdefault(observed, []).append(key)
+    return {d: tuple(sorted(keys)) for d, keys in sorted(changed.items())}
+
+
+def _review_continuity(db, day):
+    """Called only inside the directory writer's transaction."""
+    return _continuity_days(db, day, release=True)
+
+
+def review_continuity(dbfile, day):
+    """Release only historically documented holds. Return sessions needing a bar retry."""
+    path = path_for(dbfile)
+    if not path.is_file() or not day or day < listing_continuity.FIRST:
+        return {}
+    with closing(sqlite3.connect(path, timeout=10)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        return _review_continuity(db, day)
+
+
+def reviewed_continuity(dbfile, day):
+    """Recover approved retry dates if the updater stopped before recording its receipt."""
+    path = path_for(dbfile)
+    if not path.is_file() or not day or day < listing_continuity.FIRST:
+        return {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        return _continuity_days(db, day, release=False)
 
 
 def _decide(ticker, row, old, day, cik, previous):
@@ -218,8 +266,15 @@ def observe(dbfile, day, items, refs=None, source=SOURCE, *, installed=None):
                     cik = cik_for(key, row, refs or {})
                     if (cik and not same[key].status and same[key].cik and same[key].cik != cik):
                         raise ValueError("同日 SEC 发行人标识冲突，必须先核对")
+                    if cik and same[key].status:
+                        prior = db.execute("SELECT observed_cik FROM observations WHERE ticker=? AND day=?",
+                                           (key, day)).fetchone()[0]
+                        if prior and prior != cik:
+                            raise ValueError("同日 SEC 发行人标识冲突，必须先核对")
+                if _review_continuity(db, day):
+                    return _lookup(db, day, True)[1]
                 return same
-            previous, before = _lookup(db)
+            previous, before = _lookup(db, exchange_names=True)
             if previous and previous > day:
                 raise ValueError("不允许用较早目录覆盖当前身份")
             if not previous and installed:
@@ -230,12 +285,11 @@ def observe(dbfile, day, items, refs=None, source=SOURCE, *, installed=None):
             active = sum(not r.status for r in before.values())
             if active and len(items) < active * .85:
                 raise ValueError("交易所目录覆盖骤降，暂停更新")
-            issues, records, result = {}, [], {}
+            issues, records = {}, []
             for key in sorted(before.keys() | items.keys()):
                 row = items.get(key)
                 cik = cik_for(key, row, refs or {}) if row else None
                 item = _decide(key, row, before.get(key), day, cik, previous or (day if before else ""))
-                result[key] = item
                 issues[item.sid] = (item.sid, key, item.name, item.category, item.exchange_code,
                                     item.cik, item.start, item.evidence)
                 seen = row or {}
@@ -246,7 +300,10 @@ def observe(dbfile, day, items, refs=None, source=SOURCE, *, installed=None):
                               DO UPDATE SET cik=coalesce(firms.cik,excluded.cik)""", issues.values())
             db.executemany("INSERT INTO observations VALUES(?,?,?,?,?,?,?,?)", records)
             db.execute("INSERT INTO editions VALUES(?,?,?,?)", (day, source, digest, len(items)))
-            return result
+            _review_continuity(db, day)
+            # Use the same observed spelling and effective share class that a
+            # reader will see after commit, including case-only name changes.
+            return _lookup(db, day, True)[1]
 
 
 def resolve(dbfile, ticker, *, expected_id, expected_name, effective, new_issue, evidence):

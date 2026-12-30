@@ -1,13 +1,28 @@
 """Reconcile no-trade placeholders against an independent, dated closing print."""
 from collections import Counter
 from datetime import date, timedelta
+import logging
+from math import isfinite
 
 import close_review
-from daily_sources import Unavailable, qq_code
+from daily_sources import Feeds, Unavailable, qq_code
 import daily_store as store
 import market_cap
 import security_master as identities
 import session_evidence
+
+
+LOG = logging.getLogger(__name__)
+
+
+def _pending_print(entry, key, day, sid):
+    values = entry.get("nasdaq")
+    if (entry.get("ticker") == key and entry.get("day") == day and entry.get("securityId") == sid
+            and isinstance(values, list) and len(values) == 2
+            and type(values[0]) in (int, float) and isfinite(values[0]) and values[0] > 0
+            and type(values[1]) is int and values[1] > 0):
+        return values
+    return None
 
 
 def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None):
@@ -45,15 +60,28 @@ def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None
     if base:
         keys.update(k for k, v in local.items() if v[4] == 0)
     for key in sorted(keys):
-        old = previous.get(key, {})
+        old = previous.get(key)
+        if not isinstance(old, dict):
+            old = {}
+        retry = old.get("retry", 0)
+        if type(retry) not in (int, float) or not isfinite(retry):
+            # A broken timer cannot vouch for the underlying evidence.
+            old = dict(old, retry=0)
         issue = book.get(key)
         if (not issue or identities.blocked(book, key, day)
                 or key in local and local[key][4] != 0):
             continue
         # Preserve the dated observation after the one-slot vendor cache rolls.
         ref = quotes.get(key)
-        if old and old["securityId"] == issue.sid:
-            ref = ref or old["nasdaq"]
+        if not ref and key in previous and (not old.get("securityId") or old["securityId"] == issue.sid):
+            ref = _pending_print(old, key, day, issue.sid)
+            if not ref:
+                # Preserve this conflict. A fresh dated print can supersede it.
+                pending[key] = old.copy()
+                if old.get("retry", 0) <= stamp:
+                    LOG.warning("%s %s 零成交回执与证券、日期或价量不符，保留待核", day, key)
+                    pending[key]["retry"] = stamp + 86400
+                continue
         if ref and ref[1] > 0:
             entry = dict(ticker=key, day=day, securityId=issue.sid, nasdaq=list(ref),
                          original=list(local[key]) if key in local else None)
@@ -69,16 +97,19 @@ def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None
         entry = pending[key]
         current = owner.identities.get(key)
         if (not current or current.sid != entry["securityId"] or current.status
+                or (current.cik and book[key].cik and current.cik != book[key].cik)
                 or current.start > day or not qq_code(key) or codes[qq_code(key)] != 1):
             entry["retry"] = stamp + 86400
             continue
         rows = [cached[key]] if key in cached and cached[key].volume else []
+        source = "marketparquet" if rows else "tencent"
         if not rows:
             if limit <= 0 or "腾讯日线" in client.blocked:
                 continue
             limit -= 1
             try:
-                rows = client.kline(key, day, book[key].exchange_code, raw=True)
+                kwargs = {"issue": book[key]} if isinstance(client, Feeds) else {}
+                rows = client.kline(key, day, book[key].exchange_code, raw=True, **kwargs)
             except (Unavailable, KeyError, TypeError, ValueError, OverflowError, IndexError, AttributeError):
                 rows = []
         entry["retry"] = stamp + (21600 if rows else 3600)
@@ -86,7 +117,7 @@ def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None
             continue
         bar = rows[0]
         price, volume = entry["nasdaq"]
-        if (bar.ticker != key or bar.day != day or not bar.valid()
+        if (bar.ticker != key or bar.day != day or bar.source != source or not bar.valid()
                 or bar.volume != volume or abs(bar.close - price) > .0101):
             continue
         if entry["original"] is not None:

@@ -1,0 +1,123 @@
+"""Dated exceptions for specific exchange notices and their exact directory observations."""
+from dataclasses import dataclass, replace
+
+
+@dataclass(frozen=True, slots=True)
+class Change:
+    ticker: str
+    venue: str
+    before: str
+    after: str
+    old_cik: int
+    cik: int
+    observed: str
+    effective: str
+    evidence: str
+
+
+# The original fund (CUSIP 00302L207) retains the same ticker and shares.
+AWP = Change(
+    "s:AWP", "N", "abrdn Global Premier Properties Fund Common Shares of Beneficial Interest",
+    "Aberdeen World Property Fund Common Shares of Beneficial Interest",
+    1390195, 1390195, "2026-12-28", "2026-12-28",
+    "https://www.prnewswire.com/news-releases/abrdn-global-premier-properties-fund-awp-announces-"
+    "name-change-to-aberdeen-world-property-fund-302954512.html",
+)
+# The 12/24 and 12/28 NYSE observations already describe the new Inc. Class A.
+# Its SEC identifier caught up later. Do not join LP units, BEPC or preferreds.
+# https://www.sec.gov/Archives/edgar/data/1533232/000110465926139875/tm2632063d4_posasr.htm
+BEP = Change(
+    "s:BEP", "N", "Brookfield Renewable Partners Inc. Class A Subordinate Voting Shares",
+    "Brookfield Renewable Partners Inc. Class A Subordinate Voting Shares",
+    1533232, 2154631, "2026-12-29", "2026-12-24",
+    "https://www.sec.gov/Archives/edgar/data/2154631/000110465926140625/tm2632037d1_ex99-4.htm",
+)
+# All outstanding ordinary shares continue into Class A at the 12/30 open.
+# The exchange file already showed the new label on 12/29. Prices and the
+# 1-for-20 reverse split remain exclusively in the bar and action ledgers.
+# https://www.nasdaqtrader.com/TraderNews.aspx?id=ECA2026-998
+SLBT = Change(
+    "s:SLBT", "Q", "SL Science Holding Limited - Ordinary Shares",
+    "SL Science Holding Limited - Class A Ordinary Shares",
+    2070534, 2070534, "2026-12-29", "2026-12-30",
+    "https://www.sec.gov/Archives/edgar/data/2070534/000110465926140802/tm2632487d1_6k.htm",
+)
+CHANGES = (AWP, BEP, SLBT)
+FIRST = "2026-12-24"
+LAST = "2026-12-30"
+
+
+def decisions(db, rule, latest, source, issue_id, *, pending_reason=""):
+    """Prove a held transition or recheck its exact, already recorded decisions."""
+    key = rule.ticker
+    if latest < rule.observed or pending_reason and latest > LAST:
+        return ()
+    if not db.execute(
+            "SELECT 1 FROM observations WHERE day=? AND ticker=? AND status=?",
+            (latest, key, pending_reason)).fetchone():
+        return ()
+    saved = db.execute("""SELECT day,ticker,previous_id,new_id,effective,evidence
+                          FROM decisions WHERE ticker=? ORDER BY day""", (key,)).fetchall()
+    if (pending_reason and saved) or (not pending_reason and not saved):
+        return ()
+    firms = db.execute("SELECT sid,name,category,exchange_code,cik,start FROM firms WHERE ticker=?",
+                       (key,)).fetchall()
+    if len(firms) != 1:
+        return ()
+    sid, name, category, venue, cik, start = firms[0]
+    if ((name, category, venue, cik) != (rule.before, "equity_candidate", rule.venue, rule.old_cik)
+            or start >= rule.observed or sid != issue_id(key, name, category, venue, start)):
+        return ()
+    rows = db.execute("""
+        SELECT e.day,e.source,o.sid,o.status,o.observed_name,o.observed_category,
+               o.observed_exchange,o.observed_cik
+        FROM editions e LEFT JOIN observations o ON o.day=e.day AND o.ticker=?
+        WHERE e.day BETWEEN ? AND ? OR e.day=? ORDER BY e.day
+    """, (key, FIRST, LAST, latest))
+    prior, holds = False, []
+    for day, origin, observed_id, reason, seen, kind, market, issuer in rows:
+        if (origin, observed_id, kind, market) != (source, sid, category, venue) or day < start:
+            return ()
+        if day < rule.observed:
+            if (reason, seen, issuer) != ("", rule.before, rule.old_cik):
+                return ()
+            prior = True
+        else:
+            if (reason, seen, issuer) != (pending_reason, rule.after, rule.cik):
+                return ()
+            if day <= LAST:
+                holds.append((day, key, sid, sid, rule.effective, rule.evidence))
+    # A future instance of the same name must never match a historical notice.
+    if not prior or not holds or holds[0][0] not in (rule.observed, rule.effective):
+        return ()
+    if pending_reason:
+        return holds
+    # Only decisions actually recorded on this database can trigger a retry.
+    # Later normally observed sessions share the SID but never need a replay.
+    return saved if saved == holds[:len(saved)] else ()
+
+
+def project(db, day, book, *, exchange_names):
+    """Keep the observed labels in the database and expose the effective listing."""
+    for rule in CHANGES:
+        issue = book.get(rule.ticker)
+        if not issue or day < rule.observed or (not issue.status and day >= rule.effective):
+            continue
+        approved = db.execute("""
+            SELECT 1 FROM decisions WHERE ticker=? AND previous_id=? AND new_id=?
+               AND day<=? AND effective=? AND evidence=?""",
+            (rule.ticker, issue.sid, issue.sid, day, rule.effective, rule.evidence)).fetchone()
+        if not approved:
+            continue
+        # A later hold must refer to the last confirmed issuer, even though
+        # firms still preserves the original name and SEC identifier.
+        if issue.status:
+            prior = db.execute("""
+                SELECT observed_name,observed_category,observed_exchange,observed_cik
+                FROM observations WHERE ticker=? AND sid=? AND day<? AND status=''
+                ORDER BY day DESC LIMIT 1""", (rule.ticker, issue.sid, day)).fetchone()
+            if prior:
+                issue = replace(issue, name=prior[0], category=prior[1], exchange_code=prior[2], cik=prior[3])
+        if not exchange_names and day < rule.effective and issue.name == rule.after:
+            issue = replace(issue, name=rule.before)
+        book[rule.ticker] = issue

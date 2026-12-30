@@ -10,6 +10,7 @@ import duckdb
 
 import close_review
 import cloud_blocks
+from daily_sources import Feeds
 import daily_store as store
 from daily_update import DailyUpdater
 import market_cap
@@ -21,6 +22,7 @@ import screen_data
 from screen_inputs import market_rows
 import security_master as ids
 from test_updates import fixture, BASE, NEXT
+from test_tencent_daily import packet
 import zero_review
 
 
@@ -109,6 +111,71 @@ class Reconciliation(unittest.TestCase):
             self.assertEqual(self.fix(90000), 0)
         self.feed.kline.assert_not_called()
         self.assertEqual(self.fix(90001), 1)
+
+    def test_prior_raw_retries_require_dated_identity_and_unadjusted_bar(self):
+        self.feed = Feeds(Mock(), self.root)
+        self.addCleanup(self.feed.close)
+        row = [BASE, 10, 10, 12, 8, 64731]
+        def response(issuer, **series):
+            payload = packet("AAPL.OQ", "Apple Inc.", **series)
+            fields = payload["qt"]["usAAPL.OQ"]
+            fields[30], fields[46] = NEXT + " 16:00:05", issuer
+            return json.dumps({"code": 0, "data": {"usAAPL.OQ": payload}}).encode(), {}
+        self.feed.get = Mock(side_effect=[
+            response("Other Corp.", day=[row]),
+            response("Apple Inc.", qfqday=[row], day=[[NEXT, *row[1:]]]),
+            response("Apple Inc.", day=[row], qfqday=[[BASE, 5, 5, 6, 4, 129462]])])
+        self.assertEqual(self.fix(), 0)
+        self.prices.return_value = {}
+        self.assertEqual(self.fix(90000), 0)
+        self.assertEqual(self.fix(180000), 1)
+        self.assertEqual(self.feed.get.call_count, 3)
+        self.assertEqual(close_review.local_day(self.owner, self.db, BASE)[self.key][:5], (10, 12, 8, 10, 64731))
+
+    def test_pending_evidence_cannot_change_day_or_symbol(self):
+        self.assertEqual(self.fix(limit=0), 0)
+        self.prices.return_value = {}
+        original = self.review["zeroPending"][self.key]
+        for bad in (dict(day=NEXT), dict(ticker="s:OTHER"), dict(nasdaq=[10, True]),
+                    dict(securityId=None), dict(nasdaq=[float("nan"), 64731], retry="unknown")):
+            self.review["zeroPending"][self.key] = dict(original, **bad)
+            with self.assertLogs("zero_review", "WARNING") as logs:
+                self.assertEqual(self.fix(90000), 0)
+            self.assertIn("回执", logs.output[0])
+            self.assertIn(self.key, close_review.conflicts(self.review))
+            self.assertGreater(self.review["zeroNext"], 90000)
+        self.feed.kline.assert_not_called()
+        self.assertFalse(store.replacements(self.db))
+        self.prices.return_value = {self.key: (10, 64731)}
+        self.assertEqual(self.fix(180000), 1)
+
+    def test_one_bad_receipt_does_not_block_an_independent_repair(self):
+        other = "s:ABR$D"
+        self.review["zeroPending"] = {other: dict(securityId=self.owner.identities[other].sid,
+                                                 ticker=other, day=BASE, nasdaq=[10, 64731])}
+        self.db.execute("INSERT INTO checked VALUES(?,?,?,?,?)", (NEXT, self.key, "quote", "empty", 999999))
+        self.db.commit()
+        self.feed.kline.return_value = [replace(self.bar, day=NEXT)]
+        with patch.object(ids, "directory", return_value=(NEXT, self.owner.identities)), \
+                self.assertLogs("zero_review", "WARNING"):
+            self.assertEqual(self.fix(day=NEXT), 1)
+        self.feed.kline.assert_called_once_with(self.key, NEXT, "Q", raw=True)
+        self.assertEqual(set(close_review.conflicts(self.review)), {other})
+
+    def test_broken_retry_timer_rechecks_existing_proof(self):
+        self.assertEqual(self.fix(limit=0), 0)
+        self.prices.return_value = {}
+        self.review["zeroPending"][self.key]["retry"] = "unknown"
+        self.assertEqual(self.fix(90000), 1)
+        self.feed.kline.assert_called_once_with(self.key, BASE, "Q", raw=True)
+
+    def test_conflicting_cik_is_not_the_dated_security(self):
+        self.owner.identities[self.key] = replace(self.issue, cik=111)
+        book = {self.key: replace(self.issue, cik=222)}
+        with patch.object(ids, "directory", return_value=(BASE, book)):
+            self.assertEqual(self.fix(), 0)
+        self.feed.kline.assert_not_called()
+        self.assertIn(self.key, close_review.conflicts(self.review))
 
     def test_first_check_reads_new_close_and_retries_across_session_roll(self):
         self.prices.return_value = {}

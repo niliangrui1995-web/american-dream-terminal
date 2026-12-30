@@ -10,15 +10,16 @@ import close_review
 import cloud_blocks
 import daily_store as store
 from daily_sources import Unavailable
-from daily_update import DailyUpdater
+from daily_update import DailyUpdater, SessionPlan
 import market_cap
+from market_sessions import session_close
 from market_snapshot import Snapshot
 import price_basis
 from read_daily import bars
 from screen_inputs import check_cutoff, market_rows
 import security_master as ids
 from test_screen_data import feed_line
-from test_updates import BASE, NEXT, fixture
+from test_updates import BASE, NEXT, fixture, utc
 import volume_review
 
 
@@ -136,7 +137,9 @@ class VolumeReviewTests(unittest.TestCase):
 
     def test_only_live_overnight_check_can_fetch_and_confirm_volume(self):
         review = {}
-        plan = Mock(references=[self.ref])
+        plan = SessionPlan(self.owner, self.db, NEXT, session_close(NEXT), utc("2026-12-29T06:00"),
+                           None, checkpoint=True)
+        plan.references = [self.ref]
         self.owner.review_day(self.db, NEXT, 3, review, 100, True, plan, self.feed)
         self.feed.get.assert_not_called()
         self.assertIn(self.key, review["conflicts"])

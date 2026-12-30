@@ -86,7 +86,7 @@ def market_close(day):
     return session_close(day).astimezone(ET).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def parse_closing_quotes(body, day, wanted, *, with_listing=False):
+def parse_closing_quotes(body, day, wanted, *, with_listing=False, with_english=False, conflicts=None):
     """Keep just the closing trade and volume used for independent bar checks."""
     close = market_close(day)
     conflicted = set()
@@ -101,8 +101,8 @@ def parse_closing_quotes(body, day, wanted, *, with_listing=False):
                 "N", "OQ", "AM", "A", "P", "Z", "F", "B", "O"}:
             continue
         try:
-            stamp = datetime.strptime(x[30], "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
-            if stamp.date().isoformat() != day or x[30] < close:
+            stamp = datetime.strptime(x[30], "%Y-%m-%d %H:%M:%S")
+            if stamp.date().isoformat() != day or x[30] != stamp.isoformat(" ") or x[30] < close:
                 continue
             price, volume = float(x[3]), int(x[6])
             if not isfinite(price) or price <= 0 or volume < 0 or volume != int(x[36]):
@@ -112,10 +112,14 @@ def parse_closing_quotes(body, day, wanted, *, with_listing=False):
         row = dict(asof=day, time=x[30], price=price, volume=volume, source="tencent_us")
         if with_listing:
             row.update(name=x[1], suffix=suffix)
+        if with_english:
+            row["english"] = x[46]
         symbol = wanted[code]
         if symbol in result and result[symbol] != row:
             conflicted.add(symbol)
         result[symbol] = row
+    if conflicts is not None:
+        conflicts.update(conflicted)
     return {s: v for s, v in result.items() if s not in conflicted}
 
 

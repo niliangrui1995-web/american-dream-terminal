@@ -1,10 +1,11 @@
 """Daily-only price adapters. Dates are US exchange dates, never PC-local dates."""
 
 import csv
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import format_datetime, parsedate_to_datetime
 import json
 import logging
+from math import isfinite
 from pathlib import Path
 import re
 import time
@@ -109,7 +110,13 @@ def qq_code(ticker):
     return symbol.replace("$", "-")
 
 
-def quote_matches(issue, day, key, code, suffix, label):
+def _issuer_name(value):
+    # Only join this complete legal suffix. A dotted class, e.g. AKO.A, is significant.
+    value = re.sub(r"(?<!\w)s\.\s*a\.(?!\w)", "sa", clean(value))
+    return re.sub(r"[^\w]+", " ", value).strip()
+
+
+def quote_matches(issue, day, key, code, suffix, label, *, english=""):
     """A vendor symbol alone cannot identify a dated US listing."""
     if (not issue or not issue.sid or issue.status or issue.start > day or issue.ticker != key
             or not key.startswith("s:") or qq_code(key) != code or suffix != SUFFIX.get(issue.exchange_code)):
@@ -120,7 +127,14 @@ def quote_matches(issue, day, key, code, suffix, label):
     if not label.strip() or re.search(r"[\u3400-\u9fff]", label):
         return True
     local, remote = (re.sub(r"[^\w]+", " ", clean(value)).strip() for value in (issue.name, label))
-    return bool(remote) and (remote == local or (len(remote) >= 8 and local.startswith(remote + " ")))
+    if remote and (remote == local or (len(remote) >= 8 and local.startswith(remote + " "))):
+        return True
+    # Short names must match the full legal issuer. Never truncate a class,
+    # series, warrant or other qualifier to make the name match.
+    local, remote = _issuer_name(issue.name), _issuer_name(label)
+    return (bool(re.fullmatch(r".+ (?:inc|ltd|corp|plc|sa)", remote))
+            and local in (remote, remote + " common stock", remote + " common shares")
+            and (not english.strip() or _issuer_name(english) in (local, remote)))
 
 
 def parse_quotes(data, close, mapping, *, issues=None, rejected=None):
@@ -147,7 +161,8 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None):
             if (name != code or exchange not in ("N", "OQ", "AM", "A", "P", "Z", "F", "OB", "B", "O")
                     or (len(fields) > 56 and fields[56] != "GP")
                     or (issues is not None and not quote_matches(
-                        issues.get(key), day, key, code, exchange, fields[1]))):
+                        issues.get(key), day, key, code, exchange, fields[1],
+                        english=fields[46] if len(fields) > 46 else ""))):
                 rejected.add(key)
                 continue
             if float(fields[6]) == 0 and float(fields[5]) == float(fields[33]) == float(fields[34]) == 0:
@@ -161,20 +176,55 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None):
     return [b for b in bars if b.ticker not in rejected], empty.difference(rejected, (b.ticker for b in bars))
 
 
-def parse_kline(data, key, code, day):
-    listing = data["data"]["us" + code]
-    expected = "." + code if key.startswith("i:") else code
-    qt = listing.get("qt", {}).get("us" + code, [])
-    if len(qt) < 3 or qt[2] != expected:
+def parse_kline(data, key, code, day, *, issue=None):
+    index = key.startswith("i:")
+    listing = data["data"].get("us" + code)
+    if not isinstance(listing, dict) or not isinstance(listing.get("qt"), dict):
         return []
-    bars = []
-    for row in listing.get("day", []):
-        if len(row) < 6 or row[0] != day:
+    qt = listing["qt"].get("us" + code)
+    if not isinstance(qt, list) or len(qt) < 3 or qt[2] != ("." + code if index else code):
+        return []
+    if not index:
+        symbol, _, suffix = code.rpartition(".")
+        if (symbol != qq_code(key) or suffix not in SUFFIX.values()
+                or len(qt) < 57 or qt[35] != "USD" or qt[56] != "GP"):
+            return []
+        # qt may describe a newer close. Use its listing metadata only.
+        if issue is not None:
+            names = qt[1], qt[46]
+            if (not all(isinstance(s, str) and quote_matches(issue, day, key, symbol, suffix, s)
+                        for s in names)
+                    or not any(s.strip() and not re.search(r"[\u3400-\u9fff]", s) for s in names)):
+                return []
+    # day is the original series even when another, adjusted series is present.
+    # Never substitute qfqday/hfqday, a neighbouring day or a duplicate row.
+    series = listing.get("day")
+    if not isinstance(series, list):
+        return []
+    rows = [r for r in series if isinstance(r, list) and r and r[0] == day]
+    if len(rows) != 1 or len(rows[0]) < 6 or any(isinstance(v, bool) for v in rows[0][1:6]):
+        return []
+    d, o, c, h, l, v = rows[0][:6]
+    bar = make_bar(key, d, o, h, l, c, None if index else v, "tencent")
+    if not bar or (not index and (not bar.volume or not bar.volume.is_integer())):
+        return []
+    return [bar]
+
+
+def _reported_trade(series, day):
+    """An unusable positive original row is not evidence of an empty session."""
+    if not isinstance(series, list):
+        return False
+    for row in series:
+        if not isinstance(row, list) or len(row) < 6 or row[0] != day or isinstance(row[5], bool):
             continue
-        d, o, c, h, l, v = row[:6]
-        if b := make_bar(key, d, o, h, l, c, None if key[0] == "i" else v, "tencent"):
-            bars.append(b)
-    return bars
+        try:
+            volume = float(row[5])
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if isfinite(volume) and volume > 0:
+            return True
+    return False
 
 
 def parse_cnyes(data, key, day):
@@ -259,12 +309,14 @@ class Feeds:
         self.blocked = set()
         self.closing_batches = []
         self.rejected_quotes = set()
+        self.rejected_daily = set()
 
     def close(self):
         self.client.close()
 
     def get(
-        self, name, url, *, headers=None, delay=0.42, limit=1_048_576, modified=None, require_range=False
+        self, name, url, *, headers=None, delay=0.42, limit=1_048_576, modified=None, require_range=False,
+        expect_rss=False,
     ):
         if name in self.blocked:
             raise Unavailable(name)
@@ -293,7 +345,12 @@ class Feeds:
                     if len(data) + len(chunk) > limit:
                         raise Unavailable("超出单次下载上限")
                     data.extend(chunk)
-                if data.lstrip().startswith(b"<"):
+                if expect_rss:
+                    # The exchange can prepend a BOM, XML declaration or stylesheet.
+                    # Only the dated halt parser can validate the RSS contents.
+                    if not re.match(rb"(?:\xef\xbb\xbf)?\s*(?:<\?[^<>]*\?>\s*)*<rss(?=[\s>])", data):
+                        raise Unavailable("停牌源未返回 RSS")
+                elif re.match(rb"(?:\xef\xbb\xbf)?\s*<", data):
                     raise Unavailable("数据源未返回行情")
                 self.failures[name] = 0
                 return bytes(data), res.headers
@@ -344,7 +401,7 @@ class Feeds:
         url = "https://www.nasdaqtrader.com/rss.aspx?feed=tradehalts"
         if deletions:
             url += "&resumedate=" + date.fromisoformat(day).strftime("%m%d%Y")
-        body, _ = self.get("Nasdaq 停牌", url, delay=61)
+        body, _ = self.get("Nasdaq 停牌", url, delay=61, expect_rss=True)
         return body
 
     def quotes(self, issues, close):
@@ -361,27 +418,37 @@ class Feeds:
         self.closing_batches.append(data)
         return parse_quotes(data, close, mapping, issues=issues, rejected=self.rejected_quotes)
 
-    def kline(self, key, day, exchange=None, *, raw=False):
+    def kline(self, key, day, exchange=None, *, raw=False, issue=None):
+        self.rejected_daily.clear()
         code = CNYES.get(key[2:]) if key.startswith("i:") else qq_code(key)
         if not code or "+" in code or code.endswith(".U"):
             return []
-        if exchange:
+        if key.startswith("s:"):
+            if exchange not in SUFFIX or (issue is not None and issue.exchange_code != exchange):
+                return []
             code += "." + SUFFIX[exchange]
         # A correction must not import an adjusted qfqday as the original trade.
         route, mode = ("kline/kline", "") if raw else ("usfqkline/get", "qfq")
+        # Widen the raw query for delayed bars or an exclusive end date.
+        # Keep the regular window narrow to avoid receiving only earlier days.
+        end, count = day, 1
+        if raw and key.startswith("s:"):
+            end, count = (date.fromisoformat(day) + timedelta(days=1)).isoformat(), 2
         url = (f"https://web.ifzq.gtimg.cn/appstock/app/{route}?"
-               f"param=us{quote(code)},day,{day},{day},1,{mode}")
+               f"param=us{quote(code)},day,{day},{end},{count},{mode}")
         data, _ = self.get("腾讯日线", url)
         if not data:
             return []
         reply = json.loads(data)
-        if (
-            reply.get("code") != 0
-            or not isinstance(reply.get("data"), dict)
-            or "us" + code not in reply["data"]
-        ):
+        if not isinstance(reply, dict) or not isinstance(reply.get("data"), dict):
             return []
-        return parse_kline(reply, key, code, day)
+        listing = reply["data"].get("us" + code)
+        if not isinstance(listing, dict):
+            return []
+        bars = parse_kline(reply, key, code, day, issue=issue) if reply.get("code") == 0 else []
+        if not bars and key.startswith("s:") and _reported_trade(listing.get("day"), day):
+            self.rejected_daily.add((key, day))
+        return bars
 
     def cnyes(self, key, day):
         code = CNYES[key[2:]]

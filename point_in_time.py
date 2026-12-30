@@ -68,7 +68,7 @@ def sid_of(item):
         item.get("category", ""), item.get("exchange", ""), item.get("issueStart", "0001-01-01"))
 
 
-def check_membership(snapshot, day, pool, *, preview=False, pending=()):
+def check_membership(snapshot, day, pool, *, preview=False, pending=(), root=None):
     """Unresolved gaps may appear in a preview, never in an official ranking."""
     if not getattr(snapshot, "directory_day", ""):
         return 0
@@ -90,7 +90,7 @@ def check_membership(snapshot, day, pool, *, preview=False, pending=()):
         import market_cap
         import session_evidence
         with store.connect(snapshot.dbfile) as db:
-            empty, halted = session_evidence.no_trade(db, day, snapshot.issues)
+            empty, halted = session_evidence.no_trade(db, day, snapshot.issues, root=root)
         # A validated positive print can arrive after the last updater pass.
         # It vetoes an absence but never manufactures the missing daily bar.
         confirmed = (empty | halted) - market_cap.screen_closes(snapshot, day).keys()

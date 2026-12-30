@@ -355,7 +355,7 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     review = close_review.current(snapshot, day)
     late = close_review.late_entries(saved, day, review.get("screenReceipts", {}))
     pending = history.unrepresented(snapshot, root)
-    missing = history.check_membership(snapshot, day, pool, preview=True, pending=pending)
+    missing = history.check_membership(snapshot, day, pool, preview=True, pending=pending, root=root)
     pending_actions = review.get("step") == 4 and actions.info.get("finalCheck") != day
     waiting = []
     if getattr(snapshot, "directory_day", "") != day:
@@ -442,7 +442,7 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
                    pendingActions=pending_actions,
                    signature=signature, rows=rows)
     check_cutoff(snapshot)
-    history.check_membership(snapshot, day, pool, preview=preview, pending=pending)
+    history.check_membership(snapshot, day, pool, preview=preview, pending=pending, root=root)
     if signature != fingerprint(snapshot, root, source):
         raise ValueError("发布前输入文件发生变化，请重新选股")
     if comparison:
@@ -461,7 +461,7 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
         del x, t, cuts, ranks
         payload["audit"] = verify(snapshot, root=root, source=source, report=payload, output=output)
         check_cutoff(snapshot)
-        history.check_membership(snapshot, day, pool, pending=pending)
+        history.check_membership(snapshot, day, pool, pending=pending, root=root)
         if stop.is_set():
             raise Paused()
         if signature != fingerprint(snapshot, root, source):
