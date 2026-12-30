@@ -210,6 +210,15 @@ class DailyChart{
     this.index=item?.category==='index';
     this.source=source;
     this.unchanged=unchangedCloses(item,source);
+    // A missing first or last daily bar still belongs to its calendar period.
+    this.priorPeriods=null;
+    if(this.cycle!=='day'&&Array.isArray(item?.priorCloseDays)){
+      this.priorPeriods=new Map();
+      for(const day of item.priorCloseDays){
+        if(window.quoteView?.priorDay?.(item,day)&&Number.isFinite(Date.parse(day)))
+          this.priorPeriods.set(periodKey(day,this.cycle),day);
+      }
+    }
     // Some archives repeat yesterday's price throughout halts. Keep those
     // source records for audit, never draw them as traded candles.
     const traded=!this.index&&dailyRows.some(r=>r[5]===0)?dailyRows.filter(r=>r[5]>0):dailyRows;
@@ -250,7 +259,7 @@ class DailyChart{
   }
   previousClose(i){
     const prior=this.rows[i-1]?.[4],bar=this.rows[i];
-    if(this.item.previewRow&&!this.index&&this.item.last===bar[0])return null;
+    if((this.item.previewRow&&!this.index&&this.item.last===bar[0])||this.priorSpan(i))return null;
     // Backward adjustment scales both prices, hiding their original float32
     // representation. Only reuse equality already checked against this pair.
     if(prior&&this.cycle==='day'&&i===this.rows.length-1&&this.item.pair&&
@@ -669,28 +678,50 @@ class DailyChart{
     this.lastLayout={W,H,d,right,split,top,vTop,close:fmt(last[4])};
   }
 
-  // A review can arrive before either its catalog or the matching chart.
+  priorBound(){
+    const {item,source}=this;
+    return !!(item?.securityId&&!this.index&&source?.securityId===item.securityId&&source.id===item.id);
+  }
+  // New catalogs retain per-issue dates. Older publications only carry the
+  // current receipt, which can arrive before either its catalog or chart.
   hasPriorCloseOnly(day){
     const {item,source,priorCloseOnly:review}=this;
-    if(!item?.securityId||this.index||!review?.ids.has(item.id)||day!==review.day||
+    if(!this.priorBound())return false;
+    if(window.quoteView?.priorDay?.(item,day))return true;
+    if(!review?.ids.has(item.id)||day!==review.day||
        day!==window.asof||day!==item.last||item.previewRow||item.identityIssue||
-       source?.securityId!==item.securityId||source.id!==item.id||source.version!==review.version||
+       source.version!==review.version||
        (source.cloudRevision||'')!==(review.revision||''))return false;
-    if(typeof priorCloseOnly==='function')return priorCloseOnly(item);
+    if(typeof priorCloseOnly==='function')return priorCloseOnly(item,day);
     return !review.identityRevision||typeof identityRevision!=='undefined'&&identityRevision===review.identityRevision;
   }
+  priorSpan(i){
+    if(!this.item?.priorCloseDays?.length&&!this.priorCloseOnly?.ids.has(this.item?.id))return '';
+    if(!this.priorBound())return '';
+    const r=this.rows[i],day=r[0];
+    if(this.hasPriorCloseOnly(day))return day;
+    return this.priorPeriods?.get(periodKey(day,this.cycle))||
+      window.quoteView?.priorDay?.(this.item,this.rows[i-1]?.[0]||firstDate(r),day)||'';
+  }
+  laterPrior(i){
+    if(i!==this.rows.length-1||!this.priorBound())return '';
+    return window.quoteView?.laterPrior?.(this.item,window.asof)||'';
+  }
   dailyNote(i){
-    const r=this.rows[i];
-    if(i===this.rows.length-1&&this.hasPriorCloseOnly(r[0]))
-      return this.cycle==='day'?'CTA 仅有前收，不能当作当日成交价':'本期含 CTA 仅前收的源日线，价格待核';
-    if(this.index||this.cycle!=='day')return '';
-    if(r[6]==='cta_nyse')return '纽交所开盘，CTA 综合高低收及全天成交量';
-    return i>0&&this.unchanged?.get(r[0])===this.rows[i-1][0]?'源日线四价同前收，逐笔成交价可能不同':'';
+    const r=this.rows[i],held=this.priorSpan(i),later=this.laterPrior(i);
+    const notes=[];
+    if(held===r[0])notes.push(this.cycle==='day'?'CTA 仅有前收，不能当作当日成交价':'本期含 CTA 仅前收的源日线，价格待核');
+    else if(held)notes.push(held+' CTA 仅有前收，'+(this.cycle==='day'?'暂不比较涨跌':'本期价格待核'));
+    if(later&&later!==held)notes.push(later+' CTA 仅有前收，缺少该日 K 线');
+    if(!this.index&&this.cycle==='day'){
+      if(r[6]==='cta_nyse')notes.push('纽交所开盘，CTA 综合高低收及全天成交量');
+      else if(!held&&i>0&&this.unchanged?.get(r[0])===this.rows[i-1][0])notes.push('源日线四价同前收，逐笔成交价可能不同');
+    }
+    return notes.join(' · ');
   }
   describe({active,enabled,hasVol,split,x,H,W,right=W-72,cursor,fmt,mark}){
     const r=this.rows[active],latest=active===this.rows.length-1;
-    const unverified=this.item.identityIssue||latest&&(this.hasPriorCloseOnly(r[0])||
-      this.cycle==='day'&&this.item.pair&&this.item.pct==null);
+    const unverified=this.item.identityIssue||latest&&this.cycle==='day'&&this.item.pair&&this.item.pct==null;
     const prev=unverified?null:this.previousClose(active);
     const pct=change(r[4],prev);
     const key=[this.item.id,this.cycle,this.start,this.n,active,enabled,split,W,H,hasVol,cursor,this.prefs.tooltip,!!mark].join('/');
@@ -716,7 +747,8 @@ class DailyChart{
     if(!this.index&&this.actionWarning)msg.push(this.actionWarning);
     const tip=$('hover');
     tip.hidden=!cursor||!this.prefs.tooltip;
-    if(note&&tip.hidden&&(cursor||r[0]===this.item.last&&(r[0]===window.asof||r[6]==='cta_nyse')))msg.push(note);
+    if(note&&tip.hidden&&(cursor||this.priorSpan(active)||this.laterPrior(active)||
+        r[0]===this.item.last&&(r[0]===window.asof||r[6]==='cta_nyse')))msg.push(note);
     if(this.rows.at(-1)[0]<window.asof)msg.push('末日 '+this.rows.at(-1)[0]);
     if(this.omitted)msg.push('已略过 '+this.omitted+' 条零成交记录');
     else if(this.index&&this.rows.some(b=>b[7]))msg.push('部分收盘待复核');

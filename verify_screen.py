@@ -18,8 +18,9 @@ from price_basis import checked_plan
 from point_in_time import check_membership, sid_of, unrepresented
 from screen_data import HOME, read_json, save_json, stocks
 from screen_publication import CSV_RUN, csv_header
-from screen_inputs import (ENDPOINT, FIELDS, INPUT, MIN_MARKET_CAP_USD, PERIODS, RANK_FIELDS, adjusted_prices, calendar_index,
-                           current_prints, disputed_inputs, fingerprint, market_rows, quality, retained_print,
+from screen_inputs import (ALL_FIELDS, ENDPOINT, FIELDS, INPUT, MIN_MARKET_CAP_USD, PERIODS, RANK_FIELDS,
+                           adjusted_prices, calendar_index,
+                           current_prints, disputed_inputs, fingerprint, gap_volumes, market_rows, quality, retained_print,
                            screen_identity, validate_rows)
 from strategy_modes import strategies
 import verify_rules
@@ -53,6 +54,7 @@ def verify_exports(output, report, ledger=None):
     meta = report["meta"]
     header = csv_header(meta)
     prior = set(report.get("history", {}).get("priorCloseOnly", ()))
+    missing = set(report.get("history", {}).get("missingDaily", ())) | prior
     status = {"pass":"入选", "fail":"未入选", "review":"待核查"}
     batch = [meta["strategyId"], meta["drawdownMode"], "初选" if report["preliminary"] else "终核",
              time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(report["generated"])), report["signature"]]
@@ -60,8 +62,9 @@ def verify_exports(output, report, ledger=None):
     def expected(row):
         basis = market_cap.cap_basis(meta) if row["marketCap"] else ""
         carried = row["symbol"] in prior
+        stale = row["symbol"] in missing and row["last"] != report["day"]
         return [report["day"], row["symbol"], status[row["status"]], " + ".join(row["hits"]),
-                None if carried else row["close"], row["volume"] if not carried or row["last"] == report["day"] else None,
+                None if carried or stale else row["close"], None if stale else row["volume"],
                 *(row["rps"+str(n)] for n in (50, 120, 250)),
                 row["first"], row["last"], row["bars"], row["tradedBars"],
                 " / ".join(row["issues"]), " / ".join(row["notes"]), row["securityId"],
@@ -135,10 +138,15 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
                      pending=pending_listings, root=root,
                      expected=report.get("history", {}).get("missingDaily"))
     prior = close_review.prior_only(review, book=getattr(snapshot, "issues", {}))
+    prior.update(close_review.prior_only(review, items=snapshot.items))
     check(report.get("history", {}).get("priorCloseOnly", []) ==
           sorted(k[2:] for k in prior if k[2:] in pool or k[2:] in pending_listings),
           "CTA 仅前收证券明细与核验记录不一致")
     secondary, _ = current_prints(snapshot, day, late, review.get("screenReceipts"))
+    history = report.get("history", {})
+    if "gapVolumes" in history:
+        check(history["gapVolumes"] == gap_volumes(snapshot, root, day, history["missingDaily"], secondary),
+              "待补成交量明细与同日收盘凭据不一致")
     rows = {r["symbol"]: r for r in report["rows"]}
     check(len(rows) == len(pool) == len(report["rows"]) and set(rows) == set(pool), "股票池不一致")
     check(Counter(r["status"] for r in rows.values()) == report["counts"], "状态计数不一致")
@@ -148,7 +156,8 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     x = market_rows(snapshot, pool, source)
     cuts = validate_rows(x, len(pool))
     dates, t = calendar_index(x["d"], day)
-    disputed = disputed_inputs(snapshot, root, pool, dates, x, t, cuts)
+    prior_days = {}
+    disputed = disputed_inputs(snapshot, root, pool, dates, x, t, cuts, prior_days=prior_days)
     check(dates[-1] == day <= book.through, "公司行动或交易日历未覆盖截点")
     returns = {n: {} for n in PERIODS.values()}
     selected = set()
@@ -166,8 +175,9 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         prices = x["c"][lo:hi]
         volumes = x["v"][lo:hi]
         pending = disputed[lo:hi]
+        held = prior_days.get(item["id"], ())
         plan = checked_plan(book, sym, ts, x["o"][lo:hi], prices, volumes, snapshot.baseline["s"],
-                            issue_start=item.get("issueStart"))
+                            issue_start=item.get("issueStart"), prior_days=held)
         # Reconstruct uncertain dividend steps from the original observations,
         # independently of the batch's adjusted-price and rank masks.
         cash_steps = []
@@ -204,9 +214,21 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         alt_status = changed.get("status", r["status"])
         if alternate:
             other_status[sym] = alt_status
-        if not r["issues"] or alt_status == "pass":
+        must_check = not r["issues"] or alt_status == "pass"
+        if must_check:
             check(eligible, f"{sym} 不满足当日行情核验条件")
-            floor_day = max([plan.usable_from, *(d for d, _ in plan.issues)])
+        floor_day = max([plan.usable_from, *(d for d, _ in plan.issues)])
+        missing = [d for d in sorted(held) if (d == day or max(dates[0], floor_day) <= d < day) and d not in ts]
+        if (missing and ts[-1] > missing[-1] and volumes[-1] == 0
+                and pending[-1] & ALL_FIELDS != ALL_FIELDS):
+            # A newer ordinary zero-volume tail has no formula output. The
+            # scalar trade-only sequence would otherwise end on an earlier day.
+            check(all(v is None for v in r["values"]) and all(v is None for _, v in changed.get("columns", ())),
+                  f"{sym} 无成交尾日不能使用更早公式输出")
+            missing = []
+        # Check the held row even in an interim report. Reconstruct on dated
+        # scalar sequences, independently of the batch's padded coordinates.
+        if must_check or missing:
             start = bisect_left(ts, floor_day)
             data, valid = verify_rules.adjusted_inputs(
                 {k:v[lo:hi] for k,v in x.items()}, start, len(ts), plan.events,
@@ -216,7 +238,18 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
                 before = int(valid[:max(0, max(cash_steps)-start)].sum())
                 for field in "OHLC":
                     data[field][:before] = [verify_rules.DISPUTED]*before
-                sessions = t[lo+start:hi][valid]
+            sessions = t[lo+start:hi][valid]
+            if missing:
+                sessions = sessions.tolist()
+                rank_flags = rank_flags.tolist()
+                for when in missing:
+                    index = bisect_left(dates, when)
+                    check(index < len(dates) and dates[index] == when, f"{sym} CTA 日期不在交易日历内")
+                    pos = bisect_left(sessions, index)
+                    sessions.insert(pos, index)
+                    rank_flags.insert(pos, sum(RANK_FIELDS.values()))
+                    for series in data.values():
+                        series.insert(pos, verify_rules.DISPUTED)
             prior = None
 
             def external(channel, i):
@@ -238,18 +271,19 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
                             prior_start = first
                             prior_rows = _prior_ranks(output/"rps.parquet", day, symbols[first:first+batch_size])
                         by_day = prior_rows.pop(sym, {})
-                        prior = [by_day.get(d) for d, keep in zip(ts[start:], valid, strict=True) if keep]
+                        prior = [by_day.get(dates[index]) for index in sessions]
                     value = prior[i][channel-1] if prior[i] is not None else None
                 else:
                     return None
                 return None if value is None else round(value*10)
 
-            if not r["issues"]:
+            if not r["issues"] or missing:
                 scalar_checks += verify_rules.compare(rules,r["values"],data,external,sym,
                                                       strict=meta["requireAll"])
+            if not r["issues"]:
                 check(r["status"] == ("pass" if r["values"][-1] == 1 and cap is not None
                                        and cap >= MIN_MARKET_CAP_USD else "fail"), f"{sym} 选股状态不一致")
-            if alternate and (alt_status == "pass" or r["status"] == "pass"):
+            if alternate and (alt_status == "pass" or r["status"] == "pass" or missing):
                 alt = r["values"].copy()
                 for pos, value in changed.get("columns", ()):
                     alt[pos] = value

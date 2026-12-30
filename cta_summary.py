@@ -4,7 +4,7 @@ https://www.ctaplan.com/files
 CTS Pillar Output §§6.6.4, 6.6.6. Only participants report an open price.
 """
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from functools import lru_cache
 from io import BytesIO
@@ -137,7 +137,11 @@ def parse(data: bytes, day: str, symbols: dict[str, str]) -> dict[str, Summary]:
     d = date.fromisoformat(day)
     if d.isoformat() != day or not 2000 <= d.year < 2100:
         raise ValueError("CTA 日期格式错误")
-    end = session_close(day).astimezone(ET).strftime("%H:%M")
+    close = session_close(day).astimezone(ET)
+    end = close.strftime("%H:%M")
+    # The last batch must cover the four-hour post-market session. Its
+    # transmission can be later on both regular and early-close days.
+    post_end = (close + timedelta(hours=4)).strftime("%H:%M")
     stream = BytesIO(data)
     stamp = _read(stream).split()
     weekday = "Mon Tue Wed Thu Fri Sat Sun".split()[d.weekday()]
@@ -156,7 +160,8 @@ def parse(data: bytes, day: str, symbols: dict[str, str]) -> dict[str, Summary]:
         symbol = row[3]
         times = [r[1][1:6] for _, r, _ in batches]
         if (symbol <= prior or len(times) != 4 or times != sorted(set(times))
-                or times[0] <= end or times[-1] > stamp[3][:5] or (schedule and times != schedule)
+                or times[0] <= end or not post_end <= times[-1] <= stamp[3][:5]
+                or (schedule and times != schedule)
                 or any(r[3:6] != row[3:6] for _, r, _ in batches)):
             raise ValueError(f"CTA 第 {line} 行证券重复、批次缺失或顺序异常")
         prior, schedule = symbol, times

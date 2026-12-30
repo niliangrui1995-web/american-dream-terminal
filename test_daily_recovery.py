@@ -20,6 +20,7 @@ from daily_update import DailyUpdater, SessionPlan, metadata, remember
 from market_sessions import session_close
 from market_snapshot import Snapshot
 import screen_data
+import screen_inputs
 import security_master as ids
 import session_evidence
 from test_close_review import DelayedFeed
@@ -453,6 +454,66 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.feed.history.call_count, 5)
         self.assertNotIn(self.key, self.job.gaps(self.db, NEXT))
         self.assertFalse(self.db.execute("SELECT * FROM checked WHERE ticker=?", (self.key,)).fetchall())
+
+    def test_gap_summary_compares_dated_approved_closes_only_for_the_same_missing_issue(self):
+        snap = Snapshot(self.path, data_dir=self.root)
+        root = self.root / "screening"
+        self.write_close()
+        self.write_nasdaq(12346)
+        current, _ = screen_inputs.current_prints(snap, NEXT, {}, {})
+        self.assertEqual(screen_inputs.gap_volumes(snap, root, NEXT, ["AAPL"], current),
+                         {"AAPL": {"tencent": 12345, "nasdaq": 12346}})
+        self.assertFalse(screen_inputs.gap_volumes(snap, root, NEXT, ["OTHER"], current))
+        self.assertFalse(screen_inputs.gap_volumes(snap, root, BASE, ["AAPL"], current))
+        for changes in (dict(volume=12346), dict(volume=0), dict(securityId="other"),
+                        dict(asof=BASE), dict(time=NEXT + " 10:00:00")):
+            self.write_close(**changes)
+            self.assertFalse(screen_inputs.gap_volumes(snap, root, NEXT, ["AAPL"], current), changes)
+        self.write_close()
+        self.write_nasdaq(12346, day="2026-12-29")
+        current, _ = screen_inputs.current_prints(snap, NEXT, {}, {})
+        self.assertFalse(screen_inputs.gap_volumes(snap, root, NEXT, ["AAPL"], current))
+
+    def test_raw_requires_current_batch_and_newest_same_issue_countercheck(self):
+        plan = self.plan(checkpoint=True, finalizing=True)
+        for source in ("quote", "daily"):
+            plan.record([self.key], source, "absent", 3600)
+        self.write_close()
+        self.write_nasdaq(12346)
+        self.job.review_day(self.db, NEXT, 3, {}, self.stamp, True, plan, self.feed)
+        feed = Mock(blocked=set(), closing_batches=[])
+        feed.kline.return_value = [replace(make_bar(self.key, NEXT), source="tencent")]
+        for hour, day in [(21, NEXT), (22, NEXT), (21, NEXT), (22, "2026-12-29")]:
+            self.write_nasdaq(12345, hour, day)
+            session_evidence.reconcile(plan, feed, raw_only=True)
+            feed.kline.assert_not_called()
+            self.assertIn(self.key, self.job.gaps(self.db, NEXT))
+        self.write_nasdaq(12345, hour=23)
+        session_evidence.reconcile(plan, feed, raw_only=True)
+        feed.kline.assert_called_once_with(self.key, NEXT, "Q", raw=True)
+        self.assertNotIn(self.key, self.job.gaps(self.db, NEXT))
+        self.assertFalse(self.db.execute("SELECT * FROM checked WHERE ticker=?", (self.key,)).fetchall())
+
+    def test_raw_rechecks_counterevidence_after_request(self):
+        plan = self.plan(checkpoint=True)
+        for source in ("quote", "daily"):
+            plan.record([self.key], source, "absent", 3600)
+        self.write_close()
+        self.write_nasdaq(12345, hour=21)
+
+        def contradict(*_, **kw):
+            self.assertTrue(kw["raw"])
+            self.job.remember_history_closes(self.db, NEXT, {self.key: (11, 12346)},
+                                             utc(NEXT + "T22:30").timestamp())
+            return [replace(make_bar(self.key, NEXT), source="tencent")]
+
+        feed = Mock(blocked=set(), closing_batches=[])
+        feed.kline.side_effect = contradict
+        session_evidence.reconcile(plan, feed)
+        feed.kline.assert_called_once()
+        self.assertIn(self.key, self.job.gaps(self.db, NEXT))
+        session_evidence.reconcile(plan, feed)
+        feed.kline.assert_called_once()
 
     def test_untried_history_candidate_keeps_only_its_own_dated_close(self):
         p = self.plan()

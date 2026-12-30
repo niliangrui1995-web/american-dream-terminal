@@ -97,9 +97,22 @@
       list.textContent=symbols.join('　');
       groups.append(term,list);
     }
-    addGroup('有成交量，CTA 仅有前收',codes.filter(s=>priorSymbols.has(s)));
-    addGroup('暂无首根日线',codes.filter(s=>!priorSymbols.has(s)&&pending.has(s)));
-    addGroup('缺当日日线',codes.filter(s=>!priorSymbols.has(s)&&!pending.has(s)));
+    const volumes=history.gapVolumes,cta=[],disputed=[],first=[],missing=[];
+    const record=x=>x&&typeof x==='object'&&!Array.isArray(x);
+    const shares=n=>Number.isSafeInteger(n)&&n>0;
+    for(const symbol of codes){
+      const pair=record(volumes)&&Object.hasOwn(volumes,symbol)?volumes[symbol]:null;
+      const differs=record(pair)&&Object.hasOwn(pair,'tencent')&&Object.hasOwn(pair,'nasdaq')&&
+        shares(pair.tencent)&&shares(pair.nasdaq)&&pair.tencent!==pair.nasdaq;
+      const group=priorSymbols.has(symbol)?cta:pending.has(symbol)?first:differs?disputed:missing;
+      if(!differs)group.push(symbol);
+      else if(group===disputed)group.push(symbol+'（'+qty(pair.tencent)+' / '+qty(pair.nasdaq)+'）');
+      else group.push(symbol+'（腾讯 '+qty(pair.tencent)+' / Nasdaq '+qty(pair.nasdaq)+' 股）');
+    }
+    addGroup('有成交量，CTA 仅有前收',cta);
+    addGroup('成交量不一致（腾讯 / Nasdaq，股）',disputed);
+    addGroup('暂无首根日线',first);
+    addGroup('缺当日日线',missing);
     $('screenGapBody').scrollTop=0;
   }
   const sec=s=>byId.get('s:'+s);
@@ -113,7 +126,8 @@
   const dayBar=r=>r.last===report.day&&Number.isFinite(r.volume)&&r.volume>0?r:null;
   // The CTA can report valid volume alongside a prior session's last sale.
   const dayClose=r=>priorSymbols.has(r.symbol)?null:dayBar(r)?.close;
-  const barHint=r=>r.last!==report.day?'缺少当日日线，末条记录为 '+r.last:
+  const barHint=r=>r.last!==report.day?(priorSymbols.has(r.symbol)?
+    'CTA 有成交量但仅有前收，缺少当日源日线，末条记录为 '+r.last:'缺少当日日线，末条记录为 '+r.last):
     !dayBar(r)?'当日没有有效成交量，暂不显示收盘价和成交量':
     priorSymbols.has(r.symbol)?'CTA 仅有前收，保留成交量，暂不显示当日收盘价':'';
   const capSource=()=>report.meta.capSource??'Nasdaq';
@@ -696,13 +710,15 @@
       (t.issuerCik?' · SEC CIK '+esc(t.issuerCik):'')+'<br>首条日线 '+esc(t.first)+
       (t.issueStart&&t.issueStart!=='0001-01-01'?' · 证券起始界限 '+esc(t.issueStart):'')+'</p>':'';
     const pair=t?.pair;
-    const prior=pair?.[0]&&pair[0]===t.last&&t.securityId&&typeof chart!=='undefined'&&
+    const prior=pair?.[0]&&t.securityId&&typeof chart!=='undefined'&&
       chart.item?.id===selected&&chart.item.securityId===t.securityId&&chart.hasPriorCloseOnly?.(pair[0]);
+    const later=t&&window.quoteView?.laterPrior?.(t,window.asof);
     const comparison=pair&&pair[0]?'<p>'+(prior?
-      '源行情记录 '+esc(pair[0])+' · 价格 '+price(pair[1])+'<br>CTA 仅有前收，不能当作当日成交价':
-      '最近成交 '+esc(pair[0])+' · 收盘 '+price(pair[1]))+
-      '<br>源行情前收 '+price(pair[2])+' · 复权比较基准 '+price(pair[3],4)+
-      (t.quoteNote?'<br>'+esc(t.quoteNote):'')+'</p>':'';
+      '源行情记录 '+esc(pair[0])+'<br>CTA 仅有前收，不能当作当日成交价':
+      '最近成交 '+esc(pair[0])+' · 收盘 '+price(pair[1])+
+      '<br>源行情前收 '+price(pair[2])+' · 复权比较基准 '+price(pair[3],4))+
+      (t.quoteNote&&(!prior||t.identityIssue)?'<br>'+esc(t.quoteNote):'')+'</p>':'';
+    const missing=later?'<p>'+esc(later)+' CTA 仅有前收，缺少该日 K 线</p>':'';
     $('actionTitle').textContent=selected.slice(2)+' · 除权与核验';
     const notes=ledger?.issues||[];
     const steps=[...(ledger?.events||[])].reverse();
@@ -713,7 +729,7 @@
     });
     const repaired=t?.repairedZeroDay?'<p>'+esc(t.repairedZeroDay)+
       ' · 原行情报零成交量，已用同日未复权日线订正。收盘价与 Nasdaq 在允许精度内一致，成交股数相同。开盘、最高和最低价来自日线源。部分成交只计入成交量，未必改变高低价。</p>':'';
-    $('actionBody').innerHTML=issue+comparison+repaired+'<p>公司行动截至 '+esc(ledger?.through||'尚未就绪')+
+    $('actionBody').innerHTML=issue+comparison+missing+repaired+'<p>公司行动截至 '+esc(ledger?.through||'尚未就绪')+
       '。前复权保留最新收盘价，后复权以首根可核实的成交日源价为基准。源行情可能已经调整过拆股。'+
       '股息按当前股数单位折算，现金分红不改成交量。指数不参与复权。</p>'+
       (notes.length?'<div class="screenWarnings">'+notes.map(([d,n])=>esc(d+' · '+n)).join('<br>')+'</div>':'')+

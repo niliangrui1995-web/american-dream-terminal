@@ -6,6 +6,7 @@ import json
 
 import duckdb
 
+import close_review
 import daily_store as store
 import intraday
 from listing_history import install_boundaries
@@ -102,7 +103,9 @@ class Snapshot:
                 getattr(self, "volume_revision", 0) != store.volume_cutoff(self.dbfile)):
             return Snapshot(self.dbfile, **({"data_dir": self.data_dir} if getattr(self, "data_dir", None) else {}))
         seq, updates = store.new_closes(self.dbfile, self.version, book=self.issues)
-        if seq == self.version:
+        # Evidence can change in a transaction with no new bar (and no
+        # volume correction). Do not reuse the old quote or action cache.
+        if seq == self.version and self._prior_dates() == self.prior_dates:
             return self
         if seq < self.version or store.replacement_keys(self.dbfile, seq, self.issues) != self.repaired:
             return Snapshot(self.dbfile, data_dir=self.data_dir)
@@ -121,6 +124,9 @@ class Snapshot:
         other.tails = self.tails.copy()
         other._build(updates)
         return other
+
+    def _prior_dates(self):
+        return close_review.prior_dates(self.dbfile, self.issues, min(self.asof, self.directory_day or ""))
 
     def _build(self, updates):
         additions = store.listings(self.dbfile) if updates else {}
@@ -167,7 +173,19 @@ class Snapshot:
         for key, latest in store.traded_closes(self.dbfile, self.version, self.issues, keys=updates).items():
             self.trades[key] = sorted(self.base_trades.get(key, []) + latest)[-2:]
         self.asof = max(item["last"] for item in self.items.values())
+        self.prior_dates = self._prior_dates()
+        self.prior_revision = close_review.evidence_digest({
+            k: [self.issues[k].sid, days] for k, days in self.prior_dates.items()
+        }) if self.prior_dates else ""
+        # identify() copied every stock item. Retire old evidence on an
+        # identity switch or correction without mutating previous snapshots.
+        for key, item in self.items.items():
+            if key in self.prior_dates:
+                item["priorCloseDays"] = self.prior_dates[key]
+            elif key.startswith("s:"):
+                item.pop("priorCloseDays", None)
         payload = encode(dict(asof=self.asof, items=list(self.items.values()), version=self.version,
+                              priorRevision=self.prior_revision,
                               volumeRevision=getattr(self, "volume_revision", 0),
                               marketHours=intraday.schedule(self.asof),
                               directoryDay=self.directory_day, identityRevision=str(self.issue_stamp)))

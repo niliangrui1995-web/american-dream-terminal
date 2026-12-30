@@ -11,6 +11,7 @@ import time as clock
 from xml.etree import ElementTree
 
 import close_review
+import cta_review
 import daily_store as store
 from daily_sources import Feeds, Unavailable, qq_code, quote_matches
 from market_sessions import ET as ET, session_close
@@ -329,6 +330,33 @@ def _check_feed(plan, client, missing, targets, excluded):
     return state
 
 
+def recovery_closes(owner, db, day, book, directory, *, require_current=False):
+    """Use one validated Nasdaq batch and the newest receipt for this day and SID.
+
+    An empty entry blocks recovery but still contradicts a no-trade claim.
+    The raw fallback also requires a matching observation in the current file.
+    """
+    folder = owner.path.parent / "market_caps"
+    try:
+        raw = (folder / "source.json").read_bytes()
+    except OSError:
+        raw = b""
+    fresh = market_cap.cached_closes(folder, day, directory, raw=raw)
+    captured = datetime.fromisoformat(json.loads(raw)["captured"]).timestamp() if fresh and raw else None
+    refs = {}
+    with db:
+        for key in directory:
+            issue = book.get(key)
+            quote = current = fresh.get(key)
+            if issue and issue.sid:
+                quote = owner._history_close(db, day, key, issue.sid, current, captured if current else None)
+            if quote is not None:
+                if require_current and (not current or tuple(quote) != tuple(current)):
+                    quote = []
+                refs[key] = quote
+    return refs
+
+
 def reconcile(plan, client, *, raw_only=False):
     """Check only unresolved absences, after the dated market file has arrived."""
     owner, day, db = plan.owner, plan.day, plan.db
@@ -338,11 +366,16 @@ def reconcile(plan, client, *, raw_only=False):
     book = owner.identities
     missing = {key for key in plan.missing if key.startswith("s:") and key in book
                and not owner.blocked(key, day)}
-    targets = {key for key in missing - getattr(plan, "prior_only", set())
+    targets = {key for key in missing
                if all(plan.checked.get((key, source), ("",))[0] == "absent" for source in ("quote", "daily"))}
+    carried = targets & plan.prior_only
+    # Normal quote, day and third-party recovery must remain blocked. Only
+    # a separately verified unadjusted source row may retain its volume.
+    due = {k for k in carried - plan.halted - plan.disputed_empty
+           if plan.checked.get((k, "raw"), ("", 0))[1] <= plan.stamp}
     if raw_only:
         # During a session roll only consult due requests and dated receipts.
-        missing = targets & plan.want("raw")
+        missing = targets & (plan.want("raw") | due)
         if not missing:
             return
     elif not targets:
@@ -355,16 +388,19 @@ def reconcile(plan, client, *, raw_only=False):
     dated, original = ids.directory(owner.path, day, exact=True)
     if dated != day or any(original.get(k) != book[k] for k in missing):
         raise ValueError("补查日线时的交易日证券目录不一致")
-    references = market_cap.cached_closes(owner.path.parent / "market_caps", day,
-                                          {k: {"name": book[k].name} for k in missing})
+    references = recovery_closes(owner, db, day, book, {k: {"name": book[k].name} for k in missing},
+                                 require_current=True)
     prints = dated_prints(owner.data_root / "screening", day, book, missing)
-    codes = Counter(qq_code(k) for k in book)
+    # A batch for unrelated symbols cannot substitute for the issue-bound
+    # archive when the tape already established a price hold.
+    due.intersection_update(prints)
+    codes = Counter(qq_code(k) for k in book.keys() | owner.universe["s"])
     mapping = {qq_code(k): k for k in missing if qq_code(k) and codes[qq_code(k)] == 1}
     state = None
     if not raw_only:
         positive = {k for k, r in prints.items() if r["volume"] > 0} | references.keys()
         _check_batches(client, day, book, mapping, prints, positive)
-        state = _check_feed(plan, client, missing, targets, positive)
+        state = _check_feed(plan, client, missing, targets - carried, positive | plan.prior_only)
     if identity != ids.stamp(owner.path):
         raise ValueError("交易暂停复核期间证券身份已变化")
     if state is not None:
@@ -375,10 +411,13 @@ def reconcile(plan, client, *, raw_only=False):
 
     # Some adjusted endpoints omit thin sessions. Only use a complete raw
     # candle when both dated closing records agree down to the share.
-    eligible = {k for k in targets & references.keys() & prints.keys() if k not in plan.halted
+    eligible = {k for k in targets & references.keys() & prints.keys() if k not in plan.halted and references[k]
                 and mapping.get(qq_code(k)) == k and prints[k]["volume"] == references[k][1] > 0
                 and abs(prints[k]["price"] - references[k][0]) <= .0101}
-    for key in sorted(eligible & plan.want("raw"))[:32]:
+    receipt = close_review.read(db, day).get("cta", {}) if eligible & due else {}
+    approved = {k for k in eligible & due if prints[k]["price"] == references[k][0]
+                and cta_review.matches_carried(receipt, day, k, book[k], *references[k])}
+    for key in sorted((eligible & plan.want("raw")) | approved)[:32]:
         if "腾讯日线" in client.blocked:
             break
         try:
@@ -390,9 +429,25 @@ def reconcile(plan, client, *, raw_only=False):
         ref = prints[key]
         if (not rows or len(rows) != 1 or rows[0].ticker != key or rows[0].day != day
                 or rows[0].source != "tencent" or not rows[0].valid()
+                or (key in carried and not rows[0].open == rows[0].high == rows[0].low == rows[0].close)
                 or rows[0].volume != ref["volume"] or rows[0].close != ref["price"]):
             plan.record([key], "raw", "unconfirmed", 21600)
             continue
         if identity != ids.stamp(owner.path):
             raise ValueError("未复权日线复核期间证券身份已变化")
-        plan.save(rows)
+        # Do not let a newer countercheck received during the request be
+        # deleted by a successful append of an older observation.
+        latest = owner._history_close(db, day, key, book[key].sid, references[key], None)
+        if not latest or tuple(latest) != tuple(references[key]):
+            continue
+        if key in approved:
+            # The price hold and the incoming vendor row must coexist in
+            # the same committed snapshot, independent of arrival order.
+            def check_hold(conn, count):
+                if (count != 1 or identity != ids.stamp(owner.path)
+                        or close_review.read(conn, day).get("cta") != receipt):
+                    raise ValueError("待核价格的日线与 CTA 证据不一致")
+
+            plan._append(rows, check_hold)
+        else:
+            plan.save(rows)

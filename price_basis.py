@@ -19,7 +19,7 @@ import daily_store as store
 from listing_history import first_trade
 
 
-def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, issue_start=""):
+def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, issue_start="", prior_days=()):
     if not days or len({len(days), len(opens), len(closes), len(volumes)}) != 1:
         raise ValueError("日线与复权日历长度不符")
     plan = actions.factors(symbol, days, opens, closes, baseline)
@@ -33,6 +33,7 @@ def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, iss
                 plan.usable_from = max(plan.usable_from, bound)
                 plan.issues.append([flag["day"], flag["reason"]])
     failures = []
+    uncertain_split = 0
     seen = set()
     valid = []
     for event in plan.events:
@@ -46,13 +47,22 @@ def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, iss
         if kind != "segment" and (kind, day) in seen:
             raise ValueError(symbol + " 同一公司行动重复")
         seen.add((kind, day))
+        # A cash factor consumes the preceding close. A split also compares the
+        # ex-date open. Check the interval, including missing and zero-volume rows.
+        if kind == "cash" or (kind == "split" and prior_days):
+            previous = i - 1
+            while previous >= 0 and volumes[previous] <= 0:
+                previous -= 1
+            if prior_days and any(days[max(0, previous)] <= d <= days[i] and
+                                  (kind == "split" or d < day) for d in prior_days):
+                if kind == "split":
+                    uncertain_split = max(uncertain_split, i)
+                failures.append([day, "复权依赖 CTA 仅有前收的交易日，价格待核"])
+                continue
         if kind != "segment" and days[i] != day:
             failures.append([day, "除权日与日线不匹配，禁止跨日套用"])
             continue
         if kind == "cash" and volumes[i-1] <= 0:
-            previous = i - 1
-            while previous >= 0 and volumes[previous] <= 0:
-                previous -= 1
             # An unchanged placeholder is redundant if the last actual print
             # independently gives the very same reference and units.
             if (previous < 0 or not math.isclose(closes[previous], closes[i-1], rel_tol=1e-10)
@@ -71,27 +81,39 @@ def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, iss
         valid.append(event)
     plan.events = valid
     if failures:
-        # Do not apply dependent cash factors on an invalid split basis.
+        # Actions.factors converts earlier cash references through the cumulative
+        # split multiplier, including every later split up to the chart cutoff.
         invalid = {d for d, _ in failures}
-        plan.events = [e for e in valid if e[4] not in invalid]
+        plan.events = [e for e in valid if e[4] not in invalid and not (e[3] == "cash" and e[0] <= uncertain_split)]
         plan.issues = sorted(plan.issues + failures)
     return plan
 
 
-def checked_rows(book, symbol, rows, baseline, *, issue_start=""):
+def checked_rows(book, symbol, rows, baseline, *, issue_start="", prior_days=()):
     """Apply the same event and gap checks to a series or a verified continuation."""
     return checked_plan(book, symbol, [r[0] for r in rows], np.asarray([r[1] for r in rows]),
                         np.asarray([r[4] for r in rows]), np.asarray([r[5] for r in rows]), baseline,
-                        issue_start=issue_start)
+                        issue_start=issue_start, prior_days=prior_days)
 
 
-def last_pair(rows, plan=None):
+def _prior_pair(last, close, previous, prior_days):
+    if last in prior_days:
+        return [last, None, None, None, "有成交量，CTA 仅有前收，不能当作当日成交价"]
+    if previous and any(previous <= day < last for day in prior_days):
+        return [last, close, None, None, "比较区间含 CTA 仅有前收的交易日，涨跌待核"]
+
+
+def last_pair(rows, plan=None, *, prior_days=()):
     indices = [i for i, row in enumerate(rows) if row[5] is None or row[5] > 0]
     if not indices:
         return [None, None, None, None, "无成交"]
     i = indices[-1]
     last = rows[i][0]
     close = rows[i][4]
+    if prior_days:
+        held = _prior_pair(last, close, rows[indices[-2]][0] if len(indices) > 1 else None, prior_days)
+        if held:
+            return held
     if plan and plan.usable_from and last < plan.usable_from:
         return [last, close, None, None, "复权或证券身份待核实"]
     if len(indices) == 1:
@@ -197,8 +219,9 @@ class QuoteBasis:
         if (not rows or len(rows) != snapshot.items[key]["count"]
                 or rows[-1][0] != snapshot.items[key]["last"]):
             raise ValueError("报价与当前日线不一致")
+        item = snapshot.items[key]
         return rows, checked_rows(self.book, key[2:], rows, snapshot.baseline["s"],
-                                  issue_start=snapshot.items[key].get("issueStart"))
+                                  issue_start=item.get("issueStart"), prior_days=item.get("priorCloseDays", ()))
 
     def ledger(self, snapshot, key, *, rows=None):
         with self.lock:
@@ -207,6 +230,9 @@ class QuoteBasis:
             fields = dict(version=snapshot.version, id=key, securityId=item.get("securityId"),
                           revision=self.generation, through=book.through if book else "",
                           identityRevision=str(snapshot.issue_stamp))
+            prior_days = item.get("priorCloseDays", ())
+            if prior_days:
+                fields["priorCloseDays"] = list(prior_days)
             if not book:
                 return dict(**fields, events=[], issues=[[item["last"], self.error or "缺少公司行动"]])
             rows, plan = self._plan(snapshot, key, rows)
@@ -233,12 +259,14 @@ class QuoteBasis:
             if item.get("identityIssue"):
                 result["issues"].append([item["last"], item["identityIssue"]])
             return dict(**fields, **result, usableFrom=plan.usable_from, blocked=plan.issues,
-                        pair=last_pair(rows, plan), first=rows[0][0], count=len(rows))
+                        pair=last_pair(rows, plan, prior_days=prior_days), first=rows[0][0], count=len(rows))
 
     def quotes(self, snapshot):
         with self.lock:
             book = self._current()
-            if self.snapshot is snapshot and self.reference is not None:
+            prior_revision = getattr(snapshot, "prior_revision", "")
+            if (self.snapshot is snapshot and self.reference is not None
+                    and self.reference["priorRevision"] == prior_revision):
                 return self.reference
             quotes = {}
             pending = []
@@ -251,6 +279,11 @@ class QuoteBasis:
                     continue
                 last, close, opening = trades[-1]
                 old, prev, _ = trades[-2] if len(trades) > 1 else (last, None, None)
+                if prior_days := item.get("priorCloseDays"):
+                    held = _prior_pair(last, close, old, prior_days)
+                    if held:
+                        quotes[key] = held
+                        continue
                 problem = item.get("identityIssue") or self.error
                 if problem:
                     quotes[key] = [last, close, None, None, problem]
@@ -266,13 +299,14 @@ class QuoteBasis:
             bars = histories(snapshot, pending)
             for key in pending:
                 try:
-                    quotes[key] = last_pair(*self._plan(snapshot, key, bars[key]))
+                    quotes[key] = last_pair(*self._plan(snapshot, key, bars[key]),
+                                            prior_days=snapshot.items[key].get("priorCloseDays", ()))
                 except ValueError:
                     continue
             if version(self.root) != self.generation:
                 raise ValueError("公司行动清单已更新，请重试")
             self.snapshot = snapshot
             self.reference = dict(version=snapshot.version, revision=self.generation,
-                                  identityRevision=str(snapshot.issue_stamp),
+                                  identityRevision=str(snapshot.issue_stamp), priorRevision=prior_revision,
                                   through=book.through if book else "", quotes=quotes)
             return self.reference

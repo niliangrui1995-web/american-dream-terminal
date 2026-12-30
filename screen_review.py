@@ -164,7 +164,9 @@ def build(root, report, dates, x, cuts):
                     break
                 streak += 1
             details["streak"] = streak
-            details.update(_risks(x, cuts[j], cuts[j+1]))
+            missing = x.get("cta_slots", {}).get(j)
+            start = missing[-1][0] if missing else cuts[j]
+            details.update(_risks(x, start, cuts[j+1]))
         items[sid] = details
     departed = [dict(securityId=sid, symbol=previous[sid][2], previousPath=kind)
                 for sid, kind in paths.items() if sid not in current]

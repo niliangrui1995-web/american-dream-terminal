@@ -42,8 +42,9 @@ def audit(snapshot, root, source):
         require(dates[0] >= effective_start(key, snapshot.issues), symbol + " 越过证券生效日")
         require((dates[0], dates[-1], len(dates), raw[-1]) ==
                 (item["first"], item["last"], item["count"], item["close"]), symbol + " 目录与行情不一致")
+        prior_days = item.get("priorCloseDays", ())
         plan = checked_plan(book, symbol, dates, x["o"][lo:hi], raw, vol, snapshot.baseline["s"],
-                            issue_start=item.get("issueStart"))
+                            issue_start=item.get("issueStart"), prior_days=prior_days)
         if plan.issues or item.get("identityIssue"):
             issues[symbol] = dict(identity=item.get("identityIssue"), action=plan.issues)
         events.update(e[3] for e in plan.events)
@@ -64,7 +65,13 @@ def audit(snapshot, root, source):
             insufficient.append(symbol)
             continue
         b = int(traded[-1])
-        require(dates[b] == last and raw[b] == close, symbol + " 实际收盘不匹配")
+        require(dates[b] == last, symbol + " 实际成交日期不匹配")
+        if last in prior_days:
+            require(close is None and prev is None and adjusted is None and warning,
+                    symbol + " CTA 仅有前收仍显示当日价格或涨跌")
+            totals["priorCloseOnly"] += 1
+        else:
+            require(raw[b] == close, symbol + " 实际收盘不匹配")
         floor = max([plan.usable_from, *(d for d, _ in plan.issues)])
         start = next((int(i) for i in traded if dates[i] >= floor), None)
         if start is not None:
@@ -79,6 +86,11 @@ def audit(snapshot, root, source):
             insufficient.append(symbol)
             continue
         a = int(traded[-2])
+        if any(dates[a] <= d <= last for d in prior_days):
+            require(prev is None and adjusted is None and warning, symbol + " CTA 仅有前收仍进行跨日比较")
+            totals["blockedReturns"] += 1
+            blocked_symbols.append(symbol)
+            continue
         blocked = (plan.usable_from > dates[a] or any(dates[a] < d <= last for d, _ in plan.issues))
         if blocked:
             totals["blockedReturns"] += 1
@@ -104,6 +116,8 @@ def audit(snapshot, root, source):
                           WHERE date_et < since_day::date""", [str(source)]).fetchone()[0]
     require(version(root) == result["revision"] and snapshot.issue_stamp == stamp(snapshot.dbfile),
             "核对过程中基准变更")
+    require(result["priorRevision"] == snapshot.prior_revision and snapshot._prior_dates() == snapshot.prior_dates,
+            "核对过程中 CTA 前收证据已变化，等待新快照")
     return dict(asof=day, securities=len(pool), first=days[0], sessions=len(days),
                 dataset=dict(asof=snapshot.asof, version=snapshot.version,
                              directoryDay=snapshot.directory_day, volumeRevision=snapshot.volume_revision,
@@ -111,7 +125,7 @@ def audit(snapshot, root, source):
                              files={kind: store.file_hash(path) for kind, (path, _) in snapshot.files.items()}),
                 bars=len(x["d"]), priorRowsExcluded=pre, counts=dict(totals), actions=dict(events),
                 issues=issues, blockedSymbols=blocked_symbols, insufficientHistory=insufficient,
-                identityRevision=result["identityRevision"],
+                identityRevision=result["identityRevision"], priorRevision=result["priorRevision"],
                 actionRevision=result["revision"])
 
 

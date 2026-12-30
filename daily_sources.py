@@ -169,10 +169,10 @@ def quote_matches(issue, day, key, code, suffix, label, *, english=""):
             and (not english.strip() or _issuer_name(english) in (local, remote)))
 
 
-def parse_quotes(data, close, mapping, *, issues=None, rejected=None):
+def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=None):
     """Use only the regular close fields and its ET timestamp, never after-hours prices."""
     day = close.astimezone(ET).date().isoformat()
-    bars, empty = [], set()
+    bars, empty, observed = [], set(), {}
     rejected = set() if rejected is None else rejected
     for line in data.decode("gb18030", errors="replace").splitlines():
         fields = line.split("~")
@@ -188,7 +188,8 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None):
             continue
         try:
             stamp = datetime.strptime(fields[30], "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
-            if stamp.date().isoformat() != day or stamp < close or float(fields[6]) != float(fields[36]):
+            volume = float(fields[6])
+            if stamp.date().isoformat() != day or stamp < close or volume != float(fields[36]):
                 continue
             if (name != code or exchange not in ("N", "OQ", "AM", "A", "P", "Z", "F", "OB", "B", "O")
                     or (len(fields) > 56 and fields[56] != "GP")
@@ -197,7 +198,20 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None):
                         english=fields[46] if len(fields) > 46 else ""))):
                 rejected.add(key)
                 continue
-            if float(fields[6]) == 0 and float(fields[5]) == float(fields[33]) == float(fields[34]) == 0:
+            # A partial line still supplies a close and quantity. Compare
+            # these before deciding whether the line has usable OHLC.
+            pair = (float(fields[3]) if volume else None, volume)
+            prior = archived and archived.get(key)
+            if prior:
+                printed = stamp.replace(tzinfo=None).isoformat(" ")
+                previous = (prior["price"] if prior["volume"] else None, prior["volume"])
+                if printed < prior["time"] or (printed == prior["time"] and pair != previous):
+                    rejected.add(key)
+                    continue
+            if observed.setdefault(key, pair) != pair:
+                rejected.add(key)
+                continue
+            if volume == 0 and float(fields[5]) == float(fields[33]) == float(fields[34]) == 0:
                 empty.add(key)
                 continue
         except (ValueError, OverflowError):
@@ -487,7 +501,7 @@ class Feeds:
         body, _ = self.get("Nasdaq 停牌", url, delay=61, expect_rss=True)
         return body
 
-    def quotes(self, issues, close):
+    def quotes(self, issues, close, *, archived=None):
         mapping = {code: key for key in issues if (code := qq_code(key))}
         if len(mapping) != sum(bool(qq_code(key)) for key in issues):
             raise ValueError("不同证券映射到相同腾讯代码")
@@ -497,9 +511,15 @@ class Feeds:
         data, _ = self.get("腾讯收盘", "https://qt.gtimg.cn/q=" + query)
         if not data.lstrip().startswith((b"v_us", b"v_pv_none_match")):
             raise Unavailable("收盘字段格式不符")
-        # Retain the in-memory US quote for the post-close price and volume checks.
+        result = parse_quotes(data, close, mapping, issues=issues, rejected=self.rejected_quotes,
+                              archived=archived)
+        # Never replace the archived counterexample with the rejected line.
+        # Keep the rest of the batch and the per-key veto for this pass.
+        refused = {("v_us" + code).encode() for code, key in mapping.items() if key in self.rejected_quotes}
+        if refused:
+            data = b"\n".join(line for line in data.splitlines() if line.partition(b'="')[0] not in refused)
         self.closing_batches.append(data)
-        return parse_quotes(data, close, mapping, issues=issues, rejected=self.rejected_quotes)
+        return result
 
     def kline(self, key, day, exchange=None, *, raw=False, issue=None):
         self.rejected_daily.clear()

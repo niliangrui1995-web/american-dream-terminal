@@ -80,6 +80,20 @@ def current_prints(snapshot, day, entries, receipts):
     return fresh, captured
 
 
+def gap_volumes(snapshot, root, day, missing, secondary):
+    """Explain unresolved gaps without using a close as a substitute for a daily bar."""
+    if not missing or not secondary or getattr(snapshot, "directory_day", "") != day:
+        return {}
+    keys = {"s:" + s for s in missing} & secondary.keys()
+    observations = session_evidence.dated_prints(root, day, snapshot.issues, keys)
+    result = {}
+    for key, record in observations.items():
+        a, b = record["volume"], secondary[key][1]
+        if type(b) is int and a > 0 and b > 0 and a != b:
+            result[key[2:]] = {"tencent": a, "nasdaq": b}
+    return result
+
+
 def retained_print(entries, key, sid, close, volume):
     """Recheck just the contested fields against the current unadjusted bar."""
     record = entries.get(key)
@@ -119,7 +133,7 @@ def _late_digest(path, content_hash):
     return close_review.evidence_digest(close_review.read_late(path))
 
 
-def _dated_reviews(snapshot, day, acknowledgements):
+def _dated_reviews(snapshot, day, acknowledgements, *, prior_days=None):
     """Keep only unresolved evidence for the same issue. Pre-ID records use the dated directory."""
     if not snapshot.dbfile.is_file():
         return
@@ -149,8 +163,13 @@ def _dated_reviews(snapshot, day, acknowledgements):
             zeros = review.get("zeroPending", {})
             for key, reason in sorted(close_review.conflicts(review, items=snapshot.items).items()):
                 item = snapshot.items.get(key)
-                if not item or when < max(item.get("first", ""), item.get("issueStart", "")):
+                if not item or when < item.get("issueStart", ""):
                     continue
+                # A first bar can arrive after a confirmed trading day.
+                if when < item.get("first", "") and key not in prior:
+                    continue
+                if prior_days is not None and key in prior:
+                    prior_days.setdefault(key, set()).add(when)
                 current = history.sid_of(item)
                 # Each source carries its own issuer binding. Only infer legacy
                 # fields from the original reason, before combining the masks.
@@ -192,7 +211,7 @@ def _evidence_signature(snapshot, root, day):
     return history.checksum([reviews, quotes, receipts, late])
 
 
-def disputed_inputs(snapshot, root, pool, dates, x, t, cuts):
+def disputed_inputs(snapshot, root, pool, dates, x, t, cuts, *, prior_days=None):
     """One field mask per bar, computed on unadjusted, identity-bound observations.
 
     Never remove a disputed bar and shift REF offsets. A rank depends on two
@@ -218,16 +237,40 @@ def disputed_inputs(snapshot, root, pool, dates, x, t, cuts):
             flags[index] |= FIELDS["v"]
     # A positive tape volume can accompany a previous session's last sale.
     # Retain the bar and volume, but never evaluate today's OHLC from that sale.
+    if prior_days is None:
+        prior_days = {}
     current = close_review.current(snapshot, dates[-1])
     for key in close_review.prior_only(current, items=snapshot.items):
-        index = locate(key[2:], dates[-1])
-        if index is not None:
-            flags[index] |= ALL_FIELDS ^ FIELDS["v"]
+        prior_days.setdefault(key, set()).add(dates[-1])
     acknowledgements = {}
-    for when, key, _, mask, _ in _dated_reviews(snapshot, dates[-1], acknowledgements):
+    for when, key, _, mask, _ in _dated_reviews(snapshot, dates[-1], acknowledgements, prior_days=prior_days):
         index = locate(key[2:], when)
         if index is not None:
             flags[index] |= mask
+
+    def block_ranks(start, end, anchor):
+        for n, field in RANK_FIELDS.items():
+            target = anchor + n
+            i = bisect_left(t, target, start, end)
+            if i < end and t[i] == target:
+                flags[i] |= field
+
+    # A missing source row still invalidates archived ranks whose N-session
+    # anchor is this date. Do not turn the receipt into a price or volume.
+    for symbol, item in pool.items():
+        key = item["id"]
+        if item.get("priorCloseDays"):
+            prior_days.setdefault(key, set()).update(
+                d for d in item["priorCloseDays"] if item.get("issueStart", "") <= d <= dates[-1])
+        for when in prior_days.get(key, ()):
+            if when not in positions:
+                continue
+            index = locate(symbol, when)
+            if index is None:
+                slot = slots[symbol]
+                block_ranks(cuts[slot], cuts[slot+1], positions[when])
+            else:
+                flags[index] |= (ALL_FIELDS ^ FIELDS["v"]) if x["v"][index] else ALL_FIELDS
     for path in _prior_late(root, dates[-1]):
         when = path.stem
         if when not in positions:
@@ -265,17 +308,18 @@ def disputed_inputs(snapshot, root, pool, dates, x, t, cuts):
     flags[(x["v"] == 0) & ((flags & FIELDS["v"]) != 0)] |= ALL_FIELDS
     for index in np.flatnonzero(flags & ENDPOINT):
         flags[index] |= sum(RANK_FIELDS.values())
-        end = cuts[x["slot"][index]+1]
-        for n, field in RANK_FIELDS.items():
-            target = t[index]+n
-            i = bisect_left(t, target, index, end)
-            if i < end and t[i] == target:
-                flags[i] |= field
+        block_ranks(index, cuts[x["slot"][index]+1], t[index])
     return flags
 
 
 def screen_identity(snapshot, root=HOME, source=INPUT):
     day = stock_day(snapshot)
+    if hasattr(snapshot, "prior_dates"):
+        cutoff = min(snapshot.asof, snapshot.directory_day or "")
+        prior = close_review.prior_dates(snapshot.dbfile, snapshot.issues, cutoff)
+        if prior != snapshot.prior_dates or any(
+                item.get("priorCloseDays", []) != prior.get(key, []) for key, item in snapshot.items.items()):
+            raise ValueError("CTA 仅前收证据已变化，等待重新载入行情")
     files = [source, root / "strategy.tdx", root / "strategy.json", root / "closing_quotes" / (day + ".json"),
              root / "sources" / "funds.csv", *ledger_files(root), market_cap.cache_path(snapshot, day),
              market_cap.cache_path(snapshot, day).with_name("source.json"),
@@ -300,6 +344,8 @@ def screen_identity(snapshot, root=HOME, source=INPUT):
            getattr(snapshot, "directory_day", ""), getattr(snapshot, "volume_revision", 0),
          history.signature(root, day), close_review.inputs(close_review.current(snapshot, day)),
          _evidence_signature(snapshot, root, day), data)
+    if getattr(snapshot, "prior_revision", ""):
+        key += (snapshot.prior_revision,)
     # A screen can add evidence for today. Keep the other inputs frozen
     # across that atomic write instead of accepting a new market generation.
     path = close_review.late_path(root, day)

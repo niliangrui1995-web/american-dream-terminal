@@ -42,7 +42,7 @@ def builder_revision():
     return digest(encode([
         (name, digest((root / (name + ".py")).read_bytes()))
         for name in ("cloud_blocks", "cloud_ledger", "market_paths", "market_snapshot", "intraday", "quote_feed", "market_sessions",
-                     "daily_store", "volume_review", "listing_history",
+                     "daily_store", "volume_review", "close_review", "listing_history",
                      "security_master", "listing_continuity", "price_basis", "corporate_actions", "universe")
     ]))
 

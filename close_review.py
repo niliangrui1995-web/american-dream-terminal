@@ -1,5 +1,5 @@
 """Durable post-close checkpoints and a read-only comparison of independent daily bars."""
-from datetime import timedelta
+from datetime import date, timedelta
 import hashlib
 import json
 from math import ulp
@@ -120,6 +120,34 @@ def prior_only(review, *, book=None, items=None):
             continue
         result.add(key)
     return result
+
+
+def prior_dates(path, book, through):
+    """Index dated CTA decisions by the current security, including days without a bar."""
+    if not book or not through or not path.is_file():
+        return {}
+    days = {}
+    with store.connect(path) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='metadata'").fetchone():
+            return days
+        for name, raw in db.execute("""
+                SELECT name, json_extract(value, '$.cta') FROM metadata
+                WHERE name BETWEEN 'close:' AND ? AND name GLOB 'close:????-??-??'
+                  AND instr(value, '"cta"')>0 ORDER BY name""", ("close:" + through,)):
+            if raw is None:
+                continue
+            day = name[6:]
+            receipt = json.loads(raw)
+            if date.fromisoformat(day).isoformat() != day or receipt.get("day") != day:
+                raise ValueError("CTA 日结证据日期与核验交易日不符")
+            # Pending name changes retain the historical SID until resolved.
+            # A hold today must not clear an earlier hold on that same issue.
+            for key, proof in receipt.get("previous", {}).items():
+                issue = book.get(key)
+                if (issue and issue.sid and issue.sid == proof["securityId"]
+                        and issue.ticker == key and issue.start <= day):
+                    days.setdefault(key, []).append(day)
+    return days
 
 
 def conflicts(review, *, items=None):

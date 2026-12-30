@@ -1,5 +1,6 @@
 """Exercise the live end-of-day workflow on synthetic, dated exchange receipts."""
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,6 +21,7 @@ import screen_inputs
 import security_master as ids
 import session_evidence
 from test_cta_summary import file, group
+from test_market_cap import feed as market_feed, quote
 from test_updates import fixture, utc, make_bar
 
 DAY = "2026-12-29"
@@ -156,9 +158,101 @@ class CTAReview(unittest.TestCase):
         self.assertIn(OLD, close_review.conflicts(self.review))
         self.assertNotIn(OLD, close_review.conflicts(self.review, items={OLD: {"securityId": "new"}}))
         self.assertEqual(session_evidence.no_trade(self.db, DAY, self.book), (set(), set()))
+        with self.assertLogs("daily", level="INFO") as output:
+            self.plan.finish()
+        self.assertIn(f"未取得 {len(self.plan.missing)}，源报无成交 0", output.output[-1])
         snapshot = SimpleNamespace(directory_day=DAY, issues=self.book, dbfile=self.job.path, items={})
         with patch("market_cap.screen_closes", return_value={}):
             self.assertEqual(point_in_time.membership_gaps(snapshot, DAY, {}, pending=["EX.A"]), ["EX.A"])
+
+    def prepare_carried(self):
+        self.client.consolidated.return_value = tape().replace(b".593501", b".093501").replace(
+            b"5.015000", b"5.010000")
+        self.run_check()
+        for source in ("quote", "daily"):
+            self.plan.record([OLD], source, "absent", 3600)
+        r = dict(price=5.01, volume=6, time=DAY + " 16:00:01", asof=DAY, source="tencent_us",
+                 securityId=self.book[OLD].sid)
+        screen_data.save_json(self.job.data_root / "screening/closing_quotes" / (DAY + ".json"), {"EX.A": r})
+        name = self.book[OLD].name
+        data = market_feed(quote("EX.A", name, "$5.01", "6"), asof=DAY)
+        screen_data.save_json(self.job.path.parent / "market_caps/source.json",
+                              dict(day=DAY, payload=data.decode(), sha256=hashlib.sha256(data).hexdigest(),
+                                   captured=DAY + "T22:30:00+00:00", verified=True))
+        self.client.blocked = set()
+        self.client.halt_feed = Mock(side_effect=AssertionError("not a Nasdaq halt"))
+        self.flat = store.DailyBar(OLD, DAY, 5.01, 5.01, 5.01, 5.01, 6, "tencent")
+        self.client.kline = Mock(return_value=[self.flat])
+        return self.review["cta"]
+
+    def test_late_unadjusted_source_preserves_the_same_price_hold_as_an_early_row(self):
+        receipt = self.prepare_carried()
+        self.assertEqual(self.plan.save([self.flat]), 0)
+        self.assertNotIn(OLD, self.plan.want("raw"))
+        session_evidence.reconcile(self.plan, self.client)
+        self.client.kline.assert_called_once_with(OLD, DAY, "N", raw=True)
+        self.assertNotIn(OLD, self.new_plan().missing)
+        self.assertEqual(store.read_rows(OLD, path=self.job.path), [(DAY, 5.01, 5.01, 5.01, 5.01, 6, "tencent")])
+        self.assertEqual(self.new_plan().prior_only, {OLD})
+        self.assertEqual(receipt, close_review.read(self.db, DAY)["cta"])
+        self.assertEqual(close_review.prior_dates(self.job.path, self.book, DAY), {OLD: [DAY]})
+
+    def test_legacy_receipt_needs_revalidation_of_identical_tape_before_raw(self):
+        receipt = self.prepare_carried()
+        receipt["previous"][OLD].pop("market")
+        close_review.save(self.db, DAY, self.review)
+        session_evidence.reconcile(self.new_plan(), self.client, raw_only=True)
+        self.client.kline.assert_not_called()
+        self.run_check(4)
+        self.assertEqual(self.client.consolidated.call_count, 2)
+        self.assertEqual(self.review["cta"]["previous"][OLD]["market"], "NYSE")
+        session_evidence.reconcile(self.new_plan(), self.client, raw_only=True)
+        self.client.kline.assert_called_once_with(OLD, DAY, "N", raw=True)
+        self.assertEqual(self.new_plan().prior_only, {OLD})
+
+    def test_carried_source_needs_exact_market_identity_volume_and_complete_proof(self):
+        receipt = self.prepare_carried()
+        issue = self.book[OLD]
+        proof = receipt["previous"][OLD]
+        for field, value in (("volume", "6.500000"), ("volume", "5.999999"), ("volume", "6"),
+                             ("volume", "NaN"), ("last", "5.010001"), ("symbol", "EX.B"),
+                             ("previous", DAY), ("previous", "2026-12-25"), ("securityId", "other"),
+                             ("line", 0), ("market", "ARCA")):
+            wrong = dict(receipt, previous={OLD: dict(proof, **{field: value})})
+            self.assertFalse(cta.matches_carried(wrong, DAY, OLD, issue, 5.01, 6), field)
+        for changes in (dict(day="2026-12-28"), dict(sha256=""), dict(previous={})):
+            self.assertFalse(cta.matches_carried(dict(receipt, **changes), DAY, OLD, issue, 5.01, 6))
+        for quantity in (5, 6.1, 7, 0):
+            self.assertFalse(cta.matches_carried(receipt, DAY, OLD, issue, 5.01, quantity))
+        self.assertTrue(cta.matches_carried(receipt, DAY, OLD, issue, 5.01, 6))
+
+    def test_carried_source_rejects_nonflat_or_unconfirmed_record(self):
+        self.prepare_carried()
+        for price, volume in ((5.01, 7), (5.011, 6)):
+            with patch.object(session_evidence, "recovery_closes", return_value={OLD: (price, volume)}):
+                session_evidence.reconcile(self.plan, self.client)
+            self.client.kline.assert_not_called()
+        for row in (replace(self.flat, high=5.02), replace(self.flat, source="adjusted"),
+                    replace(self.flat, volume=7), replace(self.flat, ticker="s:EX.B")):
+            self.client.kline.return_value = [row]
+            session_evidence.reconcile(self.plan, self.client)
+            self.assertIn(OLD, self.new_plan().missing)
+            self.plan.checked.pop((OLD, "raw"), None)
+        self.assertEqual(self.client.kline.call_count, 4)
+
+    def test_carried_source_does_not_commit_after_evidence_change(self):
+        receipt = self.prepare_carried()
+
+        def change(*args, **kwargs):
+            receipt["previous"][OLD]["last"] = "10.000000"
+            close_review.save(self.db, DAY, self.review)
+            return [self.flat]
+
+        self.client.kline.side_effect = change
+        with self.assertRaisesRegex(ValueError, "CTA"):
+            session_evidence.reconcile(self.plan, self.client)
+        self.assertIn(OLD, self.new_plan().missing)
+        self.assertIn((OLD, "daily"), self.new_plan().checked)
 
     def test_preserve_flat_vendor_record_but_mask_its_prices_in_future_screens(self):
         flat = store.DailyBar(OLD, DAY, 5, 5, 5, 5, 6, "tencent")

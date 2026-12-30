@@ -85,7 +85,14 @@ window.marketSessions=(()=>{
       !ledger.events.some(e=>e[3]!=='cash'&&e[4]>s.previous&&e[4]<=s.day)&&
       !ledger.earningsSplits?.some(([d])=>d>s.previous&&d<=s.day);
   }
+  function held(t,day,through=day){
+    return window.quoteView?.priorDay?.(t,day,through)||
+      typeof priorCloseOnly==='function'&&priorCloseOnly(t,day);
+  }
   function bases(t,s,series,feed,received,daily,ledger){
+    // Keep timestamped trades, never append a carried close or use it as a
+    // reference, even when a second feed repeats the same number.
+    if(held(t,s.day))return {close:null,previous:null,conflict:false,confirmedPrevious:false};
     const last=t.quoteDay||(!t.pair?t.last:null);
     const at=d=>daily?.get(d)??(last===d?t.close:null);
     const published=s.close<=received?at(s.day):null;
@@ -93,7 +100,7 @@ window.marketSessions=(()=>{
       series.regularTime<=Math.min(s.close+1800,received)&&positive(series.regular)?series.regular:null;
     if(positive(published)&&official&&!agree(published,official))throw Error('两份收盘价不符');
     const close=cleanPrice(published)??cleanPrice(official);
-    if(!s.previous||s.previous<(t.issueStart||'')||s.previous<(t.first||''))
+    if(!s.previous||s.previous<(t.issueStart||'')||s.previous<(t.first||'')||held(t,s.previous,s.day))
       return {close,previous:null,conflict:false,confirmedPrevious:false};
     // A five-day chart's previousClose refers only to its newest day. Do not
     // apply it to earlier sessions. During pre-market the quote can be yesterday's.
@@ -197,7 +204,7 @@ window.marketSessions=(()=>{
   // previous close is on the same basis as the last published daily quote.
   function regularPrice(t,s,data){
     const p=data?.summaries.regular?.last;
-    if(!p||p.phase!=='regular'||s.day<=t.quoteDay||s.previous!==t.quoteDay||
+    if(!p||p.phase!=='regular'||s.day<=t.quoteDay||s.previous!==t.quoteDay||held(t,s.previous,s.day)||
       data.s!==s||!data.base.confirmedPrevious||data.base.conflict||!positive(data.base.previous)||!positive(t.close)||
       !agree(data.base.previous,t.close)||!positive(p.value)||!Number.isSafeInteger(p.ts)||
       p.ts<s.open||p.ts>s.close||p.ts===s.close&&!p.official)return null;

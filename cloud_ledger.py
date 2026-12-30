@@ -63,6 +63,8 @@ class LedgerCache:
                   item.get("issueStart"), item.get("identityIssue"), extra, splits, cash,
                   book.cash_units(name, end) if cash else 1,
                   book.segments.get(symbol), book.flags.get(symbol), self.approved.get(symbol)]
+        if item.get("priorCloseDays"):
+            inputs.append(item["priorCloseDays"])
         return hashlib.sha256(encode(inputs)).hexdigest()
 
     def remember(self, key, mark, extra, tail, local):
@@ -79,12 +81,14 @@ class LedgerCache:
             return None
         stamp, n, tail, ledger = record
         original = self.snapshot.original[key]
+        prior_days = item.get("priorCloseDays", ())
         if (type(n) is not int or not 0 <= n <= len(extra)
                 or not isinstance(tail, list) or len(tail) != 8
                 or tail[0] != (extra[n - 1][0] if n else original["last"])
                 or not isinstance(ledger, dict) or ledger.get("id") != key
                 or ledger.get("securityId") != item["securityId"] or ledger.get("first") != item["first"]
                 or ledger.get("count") != original["count"] + n
+                or ledger.get("priorCloseDays", ()) != prior_days
                 or not REQUIRED_FIELDS.issubset(ledger)
                 or stamp != self._stamp(key, mark, extra[:n])):
             return None
@@ -101,10 +105,10 @@ class LedgerCache:
             return None
         rows = [tail, *extra[n:]]
         plan = checked_rows(self.book, key[2:], rows, self.snapshot.baseline["s"],
-                            issue_start=item.get("issueStart"))
+                            issue_start=item.get("issueStart"), prior_days=prior_days)
         if plan.events or plan.issues or plan.warnings or plan.usable_from:
             return None
-        updated = dict(ledger, count=item["count"], pair=last_pair(rows, plan))
+        updated = dict(ledger, count=item["count"], pair=last_pair(rows, plan, prior_days=prior_days))
         self.remember(key, mark, extra, rows[-1], updated)
         return updated
 

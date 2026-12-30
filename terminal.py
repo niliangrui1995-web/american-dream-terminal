@@ -161,6 +161,7 @@ class Handler(BaseHTTPRequestHandler):
             state = self.server.screen.state(data, update.get("day"))
             return self.respond(encode(dict(update, version=data.version, screening=state,
                                     identityRevision=str(data.issue_stamp),
+                                    priorRevision=getattr(data, "prior_revision", ""),
                                     volumeRevision=getattr(data, "volume_revision", 0),
                                     capRevision=market_cap.revision(data),
                                     basisRevision=basis_version(self.server.pricing.root))))

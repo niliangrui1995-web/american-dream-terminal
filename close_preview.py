@@ -21,6 +21,7 @@ def _row(snapshot, bar, prior, base, quotes):
     sid, volume = item.get("securityId"), bar.volume
     if key.startswith("s:"):
         if (not sid or key not in snapshot.issues or key not in prior
+                or any(base <= d <= day for d in item.get("priorCloseDays", ()))
                 or prior[key].sid != sid or snapshot.issues[key].sid != sid
                 or ids.blocked(prior, key, base) or ids.blocked(snapshot.issues, key, day)
                 or not 0 < volume < 2**53 or int(volume) != volume

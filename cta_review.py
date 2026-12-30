@@ -1,6 +1,6 @@
 """Check US consolidated end-of-day receipts against the exact listing edition."""
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import json
 import logging
@@ -107,6 +107,34 @@ def _targets(plan):
     return {code: key for key in keys if (code := symbol(key, book.get(key), plan.day))}
 
 
+def matches_carried(receipt, day, key, issue, price, volume):
+    """Veto a contradictory raw record. CTA alone never supplies a candle or its volume."""
+    code = symbol(key, issue, day)
+    if not code or key in WI or receipt.get("day") != day:
+        return False
+    try:
+        proof = receipt["previous"][key]
+        previous = proof["previous"]
+        if (proof["securityId"] != issue.sid or proof["symbol"] != code
+                or proof["market"] != MARKETS[issue.exchange_code]
+                or not re.fullmatch(r"[a-f0-9]{64}", receipt["sha256"])
+                or type(proof["line"]) is not int or proof["line"] < 3
+                or not issue.start <= previous < day or date.fromisoformat(previous).isoformat() != previous):
+            return False
+        session_close(previous)
+        # Tencent and Nasdaq must already agree to the share. Do not infer
+        # either vendor's rounding method. Both truncation and rounding the
+        # exact consolidated total must give that same positive integer.
+        if not all(re.fullmatch(r"\d{1,13}\.\d{6}", proof[f]) for f in ("volume", "last")):
+            return False
+        total = Decimal(proof["volume"])
+        return (type(volume) in (int, float) and 0 < volume == int(volume)
+                and int(total) == volume == total.to_integral_value(rounding=ROUND_HALF_UP)
+                and Decimal(proof["last"]) == Decimal(str(price)) > 0)
+    except (InvalidOperation, KeyError, ValueError, TypeError, OverflowError):
+        return False
+
+
 def check(plan, client, review, step, *, dated_only=False):
     """Keep one dated decision. A network miss never certifies a price or an absence."""
     owner, db, day = plan.owner, plan.db, plan.day
@@ -115,7 +143,12 @@ def check(plan, client, review, step, *, dated_only=False):
         return
     done = review.get("cta")
     if done and not done.get("retry"):
-        return
+        # Early receipts were sufficient to withhold a price, but did not
+        # store the market. Revalidate the identical file once at the final
+        # checkpoint before accepting an independently supplied raw row.
+        if step < 4 or not any(k in plan.missing and not p.get("market")
+                               for k, p in done["previous"].items()):
+            return
     targets = _targets(plan)
     if not targets:
         return
@@ -154,7 +187,8 @@ def check(plan, client, review, step, *, dated_only=False):
         proof = dict(securityId=issue.sid, line=record.line, symbol=cqs)
         if record.previous:
             if record.previous >= issue.start:
-                previous[key] = dict(proof, previous=record.previous, last=str(record.close), volume=str(record.volume))
+                previous[key] = dict(proof, market=symbols[cqs], previous=record.previous,
+                                     last=str(record.close), volume=str(record.volume))
             continue
         if (dated_only or key not in WI or key not in plan.missing or key in plan.halted or key in plan.disputed_empty
                 or plan.checked.get((key, "quote"), ("",))[0] == "empty" or owner.blocked(key, day)):

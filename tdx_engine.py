@@ -490,7 +490,7 @@ def _coverage(a, span, mask, external):
 
 
 def evaluate(rules, inputs, external, *, cumulative=None, pending=None, affected=None, strict=False,
-             coverage=None):
+             coverage=None, held=None):
     """Evaluate a batch and return the final observation of every assignment.
 
     Missing history stays unavailable, including a missing EXTDATA_USER value in
@@ -500,6 +500,10 @@ def evaluate(rules, inputs, external, *, cumulative=None, pending=None, affected
     if len(shape) != 2 or not all(shape):
         raise RuleError("日线必须为非空二维数组")
     mask = np.isnan(inputs["C"])
+    if held is not None:
+        # Explicitly dated missing inputs are inside the listed history.
+        # They retain REF offsets and carry disputes through nested windows.
+        mask[held] = False
     values = dict(inputs)
     cache = {}
     drawdowns = {}

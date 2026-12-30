@@ -150,6 +150,7 @@ def display(snapshot, pricing, update, screen):
     if (quotes["through"] < report["day"] or caps["day"] != report["day"]
             or caps["identityRevision"] != identity
             or quotes["identityRevision"] != identity or quotes["version"] != snapshot.version
+            or quotes.get("priorRevision", "") != getattr(snapshot, "prior_revision", "")
             or caps["version"] != snapshot.version or pricing.error):
         raise ValueError("复权或市值数据版本不一致")
     # Ship long series on demand with the issue's action ledger. Keep the
@@ -172,6 +173,7 @@ def display(snapshot, pricing, update, screen):
             fields["l:" + key] = encode([company_logos.source_url(src), digest, mime])
     block = blocks.frame(fields)
     details = dict(update, version=snapshot.version, identityRevision=identity,
+                   priorRevision=getattr(snapshot, "prior_revision", ""),
                    volumeRevision=getattr(snapshot, "volume_revision", 0),
                    capRevision=caps["revision"], basisRevision=quotes["revision"])
     # The edge must detect a missed run without relying on another publication.
@@ -180,6 +182,7 @@ def display(snapshot, pricing, update, screen):
     if not details["deadlines"] or (details.get("next") and details["next"] != details["deadlines"][0][1]):
         raise ValueError("发布日与下一交易日收盘计划不一致")
     info = dict(asof=snapshot.asof, version=snapshot.version, count=len(snapshot.items),
+                priorRevision=details["priorRevision"],
                 volumeRevision=details["volumeRevision"],
                 layout=2, ledgerThrough=quotes["through"], liveHours=future,
                 hasCaps=bool(caps.get("caps")),
@@ -509,6 +512,7 @@ def _publish_once(sender, offline, deploy_site, now, phase):
     same = (all(info[field] == before.get(field) for field in
                 ("asof", "version", "count", "identity", "basis", "layout", "ledgerThrough"))
             and info.get("volumeRevision", 0) == before.get("volumeRevision", 0)
+            and info.get("priorRevision", "") == before.get("priorRevision", "")
             and info.get("signalDigest") == before.get("signalDigest")
             and info["builder"] == before.get("builder") and marks == old)
     cache = None if same else LedgerCache(DATA / "updates" / "cloud-ledgers-v1.gz", info["builder"],

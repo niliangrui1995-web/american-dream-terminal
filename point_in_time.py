@@ -222,11 +222,13 @@ def archived(root, report):
             by_symbol = {r["symbol"]: r for r in report["rows"]}
             if len(by_symbol) != len(members) or len(by_symbol) != len(report["rows"]):
                 return False
+            carried = set(meta.get("priorCloseOnly", ()))
             for member in members:
                 r = by_symbol[member[2]]
                 today = r["last"] == report["day"]
+                close = r["close"] if today and member[2] not in carried else None
                 if (member[1] != r["securityId"] or member[4:10] != (
-                        r["status"], r["volume"] if today else None, r["close"] if today else None,
+                        r["status"], r["volume"] if today else None, close,
                         *pack_ranks(r)) or member[12] != " / ".join(r["issues"])):
                     return False
         except (KeyError, IndexError, TypeError, ValueError):
@@ -263,6 +265,10 @@ def stamp_release(db, index, report, clock):
 def publish(root, snapshot, pool, quotes, payload, *, before_commit=None, seal=None):
     """Persist the full universe including rejected and nontrading constituents."""
     day, available = payload["day"], payload["generated"]
+    evidence = payload.get("history") or {}
+    if evidence.get("missingDaily"):
+        raise ValueError("仍有待补日线，不能归档为正式选股")
+    carried = set(evidence.get("priorCloseOnly", ()))
     edition = getattr(snapshot, "directory_day", "")
     pending = unrepresented(snapshot, root)
     if pending:
@@ -287,11 +293,19 @@ def publish(root, snapshot, pool, quotes, payload, *, before_commit=None, seal=N
                 raise ValueError("收盘行情的采样日期或可用时间与当期档案冲突")
         if r["status"] == "pass" and (not valid or r["issues"]):
             raise ValueError("不可验证的证券不能发布入选记录")
+        # An earlier sale remains in the immutable source, never as this
+        # day's price or rank in a historical cross-section.
+        if day in item.get("priorCloseDays", ()) and s not in carried:
+            raise ValueError("归档缺少 CTA 仅有前收的核验记录")
+        ranks = pack_ranks(r)
+        if s in carried and (r["status"] != "review" or not r["issues"] or
+                             any(value is not None for value in ranks)):
+            raise ValueError("CTA 仅有前收的证券不得参加当日排名")
         eligible += int(valid)
         records.append((sid, s, item["name"], r["status"],
                         float(r["volume"]) if r["last"] == day else None,
-                        float(r["close"]) if r["last"] == day and r["close"] is not None else None,
-                        *pack_ranks(r), quote.get("time"),
+                        float(r["close"]) if r["last"] == day and r["close"] is not None and s not in carried else None,
+                        *ranks, quote.get("time"),
                         quote.get("source"), " / ".join(r["issues"])))
     if len(records) != len(pool) or len({r[0] for r in records}) != len(pool):
         raise ValueError("股票池缺失或重复")

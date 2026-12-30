@@ -74,6 +74,51 @@ test('CTA prior-close-only symbols split existing gaps without adding covered li
   assert.deepEqual(groups(),[]);
 });
 
+test('a gap appears once, retaining both source volumes alongside CTA or a pending first bar',async()=>{
+  const {$,refresh,groups}=fixture();
+  const history={missingDaily:['KELYB','HVT.A','FIRST','TCBS','OTHER','CTA'],
+    pendingListings:['FIRST','HVT.A'],priorCloseOnly:['HVT.A','CTA','RESOLVED'],
+    gapVolumes:{KELYB:{tencent:98,nasdaq:99},TCBS:{tencent:878,nasdaq:879},
+      'HVT.A':{tencent:104,nasdaq:103},FIRST:{tencent:5,nasdaq:7},RESOLVED:{tencent:9,nasdaq:11}}};
+  await refresh(history);
+  const expected=['有成交量，CTA 仅有前收 · 2 只','HVT.A（腾讯 104 / Nasdaq 103 股）　CTA',
+    '成交量不一致（腾讯 / Nasdaq，股） · 2 只','KELYB（98 / 99）　TCBS（878 / 879）',
+    '暂无首根日线 · 1 只','FIRST（腾讯 5 / Nasdaq 7 股）','缺当日日线 · 1 只','OTHER'];
+  assert.deepEqual(groups(),expected);
+  assert.equal($('screenGapSummary').textContent,'待补日线明细 · 6 只');
+  $('screenGaps').open=true;
+  for(const mode of ['true','false']){
+    $('screenCompare').onclick();
+    assert.equal($('screenCompare')['aria-pressed'],mode);
+    assert.deepEqual(groups(),expected);
+    assert.equal($('screenGaps').open,true);
+  }
+  await refresh({missingDaily:['OTHER'],gapVolumes:history.gapVolumes});
+  assert.deepEqual(groups(),['缺当日日线 · 1 只','OTHER']);
+  assert.equal($('screenGaps').open,false);
+  await refresh({missingDaily:['KELYB','TCBS']});
+  assert.deepEqual(groups(),['缺当日日线 · 2 只','KELYB　TCBS']);
+  await refresh(history);
+  await refresh(history,{stale:true});
+  assert.deepEqual(groups(),[]);
+  assert.equal($('screenGaps').hidden,true);
+});
+
+test('only two different positive safe integer share counts can classify a volume gap',async()=>{
+  const {refresh,groups}=fixture();
+  const bad=[0,-1,1.1,'12','<b>1</b>',Infinity,NaN,null,undefined,true,Number.MAX_SAFE_INTEGER+1,11];
+  for(const n of bad){
+    await refresh({missingDaily:['LEFT','RIGHT','BOTH'],priorCloseOnly:['BOTH'],gapVolumes:{
+      LEFT:{tencent:n,nasdaq:11},RIGHT:{tencent:11,nasdaq:n},BOTH:{tencent:n,nasdaq:11}}});
+    assert.deepEqual(groups(),['有成交量，CTA 仅有前收 · 1 只','BOTH','缺当日日线 · 2 只','LEFT　RIGHT']);
+  }
+  for(const gapVolumes of [undefined,null,[],1,'abc',{QA:null},{QA:[]},{QA:{tencent:5}},
+      Object.create({QA:{tencent:1,nasdaq:2}})]){
+    await refresh({missingDaily:['QA'],gapVolumes});
+    assert.deepEqual(groups(),['缺当日日线 · 1 只','QA']);
+  }
+});
+
 test('missing, resolved, obsolete or invalidated batches never retain old codes',async()=>{
   const {$,refresh,groups,listeners}=fixture();
   const previous={missingDaily:['OLD'],pendingListings:['OLD']};

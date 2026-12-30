@@ -22,7 +22,8 @@ class BlockTests(unittest.TestCase):
     def test_market_dependencies_invalidate_market_builder_revision(self):
         original = Path.read_bytes
         before = blocks.builder_revision()
-        for name in ("intraday.py", "quote_feed.py", "market_sessions.py", "cloud_ledger.py", "price_basis.py"):
+        for name in ("intraday.py", "quote_feed.py", "market_sessions.py", "cloud_ledger.py",
+                     "price_basis.py", "close_review.py"):
             def changed(p):
                 return original(p) + (b"\n# simulated update" if p.name == name else b"")
             with self.subTest(name=name), patch.object(Path, "read_bytes", changed):
@@ -431,6 +432,16 @@ class OneShotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "身份"):
             self.display()
 
+    def test_carried_price_evidence_must_match_even_at_the_same_bar_version(self):
+        self.snap.prior_revision = "changed"
+        with self.assertRaisesRegex(ValueError, "版本"):
+            self.display()
+        self.pricing.quotes.return_value["priorRevision"] = "changed"
+        info, api = self.display()
+        quotes = json.loads(gzip.decompress(blocks.extract(api, "quotes")))
+        self.assertEqual(info["priorRevision"], "changed")
+        self.assertEqual(info["update"]["priorRevision"], quotes["priorRevision"])
+
     def test_missing_caps_may_only_publish_preview_for_same_day(self):
         self.caps["caps"] = {}
         self.assertFalse(self.display()[0]["hasCaps"])
@@ -592,6 +603,11 @@ class OneShotTests(unittest.TestCase):
         self.assertEqual(once.prior_keys(sender.state.return_value), blocks.history_keys(self.snap))
         self.assertEqual(sender.publish.call_args.args[1]["source"], "b"*40)
         sender.block.assert_called_once()
+        # A new CTA verdict can change action ledgers without changing a single source bar.
+        self.snap.prior_revision = "changed"
+        self.pricing.quotes.return_value["priorRevision"] = self.snap.prior_revision
+        once.publish_once(sender, now=self.now)
+        self.assertEqual(market.call_count, 2)
 
 
 if __name__ == "__main__":

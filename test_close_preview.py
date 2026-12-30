@@ -118,6 +118,14 @@ class ClosePreviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "没有可核实"):
             self.build()
 
+    def test_must_not_use_a_carried_sale_as_a_preview_anchor_or_new_price(self):
+        for when in (self.base, self.day):
+            with patch.dict(self.snapshot.items["s:ABC"], priorCloseDays=[when]):
+                with self.assertRaisesRegex(ValueError, "没有可核实"):
+                    self.build()
+        with patch.dict(self.snapshot.items["s:ABC"], priorCloseDays=["2025-02-11"]):
+            self.assertEqual(self.build()[0]["stocks"], 1)
+
     def test_does_not_cross_an_identity_or_trade_gap(self):
         with patch.dict(self.prior, {"s:ABC": SimpleNamespace(sid="retired")}), self.assertRaises(ValueError):
             self.build()

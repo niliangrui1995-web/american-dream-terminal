@@ -1143,6 +1143,30 @@ test('CTA-only prior close is blank on screen and in CSV while preserving traded
   assert.deepEqual(lines.map(r=>[r[1],r[4],r[10]]),[['QA001','45','0.0402'],['QA000','','0.0194']]);
 });
 
+test('CTA without a source bar keeps current price, volume and dependent outputs empty in preview and CSV',async()=>{
+  const {el,state,ready,run,settle}=fixture(1);
+  state.preliminary=true;
+  state.waitingFor=['1 只股票待补日线'];
+  state.history={priorDays:0,priorCloseOnly:['QA000'],missingDaily:['QA000']};
+  state.capMeta={branches:{},rules:[{name:'当量',expr:'VOL'},{name:'前价',expr:'REF(C,1)'},{name:'',expr:'C>0'}]};
+  state.changes={QA000:{status:'review',hits:[],last:'2026-11-25',volume:97531,close:38.5,marketCap:null,
+    values:[null,38.5,null],issues:['缺当日日线'],rps120:null}};
+  await ready();el('screenOpen').click();await settle();
+  el('screenGroups').onclick({target:{closest:()=>({dataset:{group:'review'}})}});
+  assert.match(el('screenDetail').innerHTML,/CTA 有成交量但仅有前收，缺少当日源日线/);
+  assert.match(el('screenDetail').innerHTML,/收盘价<\/small><strong>—<\/strong>.*成交量<\/small><strong>—<\/strong>/);
+  assert.match(el('screenDetail').innerHTML,/前价<\/b><span>38\.5<\/span>/);
+  run(`let output;const URL={createObjectURL:parts=>{output=parts.join('');return 'memory'}};
+    const Blob=class{constructor(parts){return parts}};
+    document.createElement=()=>({click(){}})`);
+  el('screenSave').click();
+  const [head,row]=run('output').split('\r\n').map(line=>line.slice(1,-1).split('","'));
+  const cell=name=>row[head.indexOf(name)];
+  for(const key of ['收盘价','成交量（万股）','RPS120','当量','技术公式输出'])assert.equal(cell(key),'',key);
+  assert.equal(cell('前价'),'38.5');
+  assert.equal(cell('状态'),'待核查');
+});
+
 test('strict windows are visible and CSV preserves share units, ranks, branch labels and dollar amounts',async()=>{
   const {el,state,ready,run,settle}=fixture(1);
   state.completeWindows=true;

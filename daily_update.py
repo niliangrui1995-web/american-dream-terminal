@@ -139,8 +139,11 @@ class SessionPlan:
             self.checked[k, source] = result, at
 
     def save(self, rows, *, before_commit=None):
+        return self._append((r for r in rows if r.ticker not in self.prior_only), before_commit)
+
+    def _append(self, rows, before_commit):
         n = store.append(self.db, self.day,
-                         (r for r in rows if r.ticker not in self.disputed_empty and r.ticker not in self.prior_only
+                         (r for r in rows if r.ticker not in self.disputed_empty
                           and not self.owner.blocked(r.ticker, self.day)
                           and (r.volume is None or r.volume > 0)), self.missing,
                          book=self.owner.identities, before_commit=before_commit)
@@ -190,6 +193,10 @@ class SessionPlan:
                 self.failed("收盘证券目录", ValueError())
                 return
         codes = Counter(qq_code(k) for k in self.universe["s"] | book.keys())
+        options = {}
+        if isinstance(client, Feeds):
+            options["archived"] = session_evidence.dated_prints(
+                self.owner.data_root / "screening", self.day, book, pending)
         for i in range(0, len(pending), 75):
             keys = pending[i : i + 75]
             if "腾讯收盘" in client.blocked:
@@ -199,7 +206,7 @@ class SessionPlan:
                          (not self.owner.full_directory or
                           (not identities.blocked(book, key, self.day)
                            and book.get(key) == self.owner.identities.get(key)))}
-                rows, empty = client.quotes(batch, self.close) if batch else ([], set())
+                rows, empty = client.quotes(batch, self.close, **options) if batch else ([], set())
                 if stamp != identities.stamp(self.owner.path):
                     raise ValueError("收盘复核期间证券身份已变化")
                 self.save(rows)
@@ -311,8 +318,11 @@ class SessionPlan:
                     self.failed("备用指数", exc)
 
     def finish(self):
-        no_trade = len(self.halted & self.missing) + sum(self.checked.get((key, "quote"), ("", 0))[0] == "empty"
-                                                        for key in self.missing - self.halted - self.disputed_empty)
+        # CTA and zero-volume reviews can invalidate a no-trade receipt
+        # between plan construction and this pass's summary.
+        empty, halted = session_evidence.no_trade(
+            self.db, self.day, self.owner.identities, root=self.owner.data_root / "screening")
+        no_trade = len((empty | halted) & self.missing)
         count = len(self.missing) - no_trade
         message = "、".join(sorted(self.issues)) if count else ""
         retry = None
@@ -807,17 +817,7 @@ class DailyUpdater:
             return False
         issue = book.get(key)
         name = issue.name if issue else self.directory[key].get("name")
-        folder = self.path.parent / "market_caps"
-        try:
-            raw = (folder / "source.json").read_bytes()
-        except OSError:
-            raw = b""
-        quote = market_cap.cached_closes(folder, day, {key: {"name": name}}, raw=raw).get(key)
-        if issue and issue.sid:
-            # Take the time from the very bytes validated by cached_closes.
-            captured = datetime.fromisoformat(json.loads(raw)["captured"]).timestamp() if quote and raw else None
-            with db:
-                quote = self._history_close(db, day, key, issue.sid, quote, captured)
+        quote = session_evidence.recovery_closes(self, db, day, book, {key: {"name": name}}).get(key)
         return quote is None or bool(quote and quote[1] == bar.volume and abs(quote[0] - bar.close) <= .0101)
 
     def fill_one(self, db, client, schedule, now):

@@ -66,6 +66,24 @@ class SummaryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse(raw.replace(b"Fri Nov 27", b"Thu Nov 26"), "2026-11-26", {"EX.A": "NYSE"})
 
+    def test_last_batch_must_reach_the_end_of_extended_hours(self):
+        for day, stamp, pages, early in (
+            (DAY, STAMP, PAGES, "19:59:59"),
+            ("2026-12-24", "Thu Dec 24 17:45:20 EST 2026 prod", ("13:15", "14:05", "15:40", "17:00"), "16:59:59"),
+            ("2026-12-29", "Tue Dec 29 20:45:22 EDT 2026 prod", PAGES, "19:59:59"),
+        ):
+            raw = file(group(pages=pages), stamp)
+            cutoff = pages[-1] + ":00"
+            hour = pages[-1][:2]
+            for last in (early, cutoff, f"{hour}:00:20", f"{hour}:06:37"):
+                with self.subTest(day=day, last=last):
+                    data = raw.replace(("_" + cutoff).encode(), ("_" + last).encode())
+                    if last == early:
+                        with self.assertRaises(ValueError):
+                            parse(data, day, {"EX.A": "NYSE"})
+                    else:
+                        self.assertIn("EX.A", parse(data, day, {"EX.A": "NYSE"}))
+
     def test_bad_envelope_or_incomplete_batches_even_for_unrequested_symbol(self):
         rows = group()
         data = file(rows)

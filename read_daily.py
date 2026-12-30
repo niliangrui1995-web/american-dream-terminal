@@ -125,6 +125,7 @@ def bars(symbol, start="0001-01-01", end=None, index=False, *, dbfile=None,
     if index or basis not in ("forward", "backward"):
         raise ValueError("仅股票支持前复权或后复权")
     import numpy as np
+    import close_review
     from corporate_actions import Actions
 
     symbol = symbol.strip().upper()
@@ -143,10 +144,12 @@ def bars(symbol, start="0001-01-01", end=None, index=False, *, dbfile=None,
     if ledger.through < dates[-1]:
         raise ValueError("公司行动数据尚未覆盖末日")
     from price_basis import checked_plan
+    key = "s:" + symbol
+    prior = close_review.prior_dates(dbfile, book, min(directory[0] or "", dates[-1])).get(key, ())
     plan = checked_plan(ledger, symbol, dates, np.array([r[offsets["open"]] for r in rows]),
                         np.array([r[offsets["close"]] for r in rows]),
                         np.array([r[offsets["volume"]] for r in rows]), str(baseline),
-                        issue_start=identities.effective_start("s:" + symbol, book))
+                        issue_start=identities.effective_start(key, book), prior_days=prior)
     start = max([str(start), plan.usable_from, *(d for d, _ in plan.issues)])
     price, volume = plan.arrays(len(rows))
     if basis == "backward":
@@ -161,12 +164,14 @@ def bars(symbol, start="0001-01-01", end=None, index=False, *, dbfile=None,
         row = list(record)
         if not (str(start) <= dates[i] <= str(end or date.max)) or row[offsets["volume"]] <= 0:
             continue
+        carried = dates[i] in prior
         for field in ("open", "high", "low", "close"):
-            row[offsets[field]] *= float(price[i])
+            row[offsets[field]] = None if carried else row[offsets[field]] * float(price[i])
         row[offsets["volume"]] *= float(volume[i])
         if "adjustment" in columns:
             row[columns.index("adjustment")] = basis
-        out.append((*row[:-2], float(price[i]), float(volume[i]), notes, *row[-2:]))
+        note = " / ".join(filter(None, (notes, "CTA 仅有前收，无当日综合价" if carried else "")))
+        out.append((*row[:-2], float(price[i]), float(volume[i]), note, *row[-2:]))
     return columns[:-2] + ["price_factor", "volume_factor", "review_notes"] + IDENTITY_FIELDS, out
 
 
