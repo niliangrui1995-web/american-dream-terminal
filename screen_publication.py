@@ -47,6 +47,7 @@ def verified(report):
     # cannot participate in historical cross-sections without a closing bar.
     return (report.get("preliminary") is False and report.get("step") == 4
             and not report.get("waitingFor") and not report.get("pendingActions")
+            and not edition.get("missingDaily")
             and edition.get("directoryDay") == day and bool(edition.get("edition"))
             and (edition.get("membershipVerified") or bool(edition.get("pendingListings")))
             and audit.get("day") == day and audit.get("signature") == report["signature"]

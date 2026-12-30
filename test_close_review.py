@@ -506,12 +506,16 @@ class StagedScreen(unittest.TestCase):
         with patch.object(Feeds, "get", return_value=(self.manifest(), {})) as get:
             preview = self.run_service()
             self.assertIn("1 只股票待补日线", preview["waitingFor"])
+            self.assertEqual(preview["history"]["missingDaily"], ["IPO"])
+            self.assertEqual(preview["history"]["pendingListings"], ["IPO"])
             with store.connect(self.snap.dbfile, write=True) as db:
                 with db:
                     db.execute("INSERT INTO checked VALUES(?, 's:IPO','quote','empty',1)", (self.day,))
             self.stage(4, market="ready", empty=["s:IPO"])
             released = self.run_service()
             self.assertFalse(released["preliminary"])
+            self.assertEqual(released["history"]["missingDaily"], [])
+            self.assertEqual(released["history"]["pendingListings"], ["IPO"])
             self.assertEqual(get.call_count, 1)
 
 

@@ -116,10 +116,42 @@ def _issuer_name(value):
     return re.sub(r"[^\w]+", " ", value).strip()
 
 
+_DESIGNATION = re.compile(r"\b(class|series) ([a-z]\d*|\d+)\b")
+_GENERIC_WORDS = frozenset("the inc corp corporation ltd limited co company group plc sa common class "
+                           "shares holding holdings stock acquisition acquisitions".split())
+
+
+def _english_conflict(issue, label, english):
+    """A second label can veto a close. It cannot authorize an unmatched display name."""
+    if not english.strip() or english == label:
+        return False
+    local, remote = _issuer_name(issue.name), _issuer_name(english)
+    if not remote:
+        return True
+    if (local + " ").startswith(remote + " "):
+        return False
+    if label.strip() and not re.search(r"[\u3400-\u9fff]", label):
+        # A shortened display name may be followed by the full legal name.
+        return not re.sub(r"\blimited\b", "ltd", local + " ").startswith(remote + " ")
+    # NYSE may omit the class in both directory names (e.g. AKO.A and AKO.B).
+    # Do not treat a generic .V, a warrant or a preferred suffix as a class.
+    expected = dict(_DESIGNATION.findall(local))
+    if issue.exchange_code == "N" and issue.ticker.endswith((".A", ".B")):
+        expected.setdefault("class", issue.ticker[-1].lower())
+    for kind, value in _DESIGNATION.findall(remote):
+        if kind in expected and expected[kind] != value:
+            return True
+    # The English label can abbreviate an issuer or describe an ADR's
+    # underlying shares. Reject unrelated names, even for localized displays.
+    common = set(local.split()[:4]).intersection(remote.split()[:4]) - _GENERIC_WORDS
+    return not common and not local.replace(" ", "").startswith(remote.replace(" ", ""))
+
+
 def quote_matches(issue, day, key, code, suffix, label, *, english=""):
     """A vendor symbol alone cannot identify a dated US listing."""
     if (not issue or not issue.sid or issue.status or issue.start > day or issue.ticker != key
-            or not key.startswith("s:") or qq_code(key) != code or suffix != SUFFIX.get(issue.exchange_code)):
+            or not key.startswith("s:") or qq_code(key) != code or suffix != SUFFIX.get(issue.exchange_code)
+            or _english_conflict(issue, label, english)):
         return False
     # Tencent may supply a localized display label, not an English legal name.
     # Never infer an issuer from it. Reject contradictory English names / share

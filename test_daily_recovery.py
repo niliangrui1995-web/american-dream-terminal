@@ -10,6 +10,8 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import duckdb
+
 import close_review
 from daily_sources import Feeds, Unavailable
 import daily_store as store
@@ -18,6 +20,7 @@ from market_sessions import session_close
 from market_snapshot import Snapshot
 import screen_data
 import security_master as ids
+import session_evidence
 from test_close_review import DelayedFeed
 from test_tencent_daily import ROW, packet
 from test_updates import BASE, NEXT, fixture, make_bar, utc
@@ -143,6 +146,76 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(p.added, 1)
         self.assertNotIn(self.key, self.job.gaps(self.db, NEXT))
         self.assertEqual(close_review.read(self.db, NEXT)["seq"], 1)
+
+    def test_previous_session_only_rechecks_due_original_bars_before_directory_roll(self):
+        self.now = utc("2026-12-29T13:30")
+        p = self.plan(finalizing=True)
+        p.save([make_bar(k, NEXT) for k in p.missing if k != self.key])
+        for source in ("quote", "daily"):
+            p.record([self.key], source, "absent", 3600)
+        self.write_close()
+        after = utc("2026-12-29T21:31")
+        prices = {self.key: (11., 12345)}
+        self.enterContext(patch("market_cap.cached_closes", return_value=prices))
+        feed = Feeds(Event(), self.feed.cache)
+        self.job.feeds = lambda *_: feed
+        # The quote header can be newer. Only the target's dated original row is valid.
+        data = packet("AAPL.OQ", "Apple Inc.", day=[[NEXT, 10, 11, 12, 9, 12345],
+                                                   ["2026-12-29", 10, 11, 12, 9, 999]])
+        data["qt"]["usAAPL.OQ"][30] = "2026-12-29 16:00:00"
+        body = json.dumps({"code": 0, "data": {"usAAPL.OQ": data}}).encode()
+        feed.get = Mock(return_value=(body, {}))
+
+        def check(step=4):
+            close_review.save(self.db, NEXT, {"step": step, "market": "ready"})
+            self.job.finish_previous(NEXT, after)
+
+        check()  # A stale ready flag without the dated market file is insufficient.
+        feed.get.assert_not_called()
+        feed.cache.mkdir(parents=True, exist_ok=True)
+        with duckdb.connect() as con:
+            con.execute("""COPY (SELECT 'ABR.D' AS symbol, ?::DATE AS date, 'Stock' AS asset_type,
+                           10 AS open, 12 AS high, 9 AS low, 11 AS close, 12345 AS volume)
+                           TO ? (FORMAT PARQUET)""", [NEXT, str(feed.cache / (NEXT + ".parquet"))])
+        check(2)
+        self.write_close(securityId="another")
+        check()
+        self.write_close(volume=12344)
+        check()
+        self.write_close()
+        p.record([self.key], "raw", "unconfirmed", int((after - self.now).total_seconds()) + 1)
+        check()
+        feed.get.assert_not_called()
+        self.assertIn(self.key, self.job.gaps(self.db, NEXT))
+        p.record([self.key], "raw", "unconfirmed", int((after - self.now).total_seconds()))
+        check(3)
+        feed.get.assert_called_once()
+        self.assertIn(f"/kline/kline?param=usAAPL.OQ,day,{NEXT},2026-12-29,2,", feed.get.call_args.args[1])
+        self.assertEqual(store.read_rows(self.key, path=self.path), [(NEXT, 10, 12, 9, 11, 12345, "tencent")])
+        self.assertEqual(metadata(self.db, "halts:" + NEXT, ""), "")
+        self.assertEqual(close_review.read(self.db, NEXT)["step"], 4)
+
+    def test_previous_raw_budget_and_no_live_halt_or_close_requests(self):
+        plan = self.plan()
+        book = {f"s:QA{i:02d}": replace(self.job.identities[self.key], ticker=f"s:QA{i:02d}", sid=str(i))
+                for i in range(35)}
+        self.job.identities = book
+        plan.missing = set(book)
+        for source in ("quote", "daily"):
+            plan.record(book, source, "absent", 3600)
+        plan.record(["s:QA00"], "raw", "unconfirmed", 3600)
+        plan.record(["s:QA01"], "quote", "mismatch", 3600)
+        feed = Mock(blocked=set())
+        feed.kline.return_value = []
+        prices = {k: (11., 12345) for k in book}
+        prints = {k: dict(price=11., volume=12345) for k in book}
+        with patch.object(ids, "directory", return_value=(NEXT, book)), \
+                patch("market_cap.cached_closes", return_value=prices), \
+                patch.object(session_evidence, "dated_prints", return_value=prints):
+            session_evidence.reconcile(plan, feed, raw_only=True)
+        self.assertEqual([c.args[0] for c in feed.kline.call_args_list], sorted(book)[2:34])
+        feed.halt_feed.assert_not_called()
+        feed.quotes.assert_not_called()
 
     def test_ready_file_fills_only_the_gap_despite_existing_backoff(self):
         self.feed.market_ready = True

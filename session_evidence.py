@@ -309,10 +309,10 @@ def _check_feed(plan, client, missing, targets, excluded):
     return state
 
 
-def reconcile(plan, client):
+def reconcile(plan, client, *, raw_only=False):
     """Check only unresolved absences, after the dated market file has arrived."""
     owner, day, db = plan.owner, plan.day, plan.db
-    if (not hasattr(client, "halt_feed") or day <= owner.baseline["s"] or owner.identity_day != day
+    if ((not raw_only and not hasattr(client, "halt_feed")) or day <= owner.baseline["s"] or owner.identity_day != day
             or owner.identity_missing or owner.directory_error or not owner.identities):
         return
     book = owner.identities
@@ -320,7 +320,12 @@ def reconcile(plan, client):
                and not owner.blocked(key, day)}
     targets = {key for key in missing
                if all(plan.checked.get((key, source), ("",))[0] == "absent" for source in ("quote", "daily"))}
-    if not targets:
+    if raw_only:
+        # During a session roll only consult due requests and dated receipts.
+        missing = targets & plan.want("raw")
+        if not missing:
+            return
+    elif not targets:
         # A late trade can invalidate an earlier proof or an unpromoted
         # candidate even while one endpoint is unavailable this pass.
         state = _state(db, day)
@@ -333,17 +338,20 @@ def reconcile(plan, client):
     references = market_cap.cached_closes(owner.path.parent / "market_caps", day,
                                           {k: {"name": book[k].name} for k in missing})
     prints = dated_prints(owner.data_root / "screening", day, book, missing)
-    positive = {k for k, r in prints.items() if r["volume"] > 0} | references.keys()
     codes = Counter(qq_code(k) for k in book)
     mapping = {qq_code(k): k for k in missing if qq_code(k) and codes[qq_code(k)] == 1}
-    _check_batches(client, day, book, mapping, prints, positive)
-    state = _check_feed(plan, client, missing, targets, positive)
+    state = None
+    if not raw_only:
+        positive = {k for k, r in prints.items() if r["volume"] > 0} | references.keys()
+        _check_batches(client, day, book, mapping, prints, positive)
+        state = _check_feed(plan, client, missing, targets, positive)
     if identity != ids.stamp(owner.path):
         raise ValueError("交易暂停复核期间证券身份已变化")
-    with db:
-        db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", ("halts:" + day, json.dumps(state)))
-    _, halted = no_trade(db, day, book, root=owner.data_root / "screening")
-    plan.halted = halted & plan.missing
+    if state is not None:
+        with db:
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", ("halts:" + day, json.dumps(state)))
+        _, halted = no_trade(db, day, book, root=owner.data_root / "screening")
+        plan.halted = halted & plan.missing
 
     # Some adjusted endpoints omit thin sessions. Only use a complete raw
     # candle when both dated closing records agree down to the share.

@@ -355,13 +355,13 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     review = close_review.current(snapshot, day)
     late = close_review.late_entries(saved, day, review.get("screenReceipts", {}))
     pending = history.unrepresented(snapshot, root)
-    missing = history.check_membership(snapshot, day, pool, preview=True, pending=pending, root=root)
+    missing = history.membership_gaps(snapshot, day, pool, pending=pending, root=root)
     pending_actions = review.get("step") == 4 and actions.info.get("finalCheck") != day
     waiting = []
     if getattr(snapshot, "directory_day", "") != day:
         waiting.append("等待当日证券目录")
     if missing:
-        waiting.append(f"{missing} 只股票待补日线")
+        waiting.append(f"{len(missing)} 只股票待补日线")
     if review.get("step", 0) >= 3 and review.get("market") not in ("ready", "installed"):
         waiting.append("等待全市场日文件")
     if review.get("step") != 4:
@@ -442,12 +442,13 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
                    pendingActions=pending_actions,
                    signature=signature, rows=rows)
     check_cutoff(snapshot)
-    history.check_membership(snapshot, day, pool, preview=preview, pending=pending, root=root)
+    history.check_membership(snapshot, day, pool, preview=preview, pending=pending, root=root, expected=missing)
     if signature != fingerprint(snapshot, root, source):
         raise ValueError("发布前输入文件发生变化，请重新选股")
     if comparison:
         payload["comparison"] = comparison
-    payload["history"] = {**previous, "membershipVerified": False, "pendingListings": pending}
+    payload["history"] = {**previous, "membershipVerified": False,
+                          "pendingListings": pending, "missingDaily": missing}
     for field in ("h", "l", "v"):
         x[field][(x["pending"] & FIELDS[field]) != 0] = np.nan
     payload["review"] = screen_review.build(root, payload, dates, x, cuts)

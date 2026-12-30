@@ -103,6 +103,23 @@ class Registry(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"身份不匹配"):
             history.check_membership(snap,day,pool)
 
+    def test_preview_lists_the_same_gaps_it_counts_and_rechecks_the_symbols(self):
+        day = "2025-04-01"
+        pool = {k[2:]: dict(id=k, securityId=r.sid, last="2025-03-31") for k, r in self.before.items()}
+        snap = SimpleNamespace(directory_day=day, issues=self.before, dbfile=self.db)
+        new = ("ZZZ.V", "AAA.V")
+        expected = ["AAA.V", "X", "Y", "ZZZ.V"]
+        self.assertEqual(history.membership_gaps(snap, day, pool, pending=new), expected)
+        self.assertEqual(history.check_membership(snap, day, pool, preview=True,
+                                                  pending=new, expected=expected), len(expected))
+        with self.assertRaisesRegex(ValueError, "明细已变化"):
+            history.check_membership(snap, day, pool, preview=True, pending=new, expected=[*expected[:-1], "Z"])
+        with store.connect(self.db, write=True) as db, db:
+            db.execute("INSERT INTO checked VALUES(?, 's:X','quote','empty',1)", (day,))
+        pool["Y"]["last"] = day
+        self.assertEqual(history.membership_gaps(snap, day, pool, pending=new), ["AAA.V", "ZZZ.V"])
+        self.assertEqual(history.membership_gaps(snap, day, pool), [])
+
     def test_release_requires_current_identity_evidence_and_non_overlapping_dates(self):
         changed = {**self.original,**directory("New Class A")}
         after = master.observe(self.db,"2025-04-02",changed,{("X","Nasdaq"):298})

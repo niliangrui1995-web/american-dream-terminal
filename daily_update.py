@@ -609,6 +609,10 @@ class DailyUpdater:
                     plan = SessionPlan(self, db, day, schedule[day], now, None, finalizing=True)
                     audit = review.get("market") not in ("ready", "installed")
                     plan.stocks(client, latest, audit=audit)
+                    # This is the last pass with the original directory and
+                    # cached closes. Never ask today's RSS to certify yesterday.
+                    if review.get("step", 0) >= 3 and plan.references and plan.missing:
+                        session_evidence.reconcile(plan, client, raw_only=True)
                     zero_review.reconcile(self, db, day, review, client, int(now.timestamp()))
                     self.review_day(db, day, 4, review, int(now.timestamp()), audit, plan, client)
                 finally:

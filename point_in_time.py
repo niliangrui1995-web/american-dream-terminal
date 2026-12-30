@@ -68,10 +68,10 @@ def sid_of(item):
         item.get("category", ""), item.get("exchange", ""), item.get("issueStart", "0001-01-01"))
 
 
-def check_membership(snapshot, day, pool, *, preview=False, pending=(), root=None):
-    """Unresolved gaps may appear in a preview, never in an official ranking."""
+def membership_gaps(snapshot, day, pool, *, pending=(), root=None):
+    """Return precisely the symbols that still need a daily bar for this pool."""
     if not getattr(snapshot, "directory_day", ""):
-        return 0
+        return []
     if snapshot.directory_day != day:
         raise ValueError("不能用其他日期的证券目录确认股票池")
     import daily_store as store
@@ -84,7 +84,7 @@ def check_membership(snapshot, day, pool, *, preview=False, pending=(), root=Non
         if not observed.status and item["last"] != day:
             missing.append(key)
     if not missing:
-        return 0
+        return []
     confirmed = set()
     if snapshot.dbfile.is_file():
         import market_cap
@@ -94,10 +94,17 @@ def check_membership(snapshot, day, pool, *, preview=False, pending=(), root=Non
         # A validated positive print can arrive after the last updater pass.
         # It vetoes an absence but never manufactures the missing daily bar.
         confirmed = (empty | halted) - market_cap.screen_closes(snapshot, day).keys()
-    gaps = sorted(set(missing) - confirmed)
+    return sorted(k[2:] for k in set(missing) - confirmed)
+
+
+def check_membership(snapshot, day, pool, *, preview=False, pending=(), root=None, expected=None):
+    """Unresolved gaps may appear in a preview, never in an official ranking."""
+    gaps = membership_gaps(snapshot, day, pool, pending=pending, root=root)
     if gaps and not preview:
         raise ValueError(f"尚有 {len(gaps)} 只股票缺少当日日线且未确认无成交，暂停发布排名，"
-                         + "、".join(k[2:] for k in gaps[:5]))
+                         + "、".join(gaps[:5]))
+    if expected is not None and gaps != expected:
+        raise ValueError("选股池待补日线明细已变化，请重新选股")
     return len(gaps)
 
 

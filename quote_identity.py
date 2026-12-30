@@ -4,7 +4,7 @@ from datetime import datetime
 from math import isfinite
 import re
 
-from daily_sources import SUFFIX, Unavailable, qq_code
+from daily_sources import Unavailable, qq_code, quote_matches
 import market_cap
 from screen_data import market_close, parse_closing_quotes, read_json, save_json
 import security_master as ids
@@ -27,7 +27,8 @@ def same_print(record, observed, issue):
     key = lambda s: re.sub(r"[^a-z0-9]+", " ", ids.clean(s)).strip()
     name = key(observed["name"])
     return (len(name) >= 8 and (key(issue.name) + " ").startswith(name + " ")
-            and observed["suffix"] == SUFFIX.get(issue.exchange_code)
+            and quote_matches(issue, record["asof"], issue.ticker, qq_code(issue.ticker),
+                              observed["suffix"], observed["name"], english=observed.get("english", ""))
             and all(observed[k] == record[k] for k in ("time", "price", "volume", "source", "asof")))
 
 
@@ -71,7 +72,8 @@ def migrate(snapshot, root, day, feeds=None):
                     "us" + key for key in request), delay=.55)
             except Unavailable:
                 break
-            for symbol, observed in parse_closing_quotes(raw, day, request, with_listing=True).items():
+            for symbol, observed in parse_closing_quotes(raw, day, request, with_listing=True,
+                                                         with_english=True).items():
                 issue = book["s:" + symbol]
                 if same_print(legacy[symbol], observed, issue):
                     confirmed[symbol] = issue.sid

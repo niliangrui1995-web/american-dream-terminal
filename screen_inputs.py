@@ -264,7 +264,7 @@ def screen_identity(snapshot, root=HOME, source=INPUT):
         files.append(market_cap.cache_path(snapshot, base_day))
     files += [Path(__file__).with_name(n + ".py") for n in (
         "screener", "screen_inputs", "daily_store", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
-        "tencent_caps",
+        "tencent_caps", "daily_sources",
         "security_master", "listing_continuity", "price_basis", "point_in_time", "close_review", "volume_review",
         "verify_screen", "universe",
         "market_sessions", "session_evidence", "screen_publication", "screen_review", "zero_review", "strategy_modes",

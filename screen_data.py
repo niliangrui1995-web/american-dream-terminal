@@ -161,11 +161,13 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
                 issue = identities.Security(key, sid, item["name"], item["category"], venue,
                                             item.get("issuerCik"), item.get("issueStart", ""), "")
             if (not issue or issue.sid != sid or not venue or getattr(issue, "exchange_code", None) != venue
-                    or not quote_matches(issue, day, key, qq_code(key), record["suffix"], record["name"])):
+                    or not quote_matches(issue, day, key, qq_code(key), record["suffix"], record["name"],
+                                         english=record["english"])):
                 continue
             # Do not persist vendor labels. Store the validated local identity.
             record.pop("name")
             record.pop("suffix")
+            record.pop("english")
             bound[symbol] = dict(record, securityId=sid)
         return bound
     saved = read_json(path, {})
@@ -184,8 +186,9 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
     for symbol in names:
         if qq_code("s:" + symbol) in ambiguous:
             records.pop(symbol, None)
+    bind_names = isinstance(names, dict)
     for body in batches:
-        merge(parse_closing_quotes(body, day, mapping, with_listing=isinstance(names, dict)))
+        merge(parse_closing_quotes(body, day, mapping, with_listing=bind_names, with_english=bind_names))
     if batches and records != saved:
         save_json(path, records)
     todo = sorted(k for k, s in mapping.items() if s in recheck)
@@ -201,7 +204,7 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
                     break
                 continue
             incoming = parse_closing_quotes(raw, day, {k: mapping[k] for k in request},
-                                            with_listing=isinstance(names, dict))
+                                            with_listing=bind_names, with_english=bind_names)
             if incoming:
                 prior = records.copy()
                 merge(incoming)

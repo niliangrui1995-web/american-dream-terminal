@@ -379,6 +379,13 @@
       </div>
     </header>
     <div id="screenStatus" role="status" hidden></div>
+    <details id="screenGaps" hidden>
+      <summary id="screenGapSummary"></summary>
+      <div id="screenGapBody" tabindex="0" role="region" aria-labelledby="screenGapSummary">
+        <p>仅列出影响当日选股核验的股票。已确认全天停牌、无成交或因身份待核而暂停更新的证券不计入。</p>
+        <dl id="screenGapGroups"></dl>
+      </div>
+    </details>
     <div id="screenChanges" role="group" aria-label="入选名单变化" hidden></div>
     <div id="screenTools">
       <div id="screenGroups" role="group" aria-label="选股结果类型">

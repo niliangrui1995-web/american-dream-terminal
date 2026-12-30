@@ -26,6 +26,15 @@
 #screenDlg[open],#actionDlg[open]{display:flex;flex-direction:column}
 #screenSub{margin-top:5px;color:var(--muted);font-size:12px}
 #screenStatus,.screenWarnings{padding:9px 20px;font-size:12px;background:#30271e;color:#ecca92;line-height:1.7}
+#screenGaps{flex:none;background:var(--raise);border-bottom:1px solid var(--stroke);font-size:12px;line-height:1.6}
+#screenGapSummary{padding:8px 20px;cursor:pointer;font-weight:600;overflow-wrap:anywhere}
+#screenGapSummary::marker,#screenGapSummary:hover{color:var(--accent)}
+#screenGaps :focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+#screenGapBody{max-height:min(240px,26dvh);overflow:auto;overscroll-behavior:contain;padding:0 20px 10px;user-select:text}
+#screenGapBody p,#screenGapGroups,#screenGapGroups dd{margin:0}
+#screenGapBody p{color:var(--label)}
+#screenGapGroups dt{margin-top:7px;color:var(--warm);font-weight:600}
+#screenGapGroups dd{font:13px/1.9 var(--numbers);overflow-wrap:anywhere}
 #screenTools{flex:none;gap:9px;justify-content:space-between;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--stroke)}
 #screenGroups{gap:4px;flex-wrap:wrap}
 #screenGroupButtons{display:contents}
@@ -219,6 +228,8 @@
  #screenInfo{font-size:11px}
  #screenSub{line-height:1.5;font-size:11px}
  #screenStatus{padding:4px 12px}
+ #screenGapSummary{padding:12px}
+ #screenGapBody{padding-inline:12px}
  #screenDlg .researchTitle{position:sticky;top:0;z-index:3;background:var(--pane)}
 }
 @media(max-width:660px){

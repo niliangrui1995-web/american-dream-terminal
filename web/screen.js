@@ -77,6 +77,30 @@
   const num=(x,n=1)=>x==null?'—':price(x,n);
   const pct=x=>x==null?'—':price(x,2)+'%';
   const notice=s=>{$('screenStatus').hidden=!s;$('screenStatus').textContent=s};
+  function showDailyGaps(history){
+    const panel=$('screenGaps');
+    if(!panel)return;
+    const title=$('screenGapSummary'),groups=$('screenGapGroups'),codes=history?.missingDaily;
+    panel.open=false;
+    groups.replaceChildren();
+    title.textContent='';
+    panel.hidden=!Array.isArray(codes)||!codes.length;
+    if(panel.hidden)return;
+    // A listing may lack its first bar even after a no-trade receipt clears it.
+    // Only the membership check determines which symbols still block the screen.
+    const pending=new Set(Array.isArray(history.pendingListings)?history.pendingListings:[]);
+    title.textContent='待补日线明细 · '+qty(codes.length)+' 只'+(codes.length<=3?'　'+codes.join('、'):'');
+    function addGroup(label,symbols){
+      if(!symbols.length)return;
+      const term=document.createElement('dt'),list=document.createElement('dd');
+      term.textContent=label+' · '+qty(symbols.length)+' 只';
+      list.textContent=symbols.join('　');
+      groups.append(term,list);
+    }
+    addGroup('暂无首根日线',codes.filter(s=>pending.has(s)));
+    addGroup('缺当日日线',codes.filter(s=>!pending.has(s)));
+    $('screenGapBody').scrollTop=0;
+  }
   const sec=s=>byId.get('s:'+s);
   function chartItem(row){
     if(row.departed)return null;
@@ -440,7 +464,7 @@
       e.preventDefault();if(!e.repeat)$('screenChart')?.click();return;
     }
     if(!['ArrowDown','ArrowUp'].includes(e.key))return;
-    if(e.target.closest('#screenDetail')||e.target.closest('#screenStatus'))return;
+    if(e.target.closest('#screenDetail')||e.target.closest('#screenStatus')||e.target.closest('#screenGaps'))return;
     e.preventDefault();
     const pos=rows.findIndex(r=>r.symbol===current);
     const target=Math.max(0,Math.min(rows.length-1,pos+(e.key==='ArrowDown'?1:-1)));
@@ -466,7 +490,7 @@
       (report.meta.completeWindows?'　严格窗口 · 观测不足转待核查':'')+
       (report.comparison&&!report.pendingCaps?'　主策略 '+qty(primary.counts.pass||0)+' 只 · 对照 '+qty(report.comparison.counts.pass||0)+' 只':'')+
       (report.preliminary?'　初选不写入历史排名':report.history?'　归档股票池 '+(report.history.membershipVerified?'已核验':'待核验')+
-        (report.history.pendingListings?.length?' · '+qty(report.history.pendingListings.length)+' 只等候首笔成交':''):'')+
+        (report.history.pendingListings?.length?' · '+qty(report.history.pendingListings.length)+' 只暂无首根日线':''):'')+
       (report.history?'　此前股票池快照 '+qty(report.history.priorDays)+
         (report.history.possiblePrior!=null?' / '+qty(report.history.possiblePrior):'')+' 日'+
         (report.history.firstPrior?' · 始于 '+report.history.firstPrior:'')+
@@ -475,6 +499,7 @@
   }
   function invalidate(){
     endScreenSequence();fresh=false;screenLists.clear();screenBadges.clear();
+    showDailyGaps(null);
     pickNotice='等待最新选股结果';
     reviewUI.setReport(null);
     $('screenChanges').hidden=$('screenReview').hidden=true;
@@ -556,6 +581,7 @@
       }
       if(fresh&&(changed||!wasFresh||catalogChanged)){
         pickNotice=primary.pendingCaps?capsWaiting:'';
+        showDailyGaps(primary.preliminary?primary.history:null);
         reviewUI.setReport(primary);
         screenBadges.clear();
         for(const row of primary.rows){

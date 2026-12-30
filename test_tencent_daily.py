@@ -2,11 +2,16 @@
 from dataclasses import replace
 from datetime import datetime
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
 from unittest.mock import Mock
 
 import daily_sources as src
+from market_sessions import session_close
+import quote_identity
+import screen_data
 from security_master import make_issue
 
 
@@ -84,6 +89,53 @@ class TencentDaily(unittest.TestCase):
         issue = listing("FISK", trust + " Units Representing Limited Partnership Interests", "P")
         self.assertTrue(self.receive(packet("FISK.AM", trust, day=[ROW]), issue=issue))
         self.assertFalse(self.receive(packet("FISK.AM", trust.replace("250", "260"), day=[ROW]), issue=issue))
+
+    def test_conflicting_english_label_vetoes_bar_empty_and_screen_receipt(self):
+        trust = "Empire State Realty OP, L.P. Series 250 Operating Partnership"
+        fisk = listing("FISK", trust + " Units Representing Limited Partnership Interests", "P")
+        andina = listing("AKO.A", "Embotelladora Andina S.A. Common Stock", "N")
+        for issue, name, english, valid in (
+                (self.issue, "Cae Inc", "Different Corp", False),
+                (self.issue, "中文显示名", "Unrelated Inc", False),
+                (self.issue, "中文显示名", "", True),
+                (self.issue, "Cae Inc", "CAE Inc.", True),
+                (fisk, trust, trust.replace("250", "260"), False),
+                (fisk, trust, trust, True),
+                (andina, "Embotelladora Andina S.A.", "Embotelladora Andina S.A. Class B", False),
+                (andina, "中文显示名", "Embotelladora Andina S.A. Class B", False),
+                (andina, "Embotelladora Andina Sa", "Embotelladora Andina Sa", True)):
+            symbol = issue.ticker[2:]
+            code = symbol + "." + src.SUFFIX[issue.exchange_code]
+            item = dict(id=issue.ticker, name=issue.name, category=issue.category,
+                        securityId=issue.sid, issueStart=issue.start, exchange_code=issue.exchange_code)
+            for volume in (0, 113):
+                with self.subTest(code=code, name=name, english=english, volume=volume):
+                    fields = packet(code, name)["qt"]["us" + code]
+                    fields[46] = english
+                    if not volume:
+                        fields[5] = fields[6] = fields[33] = fields[34] = fields[36] = "0"
+                    body = ('v_us' + symbol + '="' + "~".join(fields) + '"\n').encode("gb18030")
+                    rejected = set()
+                    bars, empty = src.parse_quotes(body, session_close(DAY), {symbol: issue.ticker},
+                                                   issues={issue.ticker: issue}, rejected=rejected)
+                    self.assertEqual(bool(bars), valid and volume > 0)
+                    self.assertEqual(bool(empty), valid and volume == 0)
+                    self.assertEqual(bool(rejected), not valid)
+                    feed = Mock()
+                    feed.get.return_value = body, {}
+                    for recheck in (False, True):
+                        with TemporaryDirectory() as root:
+                            result = screen_data.sync_closing_quotes(
+                                Path(root), DAY, {symbol: item}, feed if recheck else None, str,
+                                () if recheck else (body,), recheck=(symbol,) if recheck else ())
+                        self.assertEqual(bool(result), valid)
+                        if valid:
+                            self.assertEqual(result[symbol]["securityId"], issue.sid)
+                            self.assertFalse({"name", "english", "suffix"} & result[symbol].keys())
+                    if issue is fisk:
+                        observed = screen_data.parse_closing_quotes(
+                            body, DAY, {symbol: symbol}, with_listing=True, with_english=True)[symbol]
+                        self.assertEqual(quote_identity.same_print(observed, observed, issue), valid)
 
     def test_raw_extended_window_once_and_target_only(self):
         adjacent = [NEXT, "19", "20", "21", "18", "111"]
