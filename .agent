@@ -1,0 +1,47 @@
+# 美国梦自动发布流程
+
+所有独立对话按根目录 `AGENTS.md` 的开关与交付范围执行。发布顺序为 GitHub main → 按需部署 Cloudflare Worker → 原 ChatGPT Dot 测试并发布网页和行情 → 正式站验收。执行本次任务的对话跟进到验收结束。
+
+## 1. 兼容性检查和版本核对
+
+- 用 `git config --local --get americandream.productionUrl` 和 `git config --local --get americandream.workerName` 定位正式站和 Worker。通过 Cloudflare 插件核对现有域名、路由、实际承接流量的版本和绑定。缺少本机提示时，从原 Cloudflare 路由与原 Dot 发布记录交叉确认。不要猜地址、使用示例域名或新建项目。
+- 在浏览器打开原 ChatGPT 的 Dot 对话，通过“美国梦”、仓库名、正式域名和最近的发布记录确认项目。让 Dot 在原持久工作区回读 `refs/heads/verified`、正式快照 `info.source`、`revision`、交易日和阶段。核对是否有定时任务或其他对话正在发布。
+- **涉及兼容性时在推送前完成上述检查。** 定时任务随时可能拉取 `main`。若新版网页或数据必须依赖新版 Worker，先独立测试、推送并部署能读取旧快照的 Worker 兼容层，确认流量生效后再推送依赖它的改动。不要靠暂停定时任务或抢在下一次唤醒前切流。
+- 按 `AGENTS.md` 测试、提交并正常推送。通过 `git ls-remote --heads origin refs/heads/main` 记录远端完整提交号，确认包含本次提交。只从已核对的提交提取待发布文件，不从有其他对话改动的工作目录直接打包。
+- 用线上快照来源与目标提交做完整差异比较，并独立核对实际生效的 Worker 模块。注意尚未上线的更早提交。若已有发布在运行，等其退出后重新核对。已覆盖本次变更且无需补数据时只做验收，禁止并行切流、删除 `.release.lock` 或重复启动。
+- 切流前、调用 Dot 前、发布完成后都复查远端。启动器读取运行当时的 `main`，没有固定提交号的参数。若出现新提交，先确认快进关系、审查新增差异和测试结果，按包含本次改动的最新核实版本重新判断所需步骤，避免用旧版本覆盖新版本。
+
+## 2. 按需先更新 Worker
+
+仅改动现有 Worker 兼容的网页、选股计算或行情时跳过。运行模块、登录页、接口、资源清单或分块格式变化时，先验证新 Worker 兼容旧快照。若新旧版本需要分步兼容，先交付兼容层再切换网页和数据。
+
+- 通过 Cloudflare 插件向原 Worker 上传同一目标提交的完整模块。沿 `cloud/worker.mjs` 的直接和间接依赖核对，包含入口及 `access.mjs`、`google.mjs`、`profile.mjs`、`intraday.mjs`、`live.mjs`、`quote-feed.mjs`、`valuation.mjs`、`logos.mjs` 等实际引用文件。
+- 同时上传 `cloud/login.html` 为 `login.html`，将 `web/clocks.js` 和 `web/dream.svg` 的原文分别作为 `text/plain` 的 `clocks.txt` 和 `dream.svg` 上传。这些共用资源变化也要更新 Worker。
+- 保留全部现有绑定、`STATE` 命名空间、路由、运行参数、登录白名单和访问限制。回读部署记录，核实目标版本实际承接正式流量。仅上传新版本不算切流。禁止开通付费服务、创建额外凭据或扩大 Dot 权限。
+
+## 3. 让原 Dot 运行一次发布
+
+1. 核实原工作区的虚拟环境、私有行情、当期目录、`data/screening/strategy.tdx` 和 `strategy.json` 可用。只检查原有发布凭据是否可用，不显示内容。保持原有定时唤醒、交易日历、核验阶段和退避策略。
+2. 从目标提交的 Git 原始字节计算启动器 SHA-256。下面的命令在本地仓库运行，先将 `<完整提交号>` 换成已核实的值，避免 PowerShell 管道或检出换行改变摘要。
+
+   ```powershell
+   .\.venv\Scripts\python.exe -B -c "import hashlib,subprocess;print(hashlib.sha256(subprocess.check_output(['git','show','<完整提交号>:cloud_release.py'])).hexdigest())"
+   ```
+
+3. 将完整提交号、摘要、已核实的正式 HTTPS 地址和本次更新范围交给原 Dot。要求它核对远端、目标提交的启动器和工作区启动器。启动器有变先审查差异和来源，再从该提交更新并复核摘要。任一项不一致先查明原因。
+4. 在 Dot 原项目目录按下表二选一。把 `<正式站>` 替换为上一步的完整 HTTPS 地址。纯代码发布仍访问 GitHub 和 Cloudflare。
+
+   | 场景 | Dot 命令 |
+   | --- | --- |
+   | 网页或代码更新，私有数据已齐备 | `.venv/bin/python -B cloud_release.py --url <正式站> --offline` |
+   | 需要补行情、核验证据或首次采集新增数据源 | `.venv/bin/python -B cloud_release.py --url <正式站>` |
+
+5. 跟踪到进程退出。启动器负责互斥、Git 完整性与快进检查、依赖核对、新版测试、挂载私有数据、必要时重新选股及增量发布。沿用网页和行情发布权限。不直接运行 `cloud_once.py` 绕过启动器，不从本机上传行情库，不提前终核。
+
+## 4. 回读和验收
+
+- 核实目标完整提交号、Dot 的 `refs/heads/verified`、正式快照的 `info.source` 三者一致。核对 `revision`、实际上传和复用分块数、交易日、核验阶段、待核项及初选或正式名单。未变化的分块允许零上传。GitHub 故障时沿用旧代码不能算新版上线。
+- 另查正式行情的 `info.asof`、`info.version` 和选股日期。存在 `info.closing` 时区分收盘预览与正式行情。预览可更新网页与代码版本，同时保留上批行情和选股。分别报告两者的交易日，不能仅凭提交号一致宣称新日线和选股均已更新。
+- 在浏览器打开正式站。前端更新后整页重载并重新登录，在“云端日线”核对上次发布的版本，实际操作本次修改的功能。页内“刷新网页行情”只读行情快照。涉及认证时按 `cloud/README.md` 的验收说明核对 Google 登录、新开链接和整页刷新先登录、页内刷新保留会话、未登录接口拒绝访问及账号隔离。
+- 进程退出、网络超时或回读中断时，先核实实际流量和快照的 `revision`、`active`、`info` 再决定是否重试。测试、依赖、启动器、证券身份、行情一致性或权限检查失败时停止后续切换，保留有效快照并排查。不得跳过验证、手改版本引用、强推或回退到不兼容的分块格式。
+- 报告 GitHub 提交链接、Worker 实际流量或跳过原因、Dot 发布结果、网页实测和仍未完成的事项。缺少原会话或必要权限时，先完成可独立核验的步骤，明确指出阻塞环节，不把任务自动转交其他对话。
