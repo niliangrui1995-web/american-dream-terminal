@@ -100,10 +100,15 @@ window.quoteView = (() => {
       t.pct = prev ? change(last[4],prev[4]) : null;
     }
   }
+  function capBasis(day, asOf, source) {
+    if (source === 'Tencent') return day && asOf === day ? '腾讯美股收盘' : '';
+    if (source !== 'Nasdaq' || (asOf != null && asOf !== day)) return '';
+    return asOf ? 'Nasdaq 标注' : '收盘价量匹配';
+  }
   function matchesBatch(t, batch, version, identity, day) {
     return batch && t?.id?.startsWith('s:') && !t.identityIssue && t.securityId &&
-      batch.version === version && batch.identityRevision === identity && batch.source === 'Nasdaq' &&
-      batch.day === day && (batch.asOf == null || batch.asOf === day) && day === t.last && t.quoteDay === day;
+      batch.version === version && batch.identityRevision === identity &&
+      batch.day === day && !!capBasis(day,batch.asOf,batch.source) && day === t.last && t.quoteDay === day;
   }
   function priorLogoDay(t, batch, version, identity) {
     if (!batch?.logoDay || !matchesBatch(t,batch,version,identity,t?.last) ||
@@ -120,8 +125,11 @@ window.quoteView = (() => {
   }
   function verifiedVolume(t, rows, batch, version, identity) {
     const entry = batch?.volumes?.[t.id];
+    // Only Nasdaq can corroborate a historical volume, even on a fallback cap day.
+    const nasdaqVolume = (batch?.source === 'Nasdaq' && batch.volumeSource === undefined) ||
+      (batch?.volumeSource === 'Nasdaq' && (batch.source === 'Nasdaq' || batch.source === 'Tencent'));
     if (!Array.isArray(entry) || !t.id.startsWith('s:') || t.identityIssue || !t.securityId ||
-        batch.source !== 'Nasdaq' || batch.version !== version || batch.identityRevision !== identity ||
+        !nasdaqVolume || batch.version !== version || batch.identityRevision !== identity ||
         entry[0] !== t.securityId) return rows;
     const [,close,raw,exact] = entry;
     const i = rows.findIndex(r => r[0] === batch.volumeDay);
@@ -143,11 +151,13 @@ window.quoteView = (() => {
     }
     return value.toLocaleString('en-US');
   }
-  function capTitle(value, day, asOf) {
-    return value == null ? '暂无可核实的当日市值' :
-      day + (asOf === day ? ' 美东收盘 · Nasdaq 标注日期' : ' 美东收盘 · 来源未标日期，按收盘价量匹配') +
-      ' · Nasdaq 市值 ' + value.toLocaleString('en-US') +
-      ' 美元 · 多股类或存托凭证按来源口径展示，请勿跨代码相加';
+  function capTitle(value, day, asOf, source='Nasdaq') {
+    const basis = capBasis(day,asOf,source);
+    if (!basis || value == null) return '暂无可核实的当日市值';
+    const provider = source === 'Tencent' ? '腾讯美股（备用）' :
+      (asOf ? 'Nasdaq 标注日期' : '来源未标日期，按收盘价量匹配') + ' · Nasdaq';
+    return day + ' 美东收盘 · ' + provider + ' 市值 ' + value.toLocaleString('en-US') +
+      ' 美元 · 按该证券口径展示，多股类或存托凭证请勿跨代码相加';
   }
   // Convert 亿美元 to whole dollars by shifting decimal digits. Comparing a
   // rounded display string (or multiplying a float) loses exact endpoints.
@@ -183,6 +193,6 @@ window.quoteView = (() => {
       return item && (!identities[id] || !item.securityId || identities[id] === item.securityId);
     });
   }
-  return {apply, title, subtitle, closingItem, verify, series, compare, sameIssue, marketCap, priorLogoDay, verifiedVolume, capText, capTitle,
+  return {apply, title, subtitle, closingItem, verify, series, compare, sameIssue, marketCap, priorLogoDay, verifiedVolume, capText, capTitle, capBasis,
     capRange, inCapRange, capInYi};
 })();

@@ -44,11 +44,13 @@ def fingerprint(snapshot, root=HOME, source=INPUT):
     day = stock_day(snapshot)
     files = [source, root / "strategy.tdx", root / "strategy.json", root / "closing_quotes" / (day + ".json"),
              root / "sources" / "funds.csv", *ledger_files(root), market_cap.cache_path(snapshot, day)]
+    files.append(market_cap.backup_path(snapshot, day))
     base_day = getattr(snapshot, "baseline", {}).get("s")
     if base_day and base_day != day:
         files.append(market_cap.cache_path(snapshot, base_day))
     files += [Path(__file__).with_name(n + ".py") for n in (
         "screener", "screen_inputs", "daily_store", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
+        "tencent_caps",
         "security_master", "price_basis", "point_in_time", "close_review", "volume_review", "verify_screen", "universe",
         "market_sessions", "screen_publication", "screen_review", "zero_review", "strategy_modes", "quote_identity", "verify_rules")]
     # A Git checkout resets mtimes even on a UI-only release. Read editable

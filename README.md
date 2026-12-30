@@ -124,6 +124,8 @@ py -3.12 -m venv .venv
 
 Nasdaq 未标明市值日期时，核对采集时间是否在对应收盘可用时段，并要求至少 1,000 只且不低于可比证券的 90% 通过收盘价量匹配。页面市值提示和 CSV 标明日期依据。来源明确标注其他日期时拒绝使用。
 
+当日 Nasdaq 整批不可用时，复用[腾讯美股收盘行情](https://qt.gtimg.cn/q=usNVDA)的美元总市值，只补取缺失的市值凭据。逐只核对证券身份、市场、收盘时间、币种、价量、总市值与股数。备用批次必须覆盖至少 75% 的当日可比证券。低于门槛时保留已核对的凭据继续补查，暂停市值筛选。备用金额精度为千美元，按上市代码展示，不合并股类。主源通过核验后整批切回，不混合两种口径。腾讯市值不能充当独立的成交量核验证据。
+
 收盘初次采集的成交量可能在报价时间不变的情况下更新。第三阶段取得同日 MarketParquet 日文件后，程序只复查原始腾讯收盘量小于该日文件成交量且四价相符的证券。要求交易日、交易所、证券身份相符，腾讯复查四价与原记录完全一致，两个来源的最新成交量精确到股数一致，才在独立的成交量记录中保存订正依据。开盘前可复核仍有分歧的项目。保留原始数据，日 K、均量线、复权、选股、导出和市值校验按同一版本读取。更新面板会显示订正数量。
 
 市值请求失败时按交易所实际收盘时刻分配机会。收盘两小时内最多尝试一次，五小时内累计最多两次，五小时后可用第三次。正常相邻尝试至少间隔 30 分钟。旧版若在五小时内已用完三次且退避已结束，允许一次补查。开盘前终核另留一次。已通过核验的同日原始响应优先复用，行情补齐后在本地重新对照。时间窗口只决定任务运行时能否请求，不会自行启动云端任务。
@@ -132,7 +134,7 @@ Nasdaq 未标明市值日期时，核对采集时间是否在对应收盘可用�
 
 价量一致不能保证不同来源的股本口径一致。2026-12-24 批次有四个跨过筛选门槛的分歧，按当日证券和发行人标记市值待核。依据包括 [Klarna 多股类经济权益](https://www.sec.gov/Archives/edgar/data/2003292/000162828026038366/annualreport2025.htm)及[股本](https://www.sec.gov/Archives/edgar/data/2003292/000162828026074554/exhibitno991klarnagroupp.htm)、[On 股类换算](https://www.sec.gov/Archives/edgar/data/1858985/000185898526000018/R45.htm)、[DS Smith 存托比例](https://www.sec.gov/Archives/edgar/data/2145470/000162828026079064/xslSCHEDULE_13D_X01/primary_doc.xml)和 [XP 股权结构](https://investors.xpinc.com/en/corporate-governanace/corporate-structure/)。披露日股数只用于核对，未据此换算并回填当日市值。后续日期重新按当期来源核对。
 
-**入选股票的当日市值必须达到 100 亿美元（含）。** 引擎先计算全市场 RPS 和技术公式，再按 [Nasdaq 股票筛选器](https://www.nasdaq.com/market-activity/stocks/screener) 报告的美元市值判断是否入选。该条件适用于强势股、趋势股、双强股及导出的入选名单。市值低于门槛的股票仍可搜索和查看 K 线。技术条件通过但缺少同日已核实市值的股票进入「待核查」。
+**入选股票的当日市值必须达到 100 亿美元（含）。** 引擎先计算全市场 RPS 和技术公式，再按同日核实的美元市值判断是否入选，优先使用 [Nasdaq 股票筛选器](https://www.nasdaq.com/market-activity/stocks/screener)。该条件适用于强势股、趋势股、双强股及导出的入选名单。市值低于门槛的股票仍可搜索和查看 K 线。技术条件通过但缺少同日已核实市值的股票进入「待核查」。
 
 整批市值尚未核实时，初选页显示「等待当日市值核验」，暂停统计入选和退出，保留股票池、待核查原因及已确认的历史信号。市值补齐后随新批次恢复统计。已有有效市值批次但无人入选时，入选数显示为 0。
 
@@ -210,7 +212,7 @@ node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs tes
 | `desktop.pyw`、`tray_windows.py` | Windows 窗口和托盘入口 |
 | `read_daily.py` | 查询和导出单个证券的日线 |
 | `decade_stocks.py`、`decade_indices.py`、`decade_audit.py`、`install_decade.py` | 十年历史暂存、核对、备份和安装 |
-| `market_cap.py` | 独立核对证券、最新收盘与 Nasdaq 报告的美元市值 |
+| `market_cap.py`、`tencent_caps.py` | 核对美元市值，按当日有效批次在 Nasdaq 和腾讯美股之间切换 |
 | `screen_data.py`、`corporate_actions.py`、`verify_actions.py` | 当日价量、公司行动、复权因子和外部对照 |
 | `screen_inputs.py`、`tdx_engine.py`、`strategy_modes.py`、`screener.py` | 行情输入、公式解析、模式对照和排名 |
 | `screen_service.py`、`verify_screen.py`、`verify_rules.py` | 结果服务、独立排序与逐项复算 |

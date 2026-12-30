@@ -310,6 +310,7 @@ def main(*, desktop=False):
             current = server.snapshot
             # Publish the matching cap batch before the screen takes its input fingerprint.
             market_cap.refresh(current)
+            market_cap.ensure_backup(current, batches)
             # Do not recalculate yesterday against today's directory if quotes are delayed.
             if server.updater.status()["day"] == stock_day(current):
                 server.screen.request(current, batches=batches)

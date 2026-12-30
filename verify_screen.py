@@ -49,14 +49,15 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     day = report["day"]
     check(report["meta"].get("minMarketCap") == MIN_MARKET_CAP_USD, "最低市值条件不一致")
     check(report["meta"].get("excludeUSDepositary") is True, "未执行美国存托股排除规则")
-    caps, asof = market_cap.screen_batch(snapshot, day)
+    caps, asof, provider = market_cap.screen_data_source(snapshot, day)
+    origin = {"capSource": provider} if provider == "Tencent" else {}
     check(report["meta"].get("capAsOf") == asof, "市值日期依据不一致")
     (rules, meta), alternate = strategies(root)
-    check(report["meta"] == dict(meta, capAsOf=asof), "策略版本或规则定义不一致")
+    check(report["meta"] == dict(meta, capAsOf=asof, **origin), "策略版本或规则定义不一致")
     comparison = report.get("comparison")
     check(bool(alternate) == bool(comparison), "缺少回撤对照或出现多余模式")
     if alternate:
-        check(comparison["meta"] == dict(alternate[1], capAsOf=asof), "对照模式版本不一致")
+        check(comparison["meta"] == dict(alternate[1], capAsOf=asof, **origin), "对照模式版本不一致")
     if output is None:
         output = root / "preview" if report.get("preliminary") else root
     review = close_review.current(snapshot, day)
@@ -206,7 +207,7 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
               r["生成时间（UTC）"] == time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(report["generated"])) and
               r["证券 ID"] == rows[r["代码"]]["securityId"] and
               float(r["成交股数"]) == rows[r["代码"]]["volume"] and
-              r["市值日期依据"] == ("Nasdaq 标注" if report["meta"]["capAsOf"] else "收盘价量匹配") and
+              r["市值日期依据"] == market_cap.cap_basis(report["meta"]) and
               r["市值（美元）"] == str(caps.get("s:" + r["代码"])) and
               r["最低市值（美元）"] == str(MIN_MARKET_CAP_USD) for r in csv_rows),
           "入选 CSV 日期、证券身份、成交量或市值与当日快照不一致")

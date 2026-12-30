@@ -50,7 +50,8 @@ def registry():
 
 def _eligible(snapshot, batch):
     """A partial current edition cannot borrow missing entries from a previous day."""
-    if (batch.get("source") != "Nasdaq" or batch.get("version") != snapshot.version
+    if (batch.get("source") not in ("Nasdaq", "Tencent") or batch.get("version") != snapshot.version
+            or batch.get("source") == "Tencent" and batch.get("asOf") != snapshot.asof
             or batch.get("identityRevision") != str(snapshot.issue_stamp)
             or batch.get("day") != snapshot.asof or batch.get("asOf") not in (None, snapshot.asof)
             or not isinstance(batch.get("caps"), dict)):

@@ -325,7 +325,7 @@ function panel(t,q){
     (ref?percent(q.pct):'<small class="quoteUnit">前收待核</small>')+'</span></div>'+
     '<div class="stats">'+level('今开',o)+level('最高',h)+level('最低',l)+stat('前收',price(ref))+
     (isIndex(t)?'':stat('成交量',volume(q.volume),'',q.title)+stat('收盘市值',view.capText(cap),'',
-    view.capTitle(cap,t.last,capBatch?.asOf)))+'</div>';
+    view.capTitle(cap,t.last,capBatch?.asOf,capBatch?.source)))+'</div>';
 }
 function primary(t){
   if(!live||t.id!==selected||!minutes?.liveHeader())return null;
@@ -437,7 +437,7 @@ function drawQuote(t){
   const note=amount==null && hold?.[0] && hold[0]===t.securityId && capBatch.day===t.last &&
     capBatch.version===catalogVersion && capBatch.identityRevision===identityRevision?hold[1]:'';
   const cap=isIndex(t)?'':metric('市值 · 美元',note?'待核':view.capText(amount),'',
-    escapeHTML(note||view.capTitle(amount,t.last,capBatch?.asOf)));
+    escapeHTML(note||view.capTitle(amount,t.last,capBatch?.asOf,capBatch?.source)));
   const volumeNote=chart.cycle!=='day'?'':t.repairedZeroDay===r[0]?
     ' · 原零成交记录已订正，收盘价和成交股数已与 Nasdaq 核对':
     t.volumeDay===r[0]?' · Nasdaq 逐股成交量':'';

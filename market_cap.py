@@ -1,4 +1,4 @@
-"""Validated Nasdaq screener market caps in USD for the latest closed US stock session.
+"""Verified USD market caps for the latest closed US session, Nasdaq first.
 
 The published amount is the vendor's for this exact listing. Do not combine
 classes or apply ADR conversion factors. A missing match has no fallback value.
@@ -25,6 +25,7 @@ from daily_sources import ET
 from market_sessions import calendar, session_close
 import screen_data
 import security_master
+import tencent_caps
 
 
 URL = "https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=25&offset=0&download=true"
@@ -161,6 +162,10 @@ def cache_path(snapshot, day):
     return _folder(snapshot) / f"{day}.json"
 
 
+def backup_path(snapshot, day):
+    return _folder(snapshot) / f"tencent-{day}.json"
+
+
 def _root(snapshot):
     return Path(snapshot.files["s"][0]).parent / "screening"
 
@@ -281,6 +286,10 @@ def _validate(snapshot, day, payload, *, captured=None):
                     f"价格差异 {counts['price']}，成交量差异 {counts['volume']}，"
                     f"身份差异 {counts['identity']}），保留原有市值缓存")
     digest = hashlib.sha256(payload).hexdigest()
+    # A response with quotes but almost no caps is an outage for screening,
+    # even when it has a valid session date. Do not supersede a usable backup.
+    if comparable >= 1000 and len(values) < comparable * tencent_caps.MIN_COVERAGE:
+        raise ValueError(f"Nasdaq 当日可用市值不足（{len(values)}/{comparable}）")
     if not asof and captured is None:
         # Revalidating a stored response after late bars must use its original
         # acquisition time, never the current wall clock.
@@ -366,7 +375,7 @@ def revision(snapshot):
             return None
     state = (day, snapshot.version, getattr(snapshot, "volume_revision", 0), str(snapshot.issue_stamp), _current(snapshot, day),
              _stamp(snapshot), digest(day), digest(baseline) if day != baseline else None)
-    return hashlib.sha256(json.dumps(state).encode()).hexdigest()[:24]
+    return hashlib.sha256(json.dumps((*state, digest("tencent-" + day))).encode()).hexdigest()[:24]
 
 
 def _stored_batch(folder, day):
@@ -583,26 +592,108 @@ def refresh(snapshot, *, progress=None, secondary=None):
         return None
 
 
-def screen_batch(snapshot, day, *, live=False):
+def _backup(snapshot, day, *, batches=None, stop=None):
+    """Keep the independent Nasdaq price/volume proofs separate from backup caps."""
+    if not getattr(snapshot, "issues", None) or snapshot.directory_day != day:
+        return {}
+    path = backup_path(snapshot, day)
+    if batches is None and not path.is_file():
+        return {}
+    # A snapshot's ID, bars and cutoffs are immutable. Revalidate again after
+    # a corrected close, a listing change or even a same-size source rewrite.
+    rows = tencent_caps.read(path, day)
+    conflicts = close_review.conflicts(close_review.current(snapshot, day))
+    generation = (day, snapshot.version, snapshot.issue_stamp, getattr(snapshot, "volume_revision", 0),
+                  _stamp(snapshot), frozenset(conflicts))
+    digest = tencent_caps.fingerprint(rows)
+    prior = getattr(snapshot, "_backup_caps", None)
+    if batches is None and prior and prior[0] == (generation, digest):
+        return prior[1].copy()
+    if not rows and batches is None:
+        return {}
+    daily = daily_observations(snapshot, day)
+    candidates = {}
+    for item in screen_data.stock_listings(snapshot, _root(snapshot)).values():
+        key = item["id"]
+        bar = daily.get(key)
+        if (_eligible(item, day) and not basis_review(item, day) and key not in conflicts
+                and bar and item["close"] == bar[0]
+                and all(v is not None and math.isfinite(v) and v > 0 for v in bar[:2])):
+            candidates[key] = item
+    mapping = tencent_caps.listings(snapshot, day, candidates)
+    caps = tencent_caps.verified(rows, mapping, day, candidates, daily, _same_listing, _now())
+    if batches is not None:
+        saved = {key: rows[key] for key in caps}
+        rows = tencent_caps.collect(path, day, mapping, batches, saved, _now(), stop)
+        if not _current(snapshot, day) or not _fetch_window(_now(), day):
+            return {}
+        if rows != saved:
+            caps = tencent_caps.verified(rows, mapping, day, candidates, daily, _same_listing, _now())
+            accepted = {key: rows[key] for key in caps}
+            if accepted != saved:
+                digest = tencent_caps.fingerprint(accepted)
+                screen_data.save_json(path, dict(source="Tencent", day=day, schema=1, sha256=digest, rows=accepted))
+    # Dated rows still need broad coverage. Preserve good packets after an
+    # interrupted fetch, without publishing a screen based on a tiny subset.
+    if len(caps) < len(candidates) * tencent_caps.MIN_COVERAGE:
+        caps = {}
+    snapshot._backup_caps = ((generation, digest), caps.copy())
+    return caps
+
+
+def ensure_backup(snapshot, batches, *, stop=None):
+    """Only after a primary attempt. Reuse this run's prints before requesting missing caps."""
+    try:
+        day = _day(snapshot)
+        if not day or not getattr(snapshot, "issues", None) or not _fetch_window(_now(), day):
+            return
+        folder = _folder(snapshot)
+        with _LOCK, store.writer_lock(folder / "refresh") as locked:
+            if not locked or not _current(snapshot, day) or _cache_read(snapshot, day):
+                return
+            if screen_data.read_json(folder / "attempt.json", {}).get("day") != day:
+                return
+            caps = _backup(snapshot, day, batches=batches, stop=stop)
+            if caps:
+                LOG.info("%s Nasdaq 批次不可用，已核对腾讯美股备用市值 %d 只", day, len(caps))
+            else:
+                LOG.warning("%s 备用市值未通过核验，继续待核", day)
+            return len(caps)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError, sqlite3.Error, duckdb.Error):
+        LOG.warning("备用市值不可用，保留待核状态", exc_info=True)
+
+
+def screen_data_source(snapshot, day, *, live=False):
     """Use only the verified batch matching the screen's session, data and issue IDs."""
     if not day or day != _day(snapshot) or getattr(snapshot, "directory_day", "") not in ("", day):
-        return {}, None
+        return {}, None, None
     try:
         if live and not _current(snapshot, day):
-            return {}, None
+            return {}, None, None
         cache = _cache_read(snapshot, day)
         if not cache:
-            return {}, None
+            fallback = _backup(snapshot, day)
+            return (fallback, day, "Tencent") if fallback else ({}, None, None)
         valid = {}
         for key, (sid, close, amount) in cache["entries"].items():
             item = snapshot.items.get(key)
             if (item and item["id"] == key and _eligible(item, day) and item["securityId"] == sid
                     and item["close"] == close and not basis_review(item, day)):
                 valid[key] = amount
-        return valid, cache.get("asOf") if valid else None
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return valid, cache.get("asOf") if valid else None, "Nasdaq" if valid else None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, sqlite3.Error, duckdb.Error):
         LOG.warning("本地市值缓存不可用", exc_info=True)
-        return {}, None
+        return {}, None, None
+
+
+def screen_batch(snapshot, day, *, live=False):
+    return screen_data_source(snapshot, day, live=live)[:2]
+
+
+def cap_basis(meta):
+    if meta.get("capSource") == "Tencent":
+        return "腾讯美股收盘"
+    return "Nasdaq 标注" if meta["capAsOf"] else "收盘价量匹配"
 
 
 def screen_caps(snapshot, day):
@@ -684,9 +775,9 @@ def base_volumes(snapshot):
 def catalog(snapshot):
     """The live quote page additionally requires the latest closed session."""
     day = _day(snapshot)
-    caps, asof = screen_batch(snapshot, day, live=True)
+    caps, asof, provider = screen_data_source(snapshot, day, live=True)
     result = dict(day=day, version=snapshot.version, identityRevision=str(snapshot.issue_stamp),
-                  source="Nasdaq", caps=caps)
+                  source=provider or "Nasdaq", caps=caps)
     if caps:
         result["asOf"] = asof
         notes = {}
@@ -697,5 +788,7 @@ def catalog(snapshot):
             result["capReview"] = notes
     volumes = base_volumes(snapshot)
     if volumes:
+        if provider == "Tencent":
+            result["volumeSource"] = "Nasdaq"
         result.update(volumeDay=snapshot.baseline["s"], volumes=volumes)
     return result

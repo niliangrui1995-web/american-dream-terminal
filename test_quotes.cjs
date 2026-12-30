@@ -33,6 +33,26 @@ test('市值仅匹配同日、同证券和同版行情，独立于价格复权',
   assert.match(view.capTitle(123,t.last,null),/未标日期/);
 });
 
+test('腾讯备用市值限当日收盘、同版行情和同一证券，提示与导出保留实际来源',()=>{
+  const t={...item(),quoteDay:'2025-04-03'};
+  const batch={day:t.last,asOf:t.last,source:'Tencent',version:2,identityRevision:'id',caps:{'s:X':123456789}};
+  const cap=(patch={},sid=t.securityId)=>view.marketCap(t,{...batch,...patch},2,'id',t.last,sid);
+  assert.equal(cap(),123456789);
+  for(const patch of [{source:undefined},{source:'tencent'},{source:'Tencent '},{asOf:undefined},
+    {asOf:null},{asOf:'2025-04-02'},{day:'2025-04-02'},{version:1},{identityRevision:'old'}]){
+    assert.equal(cap(patch),null);
+  }
+  assert.equal(cap({},'issue-B'),null);
+  const title=view.capTitle(cap(),t.last,batch.asOf,batch.source);
+  assert.match(title,/2025-04-03.*美东.*腾讯.*备用.*123,456,789 美元.*证券口径.*请勿跨代码相加/);
+  assert.doesNotMatch(title,/Nasdaq|未标日期/);
+  assert.match(view.capTitle(123,t.last,null,'Tencent'),/暂无/);
+  assert.equal(view.capBasis(t.last,t.last,'Tencent'),'腾讯美股收盘');
+  assert.equal(view.capBasis(t.last,null,'Tencent'),'');
+  assert.equal(view.capBasis(t.last,t.last,'Nasdaq'),'Nasdaq 标注');
+  assert.equal(view.capBasis(t.last,null,'Nasdaq'),'收盘价量匹配');
+});
+
 test('上一交易日的公司图标只随同版、同一证券、整批暂缺的市值响应显示',()=>{
   const t={...item(),quoteDay:'2025-04-03'};
   const batch={day:t.last,version:1,identityRevision:'id',source:'Nasdaq',caps:{},
@@ -62,6 +82,12 @@ test('仅在对应的历史日线恢复逐股成交量，保留原始记录和�
   assert.equal(next[0][5],2535);
   assert.equal(bars[0][5],2500);
   assert.equal(next[1],bars[1]);
+  const fallback={...batch,day:t.last,asOf:t.last,source:'Tencent'};
+  assert.equal(fix({...fallback,volumeSource:'Nasdaq'})[0][5],2535);
+  assert.equal(fix(fallback),bars);
+  assert.equal(fix({...fallback,volumeSource:'Tencent'}),bars);
+  assert.equal(fix({...batch,volumeSource:'Tencent'}),bars);
+  assert.equal(fix({...fallback,source:'unknown',volumeSource:'Nasdaq'}),bars);
   for(const patch of [{version:3},{identityRevision:'old'},{volumeDay:t.last},
     {volumes:{'s:X':['other',6,2500,2535]}},{volumes:{'s:X':['issue-A',6,2500,2551]}}]){
     assert.equal(fix({...batch,...patch}),bars);

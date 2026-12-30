@@ -306,7 +306,9 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     previous = history.load_inputs(root, pool, rows, dates, t, cuts, x, ranks)
     for row in rows:
         row.pop("shareSteps")
-    caps, meta["capAsOf"] = market_cap.screen_batch(snapshot, day)
+    caps, meta["capAsOf"], cap_source = market_cap.screen_data_source(snapshot, day)
+    if cap_source == "Tencent":
+        meta["capSource"] = cap_source
     if not caps:
         waiting.append("等待当日市值核验")
     preview = bool(waiting)
@@ -318,6 +320,8 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
         progress("同一批行情 · 对照回撤模式")
         alt_rules, alt_meta = other
         alt_meta["capAsOf"] = meta["capAsOf"]
+        if cap_source == "Tencent":
+            alt_meta["capSource"] = cap_source
         decide(alt_rules, alt_meta, alternate, caps, *inputs)
         comparison = strategy_modes.differences(rows, alternate, alt_meta)
         del alternate
@@ -393,7 +397,7 @@ def exports(root, payload, ledger):
                 r["rps50"], r["rps120"], r["rps250"], r["first"], r["last"], r["bars"],
                 r["tradedBars"], " / ".join(r["issues"]), " / ".join(r["notes"]), r["securityId"],
                 r["marketCap"], payload["meta"]["minMarketCap"], *r["values"],
-                ("Nasdaq 标注" if payload["meta"]["capAsOf"] else "收盘价量匹配") if r["marketCap"] else "", *run]
+                market_cap.cap_basis(payload["meta"]) if r["marketCap"] else "", *run]
 
     csvfile("screen.csv", header, map(fields, rows))
     csvfile("selected.csv", header, (fields(r) for r in rows if r["status"] == "pass"))
@@ -418,6 +422,7 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
     day = stock_day(snapshot)
     if online and not market_cap.screen_caps(snapshot, day):
         market_cap.refresh(snapshot, progress=progress)
+        market_cap.ensure_backup(snapshot, batches, stop=stop)
     progress(f"{day} · 核对拆合股和现金分红")
     feeds = Feeds(stop, root) if online else None
     review = close_review.current(snapshot, day)

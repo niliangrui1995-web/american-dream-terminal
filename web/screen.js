@@ -88,12 +88,15 @@
   const dayBar=r=>r.last===report.day&&Number.isFinite(r.volume)&&r.volume>0?r:null;
   const barHint=r=>r.last!==report.day?'缺少当日日线，末条记录为 '+r.last:
     dayBar(r)?'':'当日没有有效成交量，暂不显示收盘价和成交量';
+  const capSource=()=>report.meta.capSource??'Nasdaq';
+  const capBasis=()=>view.capBasis(report.day,report.meta.capAsOf,capSource());
   const amount=r=>{
     if(r.departed)return null;
     const t=sec(r.symbol);
     if(r.last!==report.day||report.version!==catalogVersion||!t||t.identityIssue||
-       t.securityId!==r.securityId||t.last!==report.day)return null;
-    return 'marketCap' in r?r.marketCap:capValue(t,report.day,r.securityId);
+       t.securityId!==r.securityId||t.last!==report.day||!capBasis())return null;
+    if('marketCap' in r)return r.marketCap;
+    return capBatch?.source===capSource()?capValue(t,report.day,r.securityId):null;
   };
   function screenMark(t,r,cap){
     if(!t||r.securityId!==t.securityId||r.last!==report.day||report.version!==catalogVersion)return '';
@@ -103,7 +106,7 @@
   const capMin=$('screenCapMin'),capMax=$('screenCapMax'),capClear=$('screenCapClear');
   const capFormat=new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
   const capText=v=>v==null?'—':v<1e6?'&lt;0.01':capFormat.format(v/1e8);
-  const capTip=v=>(v==null?'':view.capInYi(v)+' 亿美元 · ')+view.capTitle(v,report.day,report.meta.capAsOf);
+  const capTip=v=>(v==null?'':view.capInYi(v)+' 亿美元 · ')+view.capTitle(v,report.day,report.meta.capAsOf,capSource());
   let range, rangedRows=[], missingCaps=[], missingCount=0;
   const pick=(r,k)=>k==='close'?dayBar(r)?.close:k==='marketCap'?amount(r):k==='hits'?pathLabels(r).join(' · ')||names[r.status]:r[k];
   const cmp=(a,b)=>{
@@ -622,7 +625,7 @@
     };
     const lines=[head,...rows.map(r=>[report.day,r.symbol,r.securityId,chartItem(r)?.name,dayBar(r)?.close,view.capInYi(amount(r)),amount(r),r.rps50,r.rps120,r.rps250,
       volumeInWan(dayBar(r)?.volume),names[r.status],pathLabels(r).join(' + '),r.issues.join(' / '),report.meta.minMarketCap,...(r.departed?report.meta.rules.map(()=>null):r.values),
-      amount(r)?(report.meta.capAsOf?'Nasdaq 标注':'收盘价量匹配'):'',report.meta.strategyId,
+      amount(r)?capBasis():'',report.meta.strategyId,
       modeText(report.meta.drawdownMode),status,new Date(report.generated*1000).toISOString(),report.signature])];
     const url=URL.createObjectURL(new Blob(['\ufeff',lines.map(line=>line.map(field).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
     const a=document.createElement('a');

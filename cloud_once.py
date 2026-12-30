@@ -328,6 +328,8 @@ def update_once(snapshot, now, *, offline=False, cap_source=None):
         market_cap.revalidate_stored(snapshot, status["day"])
     elif not offline:
         market_cap.refresh(snapshot, secondary=cap_source)
+    if not offline:
+        market_cap.ensure_backup(snapshot, batches)
     try:
         screen = screen_once(snapshot, status["day"], now, progress, batches=batches, offline=offline)
     except screener.ActionsPending as pending:
