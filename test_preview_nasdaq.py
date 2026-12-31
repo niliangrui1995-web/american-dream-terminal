@@ -147,6 +147,151 @@ class PreviewNasdaq(unittest.TestCase):
             day=DAY, entries=entries, digest=close_review.evidence_digest([DAY, entries])))
         self.assertFalse(self.moves())
 
+    def test_market_precision_requires_two_traded_days_and_exact_independent_amounts(self):
+        self.snap.volume_revision = 0
+        with store.connect(self.snap.dbfile, write=True) as db:
+            self.assertEqual(store.append(db, PRIOR, [
+                store.DailyBar(KEY, PRIOR, 10, 10, 10, 10, 850, "tencent_close")], {KEY}), 1)
+        folder = self.snap.dbfile.parent / "incoming"
+        folder.mkdir()
+        self.review.update(market="ready")
+        sibling = tick("EXB", self.snap.issues[OTHER].name)
+        precise = tick(lastsale="$10.245", netchange="0.25", pctchange="2.501%")
+        self.publish(precise, sibling)
+        self.assertEqual(set(self.moves()), {OTHER})
+        original = json.dumps(self.rows)
+
+        def save(day, close, qty):
+            with duckdb.connect() as con:
+                con.execute("""COPY (SELECT 'EX.A' AS symbol, ?::DATE AS date, 'Stock' AS asset_type,
+                             ? AS open, ? AS high, ? AS low, ? AS close, ? AS volume) TO ? (FORMAT PARQUET)""",
+                            [day, *([close] * 4), qty, str(folder / (day + ".parquet"))])
+
+        def extra():
+            values = {}
+            self.assertEqual(set(self.moves(precise=values)), {OTHER})
+            return values
+
+        save(PRIOR, 9.995, 850)
+        self.assertFalse(extra())
+        save(DAY, 10.245, 2499)
+        expected = {KEY: [self.rows[KEY][0], 10, 9.995, 10.245, .25, 2.501, 1]}
+        self.assertEqual(extra(), expected)
+        with patch.dict(self.review, step=2):
+            self.assertFalse(extra())
+        with patch.dict(self.review, market="waiting"):
+            self.assertFalse(extra())
+        with patch.object(ids, "directory", return_value=(PRIOR, {KEY: replace(self.snap.issues[KEY], sid="old")})):
+            self.assertFalse(extra())
+        with patch.dict(self.rows, {KEY: [*self.rows[KEY][:-1], "marketparquet"]}):
+            self.assertFalse(extra())
+        for change in (dict(netchange=".25"), dict(netchange="0.251"), dict(volume="2501"),
+                       dict(name="Another issuer"), dict(pctchange="2.500%")):
+            self.publish(dict(precise, **change), sibling)
+            self.assertFalse(extra())
+        self.publish(precise, sibling)
+        save(PRIOR, 9.995, 810)
+        self.assertFalse(extra())
+        save(PRIOR, 9.995, 850)
+        save(DAY, 10.245, 0)
+        self.assertFalse(extra())
+        save(DAY, 10.245, 2500)
+        self.assertEqual(extra(), expected)
+        # Within half a cent of the local price but rounds to the wrong cent.
+        save(DAY, 10.255, 2500)
+        self.publish(dict(precise, lastsale="$10.255", netchange="0.26", pctchange="2.601%"), sibling)
+        self.assertFalse(extra())
+        self.publish(precise, sibling)
+        save(DAY, 10.245, 2500)
+        with store.connect(self.snap.dbfile, write=True) as db:
+            close_review.save(db, PRIOR, dict(conflicts={KEY: "旧收盘待核"}))
+        self.assertFalse(extra())
+        with store.connect(self.snap.dbfile, write=True) as db:
+            close_review.save(db, PRIOR, {})
+        self.assertEqual(extra(), expected)
+        self.publish(dict(precise, netchange="0.249"), pending=True, volumeRevision=0)
+        self.assertFalse(extra())
+        self.assertEqual(original, json.dumps(self.rows))
+
+    def precision_packet(self, prior_volume=850):
+        path = self.snap.dbfile
+        fixture(path.parent.parent)
+        now = utc("2026-12-31T06:00")
+        self.checked = int(now.timestamp()) - 86400
+        self.db = self.enterContext(store.connect(path, write=True))
+        first = [store.DailyBar(k, PRIOR, *([r[3]] * 4), 850, "tencent_close") for k, r in self.rows.items()]
+        latest = [store.DailyBar(k, DAY, *r[4:]) for k, r in self.rows.items()]
+        self.assertEqual(store.append(self.db, PRIOR, first, set(self.rows)), 4)
+        self.assertEqual(store.append(self.db, DAY, latest, set(self.rows)), 4)
+        close_review.save(self.db, PRIOR, dict(step=4, seq=4, market="ready", checked=self.checked))
+        close_review.save(self.db, DAY, dict(self.review, seq=8, market="ready", checked=int(now.timestamp())))
+        self.snap = Snapshot(path, data_dir=path.parent.parent)
+        prices = dict(lastsale="$10.245", netchange="0.25", pctchange="2.501%")
+        self.publish(tick(**prices), tick("EXB", self.snap.issues[OTHER].name, **prices),
+                     tick("AWP", self.snap.issues[AWP].name, lastsale="$10.26", volume="242842",
+                          netchange="-0.17", pctchange="-1.63%"), volumeRevision=0)
+        folder = path.parent / "incoming"
+        folder.mkdir()
+        with duckdb.connect() as con:
+            for day, price, qty, other in ((PRIOR, 9.995, prior_volume, 850), (DAY, 10.245, 2500, 2500)):
+                con.execute("""COPY (SELECT symbol, ?::DATE AS date, 'Stock' AS asset_type,
+                             ? AS open, ? AS high, ? AS low, ? AS close, volume
+                             FROM (VALUES ('EX.A', ?), ('EXB', ?)) t(symbol,volume)) TO ? (FORMAT PARQUET)""",
+                            [day, *([price] * 4), qty, other, str(folder / (day + ".parquet"))])
+        times = close_review.timetable(session_close(DAY), utc("2026-12-31T14:30"))
+        self.before = dict(asof=PRIOR, version=4, identity="base", layout=2, source="a" * 40,
+                           update=dict(deadlines=[[DAY, times[0]]], volumeRevision=0))
+        pending = SimpleNamespace(day=DAY, through=PRIOR, quotes={})
+        status = dict(day=DAY, step=3, stages=[])
+
+        def exact():
+            _, blob, _ = close_preview.build(self.snap, status, pending, self.before, now)
+            packet = json.loads(gzip.decompress(cloud_blocks.extract(blob, "bars")))
+            self.assertEqual(set(packet["rows"]), set(self.rows))
+            self.assertEqual(set(packet["moves"]), {AWP})
+            return set(packet.get("preciseMoves", {}))
+
+        return exact
+
+    def test_previous_late_evidence_applies_only_to_that_issue_until_acknowledged(self):
+        exact = self.precision_packet()
+        path = close_review.late_path(self.home, PRIOR)
+        sid = self.rows[KEY][0]
+        entry = dict(securityId=sid, captured=self.checked - 60, c=[10, 14])
+        for evidence, expected in ((dict(entry, securityId="other"), {KEY, OTHER}),
+                                   (None, {OTHER}), (entry, {OTHER})):
+            entries = {KEY: evidence}
+            screen_data.save_json(path, dict(day=PRIOR, entries=entries,
+                                            digest=close_review.evidence_digest([PRIOR, entries])))
+            with self.subTest(evidence=evidence):
+                self.assertEqual(exact(), expected)
+        receipt = dict(securityId=sid, captured=self.checked, quote=close_review.evidence_digest([9.995, 850]),
+                       proof=close_review.evidence_digest([PRIOR, KEY, entry]))
+        prior = close_review.read(self.db, PRIOR)
+        close_review.save(self.db, PRIOR, dict(prior, screenReceipts={KEY: receipt},
+                                              conflicts={KEY: "旧证券争议"}, conflictIds={KEY: "other"}))
+        self.assertEqual(exact(), {KEY, OTHER})
+        path.write_bytes(b"invalid")
+        self.assertEqual(exact(), set())
+
+    def test_precision_cannot_borrow_a_later_amendment_to_a_frozen_anchor(self):
+        exact = self.precision_packet(999)
+        self.assertEqual(exact(), {OTHER})
+        seq = self.db.execute("SELECT seq FROM bars WHERE ticker=? AND day=?", (KEY, PRIOR)).fetchone()[0]
+        with self.db:
+            self.db.execute("INSERT INTO volume_proofs VALUES(1,?,?,?,?,10,850,999,999,?,?)",
+                            (seq, KEY, PRIOR, self.rows[KEY][0], self.checked,
+                             json.dumps(dict(ohlc=[9.995] * 4, time=PRIOR+" 16:04:01"))))
+        self.snap = self.snap.refreshed()
+        self.assertEqual(exact(), {OTHER})
+        self.before["update"]["volumeRevision"] = 1
+        self.assertEqual(exact(), {KEY, OTHER})
+        self.before["volumeRevision"] = self.before["update"].pop("volumeRevision")
+        self.assertEqual(exact(), {KEY, OTHER})
+        for bad in (True, -1, 2):
+            self.before["volumeRevision"] = bad
+            self.assertEqual(exact(), set())
+
     def test_fund_move_requires_the_reviewed_rename_and_exact_security(self):
         issue = self.snap.issues[AWP]
         row = tick("AWP", issue.name, lastsale="$10.26", volume="242842", netchange="-0.17", pctchange="-1.63%")
@@ -159,6 +304,17 @@ class PreviewNasdaq(unittest.TestCase):
                 self.assertFalse(self.moves())
         self.publish(dict(row, name=issue.name.replace("Fund", "Funds")))
         self.assertFalse(self.moves())
+
+    def test_malformed_individual_late_receipt_is_not_a_batch_failure(self):
+        self.publish(tick(), tick("EXB", self.snap.issues[OTHER].name))
+        self.assertEqual(set(self.moves()), {KEY, OTHER})
+        for receipt in (None, 1, {"securityId": self.rows[KEY][0], "captured": "bad"}):
+            with patch.dict(self.review, screenReceipts={KEY: receipt}):
+                self.assertEqual(set(self.moves()), {OTHER})
+        malformed = {KEY: dict(securityId=self.rows[KEY][0], captured=[])}
+        screen_data.save_json(close_review.late_path(self.home, DAY), dict(
+            day=DAY, entries=malformed, digest=close_review.evidence_digest([DAY, malformed])))
+        self.assertEqual(set(self.moves()), {OTHER})
 
     def test_split_is_never_inferred_or_replaced_by_a_one_times_return(self):
         row = tick("SLBT", self.snap.issues[SLBT].name, lastsale="$3.36", volume="6506",

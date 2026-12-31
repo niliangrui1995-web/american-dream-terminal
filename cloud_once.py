@@ -28,6 +28,7 @@ from corporate_actions import Actions
 import cta_review
 import daily_store as store
 from daily_update import DailyUpdater, calendar, checkpoints, recheck_absences
+import gap_reasons
 from intraday import schedule as market_hours
 import market_cap
 from market_paths import DATA, ROOT
@@ -438,9 +439,10 @@ def _preview_quotes(root, snapshot, day):
 
 
 def _previous_packet(payload, when_issued):
-    """Remove only the two optional fields and any newly authorized CTA rows."""
+    """Reproduce a preview from before the per-security price comparison."""
     packet = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
     packet.pop("moves", None)
+    packet.pop("preciseMoves", None)
     packet.pop("coverage", None)
     if not when_issued:
         for key in cta_review.WI:
@@ -448,6 +450,37 @@ def _previous_packet(payload, when_issued):
             if row and row[-1] == "cta_nyse":
                 del packet["rows"][key]
     return blocks.frame({"bars": blocks.pack(encode(packet))})
+
+
+def _same_original_moves(snapshot, root, preview, active, payload, status):
+    """A newer site may enrich diagnostics and add separately proven exact prices.
+
+    The previous set of moves, every original bar, and all timing must reproduce
+    the live digest. Never apply this migration to an already enriched packet.
+    """
+    if preview.get("trail") or preview["stocks"] != active.get("stocks"):
+        return False
+    packet = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    packet.pop("preciseMoves", None)
+    groups = {}
+    if "coverage" in packet:
+        with store.connect(snapshot.dbfile) as db:
+            groups = gap_reasons.from_status(db, status, snapshot.issues, root, legacy=True)
+            packet["coverage"]["gapReasons"] = groups
+
+    def matches():
+        original = blocks.frame({"bars": blocks.pack(encode(packet))})
+        return dict(preview, digest=blocks.digest(original)) == active
+
+    if matches():
+        return True
+    if "positive" not in groups:
+        return False
+    # An online update could first learn of a trade after classifying the
+    # other gaps. The old refresh appended that group last. Move only its
+    # insertion point and still require the complete active digest.
+    groups["positive"] = groups.pop("positive")
+    return matches()
 
 
 def publish_preview(sender, snapshot, status, pending, source, now):
@@ -465,8 +498,17 @@ def publish_preview(sender, snapshot, status, pending, source, now):
             raise ValueError("离线重打需要已发布的同日收盘预览")
         day = status["day"]
         pending = screener.ActionsPending(day, Actions(root).through, _preview_quotes(root, snapshot, day))
+    elif (deadlines := before.get("update", {}).get("deadlines")) and deadlines[0][0] < pending.day:
+        # A pass without a new batch can filter obsolete or ambiguous keys
+        # in memory without rewriting the archive. Match the offline view.
+        # An extra archived record can veto its own row, not the whole day.
+        saved = _preview_quotes(root, snapshot, pending.day)
+        if any(saved.get(k) != v for k, v in pending.quotes.items()):
+            raise ValueError("本轮收盘凭据与存档不一致")
+        pending = screener.ActionsPending(pending.day, pending.through, saved)
     preview, payload, review = close_preview.build(snapshot, status, pending, before, now)
-    if replay and preview != active:
+    if (replay and preview != active
+            and not _same_original_moves(snapshot, root, preview, active, payload, status)):
         # Reconstruct the exact old bytes, including the release before the
         # two authenticated when-issued listings entered the preview.
         when_issued = preview["stocks"] == active.get("stocks")
@@ -481,9 +523,9 @@ def publish_preview(sender, snapshot, status, pending, source, now):
         if (snapshot.refreshed() is not snapshot or basis_version(root) != basis
                 or close_review.current(snapshot, pending.day) != review):
             raise ValueError("预览期间行情、复权或核验结果发生变化")
-        if replay and (_preview_quotes(root, snapshot, pending.day) != pending.quotes
+        if (((replay or preview.get("trail")) and _preview_quotes(root, snapshot, pending.day) != pending.quotes)
                 or close_preview.build(snapshot, status, pending, before, now)[0] != preview):
-            raise ValueError("重打期间收盘凭据发生变化，保留原版")
+            raise ValueError("预览发布期间收盘凭据发生变化，保留原版")
 
     jobs = [("closing", payload, ""), ("site", blocks.site_block(), "")]
     result = upload(sender, state, info, jobs, validate=validate)

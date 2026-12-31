@@ -1,34 +1,71 @@
 """Explain missing daily bars without using absence as evidence of no trading."""
 from collections import defaultdict
+from decimal import Decimal, ROUND_HALF_UP
 import logging
 
+from daily_sources import qq_code, SUFFIX
 import session_evidence
 
 
-def positive_prints(root, day, book, keys):
+def dated_receipts(root, day, book, keys):
     if not keys or not day or not book:
-        return set()
+        return {}
     try:
-        records = session_evidence.dated_prints(root, day, book, keys)
+        return session_evidence.dated_prints(root, day, book, keys)
     except (OSError, ValueError, AttributeError, TypeError, OverflowError) as exc:
         # This is a diagnostic only. The actual bar, halt, and zero-volume
         # checks still require their own independently validated receipts.
         logging.getLogger("daily").warning("缺项清单未取得收盘回执 (%s)", type(exc).__name__)
-        return set()
-    return {key for key, row in records.items() if row["volume"] > 0}
+        return {}
 
 
-def classify(db, day, book, root, missing, held, prior, disputed):
+def positive_prints(root, day, book, keys):
+    return {key for key, row in dated_receipts(root, day, book, keys).items() if row["volume"] > 0}
+
+
+def _reason(key, day, issue, record, local):
+    # close_conflict may mean that a vendor code or name was rejected. It
+    # cannot by itself prove a price or volume disagreement between feeds.
+    other = session_evidence.retained_trade(key, day, issue, record.pop("history_close", None))
+    if other and record.get("quote") == "empty":
+        return "conflict"
+    if other and local:
+        exact = Decimal(str(other[0]))
+        if (not local["volume"] or other[1] not in (local["volume"], local["volume"] + 1) or
+                Decimal(str(local["price"])) not in (exact, exact.quantize(Decimal(".01"), rounding=ROUND_HALF_UP))):
+            return "conflict"
+    if other or local and local["volume"] > 0:
+        return "positive"
+    if "failed" in record.values() or "blocked" in record.values():
+        return "unavailable"
+    if record.get("quote") == "empty" or local and local["volume"] == 0:
+        return "zero"
+    if key.startswith("s:"):
+        code = qq_code(key)
+        venue = getattr(issue, "exchange_code", "")
+        if not code or "+" in code or code.endswith(".U") or venue and venue not in SUFFIX:
+            return "unsupported"
+    if record.get("daily") == "close_conflict" or record.get("quote") == "mismatch":
+        return "rejected"
+    if "invalid" in record.values():
+        return "invalid"
+    if "absent" in record.values():
+        return "unanswered"
+    return "pending"
+
+
+def classify(db, day, book, root, missing, held, prior, disputed, *, legacy=False, prints=None):
     """Give each open symbol one reason. Never change eligibility or a retry."""
     if not missing:
         return {}
     receipts = defaultdict(dict)
     for key, source, result in db.execute("""
             SELECT ticker,source,result FROM checked WHERE day=?
-              AND source IN ('quote','daily','quote_problem','daily_problem')""", (day,)):
-        if key in missing:
+              AND source IN ('quote','daily','quote_problem','daily_problem','history_close')""", (day,)):
+        if key in missing and not (legacy and source == "history_close"):
             receipts[key][source] = result
-    positive = positive_prints(root, day, book, missing)
+    if prints is None:
+        prints = dated_receipts(root, day, book, missing)
     groups = defaultdict(list)
     held = set(held)
     for key in sorted(missing):
@@ -37,9 +74,15 @@ def classify(db, day, book, root, missing, held, prior, disputed):
             reason = "identity"
         elif key in prior:
             reason = "prior"
-        elif key in disputed or record.get("daily") in ("mismatch", "close_conflict"):
+        elif key in disputed or record.get("daily") == "mismatch":
             reason = "conflict"
-        elif key in positive:
+        elif not legacy:
+            reason = _reason(key, day, book.get(key), record, prints.get(key))
+        # Reproduce older diagnostic bytes only when verifying an offline
+        # upgrade. The source bars, old moves and their evidence must match.
+        elif record.get("daily") == "close_conflict":
+            reason = "conflict"
+        elif key in prints and prints[key]["volume"] > 0:
             reason = "positive"
         elif "failed" in record.values() or "blocked" in record.values():
             reason = "unavailable"
@@ -51,6 +94,14 @@ def classify(db, day, book, root, missing, held, prior, disputed):
             reason = "pending"
         groups[reason].append(key)
     return dict(groups)
+
+
+def from_status(db, status, book, root, *, legacy=False, prints=None):
+    review = status.get("review") or {}
+    return classify(db, status["day"], book, root, set(status["missingSymbols"]),
+                    status.get("identityHolds", ()), set(review.get("priorCloseOnly", ())),
+                    set(review.get("zeroPending", ())) | set(review.get("conflicts", ())),
+                    legacy=legacy, prints=prints)
 
 
 def refresh(groups, missing, traded):

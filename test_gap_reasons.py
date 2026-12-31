@@ -161,14 +161,111 @@ class GapReasons(unittest.TestCase):
         result = gap_reasons.classify(f.db, f.day, self.snapshot.issues, self.root, keys,
                                       ["s:HELD"], {"s:CTA"}, set())
         self.assertEqual(result, dict(positive=[f.key], unavailable=[f.pref], identity=["s:HELD"],
-                                      prior=["s:CTA"], conflict=["s:CONFLICT"], invalid=["s:BAD"],
+                                      prior=["s:CTA"], rejected=["s:BAD", "s:CONFLICT"],
                                       pending=["i:INDEX"], unanswered=["s:UNKNOWN"]))
         self.assertEqual(sorted(k for rows in result.values() for k in rows), sorted(keys))
-        self.assertEqual(gap_reasons.refresh(result, keys, {"s:CTA", "s:HELD", "s:CONFLICT"}), result)
+        self.assertEqual(gap_reasons.refresh(result, keys, {"s:CTA", "s:HELD"}), result)
+        legacy = gap_reasons.from_status(f.db, dict(day=f.day, missingSymbols=sorted(keys),
+                    identityHolds=["s:HELD"], review=dict(priorCloseOnly=["s:CTA"])),
+                    self.snapshot.issues, self.root, legacy=True)
+        self.assertEqual(legacy["conflict"], ["s:CONFLICT"])
+        self.assertEqual(legacy["invalid"], ["s:BAD"])
         bad = self.root / "closing_quotes" / (f.day + ".json")
         bad.write_text("!", encoding="utf-8")
         with self.assertLogs("daily", "WARNING"):
             self.assertFalse(gap_reasons.positive_prints(self.root, f.day, self.snapshot.issues, keys))
+
+    def test_denial_does_not_prove_conflicting_trades_or_a_day_without_a_trade(self):
+        f = self.f
+        def reason():
+            return gap_reasons.classify(f.db, f.day, self.snapshot.issues, self.root, {f.key}, [], set(), set())
+
+        with f.db:
+            f.db.executemany("INSERT INTO checked VALUES(?,?,?,?,0)", [
+                (f.day, f.key, "daily", "close_conflict"), (f.day, f.key, "quote", "mismatch")])
+        self.assertEqual(reason(), {"rejected": [f.key]})
+        sid = self.snapshot.issues[f.key].sid
+        def save(value):
+            with f.db:
+                f.db.execute("INSERT OR REPLACE INTO checked VALUES(?,?,'history_close',?,0)",
+                             (f.day, f.key, json.dumps(value)))
+        stamp = int((f.close + timedelta(hours=1)).timestamp())
+        for bad in ([sid, stamp, []], ["another", stamp, [11.09, 95]], [sid, stamp, [11, .01]],
+                    [sid, stamp - 86400, [11, 95]], [sid, stamp, [True, 95]], [sid, 10**42, [11, 95]]):
+            save(bad)
+            self.assertEqual(reason(), {"rejected": [f.key]})
+        save([sid, stamp, [11.09, 95]])
+        self.assertEqual(reason(), {"positive": [f.key]})
+        f.write_close(price=11.09, volume=89)
+        self.assertEqual(reason(), {"conflict": [f.key]})
+        save([sid, stamp, [11.09, 90]])
+        self.assertEqual(reason(), {"positive": [f.key]})
+        save([sid, stamp, [11.085, 90]])
+        self.assertEqual(reason(), {"positive": [f.key]})
+        save([sid, stamp, [11.08, 90]])
+        self.assertEqual(reason(), {"conflict": [f.key]})
+        f.write_close(volume=0)
+        save([sid, stamp, [11.08, 1]])
+        self.assertEqual(reason(), {"conflict": [f.key]})
+        save(None)
+        self.assertEqual(reason(), {"zero": [f.key]})
+        self.assertEqual(f.plan().checked[(f.key, "daily")][0], "close_conflict")
+
+    def test_archive_arrival_rechecks_both_sources_without_restarting_the_day(self):
+        f = self.f
+        p = f.plan()
+        for source in ("daily", "quote"):
+            p.record([f.key], source, "absent", 3600)
+        f.job.remember_history_closes(f.db, f.day, {f.key: (11.09, 95)}, int(f.close.timestamp())+3600)
+        p.record([f.key], "quote", "mismatch", 3600)
+        p.record([f.key], "daily", "close_conflict", 3600)
+        original = status = self.status()
+        self.assertIn(f.key, status["gapReasons"]["positive"])
+        for qty, reason in ((89, "conflict"), (94, "positive"), (95, "positive")):
+            f.write_close(price=11.09, volume=qty)
+            status = recheck_absences(self.snapshot, status, self.root)
+            self.assertEqual(self.status()["gapReasons"], status["gapReasons"])
+            self.assertIn(f.key, status["gapReasons"][reason])
+            self.assertEqual(dict(original, gapReasons=status["gapReasons"]), status)
+
+    def test_distinguishes_unsupported_code_invalid_and_actual_no_reply(self):
+        f = self.f
+        codes = ["s:XX.U", "s:XX.W", "s:NE.A", "s:TINY", "s:SMALL", "s:ZERO", "s:DENIED"]
+        with f.db:
+            f.db.executemany("INSERT INTO checked VALUES(?,?,?,?,0)", [
+                (f.day, k, "daily", "absent") for k in codes[:-3]] + [
+                (f.day, "s:SMALL", "daily", "invalid"), (f.day, "s:ZERO", "quote", "empty"),
+                (f.day, "s:DENIED", "quote", "mismatch"), (f.day, "s:DENIED", "daily", "close_conflict")])
+        start = f.db.total_changes
+        result = gap_reasons.classify(f.db, f.day, self.snapshot.issues, self.root, set(codes), [], set(), set())
+        self.assertEqual(result, dict(unsupported=sorted(codes[:3]), unanswered=["s:TINY"], invalid=["s:SMALL"],
+                                      zero=["s:ZERO"], rejected=["s:DENIED"]))
+        self.assertEqual(start, f.db.total_changes)
+        self.assertEqual(gap_reasons.classify(f.db, f.day, self.snapshot.issues, self.root, set(codes), [],
+                                              set(), set(codes)), {"conflict": sorted(codes)})
+
+    def test_same_issue_trade_cannot_turn_into_a_confirmed_zero_after_the_source_rolls(self):
+        f = self.f
+        p = f.plan()
+        p.record([f.key], "quote", "empty", 3600)
+        first = self.status()
+        self.assertIn(f.key, first["emptySymbols"])
+        sid = self.snapshot.issues[f.key].sid
+        stamp = int(f.close.timestamp()) + 3600
+        for proof in (["old", stamp, [11.09, 95]], [sid, stamp - 86400, [11.09, 95]], [sid, stamp, [11.09, 95]]):
+            with f.db:
+                f.db.execute("INSERT OR REPLACE INTO checked VALUES(?,?,'history_close',?,0)",
+                             (f.day, f.key, json.dumps(proof)))
+            cold = self.status()
+            reopened = recheck_absences(self.snapshot, first, self.root)
+            self.assertEqual(reopened["gapReasons"], cold["gapReasons"])
+            self.assertEqual(reopened["emptySymbols"], cold["emptySymbols"])
+            self.assertEqual(f.key in cold["emptySymbols"], proof[:2] != [sid, stamp])
+        self.assertIn(f.key, cold["gapReasons"]["conflict"])
+        self.assertIn(f.key, f.plan(checkpoint=True).want("quote"))
+        self.assertIn(f.key, first["emptySymbols"])
+        self.assertIn(f.key, f.job.gaps(f.db, f.day))
+        self.assertEqual(reopened["checked"], first["checked"])
 
 
 class PreviewIndependence(unittest.TestCase):

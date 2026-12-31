@@ -4,6 +4,7 @@ const fs=require('node:fs'),vm=require('node:vm');
 const scope={window:{}};
 vm.runInNewContext(fs.readFileSync(__dirname+'/web/quotes.js','utf8'),scope);
 vm.runInNewContext(fs.readFileSync(__dirname+'/web/chart.js','utf8'),scope);
+vm.runInNewContext(fs.readFileSync(__dirname+'/web/sessions.js','utf8'),scope);
 const view=scope.window.quoteView;
 const item=()=>({id:'s:X',securityId:'issue-A',first:'2025-04-01',last:'2025-04-03',count:3});
 const rows=[['2025-04-01',6.28,6.28,6.28,6.28,80],['2025-04-02',6.25,6.25,6.25,6.25,40],
@@ -16,7 +17,8 @@ function closePreview({id='s:X',prior=25.1,close=24.85,baseDay='2026-12-29',day=
   const packet={day,baseDay,rows:{[id]:[stock.securityId,stock.first,stock.count,prior,
     close,close,close,close,25,'tencent_close']}};
   const read=move=>view.closingItem(stock,{...packet,moves:{[id]:move}});
-  return {stock,packet,read};
+  const precise=(move,moves)=>view.closingItem(stock,{...packet,moves,preciseMoves:{[id]:move}});
+  return {stock,packet,read,precise};
 }
 
 test('逐股预览校验净额、原列百分点与同一证券，单只错误只隐藏涨跌',()=>{
@@ -47,6 +49,66 @@ test('逐股预览校验净额、原列百分点与同一证券，单只错误�
   const rounded=closePreview({prior:2000,close:2000.01});
   assert.equal(rounded.read(['issue-A',2000,2000,2000.01,.01,.001,1]).pct,.001);
   assert.equal(rounded.read(['issue-A',2000,2000,2000.01,.01,.00101,1]).pct,null);
+});
+
+test('精确价按十进制进位，源日线、低价股、涨跌和真实零变动各自保留',()=>{
+  for(const [prior,close,reference,exact,amount,pct] of [
+    [1.01,1.02,1.005,1.015,.01,.995], // binary multiplication can put 1.005 below the half cent.
+    [10,10,10.001,10.003,.002,.02],
+    [10,10,9.999,9.998,-.001,-.01],
+    [10,10,9.999,9.999,0,0],
+    [.16,.1599,.15989,.1599,.00001,.006],
+    [.1599,.16,.1599,.160001,.000101,.063],
+    [.01,.01,.005,.014999,.009999,199.98]
+  ]){
+    const {stock,precise}=closePreview({prior,close});
+    const t=precise([stock.securityId,prior,reference,exact,amount,pct,1]);
+    const raw=[stock.last,prior,prior,prior,prior,50,'tencent'];
+    view.compare(t,[raw,t.previewRow],'source');
+    assert.equal(t.pct,pct,reference+' → '+exact);
+    assert.equal(t.previewMove.reference,reference);
+    assert.equal(t.previewMove.amount,amount);
+    assert.equal(Number(t.previewMove.preciseClose),exact);
+    assert.equal(t.confirmed.close,prior);
+    assert.equal(t.close,close);
+    assert.equal(t.previewRow[4],close);
+    assert.deepEqual(Array.from(t.pair).slice(1,4),[close,null,null]);
+    const note=view.title(t,'source');
+    assert.match(note,/Nasdaq 精确涨跌.*待复权.*源日线.*精度不同.*上日精确比较价.*当日精确收盘.*正式复权尚未完成/);
+    assert.ok(note.includes(t.previewMove.value)&&note.includes(t.previewMove.preciseClose));
+  }
+});
+
+test('精确比较必须独立通过校验，不能容差近似、覆盖普通记录或绕过合股限制',()=>{
+  const {stock,packet,precise}=closePreview({prior:10,close:10});
+  const good=['issue-A',10,10.001,10.003,.002,.02,1];
+  for(const [i,value] of [[0,'other'],[1,10.001],[2,10.005],[3,10.005],[4,.00201],[4,-.002],
+    [5,.021],[5,-.02],[6,20],[6,1.01],...[1,2,3,4,5,6].flatMap(j=>
+      [String(good[j]),null,Infinity,NaN,false,{toString:null}].map(x=>[j,x]))]){
+    const bad=good.slice();bad[i]=value;
+    assert.equal(precise(bad).pct,null);
+  }
+  for(const [a,b] of [[10,10],[10.005,10],[10,10.005],[10.0010001,10],[10,10.0010001],
+    [10.006,10],[10,10.006],[0,10],[10,0],[-10,10],[10,-10]]){
+    const rejected=precise(['issue-A',10,a,b,b-a,(b-a)/a*100,1]);
+    assert.equal(rejected.pct,null,a+' → '+b);
+    assert.equal(rejected.close,10);
+  }
+  // Matching a non-cent source exactly is fine, approximating it is not.
+  assert.equal(closePreview({prior:.1601,close:.1601}).precise(['issue-A',.1601,.1602,.1602,0,0,1]).pct,null);
+  assert.equal(closePreview({id:'s:SLBT',prior:10,close:10}).precise(good).pct,null);
+  for(const rejected of [null,false,undefined,[],good,good.slice(1)])
+    assert.equal(precise(good,{[stock.id]:rejected}).pct,null);
+  assert.equal(precise(good,{[stock.id]:['issue-A',10,10,10,0,0,1]}).pct,0);
+  assert.equal(precise(good,{'s:OTHER':null}).pct,.02);
+  for(const bad of [null,[],good.slice(1),[...good,1],{}])assert.equal(precise(bad).pct,null);
+  packet.rows[stock.id][9]='market_history';
+  assert.equal(precise(good).pct,null);
+  const onlyPrior=precise(['issue-A',10,10.001,10,-.001,-.01,1]);
+  assert.equal(onlyPrior.pct,-.01);
+  view.compare(onlyPrior,[[stock.last,10,10,10,10,100,'marketparquet'],onlyPrior.previewRow],'source');
+  assert.equal(onlyPrior.pct,null);
+  assert.equal(onlyPrior.previewMove,null);
 });
 
 test('仅 SLBT 指定的连续交易日可用合股后比较价，原始 K 线和正式基准不变',()=>{
@@ -94,6 +156,111 @@ test('额外涨跌不能绕过缺价、身份和原行校验，指数仍沿用�
   assert.equal(index.pct,10);
   assert.equal(index.pair,null);
   assert.doesNotMatch(view.title(index,'source'),/Nasdaq|待复权/);
+});
+
+function trailFixture(){
+  const days=['2026-12-23','2026-12-24','2026-12-28','2026-12-29'];
+  const hours=days.map(d=>[d,Date.parse(d+'T14:30:00Z')/1000,
+    Date.parse(d+(d===days[1]?'T18:00:00Z':'T21:00:00Z'))/1000]);
+  const {stock}=closePreview({baseDay:days[0],prior:10});
+  const other={...stock,id:'s:Y',securityId:'issue-B'};
+  const index={...stock,id:'i:SPX',category:'index',securityId:null,pair:null};
+  const entry=(day,n,prior,close)=>({day,rows:Object.fromEntries([stock,other,index].map(t=>
+    [t.id,[t.securityId,t.first,t.count+n,prior,close,close,close,close,t===index?null:100,t===index?'cboe':'tencent']]))});
+  const packet={...entry(days[3],2,11,12.1),baseDay:days[0],
+    trail:[entry(days[1],0,10,9),entry(days[2],1,9,11)],moves:{'s:X':['issue-A',11,11,12.1,1.1,10,1]}};
+  return {stock,other,index,packet,hours};
+}
+
+test('多日原价预览按交易所日历衔接，使用正式目录核历史，只核最后相邻两日的涨跌',()=>{
+  const {stock,index,packet,hours}=trailFixture();
+  const before=JSON.stringify([stock,packet]);
+  assert.equal(view.closingItem(stock,packet),stock);
+  // A legacy page ignoring trail still sees the wrong count, even on a flat close.
+  const {trail,...legacy}=packet;
+  assert.equal(view.closingItem(stock,legacy),stock);
+  assert.equal(view.closingItem({...stock,close:11},legacy).previewRow,undefined);
+  const extend=view.closingSeries(packet,hours);
+  const t=extend(stock),i=extend(index);
+  assert.equal(t.confirmed,stock);
+  assert.equal(t.count,stock.count+3);
+  assert.deepEqual(Array.from(t.previewRows,r=>r[0]),hours.slice(1).map(h=>h[0]));
+  assert.equal(t.previewRow,t.previewRows.at(-1));
+  const raw=[stock.last,10,10,10,10,100];
+  view.compare(t,[raw,...t.previewRows],'source');
+  assert.equal(t.previewMove.reference,11);
+  assert.equal(t.pct,10);
+  assert.equal(t.pair[2],null);
+  assert.equal(t.pair[3],null);
+  assert.equal(i.confirmed,index);
+  assert.equal(i.count,t.count);
+  assert.ok(Math.abs(i.pct-10)<1e-9);
+  assert.equal(i.previewMove,null);
+  const bad=extend(stock);
+  view.compare(bad,[raw,bad.previewRow],'source');
+  assert.equal(bad.pct,null);
+  assert.equal(JSON.stringify([stock,packet]),before);
+});
+
+test('多日精确涨跌只取最后相邻两日，已知的上日价差也必须来自腾讯',()=>{
+  const {stock,other,packet,hours}=trailFixture();
+  const move=['issue-B',11,11.001,12.1011,1.1001,10,1];
+  packet.trail[1].preciseMoves={[other.id]:move};
+  const read=()=>view.closingSeries(packet,hours)(other);
+  assert.equal(read().pct,null);
+  packet.preciseMoves={[other.id]:move};
+  const valid=read();
+  assert.equal(valid.pct,10);
+  assert.equal(valid.previewMove.reference,11.001);
+  assert.equal(valid.previewMove.preciseClose,'12.1011');
+  assert.deepEqual(Array.from(valid.previewRows,r=>r[4]),[9,11,12.1]);
+  view.compare(valid,valid.previewRows,'source');
+  assert.equal(valid.pct,10);
+  packet.trail[1].rows[other.id][9]='marketparquet';
+  assert.equal(read().pct,null);
+  assert.equal(view.closingSeries(packet,hours)(stock).pct,10);
+});
+
+test('任一交易日缺行、错误标识、价量或前日锚只撤销该证券全部预览',()=>{
+  for(const hop of [0,1,2]){
+    for(const [field,bad] of [[0,'former'],[1,'2024-04-01'],[2,100],[3,99],[4,1],[5,1],
+      [6,0],[7,100],[8,0],[8,2.5],[9,'unknown'],[9,'cboe'],[null,null]]){
+      const {stock,other,index,packet,hours}=trailFixture();
+      const {rows}=[...packet.trail,packet][hop];
+      if(field==null)delete rows[stock.id];else rows[stock.id][field]=bad;
+      const extend=view.closingSeries(packet,hours);
+      assert.equal(extend(stock),stock,hop+' / '+field);
+      assert.equal(extend(other).previewRows.length,3);
+      assert.equal(extend(index).previewRows.length,3);
+    }
+    for(const field of ['missingTradeDays','priorCloseDays']){
+      const {stock,packet,hours}=trailFixture();
+      stock[field]=[hours[hop+1][0]];
+      assert.equal(view.closingSeries(packet,hours)(stock),stock);
+    }
+    const {stock,index,packet,hours}=trailFixture();
+    const record=[...packet.trail,packet][hop].rows[index.id];
+    for(const [field,value] of [[0,'unexpected'],[2,5+hop],[3,90],[8,0],[9,'tencent_close']]){
+      const old=record[field];record[field]=value;
+      const extend=view.closingSeries(packet,hours);
+      assert.equal(extend(index),index);
+      assert.equal(extend(stock).pct,10);
+      record[field]=old;
+    }
+  }
+});
+
+test('断档、乱序、重复或缺交易日历的多日包在安装前整体拒绝',()=>{
+  const {packet,hours}=trailFixture();
+  const [a,b]=packet.trail;
+  for(const trail of [null,{},[],[a],[b],[b,a],[a,a],[a,null],[a,{...b,rows:[]}],
+      [a,{...b,day:'2026-12-25'}],[a,{...b,day:packet.day}]]){
+    assert.throws(()=>view.closingSeries({...packet,trail},hours),/交易日/);
+  }
+  for(const schedule of [null,[],hours.slice(1),hours.slice(0,-1),[hours[0],hours[2],hours[3]],
+    [...hours,hours[2]],[...hours.slice(0,3),[hours[3][0],0,1]]]){
+    assert.throws(()=>view.closingSeries(packet,schedule),/交易/);
+  }
 });
 
 test('市值仅匹配同日、同证券和同版行情，独立于价格复权',()=>{

@@ -89,6 +89,9 @@ window.marketSessions=(()=>{
     return (window.quoteView?.comparisonDay??window.quoteView?.priorDay)?.(t,day,through)||
       typeof priorCloseOnly==='function'&&priorCloseOnly(t,day);
   }
+  function previewDay(t,day){
+    return t.previewRow?.[0]===day||!!t.previewRows?.some(row=>row[0]===day);
+  }
   function bases(t,s,series,feed,received,daily,ledger){
     // Keep timestamped trades, never append a carried close or use it as a
     // reference, even when a second feed repeats the same number.
@@ -102,7 +105,7 @@ window.marketSessions=(()=>{
     const close=cleanPrice(published)??cleanPrice(official);
     // A feed can repeat the unadjusted prior close and an old ledger can
     // overstate coverage. Only the preview's same-day close is a safe reference.
-    if(s.day===t.previewRow?.[0]||!s.previous||s.previous<(t.issueStart||'')||
+    if(previewDay(t,s.day)||!s.previous||s.previous<(t.issueStart||'')||
        s.previous<(t.first||'')||held(t,s.previous,s.day))
       return {close,previous:null,conflict:false,confirmedPrevious:false};
     // A five-day chart's previousClose refers only to its newest day. Do not
@@ -224,5 +227,5 @@ window.marketSessions=(()=>{
     }
     return lo===points.length||lo>0&&minute-points[lo-1].m<points[lo].m-minute?lo-1:lo;
   }
-  return {usable,calendar,latest,activity,decode,confirmPreMarket,regularPrice,nearest,phases,labels,clock,agree};
+  return {usable,calendar,latest,activity,previewDay,decode,confirmPreMarket,regularPrice,nearest,phases,labels,clock,agree};
 })();

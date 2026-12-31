@@ -1,0 +1,281 @@
+"""Rebuild only the unadjusted sessions between a frozen publication and today's preview."""
+from collections import Counter
+from types import SimpleNamespace
+
+import duckdb
+
+import close_review
+import cta_review
+from daily_sources import market_file
+import daily_store as store
+import market_cap
+from market_sessions import DELAY, session_close
+from screen_data import read_json, valid_print
+from screen_inputs import quality
+import security_master as ids
+import volume_review
+
+
+_STOCK = ("tencent_close", "tencent", "marketparquet", "market_history", "cta_nyse")
+_INDEX = ("cnyes", "cboe", "benjaminpo", "tencent")
+
+
+def _valid(bar):
+    # A legacy row can have a nonnumeric SQLite value despite column affinity.
+    try:
+        return bar.valid()
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _edition(db, snapshot, root, day, cutoff, *, base=False):
+    dated, book = ids.directory(snapshot.dbfile, day, exact=True)
+    if dated != day or not book:
+        raise ValueError(day + " 缺少当日证券目录")
+    review = close_review.read(db, day)
+    if not base or "checked" in review:
+        checked = review.get("checked")
+        if type(checked) is not int or not (session_close(day) + DELAY).timestamp() <= checked <= cutoff:
+            raise ValueError(day + " 历史核验时间不符")
+    if not base:
+        seq = review.get("seq")
+        # Historical days no longer run review_day. A later append for one
+        # symbol neither certifies itself nor invalidates all its neighbors.
+        if (type(review.get("step")) is not int or review["step"] not in range(1, 5)
+                or type(seq) is not int or not 0 <= seq <= snapshot.version
+                or seq and not db.execute("SELECT 1 FROM bars WHERE seq=? AND day=? AND ticker LIKE 's:%'",
+                                          (seq, day)).fetchone()):
+            raise ValueError(day + " 缺少可核对的历史收盘记录")
+    # A malformed per-issue receipt cannot clear a hold or affect other keys.
+    veto = set(close_review.conflicts(dict(review, cta={}), items=snapshot.items)) | set(review.get("empty", ()))
+
+    def block(observations):
+        veto.update(k for k, v in observations.items() if not isinstance(v, dict) or not v.get("securityId")
+                    or v["securityId"] == snapshot.items.get(k, {}).get("securityId"))
+
+    block(review.get("cta", {}).get("previous", {}))
+    path = close_review.late_path(root, day)
+    if path.is_file():
+        receipts = review.get("screenReceipts", {})
+        valid = {k: r for k, r in receipts.items() if isinstance(r, dict)}
+        veto.update(receipts.keys() - valid.keys())
+        block(close_review.late_entries(close_review.read_late(path), day, valid))
+    return book, review, veto
+
+
+def _agrees(quotes, day, key, sid, price, volume):
+    if key[2:] not in quotes:
+        return True
+    quote = quotes[key[2:]]
+    try:
+        return (valid_print(quote, day) and quote.get("securityId") == sid
+                and not quality(quote, price, volume, day)
+                and (key not in cta_review.WI or
+                     quote["volume"] == volume and abs(quote["price"] - price) <= .0101))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _installed(snapshot, day):
+    # The chart uses exact Nasdaq shares only for a matching rounded base row.
+    records = market_cap.daily_observations(snapshot, day)
+    if day == snapshot.baseline.get("s"):
+        for key, (sid, price, raw, exact) in market_cap.base_volumes(snapshot).items():
+            if records.get(key) == (price, raw, "ayush") and snapshot.items[key].get("securityId") == sid:
+                records[key] = price, exact, "ayush"
+    return records
+
+
+def _anchors(db, snapshot, before, days, rows, root, cutoff):
+    day, version = days[0], before["version"]
+    book, review, veto = _edition(db, snapshot, root, day, cutoff, base=True)
+    revision = before.get("volumeRevision", before.get("update", {}).get("volumeRevision", 0))
+    current = getattr(snapshot, "volume_revision", 0)
+    if type(revision) is not int or not 0 <= revision <= current:
+        raise ValueError("正式行情的成交量核验版本不符")
+    frozen = SimpleNamespace(dbfile=snapshot.dbfile, version=version, volume_revision=revision,
+                             issues=book, items=snapshot.items)
+    quotes = _quotes(db, frozen, root, day, veto)
+    # New observations must belong to the preview window. An amendment to
+    # the published part of this symbol cannot be spliced into its old chart.
+    veto.update(r[0] for r in db.execute("SELECT DISTINCT ticker FROM bars WHERE seq>? AND seq<=? AND day<=?",
+                                        (version, snapshot.version, day)))
+    if current > revision:
+        # A verified amendment can also change an older bar without a new seq.
+        observed = store.snapshot_bars(db, snapshot)
+        amendments = db.execute(f"""
+            SELECT b.ticker FROM volume_proofs v JOIN bars raw ON raw.seq=v.seq
+            JOIN {observed} b ON b.seq=v.seq AND b.volume<>raw.volume
+            WHERE v.revision>? AND v.revision<=? AND b.day<=? AND b.seq<=?""",
+                                (revision, current, day, version))
+        veto.update(r[0] for r in amendments)
+    table = store.snapshot_bars(db, frozen)
+    saved = {r[0]: store.DailyBar(*r) for r in db.execute(
+        f"SELECT ticker,day,open,high,low,close,volume,source FROM {table} WHERE day=? AND seq<=?", (day, version))}
+    base = None
+    prices = {}
+    for key, row in rows.items():
+        item = snapshot.items.get(key)
+        if not item or not isinstance(row, list) or len(row) != 10 or type(row[2]) is not int:
+            continue
+        sid = item.get("securityId")
+        stock = key.startswith("s:")
+        if (key in veto or item.get("identityIssue") or item["last"] != days[-1] or item["first"] > day
+                or row[:4] != [sid, item["first"], item["count"] - 1, item["prev"]]
+                or row[2] < len(days) - 1 or row[7] != item["close"] or not store.valid_identity(key, day)):
+            continue
+        if stock:
+            if (not sid or key not in snapshot.issues or ids.blocked(book, key, day) or book[key].sid != sid
+                    or ids.blocked(snapshot.issues, key, days[-1]) or snapshot.issues[key].sid != sid
+                    or any(day <= d <= days[-1] for f in ("priorCloseDays", "missingTradeDays")
+                           for d in item.get(f, ()))):
+                continue
+        elif not key.startswith("i:") or item.get("category") != "index" or sid:
+            continue
+        bar = saved.get(key)
+        original = snapshot.original.get(key, {})
+        if bar:
+            if (not _valid(bar) or stock and not bar.volume or original.get("last", "") >= day):
+                continue
+            if stock and not _agrees(quotes, day, key, sid, bar.close, bar.volume):
+                continue
+            if key in cta_review.WI or bar.source == "cta_nyse":
+                if (not stock or bar.source != "cta_nyse" or row[-1] != "cta_nyse" or review.get("step") not in (3, 4)
+                        or not cta_review.confirmed_when_issued(review.get("cta"), day, key, book[key])):
+                    continue
+            prices[key] = bar.close
+        elif original.get("last") == day and key not in cta_review.WI:
+            # The immutable Parquet close may be a zero-volume placeholder.
+            # base_trades is the positive tail before SQLite appends.
+            if stock:
+                trades = snapshot.base_trades.get(key)
+                if not trades or trades[-1][:2] != (day, original["close"]):
+                    continue
+                if key[2:] in quotes:
+                    # Only an installed-file anchor needs the dated volume lookup.
+                    if base is None:
+                        base = _installed(snapshot, day)
+                    record = base.get(key)
+                    if (not record or record[0] != original["close"] or not record[1]
+                            or not _agrees(quotes, day, key, sid, record[0], record[1])):
+                        continue
+            prices[key] = original["close"]
+    return prices
+
+
+def _references(snapshot, day, book, keys):
+    if not keys:
+        return {}
+    aliases = Counter(k[2:].replace("$", ".") for k in book)
+    unique = [k for k in keys if aliases[k[2:].replace("$", ".")] == 1]
+    path = snapshot.dbfile.parent / "incoming" / (day + ".parquet")
+    try:
+        return {r.ticker: r for r in market_file(path, day, unique)} if path.is_file() else {}
+    except (OSError, ValueError, duckdb.Error):
+        return {}
+
+
+def _corroborated(bar, quote, ref):
+    # A Tencent daily record and its own closing print are not independent.
+    if quote and (quote["price"] != bar.close or quote["volume"] != bar.volume):
+        return False
+    if ref:
+        if (bar.open, bar.high, bar.low, bar.close, bar.volume) != (
+                ref.open, ref.high, ref.low, ref.close, ref.volume):
+            return False
+        if ref.source != bar.source:
+            return True
+    return quote is not None and bar.source in ("market_history", "marketparquet")
+
+
+def _quotes(db, snapshot, root, day, veto):
+    quotes = read_json(root / "closing_quotes" / (day + ".json"), {})
+    if not isinstance(quotes, dict):
+        raise ValueError(day + " 历史收盘凭据格式错误")
+    corrected = set()
+    if getattr(snapshot, "volume_revision", 0):
+        # Older volume proofs use a separate timestamp when rebinding the
+        # original observation. A broken proof must not invalidate its peers.
+        for key, sid, stamp in db.execute("""
+                SELECT ticker,sid,CASE WHEN json_valid(proof) THEN json_extract(proof,'$.time') END
+                FROM volume_proofs WHERE day=? AND revision<=? AND seq<=?""",
+                (day, snapshot.volume_revision, snapshot.version)):
+            if sid != snapshot.items.get(key, {}).get("securityId"):
+                continue
+            corrected.add(key)
+            original = quotes.get(key[2:])
+            if isinstance(original, dict) and not valid_print(dict(original, time=stamp), day):
+                veto.add(key)
+                del quotes[key[2:]]
+    try:
+        return volume_review.confirmed_quotes(snapshot, day, quotes)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        # Projecting a damaged proof can fail before returning any corrected
+        # entries. Keep ordinary rows, never borrow an unprojected correction.
+        veto.update(corrected)
+        veto.update(r[0] for r in db.execute("""
+            SELECT ticker FROM bars JOIN metadata ON name='late_print:'||day||':'||seq
+            WHERE day=? AND seq<=?""", (day, snapshot.version)))
+        return quotes
+
+
+def _session(db, table, snapshot, root, day, version, rows, prior, remaining, cutoff):
+    book, review, veto = _edition(db, snapshot, root, day, cutoff)
+    quotes = _quotes(db, snapshot, root, day, veto)
+    bars = [(r[0], store.DailyBar(*r[1:])) for r in db.execute(
+        f"""SELECT seq,ticker,day,open,high,low,close,volume,source FROM {table}
+            WHERE day=? AND seq>? AND seq<=? ORDER BY ticker""", (day, version, snapshot.version))
+        if r[1] in prior and r[1] not in veto]
+    late = {b.ticker for seq, b in bars if b.ticker.startswith("s:") and seq > review["seq"]}
+    refs = _references(snapshot, day, book, late)
+    result = {}
+    for seq, bar in bars:
+        key, volume = bar.ticker, bar.volume
+        sid, first, count = rows[key][:3]
+        if not _valid(bar):
+            continue
+        if key.startswith("s:"):
+            if (ids.blocked(book, key, day) or book[key].sid != sid or bar.source not in _STOCK
+                    or not 0 < volume < 2**53 or int(volume) != volume):
+                continue
+            volume = int(volume)
+            quote = quotes.get(key[2:])
+            if not _agrees(quotes, day, key, sid, bar.close, volume):
+                continue
+            if key in cta_review.WI or bar.source == "cta_nyse":
+                if (bar.source != "cta_nyse" or review["step"] not in (3, 4)
+                        or not cta_review.confirmed_when_issued(review.get("cta"), day, key, book[key])):
+                    continue
+            if key in late and not _corroborated(bar, quote, refs.get(key)):
+                continue
+        elif bar.source not in _INDEX:
+            continue
+        result[key] = [sid, first, count - remaining, prior[key], bar.open, bar.high, bar.low,
+                       bar.close, volume, bar.source]
+    return result
+
+
+def reconstruct(snapshot, before, days, rows, *, root):
+    """Only return complete per-security chains. The caller checks the calendar and latest session."""
+    if (len(days) < 3 or days[0] != before["asof"] or days[-1] != snapshot.asof
+            or days[-1] != snapshot.directory_day or any(a >= b for a, b in zip(days, days[1:]))
+            or not 0 <= before["version"] < snapshot.version):
+        raise ValueError("收盘预览的历史交易日与行情版本不符")
+    trail = []
+    with store.connect(snapshot.dbfile) as db:
+        db.execute("BEGIN")
+        cutoff = close_review.read(db, days[-1]).get("checked")
+        if type(cutoff) is not int:
+            raise ValueError("预览缺少本轮核验时间")
+        prior = _anchors(db, snapshot, before, days, rows, root, cutoff)
+        table = store.snapshot_bars(db, snapshot)
+        for i, day in enumerate(days[1:-1], 1):
+            session = _session(db, table, snapshot, root, day, before["version"], rows, prior, len(days) - 1 - i, cutoff)
+            trail.append(dict(day=day, rows=session))
+            prior = {key: record[7] for key, record in session.items()}
+    current = {key: row for key, row in rows.items() if key in prior and row[3] == prior[key]}
+    if not any(k.startswith("s:") for k in current):
+        raise ValueError("没有连续通过历史收盘核验的股票")
+    for packet in trail:
+        packet["rows"] = {key: packet["rows"][key] for key in current}
+    return current, trail

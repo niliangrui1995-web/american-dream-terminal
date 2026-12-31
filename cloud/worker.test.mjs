@@ -1514,6 +1514,85 @@ test("a one-day close preview is private, immutable against the base, expires an
   assert.equal(app.store.state().inventory.some(x=>x.slot==="closing"),false);
 });
 
+test("successive unadjusted closes require the full published calendar and never reopen a stale screen",async t=>{
+  const app=setup(t), base="2026-12-24", days=["2026-12-28","2026-12-29","2026-12-30"];
+  const deadlines=days.map(day=>[day,Date.parse(day+"T21:30:00Z")/1000]);
+  let now=deadlines[0][1]+57600;
+  t.mock.method(Date,"now",()=>now*1000);
+  const cookie=await signIn(app), read=path=>app.get(path,{cookie});
+  const active={},data=gzipSync('{"version":1}');
+  const seed=(slot,fields,entries=0)=>{
+    const bytes=frame(fields),off=4+bytes.readUInt32BE(0);
+    active[slot]=sha(bytes);
+    app.db.prepare("INSERT INTO blocks VALUES(?,?,?,?,?,?)").run(slot,active[slot],
+      slot.startsWith("d")?"{}":"",entries,bytes.toString("utf8",4,off),bytes.subarray(off));
+  };
+  seed("site",{"index.html":data});seed("api",{instruments:data,screen:data});
+  for(let i=0;i<256;i++)seed("h"+i,{});
+  for(let i=0;i<16;i++)seed("d"+i,{},Number(i===0));
+  const info={asof:base,count:1,version:1,source:"a".repeat(40),layout:2,hasCaps:true,
+    basis:"b",identity:"i",ledgerThrough:base,
+    update:{day:base,version:1,basisRevision:"b",identityRevision:"i",deadlines,next:deadlines[0][1]},
+    screen:{day:base,version:1,reportVersion:1,generated:1,ready:true,preliminary:false,step:4}};
+  let previous="";
+  function publish(value,blocks){
+    const revision=crypto.randomUUID();
+    const status=app.store.publish({previous,revision,active:blocks,info:value});
+    if(status===200)previous=revision;
+    return status;
+  }
+  assert.equal(publish(info,active),200);
+  const close=async (i,step)=>{
+    const [day,due]=deadlines[i],trail=days.slice(0,i);
+    const packet={day,baseDay:base,rows:{"s:ABC":["id",base,i+1,10+i,11+i,11+i,11+i,11+i,9,"tencent"]}};
+    if(i)packet.trail=trail.map((day,j)=>({day,rows:{"s:ABC":["id",base,j+1,10+j,11+j,11+j,11+j,11+j,9,"tencent"]}}));
+    const raw=gzipSync(JSON.stringify(packet)),blob=frame({bars:raw}),digest=sha(blob);
+    assert.equal((await app.bridge("block",blob,{"X-Block":"closing","X-Digest":digest})).status,200);
+    const closing={day,baseDay:base,baseSource:info.source,ledgerThrough:i?days[i-1]:base,step,
+      stages:[0,5400,30600,57600].map(d=>({name:"test",at:due+d})),checked:now,
+      version:i+2,stocks:1,indices:0,digest};
+    if(i)closing.trail=trail;
+    const next=(fields={},change={},blocks={})=>publish({...info,source:"b".repeat(40),
+      closing:{...closing,...fields},...change},{...active,closing:digest,...blocks});
+    return {next,raw,closing};
+  };
+  const first=await close(0,4);
+  assert.equal(first.next({trail:[base]}),409);
+  assert.equal(first.next(),200);
+  now=deadlines[1][1];
+  const second=await close(1,1);
+  for(const trail of [undefined,null,[],[base],[days[1]],[days[0],days[0]]])
+    assert.equal(second.next({trail}),409);
+  assert.equal(second.next({version:2}),409);
+  assert.equal(second.next({checked:now-1}),409);
+  assert.equal(second.next({},{basis:"different"}),422);
+  assert.equal(second.next({},{},{h0:sha("changed")}),409);
+  assert.equal(second.next(),200);
+  assert.equal((await read("/api/instruments")).headers.get("X-Dream-Preview"),days[1]);
+  assert.deepEqual(Buffer.from(await (await read("/api/close-preview")).arrayBuffer()),second.raw);
+  assert.equal((await read("/api/screen")).status,409);
+  assert.equal((await app.get("/api/close-preview")).status,401);
+  assert.equal(second.next({ledgerThrough:base}),409);
+  now+=5400;
+  assert.equal(second.next({checked:now,step:2}),200);
+  assert.equal(second.next({checked:now,step:1}),409);
+  assert.equal(second.next({checked:now-1,step:2}),409);
+  now=deadlines[2][1];
+  assert.equal((await read("/api/close-preview")).status,404);
+  const third=await close(2,1);
+  assert.equal(third.next({trail:[days[1],days[0]]}),409);
+  assert.equal(third.next({trail:[days[0],days[2]]}),409);
+  assert.equal(third.next(),200);
+  assert.equal((await (await read("/api/update/status")).json()).preview.day,days[2]);
+  assert.equal(publish(info,active),409);
+  const tomorrow=now+86400;
+  const full={...info,asof:days[2],version:4,ledgerThrough:days[2],update:{...info.update,
+    day:days[2],version:4,next:tomorrow,deadlines:[["2026-12-31",tomorrow]]},
+    screen:{...info.screen,day:days[2],version:4,reportVersion:4,generated:2}};
+  assert.equal(publish(full,active),200);
+  assert.equal(app.store.state().inventory.some(x=>x.slot==="closing"),false);
+});
+
 test("publication verifies complete slots and version, allows only signed-in reads and keeps history before new rows",async t=>{
   const app=setup(t), {get,bridge}=app;
   const active={};

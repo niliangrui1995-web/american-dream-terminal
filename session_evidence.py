@@ -1,6 +1,6 @@
 """Resolve missing regular sessions without inventing a bar from a previous price."""
 from collections import Counter
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
@@ -212,6 +212,34 @@ def dated_prints(root, day, book, keys):
             and valid_print(records.get(k[2:]), day) and records[k[2:]].get("securityId") == book[k].sid}
 
 
+def retained_trade(key, day, issue, raw):
+    """Positive evidence can veto a no-trade label. It cannot supply a missing bar."""
+    if not raw or not issue:
+        return None
+    try:
+        sid, captured, pair = json.loads(raw)
+        if (issue.status or issue.ticker != key or issue.start > day or not sid or sid != issue.sid
+                or type(captured) not in (int, float)
+                or not isinstance(pair, list) or len(pair) != 2
+                or any(type(v) not in (int, float) or not 0 < v <= market_cap.MAX_USD for v in pair)
+                or not float(pair[1]).is_integer()):
+            return None
+        moment = datetime.fromtimestamp(captured, tz=timezone.utc)
+        if market_cap._fetch_window(moment, day):
+            return pair
+    except (ValueError, TypeError, ArithmeticError, RecursionError, OSError, AttributeError):
+        return None
+
+
+def retained_trades(db, day, book, keys):
+    """Do not forget the last verified print when the one-slot cache rolls."""
+    if not keys:
+        return set()
+    return {key for key, raw in db.execute(
+        "SELECT ticker,result FROM checked WHERE day=? AND source='history_close'", (day,))
+        if key in keys and retained_trade(key, day, book.get(key), raw)}
+
+
 def no_trade(db, day, book, review=None, *, root=None):
     """Keep the original receipts for audit and retry, but never certify a disputed absence."""
     if review is None:
@@ -223,6 +251,7 @@ def no_trade(db, day, book, review=None, *, root=None):
     empty = confirmed_empty(db, day, book)
     halted = confirmed(db, day, book)
     if (empty or halted) and book:
+        disputed.update(retained_trades(db, day, book, empty | halted))
         # A matching trade may arrive in the independent screen after the
         # updater finished. Keep the receipt but never certify that absence.
         if root is None:

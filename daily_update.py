@@ -7,6 +7,7 @@ from functools import lru_cache
 import json
 import logging
 from math import isfinite
+import sqlite3
 import threading
 import time
 
@@ -17,7 +18,8 @@ import cta_review
 import gap_reasons
 import late_print
 import market_cap
-from daily_sources import CBOE, CNYES, KAGGLE, ET, Feeds, Paused, Unavailable, fetch_ciks, mh_code, qq_code
+from daily_sources import (CBOE, CNYES, KAGGLE, ET, BatchDeferred, Feeds, Paused, Unavailable,
+                           fetch_ciks, mh_code, qq_code)
 import daily_store as store
 from listing_history import LISTINGS
 from market_sessions import DELAY, calendar, session_hours, sessions as sessions
@@ -93,11 +95,21 @@ def recheck_absences(snapshot, status, root):
         return status
     if empty or halted:
         prints = session_evidence.dated_prints(root, day, snapshot.issues, empty | halted | open_keys)
-        traded = {k for k, row in prints.items() if row["volume"] > 0}
     else:
-        traded = gap_reasons.positive_prints(root, day, snapshot.issues, open_keys)
-    if groups is not None and traded:
-        status = dict(status, gapReasons=gap_reasons.refresh(groups, open_keys | traded, traded))
+        prints = gap_reasons.dated_receipts(root, day, snapshot.issues, open_keys)
+    traded = {k for k, row in prints.items() if row["volume"] > 0}
+    if groups is not None and (open_keys or traded or empty or halted):
+        # The archive may now corroborate, contradict or supersede a retained
+        # Nasdaq close. Use the same reasons online and on a cold restart.
+        try:
+            with store.connect(snapshot.dbfile) as db:
+                traded.update(session_evidence.retained_trades(db, day, snapshot.issues, empty | halted))
+                reasons = gap_reasons.from_status(db, dict(status, missingSymbols=open_keys | traded),
+                                                   snapshot.issues, root, prints=prints)
+        except sqlite3.Error:
+            LOG.warning("%s 缺项原因复核暂不可用，保留原有分组", day)
+            reasons = gap_reasons.refresh(groups, open_keys | traded, traded)
+        status = dict(status, gapReasons=reasons)
     traded &= empty | halted
     if not traded:
         return status
@@ -234,6 +246,25 @@ class SessionPlan:
             for key in stale:
                 del self.checked[key, marker]
 
+    def request_order(self, keys, source):
+        # HTTP backoff applies to the whole endpoint. A failed mark in one
+        # venue can be overwritten by a deferral in another on the next pass.
+        order = sorted(keys, key=lambda k: (source == "daily" and not self.equity_candidate(k), k))
+        blocked = [k for k in order if self.checked.get((k, source + "_problem"), ("",))[0] == "blocked"]
+        if not blocked:
+            return order
+        resume = metadata(self.db, f"resume:{source}:{self.day}")
+        start = order.index(resume if resume in blocked else blocked[0])
+        return order[start:] + order[:start]
+
+    def defer(self, keys, source):
+        if keys:
+            # A cursor is a scheduling hint only, never a substitute for a
+            # dated receipt. It only applies while that key is still deferred.
+            self.feed_problem(keys, source, "blocked")
+            remember(self.db, f"resume:{source}:{self.day}", keys[0])
+            self.issues.add("收盘报价" if source == "quote" else "个股日线")
+
     def stocks(self, client, latest, *, audit=False, next_check=None):
         targets = self.want("quote")
         cached = (self.day > self.owner.baseline["s"] and bool(self.missing & self.universe["s"])
@@ -256,7 +287,7 @@ class SessionPlan:
                 self.failed("市场日文件", exc)
         if self.day != latest:
             return
-        pending = sorted(self.want("quote"))
+        pending = self.request_order(self.want("quote"), "quote")
         if not pending:
             return
         # Verify the full directory, including symbols outside this request.
@@ -273,10 +304,11 @@ class SessionPlan:
         if isinstance(client, Feeds):
             options["archived"] = session_evidence.dated_prints(
                 self.owner.data_root / "screening", self.day, book, pending)
+        deferred = []
         for i in range(0, len(pending), 75):
             keys = pending[i : i + 75]
             if "腾讯收盘" in client.blocked:
-                self.feed_problem(pending[i:], "quote", "blocked")
+                deferred.extend(pending[i:])
                 break
             try:
                 batch = {key: book.get(key) for key in keys if codes[qq_code(key)] == 1 and
@@ -313,9 +345,12 @@ class SessionPlan:
                     self.record(retained, "quote", "empty", delay)
                 self.record(rejected, "quote", "mismatch", retry)
                 self.record(unresolved - rejected - retained, "quote", "absent", retry)
+            except BatchDeferred:
+                deferred.extend(keys)
             except ISSUES as exc:
                 self.feed_problem(keys, "quote", "failed" if isinstance(exc, Unavailable) else "invalid")
                 self.failed("收盘报价", exc)
+        self.defer(deferred, "quote")
 
     def late_candidates(self, latest):
         """Allow one earlier retry for partial closes as the provider rolls to historical bars."""
@@ -370,12 +405,13 @@ class SessionPlan:
             ):
                 continue
             eligible.append(key)
-        eligible.sort(key=lambda k: (not self.equity_candidate(k), k))
+        eligible = self.request_order(eligible, "daily")
+        deferred = []
         stamp = identities.stamp(self.owner.path)
         codes = Counter(qq_code(k) for k in self.universe["s"] | self.owner.identities.keys())
         for pos, key in enumerate(eligible):
             if "腾讯日线" in client.blocked:
-                self.feed_problem(eligible[pos:], "daily", "blocked")
+                deferred.extend(eligible[pos:])
                 break
             try:
                 previous = self.checked.get((key, "daily"), ("",))[0]
@@ -411,6 +447,8 @@ class SessionPlan:
                     pending_rows[key] = rows[0]
                 else:
                     self.save(rows)
+            except BatchDeferred:
+                deferred.append(key)
             except ISSUES as exc:
                 self.feed_problem([key], "daily", "failed" if isinstance(exc, Unavailable) else "invalid")
                 if key in late or expected is not None:
@@ -418,6 +456,7 @@ class SessionPlan:
                     # or let frequent background ticks repeatedly hit the source.
                     self.record([key], "late_daily", "failed", DAILY_BACKOFF)
                 self.failed("个股日线", exc)
+        self.defer(deferred, "daily")
         if pending_rows:
             # Recheck once per batch, not once per symbol. An ordinary active
             # sweep may lack an archived print, so compare the actual bar too.
@@ -976,18 +1015,24 @@ class DailyUpdater:
                     and (datetime.fromtimestamp(at, ET).date() - timedelta(days=30)).isoformat() <= day):
                 pending.setdefault(day, {})[key] = at
         slots = []
+        stamp = int(now.timestamp())
         for day, keys in pending.items():
             checks = self.past_checks(db, day, keys, stopped=True)
             if not checks:
                 continue
             for key in checks.keys() & self.gaps(db, day):
                 trade, _ = checks[key]
-                slots.append((keys[key], day, key, trade))
+                at = keys[key]
+                # A temporarily closed venue cannot consume the single
+                # historical request while another venue is still available.
+                if at <= stamp and isinstance(client, Feeds) and client.batch_deferred(
+                        "腾讯日线", self.directory[key]["exchange_code"]):
+                    at = stamp + 1800
+                slots.append((at, day, key, trade))
         if not slots:
             return
         slots.sort()
         at, day, key, trade = slots[0]
-        stamp = int(now.timestamp())
         if at > stamp:
             return at
         if "腾讯日线" in client.blocked:

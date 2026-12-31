@@ -35,6 +35,8 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
   }
   const reasons=[
     ['unavailable','数据源请求失败或受限'],['conflict','价量、代码或零成交记录有分歧'],
+    ['rejected','报价或代码未通过校验，待复查'],['unsupported','腾讯常规日线不支持此代码'],
+    ['zero','零量记录待核，未确认无成交'],
     ['positive','有成交回执，缺完整日线'],['prior','有成交量，CTA 仅有前收'],
     ['identity','证券身份待核'],['invalid','报价或日线字段待核'],
     ['unanswered','查过，未取得当日有效记录'],['pending','尚无核验结论']

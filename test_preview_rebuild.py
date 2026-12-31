@@ -126,6 +126,35 @@ class PreviewRebuild(unittest.TestCase):
                 self.assertEqual(self.publish()["blocks"], 0)
                 self.sender.publish.assert_called_once()
 
+    def test_old_moves_replay_only_adds_exact_comparisons_and_relabels_diagnostics(self):
+        # Old negatives did not distinguish routing and rejection from an
+        # observed conflict. Recreate that exact old digest, including moves.
+        current = dict(self.status, pendingReviews={}, gapReasons={"rejected": ["s:REJECT"]},
+                       missingSymbols=["s:REJECT"])
+        with store.connect(self.snap.dbfile, write=True) as db:
+            db.execute("INSERT INTO checked VALUES(?,?,'daily','close_conflict',0)", (wi.DAY, "s:REJECT"))
+            db.commit()
+        older = dict(current, gapReasons={"conflict": ["s:REJECT"]})
+        summary, old, _ = close_preview.build(self.snap, older, self.pending, self.base, self.now)
+        self.state["info"]["closing"] = summary
+        self.state["active"]["closing"] = summary["digest"]
+        result = once.publish_preview(self.sender, self.snap, current, None, "e" * 40, self.now)
+        self.assertNotEqual(summary["digest"], result["closing"]["digest"])
+        body = next(call.args[1] for call in self.sender.block.call_args_list if call.args[0] == "closing")
+        updated = packet(body)
+        self.assertEqual(updated["moves"], packet(old)["moves"])
+        self.assertEqual(updated["rows"], packet(old)["rows"])
+        self.assertEqual(updated["coverage"]["gapReasons"], current["gapReasons"])
+        # A missing or altered prior move cannot masquerade as a diagnostics update.
+        changed = packet(old)
+        changed["moves"]["s:AAPL"][4] += .01
+        digest = once.blocks.digest(once.blocks.frame({"bars": once.blocks.pack(once.encode(changed))}))
+        self.state["active"]["closing"] = digest
+        self.state["info"]["closing"]["digest"] = digest
+        with self.assertRaises(ValueError):
+            once.publish_preview(self.sender, self.snap, current, None, "e" * 40, self.now)
+        self.sender.publish.assert_called_once()
+
     def test_no_creation_or_new_stage_or_unexplained_change(self):
         for change in ({"step": 2}, {"checked": 1}, {"version": self.snap.version - 1},
                        {"stages": []}, {"baseDay": "2026-12-28"}, {"stocks": 7}):
@@ -148,6 +177,19 @@ class PreviewRebuild(unittest.TestCase):
                 self.publish()
         self.sender.block.assert_not_called()
         self.sender.publish.assert_not_called()
+
+    def test_prior_refresh_could_append_positive_group_after_other_diagnostics(self):
+        prior = dict(self.status, gapReasons={"rejected": ["s:ZBAD"], "positive": ["s:AAPL"]},
+                     missingSymbols=["s:AAPL", "s:ZBAD"])
+        with store.connect(self.snap.dbfile, write=True) as db:
+            db.execute("INSERT INTO checked VALUES(?,?,'daily','close_conflict',0)", (wi.DAY, "s:ZBAD"))
+            db.commit()
+        after, blob, _ = close_preview.build(self.snap, prior, self.pending, self.base, self.now)
+        online = dict(prior, gapReasons={"conflict": ["s:ZBAD"], "positive": ["s:AAPL"]})
+        previous = close_preview.build(self.snap, online, self.pending, self.base, self.now)[0]
+        self.assertTrue(once._same_original_moves(self.snap, self.f.home, after, previous, blob, prior))
+        unknown = dict(previous, digest="0" * 64)
+        self.assertFalse(once._same_original_moves(self.snap, self.f.home, after, unknown, blob, prior))
 
     def test_quote_changed_during_upload_aborts_and_does_not_mark_success(self):
         def stage(slot, blob, mark):

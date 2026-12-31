@@ -271,6 +271,11 @@ class DailyChart{
     this.marketMarker=next;
     this.paintSoon();
   }
+  isPreviewBar(i){
+    const day=this.rows[i][0];
+    return !this.index&&!!this.item.previewRow&&
+      (day===this.item.last||!!window.marketSessions?.previewDay?.(this.item,day));
+  }
   dailyMove(i){
     const t=this.item;
     return this.cycle==='day'&&!this.index&&t.previewMove&&t.pct!=null&&
@@ -279,7 +284,7 @@ class DailyChart{
   }
   previousClose(i){
     const prior=this.rows[i-1]?.[4],bar=this.rows[i];
-    if(this.item.previewRow&&!this.index&&this.item.last===bar[0])return this.dailyMove(i)?.reference??null;
+    if(this.isPreviewBar(i))return this.dailyMove(i)?.reference??null;
     if(this.priorSpan(i))return null;
     // Backward adjustment scales both prices, hiding their original float32
     // representation. Only reuse equality already checked against this pair.
@@ -289,13 +294,21 @@ class DailyChart{
   }
   barDirection(i){
     const [,open,,,close]=this.rows[i];
+    // A rounded flat candle can hide a move in either direction. Never
+    // compare its rounded close to a more precise previous price.
+    if(open===close&&this.item?.previewMove?.preciseClose&&this.dailyMove(i))return this.item.previewMove.amount;
     return priceDelta(close,open)||priceDelta(close,this.previousClose(i)??close);
   }
   changeCycle(next){
     if(!Object.hasOwn(CYCLES,next)||next===this.cycle)return false;
     this.cycle=next;
     this.months=this.ranges[next];
-    if(this.item)this.install(this.item,this.dailyRows,this.source);
+    // Do not aggregate a stock preview, even while select() is awaiting an
+    // action ledger or a newer symbol has superseded the pending request.
+    if(this.item?.previewRow&&!this.index&&next!=='day'){
+      const base=this.item.confirmed;
+      this.install(base,this.dailyRows.filter(r=>r[0]<=base.last),this.source);
+    }else if(this.item)this.install(this.item,this.dailyRows,this.source);
     return true;
   }
   range(months){
@@ -742,6 +755,7 @@ class DailyChart{
     else if(held)notes.push(held+' CTA 仅有前收，'+(this.cycle==='day'?'暂不比较涨跌':'本期价格待核'));
     if(later&&later!==held)notes.push(window.quoteView?.gapText?.(this.item,later)??later+' CTA 仅有前收，缺少该日 K 线');
     if(!this.index&&this.cycle==='day'){
+      if(this.isPreviewBar(i)&&r[0]!==this.item.last)notes.push('收盘预览 · 待复权，暂不比较涨跌');
       if(r[6]==='cta_nyse')notes.push('纽交所行情开盘价，CTA 综合高低收及全天成交量');
       else if(!held&&i>0&&this.unchanged?.get(r[0])===this.rows[i-1][0])notes.push('源日线四价同前收，逐笔成交价可能不同');
     }
@@ -795,9 +809,11 @@ class DailyChart{
         '<strong>'+SIGNAL_NAMES[signal[0]]+' · 终核</strong>'+
         [50,120,250].map((n,j)=>pair('RPS '+n,signal[j+1]==null?'—':price(signal[j+1]/10,1))).join('')+
         '<time>核验于 '+signalDate.format(new Date(signal[4]*1000))+' 美东</time></div>':'';
+      const exact=move?.preciseClose;
       tip.innerHTML='<header>'+cycleTitle(r,this.cycle)+(dates?' · '+r[9]+' 个交易日':'')+dates+'</header>'+
-        ['开盘','最高','最低','收盘'].map((k,i)=>pair(k,i<3&&onlyClose(r)?'—':fmt(r[i+1]),prev==null?'':trend(priceDelta(r[i+1],prev)))).join('')+
-        (move?pair('上日比较价',move.value)+pair('涨跌额',move.net,trend(move.amount)):'')+
+        ['开盘','最高','最低',exact?'源收盘':'收盘'].map((k,i)=>pair(k,i<3&&onlyClose(r)?'—':fmt(r[i+1]),prev==null||exact?'':trend(priceDelta(r[i+1],prev)))).join('')+
+        (move?pair(exact?'精确比较价':'上日比较价',move.value)+(exact?pair('精确收盘',exact,trend(move.amount)):'')+
+          pair('涨跌额',move.net,trend(move.amount)):'')+
         pair('涨跌幅',percent(pct),trend(pct))+
         (this.index?'':pair('成交量',volume(r[5])))+
         (hasVol?pair('20'+unit+'均量',volume(this.volMA[active])):'')+

@@ -186,7 +186,7 @@ function tape(data){
   $('tape').innerHTML=TICKERS.map((id,i)=>{
     const t=byId.get(id);if(!t)return '';
     const cl=trend(t.pct);
-    const values=t.previewRow&&data[id]?[...data[id].slice(-20),t.close]:data[id];
+    const values=t.previewRow&&data[id]?[...data[id],...(t.previewRows||[t.previewRow]).map(r=>r[4])].slice(-21):data[id];
     return '<button class="ticker" aria-current="'+(id===selected)+'" data-id="'+id+'" title="'+t.symbol+' · '+t.last+(t.previewRow?' 收盘预览':'')+' · 近21日走势"><div><span>'+titles[i]+'</span><strong>'+price(t.close)+'</strong><b class="'+cl+'">'+percent(t.pct)+'</b></div>'+spark(values,t.symbol,cl)+'</button>';
   }).join('');
   streamTape();
@@ -462,14 +462,19 @@ function drawQuote(t){
   const i=chart.rows.length-1,prior=t===chart.item&&(chart.priorSpan?.(i)??(chart.hasPriorCloseOnly?.(r[0])?r[0]:''));
   const dailyPrior=chart.cycle==='day'&&prior===r[0];
   const verified=t===chart.item&&chart.dailyMove?.(i);
-  const warning=prior||chart.laterPrior?.(i)?chart.dailyNote(i):verified?view.title(t,quoteMode()):'';
-  const pc=unverified||prior?null:chart.previousClose(i),diff=verified?.pct??change(c,pc),cl=trend(diff);
+  // Mask only the current card, not a historical hover or a deliberate
+  // switch to verified history for a stock that has a preview.
+  const missingPreview=chart.cycle==='day'&&!isIndex(t)&&r[0]<previewDay&&!byId.get(t.id)?.previewRow;
+  const warning=[missingPreview?previewDay+' 暂无收盘预览，显示末次日线':'',
+    prior||chart.laterPrior?.(i)?chart.dailyNote(i):verified?view.title(t,quoteMode()):''].filter(Boolean).join(' · ');
+  const pc=unverified||prior||missingPreview?null:chart.previousClose(i),diff=verified?.pct??change(c,pc),cl=trend(diff);
   const field=value=>dailyPrior||onlyClose(r)?'—':price(value);
   const move=prior?(dailyPrior?'有成交量<br>CTA 仅有前收':chart.cycle==='day'?'前收待核<br>暂不比较':cycle.unit+'线<br>价格待核'):
+    missingPreview?'暂无预览<br>涨跌 —':
     (verified?.net??priceDiff(c,pc))+'<br><small class="quoteUnit">'+(verified?'Nasdaq':cycle.unit)+'</small>'+percent(diff);
   const prefix=chart.cycle==='day'?'':cycle.unit;
   const metric=(label,value,color='',tip='')=>'<div class="metric" title="'+tip+'"><small>'+label+'</small><b class="'+color+'">'+value+'</b></div>';
-  const cmp=n=>prior||pc==null?'':trend(priceDelta(n,pc));
+  const cmp=n=>prior||pc==null||verified?.preciseClose?'':trend(priceDelta(n,pc));
   const amount=capValue(t);
   const hold=capBatch?.capReview?.[t.id];
   const note=amount==null && hold?.[0] && hold[0]===t.securityId && capBatch.day===t.last &&
@@ -493,7 +498,7 @@ function drawQuote(t){
     '<div class="barPrice"><strong>'+price(dailyPrior?null:c)+'</strong><time id="barStamp"></time></div>'+
     '<span>'+move+'</span></div>'+
     '<div class="stats">'+metric(prefix+'开盘',field(o),cmp(o))+metric(prefix+'最高',field(h),cmp(h))+metric(prefix+'最低',field(l),cmp(l))+
-    (verified?metric(verified.factor===1?'上日比较价':'合股比较价',verified.value,'',warning):
+    (verified?metric(verified.preciseClose?'精确比较价':verified.factor===1?'上日比较价':'合股比较价',verified.value,'',warning):
       metric(cycle.previous,price(pc),'','前一根'+cycle.unit+'K收盘价'))+
     metric(prefix+'成交量',volume(v),'',v==null?'指数不提供成交量':volume(v)+'股'+volumeNote)+cap+'</div>';
   $('quote').title='最新'+cycle.unit+'线 '+barDates(r)+(isIndex(t)?'':' · 美元')+(warning?' · '+warning:'');
@@ -607,7 +612,8 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     const raw=entry.reply.rows,daily=view.verifiedVolume(base,raw,capBatch,catalogVersion,identityRevision);
     if(t.previewRow&&raw.at(-1)?.[4]!==base.close)throw Error('收盘预览与历史基准不一致');
     shown.volumeDay=daily!==raw?capBatch.volumeDay:null;
-    const rows=view.series(preview?[...daily,t.previewRow]:daily,ledger,mode,adjustedDaily);
+    const extension=t.previewRow?(t.previewRows||[t.previewRow]):[];
+    const rows=view.series(preview?[...daily,...extension]:daily,ledger,mode,adjustedDaily);
     view.compare(shown,rows,mode);
     $('adjustTools').hidden=isIndex(t);
     $('eventsOpen').disabled=false;
@@ -629,7 +635,7 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     chart.install(shown,rows,entry.reply);showConflict();drawQuote(shown);drawList();
     if(chart.rows.length)valuations?.install(t,catalogVersion,catalogRevision,window.asof,
       conflictDay===t.last&&conflicts.has(t.id)||priorCloseOnly(t),ledger);
-    minutes?.install(t,t.previewRow?[...raw,t.previewRow]:raw,ledger);
+    minutes?.install(t,t.previewRow?[...raw,...extension]:raw,ledger);
     if(!chart.rows.length){
       const pending=(view.laterGap??view.laterPrior)?.(shown,window.asof);
       $('notice').textContent=pending&&view.missingDay?.(shown,pending)?view.gapText(shown,pending)+'。':
@@ -992,10 +998,20 @@ async function refreshCatalog(initial=false,options,update){
        preview.baseIdentity!==payload.identityRevision||preview.baseVersion!==payload.version||
        !Number.isSafeInteger(preview.version)||preview.version<=payload.version||!preview.rows||
        typeof preview.rows!=='object'||Array.isArray(preview.rows)))throw Error('收盘预览与正式行情版本不符');
+    let extend;
+    if(preview?.trail!==undefined){
+      if(typeof view.closingSeries!=='function'||typeof chart.isPreviewBar!=='function'||
+         typeof window.marketSessions?.previewDay!=='function')
+        throw Error('收盘预览组件版本不一致，请确认修改已保存后整页刷新并重新登录');
+      extend=view.closingSeries(preview,payload.marketHours);
+    }
     const nextVolumeRevision=payload.volumeRevision||0;
     if((payload.identityRevision&&(!basis||basis.version!==payload.version||basis.identityRevision!==payload.identityRevision))||
        (payload.priorRevision||'')!==(basis?.priorRevision||'')||
        (update&&(update.priorRevision||'')!==(payload.priorRevision||''))||
+       (update?.cloud&&(update.cloud.revision!==payload.cloudRevision||update.version!==payload.version||
+         (update.day&&update.day!==payload.asof)||(update.preview?.day||'')!==(preview?.day||'')||
+         update.preview?.version!==preview?.version))||
        (!publishedTerminal&&update?.volumeRevision!=null&&update.volumeRevision!==nextVolumeRevision)||
        (payload.cloudRevision&&[basis,marketCaps].some(x=>x&&x.cloudRevision!==payload.cloudRevision))){
       throw Error('行情目录和复权基准正在更新');
@@ -1022,7 +1038,7 @@ async function refreshCatalog(initial=false,options,update){
       t.pct=change(t.close,t.prev);t.en=normal(t.name);t.code=normal(t.symbol);t.labels=names.map(normal);
       view.apply(t,basis?.quotes[t.id],builtMode);
       t.rank=PRIORITY.includes(t.id)?PRIORITY.indexOf(t.id):names.length?100:500;
-      const display=preview?view.closingItem(t,preview):t;
+      const display=extend?extend(t):preview?view.closingItem(t,preview):t;
       if(display.previewMove)moves++;
       byId.set(t.id,display);
     }
@@ -1039,7 +1055,8 @@ async function refreshCatalog(initial=false,options,update){
     if(changedIds.length)notify('证券身份已变更或缺少绑定，原自选或记录已隔离 · '+changedIds.map(k=>k.slice(2)).join(' '));
     // Attaching this account may have imported a different legacy price mode.
     updateReturns(builtMode);
-    // Preserve the status already rendered for this exact market refresh.
+    // A cloud status and its validated catalog must become visible together.
+    if(update?.cloud)updatePanel.render(update);
     // A separate catalog read has no evidence about the close verification.
     if(!payload.identityRevision||update?.day!==payload.asof||update?.version!==payload.version||
        (catalogRevision&&update?.cloud?.revision!==catalogRevision)){
@@ -1139,19 +1156,21 @@ const updatePanel=createUpdatePanel({
   }
 });
 async function applyMarketUpdate(u,live,options){
-  updatePanel.render(u);
   const changed=catalogVersion>=0&&(u.version!==catalogVersion||(catalogRevision&&u.cloud?.revision!==catalogRevision)||
       (u.priorRevision||'')!==priorRevision||
       (u.volumeRevision!=null&&u.volumeRevision!==volumeRevision)||
       previewDay!==(u.preview?.day||'')||
       (u.basisRevision&&u.basisRevision!==basisRevision)||
       (u.identityRevision&&u.identityRevision!==identityRevision));
+  if(!changed||!u.cloud)updatePanel.render(u);
   if(changed){
+    // Retire stale results immediately, even if the catalog download fails.
+    if(u.cloud&&u.overdue&&u.screening?.stale){
+      $('syncPicks').dataset.final='false';
+      $('syncPicks').textContent='上次选股结果已过期，等待核验';
+      window.dispatchEvent(new CustomEvent('screen-overdue',{detail:u.error}));
+    }
     await refreshCatalog(false,options,u);
-    // market-ready joins this in-flight check. Present the newly validated
-    // counts now, only if the original status still names this publication.
-    if(live()&&u.preview&&previewDay===u.preview.day&&catalogRevision===(u.cloud?.revision||''))
-      updatePanel.render(u);
   }
   else if(chartPending&&chartPending===selected)await select(selected,false,true,false,options);
   else if(catalogVersion>=0&&!u.running&&u.capRevision!=null&&

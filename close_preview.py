@@ -1,4 +1,4 @@
-"""One unadjusted session over a frozen, authenticated market publication."""
+"""Verified unadjusted sessions over a frozen, authenticated market publication."""
 from decimal import Decimal, ROUND_HALF_UP
 import logging
 import re
@@ -13,9 +13,11 @@ import daily_store as store
 from daily_sources import market_file
 import gap_reasons
 from listing_continuity import SLBT
+from market_paths import DATA
 from market_sessions import calendar, DELAY
 from market_snapshot import encode
 import preview_nasdaq
+import preview_trail
 from quote_identity import valid_print
 from screen_inputs import quality
 import security_master as ids
@@ -115,25 +117,39 @@ def _split(snapshot, day, base, key, row, review, comparison):
         return None
 
 
+def _dates(base, day, now, before):
+    sessions, latest, _ = calendar(base, now)
+    days = list(sessions)
+    deadlines = before["update"].get("deadlines")
+    required = [[d, int((sessions[d] + DELAY).timestamp())] for d in days[1:]]
+    if (latest != day or len(days) < 2 or days[0] != base or days[-1] != day
+            or not isinstance(deadlines, list) or deadlines[:len(required)] != required
+            or (len(deadlines) > len(required) and deadlines[len(required)][1] <= now.timestamp())):
+        raise ValueError("收盘预览必须与正式行情后的交易日历逐日一致")
+    return days
+
+
 def build(snapshot, status, pending, before, now, *, moves=True, when_issued=True):
-    """No bridging missed days or silently moving the official as-of date."""
+    """No skipping missing sessions or silently advancing the adjusted market."""
     base, day = before.get("asof"), pending.day
     previous = before.get("closing", {})
+    previous_day = previous.get("day", day)
     original = previous.get("baseSource", before.get("source", ""))
     if (not base or before.get("layout") != 2 or not re.fullmatch("[a-f0-9]{40}", original)
             or not base <= pending.through < day or not day == snapshot.asof == status["day"]
             or snapshot.directory_day != day or snapshot.version <= before["version"]
-            or previous.get("version", 0) > snapshot.version
-            or previous.get("step", 0) > status["step"] or status["step"] not in range(1, 5)):
+            or previous_day > day or previous.get("version", 0) > snapshot.version
+            or previous.get("ledgerThrough", "") > pending.through
+            or (previous_day < day and previous.get("version", 0) == snapshot.version)
+            or (previous_day == day and previous.get("step", 0) > status["step"])
+            or type(status["step"]) is not int or status["step"] not in range(1, 5)):
         raise ValueError("无法将收盘预览与正式行情匹配")
-    sessions, latest, _ = calendar(base, now)
-    deadlines = before["update"].get("deadlines")
-    if (latest != day or list(sessions) != [base, day] or not deadlines
-            or deadlines[0] != [day, int((sessions[day] + DELAY).timestamp())]):
-        raise ValueError("预览只允许紧邻正式行情且已经到期的交易日")
-    prior_day, prior = ids.directory(snapshot.dbfile, base, exact=True)
+    days = _dates(base, day, now, before)
+    anchor = days[-2]
+    prior_day, prior = ids.directory(snapshot.dbfile, anchor, exact=True)
     review = close_review.current(snapshot, day)
-    if (prior_day != base or review.get("step") != status["step"]
+    if (prior_day != anchor or review.get("step") != status["step"]
+            or review.get("checked", 0) < previous.get("checked", 0)
             or review.get("identity") != snapshot.issue_stamp):
         raise ValueError("预览缺少相邻交易日证券目录或当日核验记录")
     excluded = set(close_review.conflicts(review)) | set(review.get("empty", ()))
@@ -142,36 +158,54 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
         checked = db.execute("SELECT max(seq) FROM bars WHERE day=? AND ticker LIKE 's:%'", (day,)).fetchone()[0]
         if checked != review.get("seq"):
             raise ValueError("当日日线已变化，等待重新核验")
-        qualified = _when_issued(db, snapshot, prior, base, before["version"], day, review) if when_issued else ()
+        cutoff = before["version"] if anchor == base else snapshot.version
+        qualified = _when_issued(db, snapshot, prior, anchor, cutoff, day, review) if when_issued else ()
         table = store.snapshot_bars(db, snapshot)
         for row in db.execute(f"""SELECT ticker,day,open,high,low,close,volume,source FROM {table} AS b
                                 WHERE day=? AND seq>? AND seq<=? AND NOT EXISTS (
                                   SELECT 1 FROM bars AS late WHERE late.ticker=b.ticker
-                                  AND late.day<b.day AND late.seq>?) ORDER BY ticker""",
-                              (day, before["version"], snapshot.version, before["version"])):
+                                  AND late.day<=? AND late.seq>? AND late.seq<=?) ORDER BY ticker""",
+                              (day, before["version"], snapshot.version, base, before["version"], snapshot.version)):
             if row[0] not in excluded:
-                record = _row(snapshot, store.DailyBar(*row), prior, base, pending.quotes, qualified)
+                record = _row(snapshot, store.DailyBar(*row), prior, anchor, pending.quotes, qualified)
                 if record:
                     rows[row[0]] = record
+    trail = []
+    if anchor != base:
+        root = (getattr(snapshot, "data_dir", None) or DATA) / "screening"
+        rows, trail = preview_trail.reconstruct(snapshot, before, days, rows, root=root)
+        if ([entry["day"] for entry in trail] != days[1:-1]
+                or any(entry["rows"].keys() != rows.keys() for entry in trail)):
+            raise ValueError("收盘预览缺少连续的历史日线")
     stocks = sum(key.startswith("s:") for key in rows)
     if not stocks:
         raise ValueError("没有可核实身份并连续成交的股票日线")
     packet = dict(day=day, baseDay=base, baseVersion=before["version"], baseIdentity=before["identity"],
                   version=snapshot.version, rows=rows)
+    if trail:
+        packet["trail"] = trail
     if moves:
         coverage = gap_reasons.coverage(status)
         if coverage:
             packet["coverage"] = coverage
         try:
-            verified = preview_nasdaq.moves(snapshot, day, base, rows, review, split=_split)
+            precise = {}
+            # Only a single-day comparison uses the frozen publication itself.
+            # An intermediate anchor is already projected in this packet's trail.
+            verified = preview_nasdaq.moves(snapshot, day, anchor, rows, review, split=_split, precise=precise,
+                                            frozen=before if anchor == base else None)
         except (OSError, ArithmeticError, ValueError, KeyError, TypeError, sqlite3.Error, duckdb.Error) as exc:
             logging.getLogger("daily").warning("收盘涨跌证据不可用，保留逐股日线 (%s)", type(exc).__name__)
         else:
             if verified:
                 packet["moves"] = verified
+            if precise:
+                packet["preciseMoves"] = precise
     payload = blocks.frame({"bars": blocks.pack(encode(packet))})
     summary = dict(day=day, baseDay=base, baseSource=original, step=status["step"],
                    version=snapshot.version, stocks=stocks, indices=len(rows) - stocks,
                    stages=status["stages"], checked=review["checked"],
                    ledgerThrough=pending.through, digest=blocks.digest(payload))
+    if trail:
+        summary["trail"] = days[1:-1]
     return summary, payload, review

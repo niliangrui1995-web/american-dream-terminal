@@ -219,8 +219,8 @@ function sameJSON(a,b) {
     keys.every(k=>Object.hasOwn(b,k) && sameJSON(a[k],b[k]));
 }
 
-// A preview can only add one session to the existing immutable market. It
-// can neither replace the directory or prices nor turn on an old screen.
+// A delayed ledger can leave several raw sessions over an immutable market.
+// The exact intervening calendar is fixed by the existing published schedule.
 function validClosing(old,info,active) {
   const p=info.closing, prior=old?.info.closing;
   if (!Object.hasOwn(info,"closing"))
@@ -228,8 +228,11 @@ function validClosing(old,info,active) {
   if (!p||!old||info.layout!==2||!hashPattern.test(p.digest)||p.digest!==active.closing||
       !/^[a-f0-9]{40}$/.test(info.source)||!/^[a-f0-9]{40}$/.test(p.baseSource)||
       p.baseSource!==(prior?.baseSource||old.info.source)) return false;
-  const now=Math.floor(Date.now()/1000),[due,next]=old.info.update.deadlines||[];
-  if (!due||p.day!==due[0]||due[1]>now||(next&&next[1]<=now)||p.baseDay!==info.asof||
+  const now=Math.floor(Date.now()/1000);
+  const elapsed=(old.info.update.deadlines||[]).filter(([,time])=>time<=now);
+  const due=elapsed.at(-1),trail=Object.hasOwn(p,"trail")?p.trail:[];
+  if (!due||p.day!==due[0]||p.baseDay!==info.asof||
+      !Array.isArray(trail)||trail.length!==elapsed.length-1||trail.some((day,i)=>day!==elapsed[i][0])||
       !/^\d{4}-\d\d-\d\d$/.test(p.ledgerThrough)||p.ledgerThrough<info.asof||p.ledgerThrough>=p.day||
       !Number.isSafeInteger(p.step)||p.step<1||p.step>4||!Number.isSafeInteger(p.version)||
       p.version<=info.version||!Number.isSafeInteger(p.stocks)||p.stocks<1||
@@ -238,7 +241,9 @@ function validClosing(old,info,active) {
       !Array.isArray(p.stages)||p.stages.length!==4||p.stages[0]?.at!==due[1]||
       !p.stages.every((s,i)=>typeof s?.name==="string"&&Number.isSafeInteger(s.at)&&
         (!i||s.at>p.stages[i-1].at)&&(i>=p.step||s.at<=p.checked))||
-      (prior&&(p.step<prior.step||p.version<prior.version||p.ledgerThrough<prior.ledgerThrough))) return false;
+      (prior&&(p.day<prior.day||p.version<prior.version||p.checked<prior.checked||
+        p.ledgerThrough<prior.ledgerThrough||
+        (p.day===prior.day?p.step<prior.step:p.version===prior.version||p.digest===prior.digest)))) return false;
   const baseInfo=({closing,source,...rest})=>rest;
   const baseBlocks=({closing,site,...rest})=>rest;
   return sameJSON(baseInfo(info),baseInfo(old.info))&&sameJSON(baseBlocks(active),baseBlocks(old.active));

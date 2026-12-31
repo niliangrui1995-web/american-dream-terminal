@@ -611,6 +611,32 @@ test('a legacy action cutoff cannot turn a raw closing preview into a historical
     assert.equal(decode(history,stock,base,rows,ledger).base.previous,.15);
   }
 });
+test('every day of a preview chain blocks prior-close inference, not post-market or confirmed history',()=>{
+  const [,base,middle,last,future]=model.calendar(
+    ['2026-12-28','2026-12-29','2026-12-30','2026-12-31','2027-01-04'].map(d=>hours(d)));
+  const previewRows=[[middle.day,3.4,3.5,3.3,3.36,99,'tencent_close',false],
+    [last.day,3.3,3.7,3.2,3.696,132,'tencent_close',false]];
+  const stock={...t,previewRow:previewRows[1],previewRows,last:last.day,quoteDay:last.day,close:3.696,
+    pair:[last.day,3.696,null,null,'pending']};
+  const bars=[[base.previous,.15,.15,.15,.15,20],[base.day,.16,.16,.16,.16,30],...previewRows];
+  const ledger={through:last.day,events:[],blocked:[]};
+  const recent=reply([[base.open,.16],[middle.open-60,3.2],[middle.open,3.4],[middle.close+60,3.52],
+    [last.open,3.3],[last.close+60,3.72]],{regularTime:last.close,previous:3.36},'recent',last.end);
+  assert.equal(decode(recent,stock,base,bars,ledger).base.previous,.15);
+  for(const [day,prior,c] of [[middle,.16,3.36],[last,3.36,3.696]]){
+    const direct=reply([[day.open,3.4],[day.close+60,c+.01]],{regularTime:day.close,previous:prior},'yahoo',day.end);
+    for(const feed of [recent,direct]){
+      const result=decode(feed,stock,day,bars,ledger);
+      assert.equal(result.base.previous,null);
+      assert.equal(result.summaries.regular.pct,null);
+      assert.equal(result.summaries.pre.pct,null);
+      assert.equal(result.summaries.post.ref,c);
+    }
+  }
+  const next=reply([[future.open,3.75]],{regularTime:future.open,previous:3.696},'yahoo',future.open+1);
+  assert.equal(decode(next,stock,future,bars,ledger).base.previous,3.696);
+});
+
 test('a preview cannot compare across a split even when the live feed repeats the old close',()=>{
   const [base,day]=model.calendar([hours('2026-12-29'),hours('2026-12-30')]);
   const previewRow=[day.day,3.29,3.29,3.17,3.17,1000,'tencent',false];

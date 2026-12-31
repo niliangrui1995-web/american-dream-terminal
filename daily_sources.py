@@ -1,5 +1,6 @@
 """Daily-only price adapters. Dates are US exchange dates, never PC-local dates."""
 
+from contextlib import contextmanager
 import csv
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -23,6 +24,7 @@ from security_master import SEC, clean, issue_id, parse_listings, parse_sec
 
 UTC = timezone.utc
 LOG = logging.getLogger("feeds")
+BAD_RESPONSE_LIMIT = 8
 CBOE = set(
     (
         "XSP VIX VIX1D VIX9D VIX3M VIX6M VIX1Y VXN RVX VXD VXAPL VXAZN VXIBM VXGS VXGOG "
@@ -51,6 +53,10 @@ class Paused(Exception):
 
 class Unavailable(Exception):
     pass
+
+
+class BatchDeferred(Unavailable):
+    """No request was sent after consecutive unusable replies in this pass."""
 
 
 def fetch_ciks(client):
@@ -475,6 +481,7 @@ class Feeds:
         self.next_time = {}
         self.attempts = 0
         self.failures = {}
+        self.bad_responses = {}
         self.blocked = set()
         self.closing_batches = []
         self.rejected_quotes = set()
@@ -484,6 +491,31 @@ class Feeds:
 
     def close(self):
         self.client.close()
+
+    def batch_deferred(self, name, venue):
+        return name in self.blocked or self.bad_responses.get((name, venue), 0) >= BAD_RESPONSE_LIMIT
+
+    @contextmanager
+    def _batch_response(self, name, venue, url):
+        # A successful HTTP status can still be a denial page. Count only
+        # failed requests or broken envelopes, never per-stock validation.
+        if venue is None:
+            # Index and bounded raw/correction lookups have their own limits.
+            yield self.get(name, url)[0]
+            return
+        if self.batch_deferred(name, venue):
+            raise BatchDeferred(name)
+        key = name, venue
+        try:
+            data, _ = self.get(name, url)
+            yield data
+        except (Unavailable, ValueError, RecursionError) as exc:
+            self.bad_responses[key] = self.bad_responses.get(key, 0) + 1
+            if isinstance(exc, Unavailable):
+                raise
+            raise Unavailable(name + "应答格式异常") from None
+        else:
+            self.bad_responses.pop(key, None)
 
     def get(
         self, name, url, *, headers=None, delay=0.42, limit=1_048_576, modified=None, require_range=False,
@@ -595,9 +627,11 @@ class Feeds:
         if not mapping:
             return [], set()
         query = ",".join("us" + code for code in mapping)
-        data, _ = self.get("腾讯收盘", "https://qt.gtimg.cn/q=" + query)
-        if not data.lstrip().startswith((b"v_us", b"v_pv_none_match")):
-            raise Unavailable("收盘字段格式不符")
+        markets = {getattr(issues[key], "exchange_code", "") or "" for key in mapping.values()}
+        venue = markets.pop() if len(markets) == 1 else "mixed"
+        with self._batch_response("腾讯收盘", venue, "https://qt.gtimg.cn/q=" + query) as data:
+            if not data.lstrip().startswith((b"v_us", b"v_pv_none_match")):
+                raise Unavailable("收盘字段格式不符")
         result = parse_quotes(data, close, mapping, issues=issues, rejected=self.rejected_quotes,
                               archived=archived, unanswered=self.unanswered_quotes)
         # Never replace the archived counterexample with the rejected line.
@@ -635,29 +669,29 @@ class Feeds:
             end, count = (date.fromisoformat(day) + timedelta(days=1)).isoformat(), 2
         url = (f"https://web.ifzq.gtimg.cn/appstock/app/{route}?"
                f"param=us{quote(code)},day,{day},{end},{count},{mode}")
-        data, _ = self.get("腾讯日线", url)
-        if current is not None and not data:
-            raise Unavailable("日线补报核对缺少当日应答")
-        if not data:
-            if key.startswith("s:") and not raw:
-                raise Unavailable("个股日线请求缺少应答")
-            return []
+        venue = exchange if key.startswith("s:") and not raw and current is None else None
+        with self._batch_response("腾讯日线", venue, url) as data:
+            if not data:
+                if current is not None:
+                    raise Unavailable("日线补报核对缺少当日应答")
+                if key.startswith("s:") and not raw:
+                    raise Unavailable("个股日线请求缺少应答")
+                return []
+            reply = (json.loads(data, object_pairs_hook=unique_fields, parse_float=Decimal)
+                     if current is not None else json.loads(data))
+            if (not isinstance(reply, dict) or not isinstance(reply.get("data"), dict)
+                    or type(reply.get("code")) is not int or reply["code"] != 0):
+                if current is not None:
+                    raise Unavailable("日线补报核对应答不完整")
+                if key.startswith("s:") and not raw:
+                    raise Unavailable("个股日线请求失败或响应结构异常")
+                return []
         if current is not None:
-            reply = json.loads(data, object_pairs_hook=unique_fields, parse_float=Decimal)
-            if (not isinstance(reply, dict) or type(reply.get("code")) is not int or reply["code"] != 0
-                    or not isinstance(reply.get("data"), dict)):
-                raise Unavailable("日线补报核对应答不完整")
             bars = parse_kline(reply, key, code, day, issue=issue, current=current, raw=raw)
             listing = reply["data"]["us" + code]
             if not bars and listing.get("day", []) != []:
                 raise ValueError("补报核对发现不可用的原始日线")
             return bars
-        reply = json.loads(data)
-        if (not isinstance(reply, dict) or not isinstance(reply.get("data"), dict)
-                or type(reply.get("code")) is not int or reply["code"] != 0):
-            if key.startswith("s:") and not raw:
-                raise Unavailable("个股日线请求失败或响应结构异常")
-            return []
         listing = reply["data"].get("us" + code)
         if not isinstance(listing, dict):
             return []

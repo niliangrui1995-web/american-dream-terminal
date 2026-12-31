@@ -10,6 +10,7 @@ from daily_sources import unique_fields
 from listing_continuity import AWP, SLBT
 import market_cap
 from market_sessions import calendar
+import preview_precision
 import security_master as ids
 
 
@@ -115,7 +116,7 @@ def _move(snapshot, day, base, key, row, review, quote, split):
     return [sid, prior, float(comparison), close, float(delta), float(pct), factor]
 
 
-def moves(snapshot, day, base, rows, review, *, split=None):
+def moves(snapshot, day, base, rows, review, *, split=None, precise=None, frozen=None):
     """Return corroborated changes only. Missing evidence never suppresses a source bar."""
     try:
         if (snapshot.asof != day or snapshot.directory_day != day or review.get("identity") != snapshot.issue_stamp
@@ -124,8 +125,13 @@ def moves(snapshot, day, base, rows, review, *, split=None):
         quotes, captured = _verified(snapshot, day, base)
         if not quotes:
             return {}
-        receipts = review.get("screenReceipts", {})
-        path = close_review.late_path(market_cap._root(snapshot), day)
+        saved = review.get("screenReceipts", {})
+        if not isinstance(saved, dict):
+            return {}
+        receipts = {k: r for k, r in saved.items() if isinstance(r, dict)}
+        rejected = saved.keys() - receipts.keys()
+        root = market_cap._root(snapshot)
+        path = close_review.late_path(root, day)
         entries = close_review.late_entries(close_review.read_late(path), day, receipts) if path.is_file() else {}
         result, observations = {}, {}
         for key, row in rows.items():
@@ -139,7 +145,41 @@ def moves(snapshot, day, base, rows, review, *, split=None):
             if move:
                 result[key] = move
                 observations[key] = (float(move[3]), int(quote["volume"]))
-        fresh = close_review.current_observations(observations, captured, entries, receipts, lambda k: rows[k][0])
-        return {key: result[key] for key in fresh}
+        if precise is not None:
+            unresolved = (rows.keys() & quotes.keys()) - result.keys()
+            exact = preview_precision.matched(snapshot, day, base, rows, review, quotes, unresolved,
+                                              root=root, frozen=frozen)
+            extra = {}
+            for key, (prior, price) in exact.items():
+                try:
+                    # Both independent exact closes must match the Nasdaq
+                    # amount and percent. Only the original close is the UI anchor.
+                    candidate = list(rows[key])
+                    candidate[3], candidate[7] = prior, price
+                    move = _move(snapshot, day, base, key, candidate, review, quotes[key], None)
+                    if move:
+                        move[1] = rows[key][3]
+                        extra[key] = move
+                        observations[key] = (price, int(quotes[key]["volume"]))
+                except _ERRORS:
+                    continue
+        # A damaged observation must not withdraw every other verified move.
+        # The shared archive digest was checked above, before reading its rows.
+        fresh = observations.keys() - rejected
+        for key in fresh & (entries.keys() | receipts.keys()):
+            try:
+                if key in entries and not isinstance(entries[key], dict):
+                    fresh.discard(key)
+                    continue
+                entry, receipt = entries.get(key), receipts.get(key)
+                if ((key in entries and not entry) or (key in receipts and not receipt)
+                        or not close_review.current_observations(
+                            {key: observations[key]}, captured, {key: entry}, {key: receipt}, lambda k: rows[k][0])):
+                    fresh.discard(key)
+            except _ERRORS:
+                fresh.discard(key)
+        if precise is not None:
+            precise.update({key: extra[key] for key in extra if key in fresh})
+        return {key: result[key] for key in result if key in fresh}
     except _ERRORS:
         return {}
