@@ -22,7 +22,7 @@ import requests
 
 import close_review
 import daily_store as store
-from daily_sources import ET, slbt_class_conflict, unique_fields
+from daily_sources import ET, listing_class_conflict, unique_fields
 from market_sessions import calendar, session_close
 import screen_data
 import security_master
@@ -104,7 +104,7 @@ def _same_listing(local, remote):
     if bool(screen_data.US_DEPOSITARY.search(local)) != bool(screen_data.US_DEPOSITARY.search(remote)):
         return False
     a, b = CLASS.search(local), CLASS.search(remote)
-    if b and ((a and a[0].casefold() != b[0].casefold()) or slbt_class_conflict(local, remote)):
+    if b and ((a and a[0].casefold() != b[0].casefold()) or listing_class_conflict(local, remote)):
         return False
     if " ".join(local.split()).casefold() == " ".join(remote.split()).casefold():
         return True

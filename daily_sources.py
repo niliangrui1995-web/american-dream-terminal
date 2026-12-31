@@ -17,7 +17,7 @@ import requests
 
 from closing_proof import SUFFIX
 from daily_store import DailyBar
-from listing_continuity import SLBT
+from listing_continuity import SLBT, SLGL
 from market_sessions import ET
 from security_master import SEC, clean, issue_id, parse_listings, parse_sec
 
@@ -122,22 +122,27 @@ _DESIGNATION = re.compile(r"\b(class|series) ([a-z]\d*|\d+)\b")
 _GENERIC_WORDS = frozenset("the inc corp corporation ltd limited co company group plc sa common class "
                            "shares holding holdings stock acquisition acquisitions".split())
 _SLBT_NAMES = (_issuer_name(SLBT.before), _issuer_name(SLBT.after))
-_SLBT_OTHER = re.compile(r"\b(?:class|series|warrants?|rights?|units?|preferred|ad[rs]s?|depositary)\b")
+_SLGL_NAMES = (_issuer_name(SLGL.before), _issuer_name(SLGL.after))
+_OTHER_ISSUE = re.compile(r"\b(?:class|series|warrants?|rights?|units?|preferred|ad[rs]s?|depositary)\b")
 
 
-def slbt_class_conflict(local, remote):
+def listing_class_conflict(local, remote):
+    name = _issuer_name(local)
+    # The Sol-Gel rename applies only to the unqualified ordinary shares.
+    if name in _SLGL_NAMES:
+        return bool(_OTHER_ISSUE.search(_issuer_name(remote)))
     # Before the conversion the local name had no class marker. In particular,
     # an explicit Class B must not pass on the issuer name alone.
-    if _issuer_name(local) not in _SLBT_NAMES:
+    if name not in _SLBT_NAMES:
         return False
     # Preserve Class A-1 etc. as distinct designations after punctuation folding.
     label = re.sub(r"\bclass a\b(?! \d)", "", _issuer_name(remote))
-    return bool(_SLBT_OTHER.search(label))
+    return bool(_OTHER_ISSUE.search(label))
 
 
 def _slbt_label(issue, day, label):
     """Bridge only the two complete names on the two verified trading dates."""
-    if slbt_class_conflict(issue.name, label):
+    if listing_class_conflict(issue.name, label):
         return None
     value = _issuer_name(label)
     if value not in _SLBT_NAMES or value == _issuer_name(issue.name):
@@ -187,6 +192,8 @@ def quote_matches(issue, day, key, code, suffix, label, *, english=""):
         english = _slbt_label(issue, day, english)
         if label is None or english is None:
             return False
+    elif key == SLGL.ticker and any(listing_class_conflict(issue.name, value) for value in (label, english)):
+        return False
     if _english_conflict(issue, label, english):
         return False
     # Tencent may supply a localized display label, not an English legal name.

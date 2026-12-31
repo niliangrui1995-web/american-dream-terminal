@@ -13,6 +13,7 @@ class Change:
     observed: str
     effective: str
     evidence: str
+    review_through: str = "2026-12-30"
 
 
 # The original fund (CUSIP 00302L207) retains the same ticker and shares.
@@ -42,15 +43,24 @@ SLBT = Change(
     2070534, 2070534, "2026-12-29", "2026-12-30",
     "https://www.sec.gov/Archives/edgar/data/2070534/000110465926140802/tm2632487d1_6k.htm",
 )
-CHANGES = (AWP, BEP, SLBT)
+# Nasdaq's 12/30 post-close edition already used the new name. A terminal
+# that retained the regular-hours edition will first see it on 12/31.
+# https://www.sec.gov/Archives/edgar/data/1684693/000117891326005937/zk2636739.htm
+SLGL = Change(
+    "s:SLGL", "Q", "Sol-Gel Technologies Ltd. - Ordinary Shares",
+    "Sol-Gel Therapeutics Ltd. - Ordinary Shares",
+    1684693, 1684693, "2026-12-30", "2026-12-31",
+    "https://www.sec.gov/Archives/edgar/data/1684693/000117891326005937/exhibit_99-1.htm",
+    review_through="2026-12-31",
+)
+CHANGES = (AWP, BEP, SLBT, SLGL)
 FIRST = "2026-12-24"
-LAST = "2026-12-30"
 
 
 def decisions(db, rule, latest, source, issue_id, *, pending_reason=""):
     """Prove a held transition or recheck its exact, already recorded decisions."""
     key = rule.ticker
-    if latest < rule.observed or pending_reason and latest > LAST:
+    if latest < rule.observed or pending_reason and latest > rule.review_through:
         return ()
     if not db.execute(
             "SELECT 1 FROM observations WHERE day=? AND ticker=? AND status=?",
@@ -73,19 +83,20 @@ def decisions(db, rule, latest, source, issue_id, *, pending_reason=""):
                o.observed_exchange,o.observed_cik
         FROM editions e LEFT JOIN observations o ON o.day=e.day AND o.ticker=?
         WHERE e.day BETWEEN ? AND ? OR e.day=? ORDER BY e.day
-    """, (key, FIRST, LAST, latest))
+    """, (key, FIRST, rule.review_through, latest))
     prior, holds = False, []
     for day, origin, observed_id, reason, seen, kind, market, issuer in rows:
         if (origin, observed_id, kind, market) != (source, sid, category, venue) or day < start:
             return ()
-        if day < rule.observed:
+        regular_hours = rule is SLGL and day == rule.observed and seen == rule.before
+        if day < rule.observed or regular_hours:
             if (reason, seen, issuer) != ("", rule.before, rule.old_cik):
                 return ()
             prior = True
         else:
             if (reason, seen, issuer) != (pending_reason, rule.after, rule.cik):
                 return ()
-            if day <= LAST:
+            if day <= rule.review_through:
                 holds.append((day, key, sid, sid, rule.effective, rule.evidence))
     # A future instance of the same name must never match a historical notice.
     if not prior or not holds or holds[0][0] not in (rule.observed, rule.effective):
