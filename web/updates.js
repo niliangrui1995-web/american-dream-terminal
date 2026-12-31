@@ -18,6 +18,12 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
   window.addEventListener('market-ready',()=>{
     for(const el of $('updateMenu').querySelectorAll('.gapRows button'))linkGap(el);
   });
+  function addSymbols(box,keys){
+    for(const key of keys){
+      const el=document.createElement('button');el.dataset.id=key;el.textContent=key.slice(2);
+      linkGap(el);box.append(el);
+    }
+  }
   function drawGaps(section,title,container,keys,text){
     $(section).hidden=!keys.length;
     if(!keys.length)$(section).open=false;
@@ -25,14 +31,53 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     const box=$(container), sig=keys.join(',');
     if(box.dataset.ids===sig)return;
     box.dataset.ids=sig;box.replaceChildren();
-    for(const key of keys){
-      const el=document.createElement('button');el.dataset.id=key;el.textContent=key.slice(2);
-      linkGap(el);box.append(el);
+    addSymbols(box,keys);
+  }
+  const reasons=[
+    ['unavailable','数据源请求失败或受限'],['conflict','价量、代码或零成交记录有分歧'],
+    ['positive','有成交回执，缺完整日线'],['prior','有成交量，CTA 仅有前收'],
+    ['identity','证券身份待核'],['invalid','报价或日线字段待核'],
+    ['unanswered','查过，未取得当日有效记录'],['pending','尚无核验结论']
+  ];
+  function symbols(keys){
+    return Array.isArray(keys)?[...new Set(keys.filter(k=>typeof k==='string'&&/^[si]:[^,\s]{1,64}$/.test(k)))]:[];
+  }
+  function renderMissing(keys,groups){
+    const box=$('gapGroups'),rest=new Set(keys);
+    const parts=[];
+    if(box&&groups&&keys.length){
+      for(const [name,label] of reasons){
+        const ids=symbols(groups[name]).filter(k=>rest.delete(k));
+        if(ids.length)parts.push([label,ids]);
+      }
     }
+    // Older publications lack a breakdown. Never hide an unassigned symbol.
+    const grouped=!!parts.length&&!rest.size;
+    if(box){
+      box.hidden=!grouped;
+      const sig=grouped?JSON.stringify(parts):'';
+      if(sig!==box.dataset.groups){
+        box.dataset.groups=sig;box.replaceChildren();
+        if(grouped)for(const [label,ids] of parts){
+          const section=document.createElement('details'),title=document.createElement('summary');
+          title.textContent=label+' · '+qty(ids.length);
+          const rows=document.createElement('div');rows.className='gapRows';
+          addSymbols(rows,ids);section.append(title,rows);box.append(section);
+        }
+      }
+    }
+    $('gapRows').hidden=grouped;
+    if(grouped){
+      $('syncGaps').hidden=false;
+      $('gapTitle').textContent='待补日线 · '+qty(keys.length)+' 个标的，按原因查看';
+      if($('gapRows').dataset.ids){$('gapRows').dataset.ids='';$('gapRows').replaceChildren()}
+    }else drawGaps('syncGaps','gapTitle','gapRows',keys,'暂无有效日线');
   }
   function renderPriorClose(u,keys){
-    const ids=Array.isArray(keys)?[...new Set(keys.filter(k=>typeof k==='string'&&/^s:[^,\s]+$/.test(k)))]:[];
-    if($('syncPriorClose'))drawGaps('syncPriorClose','priorCloseTitle','priorCloseRows',ids,'有成交量，CTA 仅有前收');
+    const shown=symbols(keys).filter(k=>k.startsWith('s:'));
+    if($('syncPriorClose'))drawGaps('syncPriorClose','priorCloseTitle','priorCloseRows',shown,'有成交量，CTA 仅有前收');
+    // Never attach preview verdicts to the older published catalog.
+    const ids=u.preview?[]:shown;
     const revision=u.cloud?.revision,identityRevision=u.identityRevision;
     const signature=ids.length?[u.day,u.version,revision,identityRevision,...ids].join(','):'';
     if(signature===priorSignature)return;
@@ -72,7 +117,7 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
       (fresh?(s.preliminary?['初选名单',...(s.waitingFor||[])].join(' · '):'正式名单已更新'):'等待当日选股数据');
     drawGaps('syncConflicts','conflictTitle','conflictRows',audit.conflicts||[],'日线价量待核查');
     renderPriorClose(u,audit.priorCloseOnly);
-    onConflicts(u.day,audit.conflicts||[]);
+    onConflicts(u.day,u.preview?[]:audit.conflicts||[]);
   }
   function showCloudSync(cloud){
     $('cloudPanel').hidden=false;
@@ -92,8 +137,15 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     if(preview){
       // The official catalog is deliberately unchanged. Never reuse its counts,
       // gaps, verdicts or timestamps for the next day's raw close.
-      u={...u,...preview,review:{},backlog:0,missingSymbols:[],emptySymbols:[],haltedSymbols:[],
-        message:'股票日 K 预览使用源行情。复权及更长周期截至 '+u.day};
+      const loaded=window.closingCoverage;
+      const same=loaded?.day===preview.day&&!!loaded?.revision&&loaded.revision===u.cloud?.revision;
+      const stats=same?loaded.stats:null,review=stats?.review;
+      const count=same&&Number.isSafeInteger(loaded.moves)&&loaded.moves>0&&loaded.moves<=preview.stocks?
+        qty(loaded.moves)+' 只股票已核对 Nasdaq 涨跌。':'';
+      u={...u,...preview,review:{priorCloseOnly:symbols(review?.priorCloseOnly),conflicts:symbols(review?.conflicts)},
+        backlog:0,missingSymbols:symbols(stats?.missingSymbols),gapReasons:stats?.gapReasons,
+        emptySymbols:symbols(stats?.emptySymbols),haltedSymbols:symbols(stats?.haltedSymbols),
+        message:count+'股票日 K 预览使用源行情。复权及更长周期截至 '+u.day};
     }
     const busy=u.running||u.queued, state=busy?'loading':u.phase;
     $('updates').dataset.phase=state;
@@ -114,7 +166,7 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('syncIndices').textContent=preview?qty(u.indices)+' 可预览':qty(u.indices)+' / '+qty(u.indexTotal);
     renderStages(u);
     $('retryRow').hidden=!u.retry;
-    drawGaps('syncGaps','gapTitle','gapRows',u.missingSymbols||[],'暂无有效日线');
+    renderMissing(symbols(u.missingSymbols),u.gapReasons);
     drawGaps('syncEmpty','emptyTitle','emptyRows',u.emptySymbols||[],'无成交记录');
     drawGaps('syncHalts','haltTitle','haltRows',u.haltedSymbols||[],'交易所确认全天停牌');
     $('checkNow').disabled=busy;
@@ -123,7 +175,7 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
       showCloudSync(u.cloud);
       if(u.overdue){
         $('updateState').textContent=preview?'等待复权':u.overdue==='market'?'行情过期':'核验超时';
-        if(preview)$('syncHint').textContent='检查与发布时间按当地时间显示。仅预览日期、证券身份和价量通过检查的日线。复权核验前不计算股票日涨跌，不沿用上一交易日的选股结果。';
+        if(preview)$('syncHint').textContent='检查与发布时间按当地时间显示。逐只核对日期、证券身份、价量和比较价。涨跌未核实的留空，缺项按计划复查。选股等待当日复权核验。';
         $('updates').setAttribute('aria-label',u.error);
         $('nextClose').parentElement.hidden=!u.next;
         if(u.screening?.stale)window.dispatchEvent(new CustomEvent('screen-overdue',{detail:u.error}));

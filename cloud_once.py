@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 from datetime import datetime, timezone
+import gzip
 import json
 import logging
 import os
@@ -23,6 +24,8 @@ from cloud_ledger import LedgerCache
 import close_preview
 import close_review
 import company_logos
+from corporate_actions import Actions
+import cta_review
 import daily_store as store
 from daily_update import DailyUpdater, calendar, checkpoints, recheck_absences
 from intraday import schedule as market_hours
@@ -34,8 +37,9 @@ from point_in_time import archived
 from price_basis import QuoteBasis, version as basis_version
 import screener
 import screen_publication
-from screen_data import read_json, save_json
+from screen_data import event_info, read_json, save_json
 from screen_service import ScreenService, quote_retry_due
+import volume_review
 
 USER_AGENT = "AmericanDreamTerminal/1.0 (daily sync; +https://github.com/niliangrui1995-web/american-dream-terminal)"
 LOG = logging.getLogger("once")
@@ -427,6 +431,25 @@ def prior_keys(state):
     return [history.get(f"h{i}", "") for i in range(blocks.HISTORY_PARTS)]
 
 
+def _preview_quotes(root, snapshot, day):
+    # Read the validated projection without migrating or refreshing the archive.
+    quotes = read_json(root / "closing_quotes" / (day + ".json"), {})
+    return volume_review.confirmed_quotes(snapshot, day, quotes)
+
+
+def _previous_packet(payload, when_issued):
+    """Remove only the two optional fields and any newly authorized CTA rows."""
+    packet = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    packet.pop("moves", None)
+    packet.pop("coverage", None)
+    if not when_issued:
+        for key in cta_review.WI:
+            row = packet["rows"].get(key)
+            if row and row[-1] == "cta_nyse":
+                del packet["rows"][key]
+    return blocks.frame({"bars": blocks.pack(encode(packet))})
+
+
 def publish_preview(sender, snapshot, status, pending, source, now):
     """Keep every official data block and screen frozen until a full run succeeds."""
     root = DATA / "screening"
@@ -435,7 +458,22 @@ def publish_preview(sender, snapshot, status, pending, source, now):
     if not source or "site" not in state["active"] or "api" not in state["active"]:
         raise ValueError("预览需要现有正式行情及已核实的代码版本")
     before = state["info"]
+    replay = pending is None
+    if replay:
+        active = before.get("closing")
+        if not active or not active.get("digest") or state["active"].get("closing") != active["digest"]:
+            raise ValueError("离线重打需要已发布的同日收盘预览")
+        day = status["day"]
+        pending = screener.ActionsPending(day, Actions(root).through, _preview_quotes(root, snapshot, day))
     preview, payload, review = close_preview.build(snapshot, status, pending, before, now)
+    if replay and preview != active:
+        # Reconstruct the exact old bytes, including the release before the
+        # two authenticated when-issued listings entered the preview.
+        when_issued = preview["stocks"] == active.get("stocks")
+        original, old_packet, _ = close_preview.build(
+            snapshot, status, pending, before, now, moves=False, when_issued=when_issued)
+        if original != active or _previous_packet(payload, when_issued) != old_packet:
+            raise ValueError("无法复现已发布的收盘预览，保留原版")
     info = dict(before, source=source, closing=preview)
 
     def validate():
@@ -443,6 +481,9 @@ def publish_preview(sender, snapshot, status, pending, source, now):
         if (snapshot.refreshed() is not snapshot or basis_version(root) != basis
                 or close_review.current(snapshot, pending.day) != review):
             raise ValueError("预览期间行情、复权或核验结果发生变化")
+        if replay and (_preview_quotes(root, snapshot, pending.day) != pending.quotes
+                or close_preview.build(snapshot, status, pending, before, now)[0] != preview):
+            raise ValueError("重打期间收盘凭据发生变化，保留原版")
 
     jobs = [("closing", payload, ""), ("site", blocks.site_block(), "")]
     result = upload(sender, state, info, jobs, validate=validate)
@@ -481,7 +522,16 @@ def _publish_once(sender, offline, deploy_site, now, phase):
     screener.strategies(DATA / "screening", require_private=True)
     # Download, validate and screen even if the edge is temporarily unreachable.
     phase.name = "update-and-screen"
-    snapshot, status, screen = update_once(Snapshot(), now, offline=offline,
+    snapshot = Snapshot()
+    if offline and deploy_site:
+        through = event_info(DATA / "screening" / "sources").get("through")
+        if through and through < screener.stock_day(snapshot):
+            phase.name = "rebuild-preview"
+            status = closed_status(snapshot, now)
+            progress = read_json(DATA / "updates" / "cloud-progress.json", {})
+            status["pendingReviews"] = progress.get("pendingReviews", {})
+            return publish_preview(sender, snapshot, status, None, source, now)
+    snapshot, status, screen = update_once(snapshot, now, offline=offline,
                                            cap_source=None if offline else sender.nasdaq_close)
     if isinstance(screen, screener.ActionsPending):
         if offline or not deploy_site:

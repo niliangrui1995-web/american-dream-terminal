@@ -780,6 +780,150 @@ test('preview displays only an anchored raw daily close, preserving verified his
   assert.deepEqual(errors,[]);
 });
 
+test('verified daily previews use Nasdaq percentage points in the card, list, ordering and crosshair only',async()=>{
+  const {ready,el,run,state,errors,log}=previewFixture(),packet=state.preview;
+  packet.stocks=2;
+  packet.rows['s:QA000'][7]=11.88061;
+  packet.rows['s:QA001'][0]='IDQA001';
+  packet.coverage={example:42};
+  packet.moves={
+    // At two display digits the unrounded return would read -0.99%, not -1.00%.
+    's:QA000':['IDQA000',12,12,11.88061,-.11939,-.995,1],
+    's:QA001':['IDQA001',12,12,14,2,16.667,1],
+    's:OTHER':['IDQA000',12,12,14,2,16.667,1]
+  };
+  await ready();
+  assert.deepEqual(JSON.parse(run('JSON.stringify(window.closingCoverage)')),
+    {day:packet.day,stats:packet.coverage,moves:2,revision:'current'});
+  const hover=i=>run('chart.describe({active:'+i+',enabled:[],hasVol:true,split:300,x:140,H:450,W:360,cursor:true,fmt:String})');
+  assert.equal(run('chart.previousClose(2)'),12);
+  assert.equal(run('chart.item.pct'),-.995);
+  assert.equal(run('chart.item.pair[2]'),null);
+  assert.equal(run('chart.item.pair[3]'),null);
+  assert.match(el('quote').innerHTML,/Nasdaq<\/small>-1\.00%/);
+  assert.match(el('quote').innerHTML,/上日比较价<\/small><b[^>]*>12\.00/);
+  assert.match(el('quote').title,/Nasdaq 涨跌 · 待复权.*-0\.995%/);
+  assert.doesNotMatch(el('barStamp').title,/暂不比较/);
+  assert.match(el('.listHead [data-key="pct"]').title,/Nasdaq 涨跌/);
+  hover(2);
+  assert.match(el('hover').innerHTML,/上日比较价.*12\.00.*涨跌额.*-0\.11939.*-1\.00%.*Nasdaq 涨跌 · 待复权/);
+  hover(1);
+  assert.doesNotMatch(el('hover').innerHTML,/Nasdaq|比较价/);
+  assert.match(el('hover').innerHTML,/\+20\.00%/);
+  run("query.value='QA000';renderResults();watch=['s:QA000','s:QA001'];drawList()");
+  for(const id of ['results','instruments'])assert.match(el(id).innerHTML,/Nasdaq 涨跌 · 待复权.*-1\.00%/);
+  const sort=()=>el('.listHead').onclick({target:{dataset:{key:'pct'}}});
+  sort();assert.equal(run('visibleIds[0]'),'s:QA001');
+  sort();assert.equal(run('visibleIds[0]'),'s:QA000');
+  for(const mode of ['source','backward','forward','preview']){
+    el('basis').value=mode;el('basis').onchange();
+    assert.equal(run('byId.get(selected).pct'),-.995);
+    assert.equal(run('chart.item.pct'),mode==='preview'?-.995:20);
+    assert.equal(run('chart.rows.length'),mode==='preview'?3:2);
+  }
+  for(const cycle of ['week','month','quarter','year','day']){
+    await el('cycles').onclick({target:{closest:()=>({dataset:{cycle}})}});
+    assert.equal(run('!!chart.dailyMove(chart.rows.length-1)'),cycle==='day');
+    assert.equal(run('chart.rows.at(-1)[4]'),cycle==='day'?11.88061:12);
+  }
+  // A new revision with a corrupt move keeps that stock's prices and volume.
+  run(`let shownCoverage;
+    const showStatus=updatePanel.render;
+    updatePanel.render=u=>{
+      showStatus(u);
+      if(u.preview&&u.cloud.revision===window.closingCoverage?.revision)shownCoverage=window.closingCoverage.moves;
+    }`);
+  packet.moves['s:QA000'][0]='reused';
+  state.revision='next';
+  const at=log.length;
+  await run('marketSync.check()');
+  for(const path of ['/api/update/status','/api/close-preview'])assert.equal(log.slice(at).filter(u=>u===path).length,1);
+  assert.equal(run('window.closingCoverage.moves'),1);
+  assert.equal(run('shownCoverage'),1);
+  assert.equal(run('window.closingCoverage.revision'),'next');
+  assert.equal(run('chart.previousClose(2)'),null);
+  assert.equal(run('chart.rows.at(-1)[5]'),195);
+  assert.equal(run('chart.item.pct'),null);
+  assert.equal(run('byId.get("s:QA001").pct'),16.667);
+  assert.match(el('barStamp').title,/暂不比较/);
+  hover(2);
+  assert.doesNotMatch(el('hover').innerHTML,/Nasdaq|比较价|-1\.00%/);
+  run("watch=['s:QA000','s:QA001'];drawList()");
+  assert.equal(run('visibleIds[0]'),'s:QA001');
+  await run("select('s:QA001',false)");
+  assert.match(el('quote').innerHTML,/Nasdaq<\/small>\+16\.67%/);
+  state.preview=null;
+  await run('marketSync.check()');
+  assert.equal(run('window.closingCoverage'),null);
+  assert.equal(run('chart.item.pct'),20);
+  assert.doesNotMatch(el('quote').innerHTML,/Nasdaq 涨跌|比较价/);
+  assert.deepEqual(errors,[]);
+});
+
+test('a stock missing from the preview keeps its dated historical card but never sorts on its prior return',async()=>{
+  for(const omitted of [true,false]){
+    const {ready,el,run,state,errors}=previewFixture();
+    if(omitted)delete state.preview.rows['s:QA001']; // Otherwise the row names an old security.
+    state.preview.moves={'s:QA000':['IDQA000',12,12,14,2,16.667,1],'s:QA001':['IDQA001',12,12,14,2,16.667,1]};
+    await ready();
+    run("watch=historyOrder=['s:QA001','s:QA000'];screenLists.set('pass',new Set(watch));sortBy='pct'");
+    for(const tab of ['watch','history','screen']){
+      for(const direction of [-1,1]){
+        run("tab='"+tab+"';direction="+direction+";drawList()");
+        assert.equal(run('visibleIds.join()'),'s:QA000,s:QA001');
+        assert.match(el('instruments').innerHTML,/\+16\.67%.*QA001.*2026-11-27.*末次/);
+        assert.doesNotMatch(el('instruments').innerHTML,/20\.00%/);
+      }
+    }
+    run("query.value='QA001';renderResults()");
+    assert.match(el('results').innerHTML,/2026-11-27.*末次.*12\.00.*末次/);
+    assert.doesNotMatch(el('results').innerHTML,/20\.00%/);
+    assert.equal(run("priorQuote({id:'i:TEST',category:'index',last:'2026-11-27',close:12,pct:20})"),null);
+    await run("select('s:QA001',false)");
+    assert.match(el('quote').innerHTML,/\+20\.00%/);
+    assert.equal(el('barStamp').textContent,'11/27 末次');
+    assert.equal(run('chart.rows.length'),2);
+    state.preview=null;
+    await run('marketSync.check()');
+    run("query.value='QA001';renderResults()");
+    assert.match(el('results').innerHTML,/\+20\.00%/);
+    assert.deepEqual(errors,[]);
+  }
+});
+
+test('SLBT daily preview names the split basis, with no scaling of stored candles or prior days',async()=>{
+  const {ready,el,run,state,errors}=previewFixture();
+  Object.assign(state.preview,{day:'2026-12-30',baseDay:'2026-12-29',rows:{
+    's:SLBT':['IDSLBT','2026-11-25',2,.16,3.4,3.42,3.2,3.36,6506,'tencent_close']
+  },moves:{'s:SLBT':['IDSLBT',.16,3.198,3.36,.162,5.066,20]}});
+  run(`const originalFetch=fetch;
+    fetch=async url=>{
+      const response=await originalFetch(url);
+      return {...response,json:async()=>{
+        const body=await response.json();
+        const day='2026-12-29';
+        if(url==='/api/instruments'){
+          body.asof=day;body.items=[{...body.items[0],id:'s:SLBT',symbol:'SLBT',name:'SLBT',last:day,close:.16,securityId:'IDSLBT'}];
+        }else if(url==='/api/quotes')body.quotes={'s:SLBT':[day,.16,.15,.15,'']};
+        else if(url.startsWith('/api/bars?')){
+          body.rows[0].fill(.15,1,5);body.rows[1][0]=day;body.rows[1].fill(.16,1,5);
+        }else if(url.startsWith('/api/actions?'))body.through=day;
+        return body;
+      }};
+    }`);
+  await ready();
+  assert.equal(run('chart.previousClose(2)'),3.198);
+  assert.equal(run('chart.previousClose(1)'),.15);
+  assert.equal(run('chart.rows[1][4]'),.16);
+  assert.equal(run('cache.get(selected).reply.rows[1][4]'),.16);
+  assert.match(el('quote').innerHTML,/\+0\.162.*\+5\.07%.*合股比较价<\/small><b[^>]*>3\.198/);
+  assert.match(el('barStamp').title,/20 股合 1 股.*3\.198/);
+  run('chart.describe({active:2,enabled:[],hasVol:true,split:300,x:60,H:460,W:320,cursor:true,fmt:String})');
+  assert.match(el('hover').innerHTML,/3\.198.*\+0\.162.*\+5\.07%.*20 股合 1 股/);
+  assert.doesNotMatch(el('quote').innerHTML,/2,?000\.00%/);
+  assert.deepEqual(errors,[]);
+});
+
 test('a mismatched close, security, date, volume or catalog revision cannot extend the series',async()=>{
   for(const [i,bad] of [[0,'old'],[1,'2020-01-01'],[2,4],[3,99],[4,0],[5,1],[6,20],[7,99],[8,0],[8,1.1]]){
     const {ready,run,state}=previewFixture();
@@ -863,6 +1007,56 @@ test('full Nasdaq halts are distinct from gaps and never carried into a preview'
   run('updatePanel.render('+JSON.stringify(update)+')');
   assert.equal(el('syncHalts').hidden,true);
   assert.equal(el('haltRows').dataset.ids,'');
+});
+
+test('daily reasons belong to one publication, never to the previous chart or a later preview',async()=>{
+  const {ready,el,run,state,errors}=previewFixture();
+  const packet=state.preview;
+  packet.moves={'s:QA000':['IDQA000',12,12,14,2,16.667,1]};
+  packet.coverage={
+    missingSymbols:['s:ERR','s:UNKNOWN','s:TRADE','s:WAIT'],
+    gapReasons:{positive:['s:TRADE'],unavailable:['s:ERR'],unanswered:['s:UNKNOWN'],identity:['s:WAIT']},
+    haltedSymbols:['s:HALT'],emptySymbols:['s:NONE'],
+    review:{priorCloseOnly:['s:OTHER'],conflicts:['s:DISPUTE']}
+  };
+  await ready();
+  const update={day:packet.baseDay,cloud:{revision:run('catalogRevision')},overdue:'market',
+    stocks:1,stockTotal:2,indices:0,indexTotal:0,
+    preview:{day:packet.day,stocks:1,indices:0,step:2},missingSymbols:['s:PREVIOUS'],
+    gapReasons:{unanswered:['s:PREVIOUS']},review:{priorCloseOnly:['s:QA000']}};
+  const render=()=>run('updatePanel.render('+JSON.stringify(update)+')');
+  render();
+  assert.match(el('syncNote').textContent,/1 只股票已核对 Nasdaq 涨跌/);
+  assert.match(el('gapTitle').textContent,/4 个标的/);
+  assert.match(el('syncHint').textContent,/缺项按计划复查/);
+  assert.equal(el('gapGroups').hidden,false);
+  const parts=el('gapGroups').children;
+  assert.equal(parts.length,4);
+  assert.match(parts[0].children[0].textContent,/数据源请求失败或受限/);
+  assert.deepEqual(parts.map(e=>e.children[1].children[0].textContent),['ERR','TRADE','WAIT','UNKNOWN']);
+  assert.equal(el('emptyRows').dataset.ids,'s:NONE');
+  assert.equal(el('haltRows').dataset.ids,'s:HALT');
+  assert.equal(el('conflictRows').dataset.ids,'s:DISPUTE');
+  assert.equal(el('priorCloseRows').dataset.ids,'s:OTHER');
+  assert.equal(run('conflicts.size'),0);
+  assert.equal(run('priorCloseOnly(chart.item)'),false);
+  update.cloud.revision='not-the-current-publication';
+  render();
+  assert.equal(el('syncGaps').hidden,true);
+  assert.equal(el('gapGroups').children.length,0);
+  assert.equal(el('emptyRows').dataset.ids,'');
+  assert.equal(el('priorCloseRows').dataset.ids,'');
+  assert.doesNotMatch(el('syncNote').textContent,/已核对 Nasdaq 涨跌/);
+  delete update.preview;
+  render();
+  assert.equal(el('gapGroups').hidden,false);
+  assert.equal(el('gapGroups').children[0].children[1].children[0].textContent,'PREVIOUS');
+  update.gapReasons={unanswered:['s:OTHER']};
+  render();
+  assert.equal(el('gapGroups').hidden,true);
+  assert.equal(el('gapRows').dataset.ids,'s:PREVIOUS');
+  assert.equal(el('gapRows').hidden,false);
+  assert.deepEqual(errors,[]);
 });
 
 test('CTA volume with prior close is distinct from gaps, conflicts, halts and empty sessions',async()=>{

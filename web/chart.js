@@ -271,9 +271,16 @@ class DailyChart{
     this.marketMarker=next;
     this.paintSoon();
   }
+  dailyMove(i){
+    const t=this.item;
+    return this.cycle==='day'&&!this.index&&t.previewMove&&t.pct!=null&&
+      i===this.rows.length-1&&t.previewRow?.[0]===this.rows[i][0]&&
+      t.last===this.rows[i][0]&&!this.priorSpan(i)?t.previewMove:null;
+  }
   previousClose(i){
     const prior=this.rows[i-1]?.[4],bar=this.rows[i];
-    if((this.item.previewRow&&!this.index&&this.item.last===bar[0])||this.priorSpan(i))return null;
+    if(this.item.previewRow&&!this.index&&this.item.last===bar[0])return this.dailyMove(i)?.reference??null;
+    if(this.priorSpan(i))return null;
     // Backward adjustment scales both prices, hiding their original float32
     // representation. Only reuse equality already checked against this pair.
     if(prior&&this.cycle==='day'&&i===this.rows.length-1&&this.item.pair&&
@@ -744,7 +751,7 @@ class DailyChart{
     const r=this.rows[active],latest=active===this.rows.length-1;
     const unverified=this.item.identityIssue||latest&&this.cycle==='day'&&this.item.pair&&this.item.pct==null;
     const prev=unverified?null:this.previousClose(active);
-    const pct=change(r[4],prev);
+    const move=this.dailyMove(active),pct=move?.pct??change(r[4],prev);
     const key=[this.item.id,this.cycle,this.start,this.n,active,enabled,split,W,H,hasVol,cursor,this.prefs.tooltip,!!mark].join('/');
     if(key===this.legendKey)return;
     this.legendKey=key;
@@ -765,7 +772,8 @@ class DailyChart{
     const note=this.dailyNote(active);
     if(this.index&&this.rows.slice(this.start,this.start+this.n).some(onlyClose))msg.push('含仅收盘点位');
     if(!this.index&&this.conflictWarning)msg.push(this.conflictWarning);
-    if(!this.index&&this.actionWarning)msg.push(this.actionWarning);
+    if(move)msg.push('收盘预览 · '+move.label);
+    else if(!this.index&&this.actionWarning)msg.push(this.actionWarning);
     const tip=$('hover');
     tip.hidden=!cursor||!this.prefs.tooltip;
     if(note&&tip.hidden&&(cursor||this.priorSpan(active)||this.laterPrior(active)||
@@ -789,9 +797,11 @@ class DailyChart{
         '<time>核验于 '+signalDate.format(new Date(signal[4]*1000))+' 美东</time></div>':'';
       tip.innerHTML='<header>'+cycleTitle(r,this.cycle)+(dates?' · '+r[9]+' 个交易日':'')+dates+'</header>'+
         ['开盘','最高','最低','收盘'].map((k,i)=>pair(k,i<3&&onlyClose(r)?'—':fmt(r[i+1]),prev==null?'':trend(priceDelta(r[i+1],prev)))).join('')+
+        (move?pair('上日比较价',move.value)+pair('涨跌额',move.net,trend(move.amount)):'')+
         pair('涨跌幅',percent(pct),trend(pct))+
         (this.index?'':pair('成交量',volume(r[5])))+
         (hasVol?pair('20'+unit+'均量',volume(this.volMA[active])):'')+
+        (move?'<small>'+move.label+'</small>':'')+
         (warning?'<small>'+warning+'</small>':'')+(note?'<small>'+note+'</small>':'')+signalInfo;
       const margin=W<550?8:16;
       const onLeft=x>(right+margin)/2;

@@ -11,6 +11,91 @@ const rows=[['2025-04-01',6.28,6.28,6.28,6.28,80],['2025-04-02',6.25,6.25,6.25,6
 const ledger={id:'s:X',securityId:'issue-A',events:[[1,1-.125/6.28,1,'cash','2025-04-02',.125]],revision:'b'};
 const pair=['2025-04-02',6.25,6.28,6.155,''];
 
+function closePreview({id='s:X',prior=25.1,close=24.85,baseDay='2026-12-29',day='2026-12-30'}={}){
+  const stock={...item(),id,last:baseDay,quoteDay:baseDay,close:prior,pair:[baseDay,prior,22,22,'']};
+  const packet={day,baseDay,rows:{[id]:[stock.securityId,stock.first,stock.count,prior,
+    close,close,close,close,25,'tencent_close']}};
+  const read=move=>view.closingItem(stock,{...packet,moves:{[id]:move}});
+  return {stock,packet,read};
+}
+
+test('逐股预览校验净额、原列百分点与同一证券，单只错误只隐藏涨跌',()=>{
+  const {stock,packet,read}=closePreview();
+  const move=['issue-A',25.1,25.1,24.85,-.25,-.996,1];
+  const t=read(move);
+  assert.equal(t.pct,-.996);
+  assert.equal(t.previewMove.reference,25.1);
+  assert.match(view.title(t,'forward'),/Nasdaq 涨跌.*待复权.*25\.10.*-0\.996%/);
+  assert.equal(t.pair[2],null);assert.equal(t.pair[3],null);
+  assert.equal(t.confirmed,stock);
+  assert.equal(stock.pct,undefined);
+  assert.equal(view.closingItem(stock,packet).pct,null);
+  assert.equal(read(null).pct,null);assert.equal(read(move.slice(1)).pct,null);
+  assert.equal(read([...move,1]).pct,null);
+  for(const [i,value] of [[0,'wrong'],[1,25],[2,25.10001],[3,24.86],[4,-.24999],
+    [5,-.995],[5,-.00996],[5,.996],[6,20],[6,1.00001],...[1,2,3,4,5,6].flatMap(j=>
+      [String(move[j]),NaN,Infinity,null,false,{}].map(v=>[j,v]))]){
+    const bad=move.slice();bad[i]=value;
+    const pending=read(bad);
+    assert.equal(pending.close,24.85);
+    assert.equal(pending.pct,null,i+' '+String(value));
+    assert.doesNotMatch(view.title(pending,'forward'),/Nasdaq/);
+  }
+  const flat=closePreview({prior:10,close:10});
+  assert.equal(flat.read(['issue-A',10,10,10,0,0,1]).pct,0);
+  assert.equal(flat.read(['issue-A',10,10,10,0,.0001,1]).pct,null);
+  const rounded=closePreview({prior:2000,close:2000.01});
+  assert.equal(rounded.read(['issue-A',2000,2000,2000.01,.01,.001,1]).pct,.001);
+  assert.equal(rounded.read(['issue-A',2000,2000,2000.01,.01,.00101,1]).pct,null);
+});
+
+test('仅 SLBT 指定的连续交易日可用合股后比较价，原始 K 线和正式基准不变',()=>{
+  const id='s:SLBT';
+  for(const prior of [.16,.1599]){
+    const {read,stock}=closePreview({id,prior,close:3.36});
+    const move=['issue-A',prior,3.198,3.36,.162,5.066,20];
+    const t=read(move),raw=[stock.last,prior,prior,prior,prior,50];
+    view.compare(t,[raw,t.previewRow],'source');
+    assert.equal(t.pct,5.066);
+    assert.equal(t.previewMove.reference,3.198);
+    assert.equal(t.confirmed.close,prior);
+    assert.equal(raw[4],prior);
+    assert.equal(t.pair[2],null);assert.equal(t.pair[3],null);
+    assert.match(view.title(t,'source'),/20 股合 1 股.*3\.198/);
+    for(const patch of [{id:'s:OTHER'},{day:'2026-12-31'},{baseDay:'2026-12-28'}]){
+      assert.equal(closePreview({id,prior,close:3.36,...patch}).read(move).pct,null);
+    }
+    assert.equal(read(['issue-A',prior,3.2,3.36,.16,5,20]).pct,null);
+    assert.equal(read(['issue-A',prior,prior,3.36,3.36-prior,(3.36-prior)/prior*100,1]).pct,null);
+  }
+  assert.equal(closePreview({id,prior:.1598,close:3.36}).read(['issue-A',.1598,3.198,3.36,.162,5.066,20]).pct,null);
+  assert.equal(closePreview({id,prior:.16,close:3.198}).read(['issue-A',.16,3.198,3.198,0,0,20]).pct,null);
+});
+
+test('额外涨跌不能绕过缺价、身份和原行校验，指数仍沿用原收盘比较',()=>{
+  const {stock,packet}=closePreview({prior:10,close:11});
+  packet.moves={[stock.id]:['issue-A',10,10,11,1,10,1]};
+  for(const field of ['priorCloseDays','missingTradeDays']){
+    for(const day of [stock.last,packet.day]){
+      const t={...stock,[field]:[day]};
+      assert.equal(view.closingItem(t,packet),t);
+    }
+  }
+  for(const patch of [{identityIssue:'待核'},{securityId:'other'},{quoteDay:'2026-12-28'}]){
+    const t={...stock,...patch};
+    assert.equal(view.closingItem(t,packet),t);
+  }
+  packet.rows[stock.id][8]=0;
+  assert.equal(view.closingItem(stock,packet),stock);
+  const t={...stock,id:'i:QA',category:'index',securityId:null,pair:null};
+  packet.rows[t.id]=[null,t.first,t.count,10,10,12,10,11,null,'mock'];
+  packet.moves[t.id]=[null,10,10,11,1,10.0001,1];
+  const index=view.closingItem(t,packet);
+  assert.equal(index.pct,10);
+  assert.equal(index.pair,null);
+  assert.doesNotMatch(view.title(index,'source'),/Nasdaq|待复权/);
+});
+
 test('市值仅匹配同日、同证券和同版行情，独立于价格复权',()=>{
   const t={...item(),last:'2025-04-02'};
   const batch={day:t.last,version:1,identityRevision:'id',source:'Nasdaq',caps:{'s:X':123456789}};

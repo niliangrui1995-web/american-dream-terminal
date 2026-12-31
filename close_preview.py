@@ -1,12 +1,21 @@
 """One unadjusted session over a frozen, authenticated market publication."""
+from decimal import Decimal, ROUND_HALF_UP
+import logging
 import re
+import sqlite3
+
+import duckdb
 
 import close_review
 import cloud_blocks as blocks
 import cta_review
 import daily_store as store
+from daily_sources import market_file
+import gap_reasons
+from listing_continuity import SLBT
 from market_sessions import calendar, DELAY
 from market_snapshot import encode
+import preview_nasdaq
 from quote_identity import valid_print
 from screen_inputs import quality
 import security_master as ids
@@ -76,7 +85,37 @@ def _row(snapshot, bar, prior, base, quotes, when_issued):
             bar.open, bar.high, bar.low, bar.close, volume, bar.source]
 
 
-def build(snapshot, status, pending, before, now):
+def _split(snapshot, day, base, key, row, review, comparison):
+    """Check the dated exchange notice without importing an action into the ledger.
+
+    https://www.nasdaqtrader.com/TraderNews.aspx?id=ECA2026-998
+    Both raw market files must agree with the listing's actual traded sessions.
+    """
+    if (key != SLBT.ticker or (base, day) != (SLBT.observed, SLBT.effective)
+            or review.get("step") not in (3, 4) or review.get("market") != "ready"):
+        return None
+    try:
+        current = snapshot.issues[key]
+        if (current.status or current.ticker != key or current.sid != row[0]
+                or current.name != SLBT.after or current.category != "equity_candidate"
+                or current.cik != SLBT.cik or current.exchange_code != SLBT.venue
+                or key not in ids.reviewed_continuity(snapshot.dbfile, day).get(base, ())):
+            return None
+        cache = snapshot.dbfile.parent / "incoming"
+        previous, = market_file(cache / (base + ".parquet"), base, [key])
+        latest, = market_file(cache / (day + ".parquet"), day, [key])
+        exact = Decimal(str(previous.close))
+        if (not previous.volume or not float(previous.volume).is_integer()
+                or Decimal(str(row[3])) not in (exact, exact.quantize(Decimal(".01"), rounding=ROUND_HALF_UP))
+                or comparison != exact * 20
+                or list(row[4:9]) != [latest.open, latest.high, latest.low, latest.close, latest.volume]):
+            return None
+        return 20
+    except (OSError, ArithmeticError, ValueError, KeyError, TypeError, sqlite3.Error, duckdb.Error):
+        return None
+
+
+def build(snapshot, status, pending, before, now, *, moves=True, when_issued=True):
     """No bridging missed days or silently moving the official as-of date."""
     base, day = before.get("asof"), pending.day
     previous = before.get("closing", {})
@@ -103,7 +142,7 @@ def build(snapshot, status, pending, before, now):
         checked = db.execute("SELECT max(seq) FROM bars WHERE day=? AND ticker LIKE 's:%'", (day,)).fetchone()[0]
         if checked != review.get("seq"):
             raise ValueError("当日日线已变化，等待重新核验")
-        when_issued = _when_issued(db, snapshot, prior, base, before["version"], day, review)
+        qualified = _when_issued(db, snapshot, prior, base, before["version"], day, review) if when_issued else ()
         table = store.snapshot_bars(db, snapshot)
         for row in db.execute(f"""SELECT ticker,day,open,high,low,close,volume,source FROM {table} AS b
                                 WHERE day=? AND seq>? AND seq<=? AND NOT EXISTS (
@@ -111,7 +150,7 @@ def build(snapshot, status, pending, before, now):
                                   AND late.day<b.day AND late.seq>?) ORDER BY ticker""",
                               (day, before["version"], snapshot.version, before["version"])):
             if row[0] not in excluded:
-                record = _row(snapshot, store.DailyBar(*row), prior, base, pending.quotes, when_issued)
+                record = _row(snapshot, store.DailyBar(*row), prior, base, pending.quotes, qualified)
                 if record:
                     rows[row[0]] = record
     stocks = sum(key.startswith("s:") for key in rows)
@@ -119,6 +158,17 @@ def build(snapshot, status, pending, before, now):
         raise ValueError("没有可核实身份并连续成交的股票日线")
     packet = dict(day=day, baseDay=base, baseVersion=before["version"], baseIdentity=before["identity"],
                   version=snapshot.version, rows=rows)
+    if moves:
+        coverage = gap_reasons.coverage(status)
+        if coverage:
+            packet["coverage"] = coverage
+        try:
+            verified = preview_nasdaq.moves(snapshot, day, base, rows, review, split=_split)
+        except (OSError, ArithmeticError, ValueError, KeyError, TypeError, sqlite3.Error, duckdb.Error) as exc:
+            logging.getLogger("daily").warning("收盘涨跌证据不可用，保留逐股日线 (%s)", type(exc).__name__)
+        else:
+            if verified:
+                packet["moves"] = verified
     payload = blocks.frame({"bars": blocks.pack(encode(packet))})
     summary = dict(day=day, baseDay=base, baseSource=original, step=status["step"],
                    version=snapshot.version, stocks=stocks, indices=len(rows) - stocks,

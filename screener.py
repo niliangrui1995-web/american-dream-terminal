@@ -25,7 +25,7 @@ import volume_review
 from price_basis import checked_plan
 import daily_store as store
 from daily_sources import Feeds, Paused, Unavailable
-from screen_data import HOME, atomic, read_json, stock_listings, stocks, sync_closing_quotes, sync_events
+from screen_data import EVENT_FILES, HOME, atomic, read_json, stock_listings, stocks, sync_closing_quotes, sync_events
 from tdx_engine import evaluate
 from strategy_modes import strategies
 
@@ -606,7 +606,12 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
         quotes = volume_review.confirmed_quotes(snapshot, day, quotes)
         actions = Actions(root)
         if actions.through < day:
-            if online and actions.through and manifest and manifest == actions.info:
+            # A failed network refresh can leave a complete previous pair.
+            # Actions has checked BOTH file digests and parsed their contents.
+            # Only use this to display unadjusted bars on the frozen base.
+            cached = (manifest is None and set(actions.info.get("files", ())) == set(EVENT_FILES)
+                      and set(actions.info.get("hashes", ())) == set(EVENT_FILES))
+            if online and actions.through and (cached or manifest and manifest == actions.info):
                 raise ActionsPending(day, actions.through, quotes)
             raise ValueError("公司行动清单尚未覆盖 " + day + "，等待数据源发布")
     finally:

@@ -639,6 +639,8 @@ class Feeds:
         if current is not None and not data:
             raise Unavailable("日线补报核对缺少当日应答")
         if not data:
+            if key.startswith("s:") and not raw:
+                raise Unavailable("个股日线请求缺少应答")
             return []
         if current is not None:
             reply = json.loads(data, object_pairs_hook=unique_fields, parse_float=Decimal)
@@ -651,12 +653,15 @@ class Feeds:
                 raise ValueError("补报核对发现不可用的原始日线")
             return bars
         reply = json.loads(data)
-        if not isinstance(reply, dict) or not isinstance(reply.get("data"), dict):
+        if (not isinstance(reply, dict) or not isinstance(reply.get("data"), dict)
+                or type(reply.get("code")) is not int or reply["code"] != 0):
+            if key.startswith("s:") and not raw:
+                raise Unavailable("个股日线请求失败或响应结构异常")
             return []
         listing = reply["data"].get("us" + code)
         if not isinstance(listing, dict):
             return []
-        bars = parse_kline(reply, key, code, day, issue=issue) if reply.get("code") == 0 else []
+        bars = parse_kline(reply, key, code, day, issue=issue)
         if not bars and key.startswith("s:") and _reported_trade(listing.get("day"), day):
             self.rejected_daily.add((key, day))
         return bars
