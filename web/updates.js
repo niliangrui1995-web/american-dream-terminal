@@ -116,7 +116,8 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     const fresh=s.ready&&!s.stale&&s.day===u.day;
     $('syncPicks').dataset.final=String(!!(fresh&&!s.preliminary&&!s.running));
     $('syncPicks').textContent=s.running?'选股中 · '+(s.note||'正在计算'):s.error||
-      (fresh?(s.preliminary?['初选名单',...(s.waitingFor||[])].join(' · '):'正式名单已更新'):'等待当日选股数据');
+      (fresh?(s.preliminary?['初选名单',...(s.waitingFor||[]).map(
+        v=>v==='等待复权清单终核'?'公司行动清单终核中':v)].join(' · '):'正式名单已更新'):'等待当日选股数据');
     drawGaps('syncConflicts','conflictTitle','conflictRows',audit.conflicts||[],'日线价量待核查');
     renderPriorClose(u,audit.priorCloseOnly);
     onConflicts(u.day,u.preview?[]:audit.conflicts||[]);
@@ -144,12 +145,14 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
       const stats=same?loaded.stats:null,review=stats?.review;
       const count=same&&Number.isSafeInteger(loaded.moves)&&loaded.moves>0&&loaded.moves<=preview.stocks?
         qty(loaded.moves)+' 只股票已核对 Nasdaq 涨跌。':'';
+      const raw=same&&Number.isSafeInteger(loaded.sourceMoves)&&loaded.sourceMoves>0&&
+        loaded.moves+loaded.sourceMoves<=preview.stocks?qty(loaded.sourceMoves)+' 只按相邻两日源价计算涨跌。':'';
       u={...u,...preview,review:{priorCloseOnly:symbols(review?.priorCloseOnly),conflicts:symbols(review?.conflicts)},
         backlog:0,missingSymbols:symbols(stats?.missingSymbols),gapReasons:stats?.gapReasons,
         emptySymbols:symbols(stats?.emptySymbols),haltedSymbols:symbols(stats?.haltedSymbols),
-        message:count+'股票日 K 预览使用源行情。复权及更长周期截至 '+u.day};
+        message:count+raw+'股票日 K 预览使用源行情。复权及更长周期截至 '+u.day};
     }
-    const busy=u.running||u.queued, state=busy?'loading':u.phase;
+    const busy=u.running||u.queued, state=busy?'loading':preview?'preview':u.phase;
     $('updates').dataset.phase=state;
     $('updateState').textContent=busy?'更新中':u.error?'待重试':'自动更新';
     $('targetDay').textContent=u.day?u.day+' 美东':'';
@@ -176,8 +179,8 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     if(u.cloud){
       showCloudSync(u.cloud);
       if(u.overdue){
-        $('updateState').textContent=preview?'等待复权':u.overdue==='market'?'行情过期':'核验超时';
-        if(preview)$('syncHint').textContent='检查与发布时间按当地时间显示。逐只核对日期、证券身份、价量和比较价。涨跌未核实的留空，缺项按计划复查。选股等待当日复权核验。';
+        $('updateState').textContent=preview?'云端日线':u.overdue==='market'?'行情过期':'核验超时';
+        if(preview)$('syncHint').textContent='检查与发布时间按当地时间显示。「源价」比较相邻两日的未复权收盘价。缺少可比价格时涨跌留空，缺项按计划复查。';
         $('updates').setAttribute('aria-label',u.error);
         $('nextClose').parentElement.hidden=!u.next;
         if(u.screening?.stale)window.dispatchEvent(new CustomEvent('screen-overdue',{detail:u.error}));

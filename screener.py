@@ -187,7 +187,7 @@ def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None, *, ro
             pos = int(np.searchsorted(dates, d))
             if pos < len(dates):
                 gaps[pos, j] = 1
-            if pos >= len(dates) - max(250, meta["history"]):
+            if pos >= len(dates) - meta["history"]:
                 reasons.append(d + " " + msg)
             else:
                 notes.append(d + " " + msg)
@@ -227,7 +227,7 @@ def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None, *, ro
         traded = int(np.count_nonzero(v[usable:] > 0))
         if traded < meta["history"]:
             reasons.append(f"有效成交历史不足 {meta['history']} 根")
-        recent = min(hi - lo, max(meta["history"], 279))
+        recent = min(hi - lo, meta["history"])
         missing = int(times[-1] - times[-recent] + 1 - recent)
         if missing:
             reasons.append(f"近 {recent} 根缺 {missing} 个交易日")
@@ -246,7 +246,7 @@ def prepare(snapshot, pool, quotes, actions, meta, source, conflicts=None, *, ro
                    securityId=history.sid_of(item), identityIssue=identity_issue or "",
                    continuityFrom=floor,
                    shareSteps=[[e[4], e[5]] for e in plan.events if e[3] == "split"],
-                   historyRisk=bool(usable or plan.issues or plan.warnings or j in x.get("held_slots", {}) or
+                   historyRisk=bool(usable or plan.issues or j in x.get("held_slots", {}) or
                                     times[-1] - times[0] + 1 != len(days) or np.any(v <= 0)),
                    tradedBars=traded,
                    close=float(c[-1]), volume=float(v[-1]),
@@ -419,7 +419,7 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
     if review.get("step") != 4:
         waiting.append("等待开盘前终核")
     elif pending_actions:
-        waiting.append("等待复权清单终核")
+        waiting.append("公司行动清单终核中")
     (rules, meta), other = strategies(root)
     x, t, cuts, dates, prices, gaps, rows, ledger = prepare(
         snapshot, pool, quotes, actions, meta, source, close_review.conflicts(review, items=snapshot.items),

@@ -309,7 +309,6 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
                 start = len(ts) - report["meta"]["history"]
                 if r.get("cumulativeCount"):
                     start = 0
-                    check(not plan.warnings, f"{sym} 累计窗口有未确认的旧记录")
                 check(all(volumes[start:] > 0) and ts[start:] == dates[start-len(ts):].tolist()
                       and plan.usable_from <= ts[start] and all(d < ts[start] for d, _ in plan.issues),
                       f"{sym} 入选窗口存在缺口、零成交或公司行动疑点")

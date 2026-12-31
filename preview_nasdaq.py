@@ -1,7 +1,9 @@
 """Optional, unadjusted preview comparisons corroborated by one verified US close."""
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 import json
+import logging
 import re
 import sqlite3
 
@@ -11,6 +13,7 @@ from listing_continuity import AWP, SLBT
 import market_cap
 from market_sessions import calendar
 import preview_precision
+import preview_trail
 import security_master as ids
 
 
@@ -39,6 +42,8 @@ def _quotes(payload, day):
 
 def _verified(snapshot, day, base):
     folder = market_cap.cache_path(snapshot, day).parent
+    if not (folder / "source.json").is_file():
+        return {}, None
     raw = (folder / "source.json").read_bytes()
     batch = json.loads(raw, object_pairs_hook=unique_fields)
     # Direct downloads omit the revisions. A pending batch promoted after
@@ -57,17 +62,7 @@ def _verified(snapshot, day, base):
     captured = datetime.fromisoformat(stamp)
     if captured > market_cap._now() or list(calendar(base, captured)[0]) != [base, day]:
         return {}, None
-    quotes = _quotes(payload, day)
-    # A newer unapproved response can veto an existing comparison, never
-    # supply one. Include the move itself even when price and volume agree.
-    pending = market_cap._pending_batch(folder, day, snapshot.issue_stamp, revision + 1)
-    if pending and pending[1] != payload and datetime.fromisoformat(pending[0]["captured"]) >= captured:
-        for key, other in _quotes(pending[1], day).items():
-            row = quotes.get(key)
-            if row and (not other or any(row.get(f) != other.get(f)
-                        for f in ("name", "lastsale", "volume", "netchange", "pctchange"))):
-                del quotes[key]
-    return quotes, captured.timestamp()
+    return _quotes(payload, day), captured.timestamp()
 
 
 def _listing(snapshot, key, day, base, sid, name):
@@ -88,6 +83,44 @@ def _listing(snapshot, key, day, base, sid, name):
                 and key in ids.reviewed_continuity(snapshot.dbfile, day).get(AWP.observed, ()))
     return (market_cap._eligible(item, day) and market_cap._same_listing(issue.name, name)
             and market_cap.CLASS.findall(issue.name.casefold()) == market_cap.CLASS.findall(name.casefold()))
+
+
+@dataclass(frozen=True)
+class Batch:
+    verified: dict
+    captured: float | None
+    pending: dict
+    pending_at: float | None
+
+    def eligible(self):
+        # An unapproved response can veto a provider return but never supply one.
+        if not self.pending:
+            return self.verified
+        keys = ("name", "lastsale", "volume", "netchange", "pctchange")
+        return {key: row for key, row in self.verified.items() if key not in self.pending or
+                (row and self.pending[key] and all(row.get(f) == self.pending[key].get(f) for f in keys))}
+
+
+def read_batch(snapshot, day, base):
+    """One immutable reading for the provider returns and the local price checks."""
+    try:
+        quotes, captured = _verified(snapshot, day, base)
+    except _ERRORS:
+        quotes, captured = {}, None
+    # Check pending evidence even if the main cache has rolled to a different
+    # date or did not contain this particular stock.
+    try:
+        folder = market_cap.cache_path(snapshot, day).parent
+        pending = market_cap._pending_batch(folder, day, snapshot.issue_stamp,
+                                            getattr(snapshot, "volume_revision", 0) + 1)
+        if pending:
+            stamp = datetime.fromisoformat(pending[0]["captured"])
+            if ((captured is None or stamp.timestamp() >= captured)
+                    and list(calendar(base, stamp)[0]) == [base, day]):
+                return Batch(quotes, captured, _quotes(pending[1], day), stamp.timestamp())
+    except _ERRORS:
+        pass
+    return Batch(quotes, captured, {}, None)
 
 
 def _move(snapshot, day, base, key, row, review, quote, split):
@@ -116,13 +149,40 @@ def _move(snapshot, day, base, key, row, review, quote, split):
     return [sid, prior, float(comparison), close, float(delta), float(pct), factor]
 
 
-def moves(snapshot, day, base, rows, review, *, split=None, precise=None, frozen=None):
+def _prior_holds(snapshot, root, base, moves):
+    """A confirmed disagreement about the preceding close survives a change of date."""
+    review = close_review.current(snapshot, base)
+    held = set(review.get("empty", ()))
+    held.update(close_review.prior_only(review, items=snapshot.items))
+    held.update(close_review.zero_pending(review, items=snapshot.items))
+    for key in moves.keys() & close_review.conflicts(review, items=snapshot.items).keys():
+        fields = review.get("conflictFields", {}).get(key)
+        if not isinstance(fields, list) or not fields or any(f not in ("o", "h", "l", "v") for f in fields):
+            held.add(key)
+    path = close_review.late_path(root, base)
+    if path.is_file():
+        try:
+            entries = close_review.late_entries(close_review.read_late(path), base, review.get("screenReceipts", {}))
+        except _ERRORS as exc:
+            # This optional archive cannot turn a failure to read into a
+            # market-wide price objection. Keep explicit review holds above.
+            logging.getLogger("daily").warning("前日补充收盘证据不可读，保留已核实的直接比较 (%s)", type(exc).__name__)
+            return held
+        for key in moves.keys() & entries.keys():
+            if preview_trail.price_objection(entries[key], moves[key][0], moves[key][1]):
+                held.add(key)
+    return held
+
+
+def moves(snapshot, day, base, rows, review, *, split=None, precise=None, frozen=None, batch=None):
     """Return corroborated changes only. Missing evidence never suppresses a source bar."""
     try:
         if (snapshot.asof != day or snapshot.directory_day != day or review.get("identity") != snapshot.issue_stamp
                 or base >= day):
             return {}
-        quotes, captured = _verified(snapshot, day, base)
+        if batch is None:
+            batch = read_batch(snapshot, day, base)
+        quotes, captured = batch.eligible(), batch.captured
         if not quotes:
             return {}
         saved = review.get("screenReceipts", {})
@@ -166,6 +226,10 @@ def moves(snapshot, day, base, rows, review, *, split=None, precise=None, frozen
         # A damaged observation must not withdraw every other verified move.
         # The shared archive digest was checked above, before reading its rows.
         fresh = observations.keys() - rejected
+        # Chained previews and precise moves check the prior session when
+        # reconstructing their raw anchors. Check direct single-day moves too.
+        if frozen is not None and result:
+            fresh.difference_update(_prior_holds(snapshot, root, base, result))
         for key in fresh & (entries.keys() | receipts.keys()):
             try:
                 if key in entries and not isinstance(entries[key], dict):

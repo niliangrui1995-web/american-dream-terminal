@@ -438,9 +438,17 @@ def _preview_quotes(root, snapshot, day):
     return volume_review.confirmed_quotes(snapshot, day, quotes)
 
 
+def _prior_comparisons(payload):
+    """Strip only the additive, display-only evidence introduced after preciseMoves."""
+    packet = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    packet.pop("pendingAdjustments", None)
+    packet.pop("sourceMoves", None)
+    return packet
+
+
 def _previous_packet(payload, when_issued):
     """Reproduce a preview from before the per-security price comparison."""
-    packet = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    packet = _prior_comparisons(payload)
     packet.pop("moves", None)
     packet.pop("preciseMoves", None)
     packet.pop("coverage", None)
@@ -458,19 +466,26 @@ def _same_original_moves(snapshot, root, preview, active, payload, status):
     The previous set of moves, every original bar, and all timing must reproduce
     the live digest. Never apply this migration to an already enriched packet.
     """
-    if preview.get("trail") or preview["stocks"] != active.get("stocks"):
+    if preview["stocks"] != active.get("stocks"):
         return False
-    packet = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    packet = _prior_comparisons(payload)
+
+    def matches():
+        original = blocks.frame({"bars": blocks.pack(encode(packet))})
+        return dict(preview, digest=blocks.digest(original)) == active
+
+    # A chain can be enriched without changing any original row, move,
+    # diagnostic or timestamp. Earlier migrations predate multi-day previews.
+    if matches():
+        return True
+    if preview.get("trail"):
+        return False
     packet.pop("preciseMoves", None)
     groups = {}
     if "coverage" in packet:
         with store.connect(snapshot.dbfile) as db:
             groups = gap_reasons.from_status(db, status, snapshot.issues, root, legacy=True)
             packet["coverage"]["gapReasons"] = groups
-
-    def matches():
-        original = blocks.frame({"bars": blocks.pack(encode(packet))})
-        return dict(preview, digest=blocks.digest(original)) == active
 
     if matches():
         return True
@@ -492,12 +507,13 @@ def publish_preview(sender, snapshot, status, pending, source, now):
         raise ValueError("预览需要现有正式行情及已核实的代码版本")
     before = state["info"]
     replay = pending is None
+    book = Actions(root)
     if replay:
         active = before.get("closing")
         if not active or not active.get("digest") or state["active"].get("closing") != active["digest"]:
             raise ValueError("离线重打需要已发布的同日收盘预览")
         day = status["day"]
-        pending = screener.ActionsPending(day, Actions(root).through, _preview_quotes(root, snapshot, day))
+        pending = screener.ActionsPending(day, book.through, _preview_quotes(root, snapshot, day))
     elif (deadlines := before.get("update", {}).get("deadlines")) and deadlines[0][0] < pending.day:
         # A pass without a new batch can filter obsolete or ambiguous keys
         # in memory without rewriting the archive. Match the offline view.
@@ -506,7 +522,10 @@ def publish_preview(sender, snapshot, status, pending, source, now):
         if any(saved.get(k) != v for k, v in pending.quotes.items()):
             raise ValueError("本轮收盘凭据与存档不一致")
         pending = screener.ActionsPending(pending.day, pending.through, saved)
-    preview, payload, review = close_preview.build(snapshot, status, pending, before, now)
+    def build():
+        return close_preview.build(snapshot, status, pending, before, now, book=book if book.through else None)
+
+    preview, payload, review = build()
     if (replay and preview != active
             and not _same_original_moves(snapshot, root, preview, active, payload, status)):
         # Reconstruct the exact old bytes, including the release before the
@@ -524,7 +543,7 @@ def publish_preview(sender, snapshot, status, pending, source, now):
                 or close_review.current(snapshot, pending.day) != review):
             raise ValueError("预览期间行情、复权或核验结果发生变化")
         if (((replay or preview.get("trail")) and _preview_quotes(root, snapshot, pending.day) != pending.quotes)
-                or close_preview.build(snapshot, status, pending, before, now)[0] != preview):
+                or build()[0] != preview):
             raise ValueError("预览发布期间收盘凭据发生变化，保留原版")
 
     jobs = [("closing", payload, ""), ("site", blocks.site_block(), "")]

@@ -68,13 +68,34 @@ def sid_of(item):
         item.get("category", ""), item.get("exchange", ""), item.get("issueStart", "0001-01-01"))
 
 
+def _absences(snapshot, day, root, *, verify=False):
+    """Separate legacy receipts from those sufficient to archive a pre-trade listing."""
+    if not snapshot.dbfile.is_file():
+        return set(), set()
+    import daily_store as store
+    import market_cap
+    import session_evidence
+    with store.connect(snapshot.dbfile) as db:
+        db.execute("BEGIN")
+        empty, halted = session_evidence.no_trade(db, day, snapshot.issues, root=root)
+        bound = set()
+        if verify and empty:
+            receipts = session_evidence.empty_receipts(db, day)
+            bound.update(k for k in empty if receipts.get(k) and receipts[k] == snapshot.issues[k].sid)
+        if verify and halted:
+            bound.update(session_evidence.confirmed(db, day, snapshot.issues, strict=True))
+    # A validated positive print can arrive after the last updater pass.
+    # It vetoes an absence but never manufactures the missing daily bar.
+    confirmed = (empty | halted) - market_cap.screen_closes(snapshot, day).keys()
+    return confirmed, confirmed & bound
+
+
 def membership_gaps(snapshot, day, pool, *, pending=(), root=None):
     """Return precisely the symbols that still need a daily bar for this pool."""
     if not getattr(snapshot, "directory_day", ""):
         return []
     if snapshot.directory_day != day:
         raise ValueError("不能用其他日期的证券目录确认股票池")
-    import daily_store as store
     missing = ["s:" + symbol for symbol in pending]
     for symbol, item in pool.items():
         key = item["id"]
@@ -85,15 +106,7 @@ def membership_gaps(snapshot, day, pool, *, pending=(), root=None):
             missing.append(key)
     if not missing:
         return []
-    confirmed = set()
-    if snapshot.dbfile.is_file():
-        import market_cap
-        import session_evidence
-        with store.connect(snapshot.dbfile) as db:
-            empty, halted = session_evidence.no_trade(db, day, snapshot.issues, root=root)
-        # A validated positive print can arrive after the last updater pass.
-        # It vetoes an absence but never manufactures the missing daily bar.
-        confirmed = (empty | halted) - market_cap.screen_closes(snapshot, day).keys()
+    confirmed, _ = _absences(snapshot, day, root)
     return sorted(k[2:] for k in set(missing) - confirmed)
 
 
@@ -271,8 +284,15 @@ def publish(root, snapshot, pool, quotes, payload, *, before_commit=None, seal=N
     carried = set(evidence.get("priorCloseOnly", ()))
     edition = getattr(snapshot, "directory_day", "")
     pending = unrepresented(snapshot, root)
-    if pending:
-        edition = ""
+    if pending and edition == day:
+        # A pre-trade listing has no price, rank or row to archive. Only
+        # re-enable the other members' ranks with each absence bound to a SID.
+        confirmed, bound = _absences(snapshot, day, root, verify=True)
+        keys = {"s:" + symbol for symbol in pending}
+        if pending != evidence.get("pendingListings") or not keys <= confirmed:
+            raise ValueError("未有首根日线的证券或其无成交凭据已变化")
+        if not keys <= bound:
+            edition = ""
     records = []
     eligible = 0
     for r in payload["rows"]:

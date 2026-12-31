@@ -354,7 +354,7 @@ class StagedScreen(unittest.TestCase):
         with patch.object(Feeds, "get", side_effect=Unavailable("offline")):
             interim = self.run_service()
         self.assertTrue(interim["preliminary"])
-        self.assertIn("等待复权清单终核", interim["waitingFor"])
+        self.assertIn("公司行动清单终核中", interim["waitingFor"])
         self.assertGreater(self.service.state(self.snap)["retryIn"], 0)
         self.assertFalse((self.root / "selected.csv").exists())
         self.service.close()

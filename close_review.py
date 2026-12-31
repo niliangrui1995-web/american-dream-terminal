@@ -88,8 +88,13 @@ def late_entries(saved, day, receipts):
     if (saved.get("day") != day or not isinstance(entries, dict)
             or saved.get("digest") != evidence_digest([day, entries])):
         raise ValueError(day + " 补充收盘证据校验失败")
-    return {key: record for key, record in entries.items()
-            if receipts.get(key, {}).get("proof") != evidence_digest([day, key, record])}
+    def acknowledged(key, record):
+        receipt = receipts.get(key)
+        return (isinstance(record, dict) and isinstance(receipt, dict)
+                and record.get("securityId") and record["securityId"] == receipt.get("securityId")
+                and receipt.get("proof") == evidence_digest([day, key, record]))
+
+    return {key: record for key, record in entries.items() if not acknowledged(key, record)}
 
 
 def retained_print(entries, key, sid, close, volume):
@@ -125,10 +130,10 @@ def prior_only(review, *, book=None, items=None):
     """A positive tape volume and an earlier last sale are neither a halt nor a fresh price."""
     result = set()
     for key, proof in review.get("cta", {}).get("previous", {}).items():
-        sid = proof["securityId"]
-        if book is not None and (key not in book or book[key].status or book[key].sid != sid):
+        sid = proof.get("securityId")
+        if book is not None and (key not in book or book[key].status or sid and book[key].sid != sid):
             continue
-        if items is not None and items.get(key, {}).get("securityId") != sid:
+        if items is not None and sid and items.get(key, {}).get("securityId") != sid:
             continue
         result.add(key)
     return result
@@ -156,7 +161,7 @@ def prior_dates(path, book, through):
             # A hold today must not clear an earlier hold on that same issue.
             for key, proof in receipt.get("previous", {}).items():
                 issue = book.get(key)
-                if (issue and issue.sid and issue.sid == proof["securityId"]
+                if (issue and issue.sid and issue.sid == proof.get("securityId")
                         and issue.ticker == key and issue.start <= day):
                     days.setdefault(key, []).append(day)
     return days
@@ -236,20 +241,25 @@ def missing_trade_dates(path, root, book, baseline, through, prior, *, version=N
     return days
 
 
-def conflicts(review, *, items=None):
+def _relevant(key, sid, book, items):
     """Discard a finding only when both issuer IDs prove it belongs to another listing."""
-    def relevant(key, sid):
-        current = items.get(key, {}).get("securityId") if items is not None else None
-        return not sid or not current or sid == current
+    current = (getattr(book.get(key), "sid", None) if book is not None
+               else items.get(key, {}).get("securityId") if items is not None else None)
+    return not (isinstance(sid, str) and sid and isinstance(current, str) and current) or sid == current
 
+
+def zero_pending(review, *, book=None, items=None):
+    return {key for key, proof in review.get("zeroPending", {}).items()
+            if not isinstance(proof, dict) or _relevant(key, proof.get("securityId"), book, items)}
+
+
+def conflicts(review, *, items=None, book=None):
     ids = review.get("conflictIds", {})
     result = {key: reason for key, reason in review.get("conflicts", {}).items()
-              if relevant(key, ids.get(key))}
-    for key, proof in review.get("zeroPending", {}).items():
-        sid = proof.get("securityId") if isinstance(proof, dict) else None
-        if relevant(key, sid):
-            result[key] = "零成交记录与同日成交证据不符，等待日线复核"
-    for key in prior_only(review, items=items):
+              if _relevant(key, ids.get(key), book, items)}
+    for key in sorted(zero_pending(review, book=book, items=items)):
+        result[key] = "零成交记录与同日成交证据不符，等待日线复核"
+    for key in prior_only(review, book=book, items=items):
         prior = review["cta"]["previous"][key]["previous"]
         warning = f"CTA 有成交量，综合收盘价沿用 {prior}，无当日综合高低价"
         result[key] = " / ".join(filter(None, (result.get(key), warning)))

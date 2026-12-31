@@ -260,14 +260,19 @@ class DailyChart{
   // backward-adjusted quote or place today's marker over an older viewport.
   markMarket(q,mode){
     const last=this.rows?.at(-1);
+    const exact=this.item?.previewRow&&this.item.previewMove?.exactClose;
     let next=null;
-    if(q&&this.item?.id===q.id&&last&&this.cycle==='day'&&!this.item.previewRow&&
+    if(q&&this.item?.id===q.id&&last&&this.cycle==='day'&&
+       (!q.refDay||q.refDay===last[0])&&
+       (!this.item.previewRow||(q.refDay===last[0]&&this.item.previewRow[0]===last[0]&&
+         this.item.previewRow[4]===last[4]&&(q.securityId??null)===(this.item.securityId??null)))&&
        (this.index||mode!=='backward')&&q.day>last[0]&&last[0]===(this.item.quoteDay||this.item.last)&&
-       q.ref>0&&priceDelta(last[4],q.ref)===0&&Number.isFinite(q.price)&&q.price>0&&
+       q.ref>0&&(priceDelta(last[4],q.ref)===0||q.precise&&q.ref===exact)&&Number.isFinite(q.price)&&q.price>0&&
        (q.live||q.label==='快照'||q.delayed)){
       next={price:q.price,kind:q.live?'盘中':q.delayed?'延迟':'快照',move:priceDelta(q.price,q.ref)};
     }
-    if(this.marketMarker?.price===next?.price&&this.marketMarker?.kind===next?.kind)return;
+    if(this.marketMarker?.price===next?.price&&this.marketMarker?.kind===next?.kind&&
+       this.marketMarker?.move===next?.move)return;
     this.marketMarker=next;
     this.paintSoon();
   }
@@ -755,7 +760,9 @@ class DailyChart{
     else if(held)notes.push(held+' CTA 仅有前收，'+(this.cycle==='day'?'暂不比较涨跌':'本期价格待核'));
     if(later&&later!==held)notes.push(window.quoteView?.gapText?.(this.item,later)??later+' CTA 仅有前收，缺少该日 K 线');
     if(!this.index&&this.cycle==='day'){
-      if(this.isPreviewBar(i)&&r[0]!==this.item.last)notes.push('收盘预览 · 待复权，暂不比较涨跌');
+      if(this.isPreviewBar(i)&&r[0]!==this.item.last)notes.push('收盘预览 · 源行情，暂不比较涨跌');
+      const action=window.quoteView?.adjustmentNote?.(this.item,r[0]);
+      if(action)notes.push(action);
       if(r[6]==='cta_nyse')notes.push('纽交所行情开盘价，CTA 综合高低收及全天成交量');
       else if(!held&&i>0&&this.unchanged?.get(r[0])===this.rows[i-1][0])notes.push('源日线四价同前收，逐笔成交价可能不同');
     }
@@ -797,7 +804,8 @@ class DailyChart{
     else if(this.index&&this.rows.some(b=>b[7]))msg.push('部分收盘待复核');
     else if(this.item.count<100)msg.push('历史 '+this.item.count+' 日');
     const flags=$('flags');
-    flags.title=flags.textContent=msg.join(' · ');flags.classList.toggle('warn',!!msg.length);
+    flags.title=flags.textContent=msg.join(' · ');
+    flags.classList.toggle('warn',msg.some(s=>!s.startsWith('收盘预览 · ')));
     if(!tip.hidden){
       const pair=(k,v,cls='')=>'<p><span>'+k+'</span><b class="'+cls+'">'+v+'</b></p>';
       const warning=onlyClose(r)?'仅收盘点位，缺完整四价':r[7]?(this.index?'收盘点位待复核':'零成交量记录'):

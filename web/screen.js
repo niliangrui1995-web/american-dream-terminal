@@ -563,7 +563,8 @@
       const retry=state.retryIn!=null&&!state.running?'约 '+Math.max(1,Math.ceil(state.retryIn/60))+
         (state.error||state.preliminary?' 分钟后重试。':' 分钟后复查有分歧的收盘价量。'):'';
       notice([state.running?state.note:'',state.error||state.notice,state.waiting&&!state.error?'等待 '+state.expectedDay+' 收盘日线。':'',
-        !obsolete&&state.preliminary&&!state.running?(state.waitingFor||[]).join(' · ')+'，数据更新后自动重算。':'',
+        !obsolete&&state.preliminary&&!state.running?(state.waitingFor||[]).map(
+          s=>s==='等待复权清单终核'?'公司行动清单终核中':s).join(' · ')+'，数据更新后自动重算。':'',
         obsolete&&state.ready?'上次结果已过期，请等待新一轮计算。':'',retry,
         !state.ready&&!state.running&&!state.error?'暂无计算结果，点击「重新选股」开始。':''].filter(Boolean).join('　'));
       const ready=state.ready&&!obsolete&&!state.running&&!state.error;
@@ -730,12 +731,14 @@
     });
     const repaired=t?.repairedZeroDay?'<p>'+esc(t.repairedZeroDay)+
       ' · 原行情报零成交量，已用同日未复权日线订正。收盘价与 Nasdaq 在允许精度内一致，成交股数相同。开盘、最高和最低价来自日线源。部分成交只计入成交量，未必改变高低价。</p>':'';
-    $('actionBody').innerHTML=issue+comparison+missing+repaired+'<p>公司行动截至 '+esc(ledger?.through||'尚未就绪')+
+    const action=window.quoteView?.adjustmentNote?.(t);
+    const pending=action?'<p class="screenWarnings">'+esc(action)+'</p>':'';
+    $('actionBody').innerHTML=issue+pending+comparison+missing+repaired+'<p>公司行动截至 '+esc(ledger?.through||'尚未就绪')+
       '。前复权保留最新收盘价，后复权以首根可核实的成交日源价为基准。源行情可能已经调整过拆股。'+
       '股息按当前股数单位折算，现金分红不改成交量。指数不参与复权。</p>'+
       (notes.length?'<div class="screenWarnings">'+notes.map(([d,n])=>esc(d+' · '+n)).join('<br>')+'</div>':'')+
       (lines.length?'<table><thead><tr><th>生效日</th><th>公司行动</th><th>此前价格</th></tr></thead><tbody>'+lines.join('')+
-        '</tbody></table>':'<div class="blank">当前可用区间内没有可展示的记录</div>');
+        '</tbody></table>':pending?'':'<div class="blank">当前可用区间内没有可展示的记录</div>');
   }
   $('eventsOpen').onclick=()=>{renderActions();actionDialog.showModal()};
   function refreshActions(){

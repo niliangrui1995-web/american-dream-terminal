@@ -117,7 +117,11 @@ class PreviewRebuild(unittest.TestCase):
                 new = packet(sent["closing"])
                 self.assertEqual({k: new["rows"][k] for k in old["rows"]}, old["rows"])
                 self.assertEqual(set(new["rows"]), set(wi.EXPECTED) | {"s:AAPL"})
-                self.assertLessEqual(new.keys() - old.keys(), {"moves", "coverage"})
+                self.assertLessEqual(new.keys() - old.keys(), {"moves", "coverage", "sourceMoves"})
+                self.assertEqual(set(new["sourceMoves"]), set(wi.EXPECTED))
+                for k in wi.EXPECTED:
+                    row = new["rows"][k]
+                    self.assertEqual(new["sourceMoves"][k], [row[0], wi.FIRST, row[3], wi.DAY, row[7]])
                 self.assertEqual(new["moves"], {"s:AAPL": [self.f.first["s:AAPL"].sid, 12, 12, 14, 2, 16.667, 1]})
                 self.assertEqual(self.archive.read_bytes(), original)
                 self.assertEqual(read_json(self.progress), dict(self.saved, closing=dict(expected, revision="repacked")))

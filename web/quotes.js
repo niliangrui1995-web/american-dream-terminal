@@ -45,13 +45,20 @@ window.quoteView = (() => {
     const prev = mode === 'source' ? previous : adjusted;
     t.pct = !t.identityIssue && t.close && prev ? change(t.close,prev) : null;
   }
+  function adjustmentNote(t, day) {
+    const events=t?.pendingAdjustments;
+    if(!events?.length)return '';
+    return events.filter(([d])=>!day||day===d)
+      .map(([d,kind])=>d+' '+(kind==='split'?'拆合股':'现金分配')+'待复权').join(' · ');
+  }
   function title(t, mode) {
-    if(t.previewRow&&t.previewMove)return t.last+' · 收盘预览 · 源行情 · '+t.quoteNote+' · 正式复权尚未完成';
-    if(t.previewRow)return t.last+' · 收盘预览 · 源行情'+(t.pair?' · 等待复权核验，暂不显示日涨跌':'');
+    if(t.previewRow)return [t.last,'收盘预览','源行情',t.previewMove?.note||
+      (t.pair?'暂不比较涨跌':''),adjustmentNote(t)].filter(Boolean).join(' · ');
     if (!t.pair) return t.last;
-    return [t.quoteDay || '无成交', mode === 'source' ? '源行情日涨跌' : '复权日涨跌',
+    if(!t.quoteDay)return ['暂无有效成交记录',t.identityIssue,adjustmentNote(t)].filter(Boolean).join(' · ');
+    return [t.quoteDay, mode === 'source' ? '源行情日涨跌' : '复权日涨跌',
       t.quoteNote, t.quoteDay && t.quoteDay !== t.last ? '已跳过零成交记录' : '',
-      t.securityId ? '证券 ID ' + t.securityId : ''].filter(Boolean).join(' · ');
+      adjustmentNote(t),t.securityId ? '证券 ID ' + t.securityId : ''].filter(Boolean).join(' · ');
   }
   // This corroborates one daily move only. Never populate the ledger pair or
   // rescale historical bars with a preview's comparison price.
@@ -88,14 +95,69 @@ window.quoteView = (() => {
     if(Math.abs(delta-amount)>1e-8||Math.sign(amount)!==Math.sign(delta)||
        (pct!==0&&Math.sign(pct)!==Math.sign(delta))||
        Math.abs(delta/reference*100-pct)>.0005+1e-9)return null;
-    const label=(precise?'Nasdaq 精确涨跌':'Nasdaq 涨跌')+' · 待复权'+(factor===1?'':' · 20 股合 1 股');
+    const label=(precise?'Nasdaq 精确涨跌':'Nasdaq 涨跌')+(factor===1?'':' · 20 股合 1 股');
     const value=movePrice.format(reference),net=(amount>0?'+':'')+movePrice.format(amount);
     const preciseClose=precise?movePrice.format(close):'';
     const prices=precise?'与源日线展示精度不同 · 上日精确比较价 '+value+' 美元 · 当日精确收盘 '+preciseClose:'上日比较价 '+value;
     const note=label+' · '+prices+' 美元 · '+net+' 美元（'+(pct>0?'+':'')+pct+'%）';
-    return {reference,amount,pct,factor,label,value,net,note,preciseClose};
+    return {reference,amount,pct,factor,label,value,net,note,preciseClose,
+      exactClose:precise?close:null,feed:'Nasdaq'};
   }
-  function closingItem(t, packet) {
+  const stockSources=new Set(['tencent','tencent_close','marketparquet','market_history','cta_nyse']);
+  function sourceMove(t, packet, anchor) {
+    // Never replace a rejected provider record by silently changing the basis.
+    const pair=packet.sourceMoves?.[t.id];
+    if(!Array.isArray(pair)||pair.length!==5||Object.hasOwn(packet.moves??{},t.id)||
+       Object.hasOwn(packet.preciseMoves??{},t.id)||!stockSources.has(t.previewRow[6])||
+       (t.id==='s:SLBT'&&packet.day==='2026-12-30'))return null;
+    const [sid,base,prior,day,close]=pair;
+    if(!sid||sid!==t.securityId||base!==anchor||day!==packet.day||day!==t.last||
+       prior!==t.prev||close!==t.close||![prior,close].every(p=>Number.isFinite(p)&&p>0))return null;
+    const amount=priceDelta(close,prior),pct=change(close,prior);
+    if(!Number.isFinite(pct))return null;
+    const value=movePrice.format(prior),net=(amount>0?'+':'')+movePrice.format(amount);
+    const label='源价涨跌',note=label+' · 相邻两日未复权收盘价 · '+base+' 收盘 '+value+
+      ' 美元 · '+day+' 收盘 '+movePrice.format(close)+' 美元 · '+net+' 美元（'+percent(pct)+'）';
+    return {reference:prior,amount,pct,factor:1,label,value,net,note,feed:'源价'};
+  }
+  function pendingFor(t,packet,sessions) {
+    const entry=packet.pendingAdjustments?.[t.id];
+    if(!Array.isArray(entry)||entry.length!==2||entry[0]!==t.securityId||
+       !Array.isArray(entry[1])||entry[1].length>2*sessions.length)return [];
+    const events=[];
+    let previous='';
+    for(const event of entry[1]){
+      if(!Array.isArray(event)||event.length!==2)return [];
+      const [day,kind]=event;
+      if(!dated(t,day)||day<=packet.baseDay||day>packet.day||!sessions.includes(day)||
+         (kind!=='cash'&&kind!=='split')||day+kind<=previous)return [];
+      previous=day+kind;
+      events.push([day,kind]);
+    }
+    return events;
+  }
+  function annotate(t, shown, packet, sessions) {
+    if(!t.id.startsWith('s:')||!t.securityId||t.identityIssue||!dated(t,packet.baseDay)||
+       t.last>packet.baseDay||t===shown&&Object.hasOwn(packet.rows??{},t.id))return shown;
+    const events=pendingFor(t,packet,sessions);
+    // Old packets have only the individually authenticated 1-for-20 comparison.
+    if(packet.pendingAdjustments===undefined&&shown.previewMove?.factor===20)
+      events.push([packet.day,'split']);
+    if(t===shown)return events.length?{...t,pendingAdjustments:events}:t;
+    if(events.length)shown.pendingAdjustments=events;
+    if(events.some(([d,k])=>d===packet.day&&k==='split')&&shown.previewMove?.factor!==20){
+      clearMove(shown);
+    }else if(!shown.previewMove){
+      const raw=sourceMove(shown,packet,sessions.at(-2)??packet.baseDay);
+      if(raw){
+        shown.previewMove=raw;
+        shown.pct=raw.pct;
+        shown.pair[4]=shown.quoteNote=raw.note;
+      }
+    }
+    return shown;
+  }
+  function appendRow(t, packet) {
     // A page which only knows how to append one candle must not skip a trail.
     if(packet?.trail!==undefined)return t;
     const row=packet?.rows?.[t.id];
@@ -110,10 +172,14 @@ window.quoteView = (() => {
          comparisonDay(t,t.last,packet.day))return t;
     }else if(!t.id.startsWith('i:')||t.category!=='index'||sid!==null||v!==null)return t;
     const previewMove=stock?checkedMove(t,packet,c,source):null;
-    const note=previewMove?.note||(stock?'收盘预览 · 待复权':'');
+    const note=previewMove?.note||(stock?'收盘预览 · 源行情':'');
     return {...t,confirmed:t,previewRow:[packet.day,o,h,l,c,v,source,false],previewMove,last:packet.day,
       count:count+1,close:c,prev:prior,quoteDay:packet.day,quoteNote:note,
       pair:stock?[packet.day,c,null,null,note]:null,pct:stock?previewMove?.pct??null:change(c,prior)};
+  }
+  function closingItem(t,packet) {
+    if(!packet||packet.trail!==undefined)return t;
+    return annotate(t,appendRow(t,packet),packet,[packet.day]);
   }
   // Validate the shared timeline once, before replacing any loaded catalog.
   // Never infer a missing US session from calendar dates or the browser clock.
@@ -128,14 +194,14 @@ window.quoteView = (() => {
       return {day:part.day,baseDay:sessions[i].day,rows:part.rows,moves:i===trail.length?packet.moves:null,
         preciseMoves:i===trail.length?packet.preciseMoves:null};
     });
-    const stockSources=new Set(['tencent','tencent_close','marketparquet','market_history','cta_nyse']);
     const indexSources=new Set(['cnyes','cboe','benjaminpo','tencent']);
+    const dates=steps.map(s=>s.day);
     return t=>{
       const previewRows=[],sources=t.id.startsWith('s:')?stockSources:indexSources;
       let current=t;
       for(const step of steps){
-        const next=closingItem(current,step);
-        if(next===current||!sources.has(next.previewRow[6]))return t;
+        const next=appendRow(current,step);
+        if(next===current||!sources.has(next.previewRow[6]))return annotate(t,t,packet,dates);
         previewRows.push(next.previewRow);
         current=next;
       }
@@ -143,13 +209,13 @@ window.quoteView = (() => {
       // last adjacent pair is solely for this preview's verified daily move.
       current.confirmed=t;
       current.previewRows=previewRows;
-      return current;
+      return annotate(t,current,packet,dates);
     };
   }
   function subtitle(t, asof) {
     if (!t.pair) return t.short;
     if (t.identityIssue) return '身份待核 · ' + t.short;
-    if (!t.quoteDay) return (laterGap(t,asof)?'暂无有效日线':'无成交')+' · '+t.short;
+    if (!t.quoteDay) return (laterGap(t,asof)?'暂无有效日线':'暂无有效成交记录')+' · '+t.short;
     if (priorDay(t,t.quoteDay)) return t.quoteDay+' 源日线 · '+t.short;
     if (missingDay(t,t.quoteDay,asof)) return t.quoteDay+' 末次日线 · '+t.short;
     return t.quoteDay < asof ? t.quoteDay + ' 末次成交 · ' + t.short : t.short;
@@ -196,6 +262,10 @@ window.quoteView = (() => {
       return row;
     });
   }
+  function clearMove(t){
+    t.previewMove=t.pct=null;
+    t.pair[4]=t.quoteNote='收盘预览 · 源行情';
+  }
   function compare(t, rows, mode) {
     if (!t.id.startsWith('s:')) return;
     const traded = rows.filter(r => r[5] > 0);
@@ -208,8 +278,7 @@ window.quoteView = (() => {
       if(!held&&mode==='source'&&prev?.[0]===(previous?.[0]??t.confirmed.last)&&
          (!t.previewMove.preciseClose||t.previewMove.reference===prev[4]||prev[6]==null||tencent(prev[6]))&&
          prev[4]===(previous?.[4]??t.confirmed.close)&&last[4]===t.close)return;
-      t.previewMove=t.pct=null;
-      t.pair[4]=t.quoteNote='收盘预览 · 待复权';
+      clearMove(t);
     }
     if(held){
       t.quoteDay=last[0];
@@ -330,7 +399,7 @@ window.quoteView = (() => {
       return item && (!identities[id] || !item.securityId || identities[id] === item.securityId);
     });
   }
-  return {apply, title, subtitle, closingItem, closingSeries, verify, series, compare, priorDay, missingDay, comparisonDay, laterPrior, laterGap, gapText,
+  return {apply, title, subtitle, adjustmentNote, closingItem, closingSeries, verify, series, compare, priorDay, missingDay, comparisonDay, laterPrior, laterGap, gapText,
     sameIssue, marketCap, priorLogoDay, verifiedVolume, capText, capTitle, capBasis,
     capRange, inCapRange, capInYi};
 })();

@@ -39,6 +39,40 @@ test('a live price can never identify an old listing, different publication, ses
   book.retain([index.id]);
   assert.equal(book.read(a,at,true),null);
 });
+test('a matching live prior can confirm the last preview close without borrowing yesterday’s return',()=>{
+  const {book,add}=setup();
+  const row=[previous,9,11,9,10,800,'tencent_close',false];
+  const preview={...a,last:previous,previewRow:row,confirmed:{...a,last:'2026-11-24'},
+    pair:[previous,10,null,null,'raw'],pct:null,pendingAdjustments:[[previous,'cash']]};
+  const original=JSON.stringify(preview);
+  add(tick);
+  const q=book.read(preview,at,true);
+  assert.equal(q.refDay,previous);
+  assert.equal(q.ref,10);
+  assert.equal(q.pct,2.5);
+  assert.match(q.title,/2026-11-25 预览收盘 10/);
+  assert.equal(JSON.stringify(preview),original);
+  for(const change of [{identityIssue:'hold'},{confirmed:{...a,securityId:'other'}},
+    {quoteDay:'2026-11-24'},{last:day},{previewRow:[previous,9,11,9,10,0]},
+    {previewRow:[previous,9,11,9,10.01,100]},{pendingAdjustments:[[day,'split']]}]){
+    assert.equal(book.read({...preview,...change},at,true).pct,null);
+  }
+  assert.equal(book.read({...a,pendingAdjustments:[[day,'split']]},at,true).ref,null);
+  add({...tick,ts:at-1,prev:10.004});
+  assert.equal(book.read(preview,at,true).ref,null);
+  add({...tick,ts:at,prev:Math.fround(10.23)});
+  assert.equal(book.read({...preview,close:10.23,previewRow:[previous,9,11,9,10.23,800]},at,true).ref,10.23);
+  const conflict=setup(()=>true);
+  conflict.add(tick);
+  assert.equal(conflict.book.read(preview,at,true).ref,null);
+  const feed=setup(),price=Math.fround(339.34),prev=price-Math.fround(-.64);
+  const stock={...preview,close:339.98,previewRow:[previous,338,341,335,339.98,2000]};
+  assert.notEqual(prev,Math.fround(339.98));
+  feed.add({...tick,price,prev});
+  assert.equal(feed.book.read(stock,at,true).ref,339.98);
+  feed.add({...tick,ts:at,price,prev:339.981});
+  assert.equal(feed.book.read(stock,at,true).ref,null);
+});
 test('stream freshness expires, disconnect downgrades immediately, delayed prices and HTTP never acquire a real-time label',()=>{
   const {book,add}=setup();
   add(tick);

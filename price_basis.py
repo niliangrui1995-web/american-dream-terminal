@@ -133,7 +133,7 @@ def _prior_pair(last, close, previous, prior_days, missing_days):
 def last_pair(rows, plan=None, *, prior_days=(), missing_days=()):
     indices = [i for i, row in enumerate(rows) if row[5] is None or row[5] > 0]
     if not indices:
-        return [None, None, None, None, "无成交"]
+        return [None, None, None, None, "暂无有效成交记录"]
     i = indices[-1]
     last = rows[i][0]
     close = rows[i][4]
@@ -305,7 +305,7 @@ class QuoteBasis:
                     continue
                 trades = snapshot.trades.get(key, ())
                 if not trades:
-                    quotes[key] = [None, None, None, None, "无成交"]
+                    quotes[key] = [None, None, None, None, "暂无有效成交记录"]
                     continue
                 last, close, opening = trades[-1]
                 old, prev, _ = trades[-2] if len(trades) > 1 else (last, None, None)

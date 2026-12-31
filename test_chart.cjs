@@ -381,7 +381,8 @@ test('a trading price guide never changes archived candles, moving averages, vol
   chart.markMarket({...q,live:false,delayed:true},'forward');paint();
   assert.ok(text.some(p=>p.s==='延迟 16.75'));
   for(const [tick,mode] of [[q,'backward'],[{...q,ref:11},'forward'],[{...q,id:'other'},'source'],
-    [{...q,day:chart.item.last},'source'],[{...q,live:false,label:'末次'},'source'],[null,'source']]){
+    [{...q,day:chart.item.last},'source'],[{...q,refDay:'2026-03-30'},'source'],
+    [{...q,live:false,label:'末次'},'source'],[null,'source']]){
     chart.markMarket(q,'source');chart.markMarket(tick,mode);paint();
     assert.equal(chart.marketMarker,null);
     assert.ok(!text.some(p=>p.s.includes('16.75')));
@@ -390,6 +391,19 @@ test('a trading price guide never changes archived candles, moving averages, vol
   chart.changeCycle('week');paint();
   assert.equal(chart.marketMarker,null);
   assert.ok(!text.some(p=>p.s.startsWith('盘中')));
+});
+
+test('the price guide above a preview requires a matching live reference day, close and listing',()=>{
+  const {chart}=plot();
+  const last=chart.rows.at(-1);
+  Object.assign(chart.item,{securityId:'same',previewRow:last,quoteDay:last[0]});
+  const q={id:chart.item.id,securityId:'same',day:'2026-04-01',price:16.75,ref:last[4],refDay:last[0],live:true};
+  for(const wrong of [{refDay:undefined},{refDay:'2026-03-30'},{securityId:'old'},{ref:10}]){
+    chart.markMarket(q,'forward');
+    assert.equal(chart.marketMarker?.price,q.price);
+    chart.markMarket({...q,...wrong},'forward');
+    assert.equal(chart.marketMarker,null);
+  }
 });
 
 test('only an exact daily session shows the verified path, scores and verification time',()=>{

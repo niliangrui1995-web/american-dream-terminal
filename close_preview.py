@@ -16,7 +16,9 @@ from listing_continuity import SLBT
 from market_paths import DATA
 from market_sessions import calendar, DELAY
 from market_snapshot import encode
+import preview_adjustments
 import preview_nasdaq
+import preview_source
 import preview_trail
 from quote_identity import valid_print
 from screen_inputs import quality
@@ -34,7 +36,7 @@ def _when_issued(db, snapshot, prior, base, version, day, review):
     anchor = close_review.read(db, base)
     if anchor.get("step") not in (3, 4):
         return set()
-    keys.difference_update(close_review.conflicts(anchor), anchor.get("empty", ()))
+    keys.difference_update(close_review.conflicts(anchor, book=prior), anchor.get("empty", ()))
     return {key for key in keys
             if cta_review.confirmed_when_issued(anchor.get("cta"), base, key, prior[key])
             and db.execute("""SELECT 1 FROM bars WHERE day=? AND ticker=? AND seq<=?
@@ -129,7 +131,7 @@ def _dates(base, day, now, before):
     return days
 
 
-def build(snapshot, status, pending, before, now, *, moves=True, when_issued=True):
+def build(snapshot, status, pending, before, now, *, moves=True, when_issued=True, book=None):
     """No skipping missing sessions or silently advancing the adjusted market."""
     base, day = before.get("asof"), pending.day
     previous = before.get("closing", {})
@@ -152,7 +154,7 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
             or review.get("checked", 0) < previous.get("checked", 0)
             or review.get("identity") != snapshot.issue_stamp):
         raise ValueError("预览缺少相邻交易日证券目录或当日核验记录")
-    excluded = set(close_review.conflicts(review)) | set(review.get("empty", ()))
+    excluded = set(close_review.conflicts(review, items=snapshot.items)) | set(review.get("empty", ()))
     rows = {}
     with store.connect(snapshot.dbfile) as db:
         checked = db.execute("SELECT max(seq) FROM bars WHERE day=? AND ticker LIKE 's:%'", (day,)).fetchone()[0]
@@ -188,12 +190,13 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
         coverage = gap_reasons.coverage(status)
         if coverage:
             packet["coverage"] = coverage
+        batch = preview_nasdaq.read_batch(snapshot, day, anchor)
         try:
             precise = {}
             # Only a single-day comparison uses the frozen publication itself.
             # An intermediate anchor is already projected in this packet's trail.
             verified = preview_nasdaq.moves(snapshot, day, anchor, rows, review, split=_split, precise=precise,
-                                            frozen=before if anchor == base else None)
+                                            frozen=before if anchor == base else None, batch=batch)
         except (OSError, ArithmeticError, ValueError, KeyError, TypeError, sqlite3.Error, duckdb.Error) as exc:
             logging.getLogger("daily").warning("收盘涨跌证据不可用，保留逐股日线 (%s)", type(exc).__name__)
         else:
@@ -201,6 +204,24 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
                 packet["moves"] = verified
             if precise:
                 packet["preciseMoves"] = precise
+        if book is not None:
+            if book.through != pending.through:
+                raise ValueError("收盘预览期间公司行动版本发生变化")
+            adjustments = preview_adjustments.pending(snapshot, before, days, rows, trail, book)
+            if adjustments:
+                packet["pendingAdjustments"] = adjustments
+            # A contradictory action plan may not qualify for a badge. Still
+            # never compare incompatible share units as an ordinary 1x move.
+            for group in ("moves", "preciseMoves"):
+                if group in packet:
+                    for key, move in list(packet[group].items()):
+                        if move[6] == 1 and preview_source.different_units(book, key, day, packet):
+                            del packet[group][key]
+                    if not packet[group]:
+                        del packet[group]
+            raw = preview_source.comparisons(snapshot, before, days, packet, review, book, batch, pending.quotes)
+            if raw:
+                packet["sourceMoves"] = raw
     payload = blocks.frame({"bars": blocks.pack(encode(packet))})
     summary = dict(day=day, baseDay=base, baseSource=original, step=status["step"],
                    version=snapshot.version, stocks=stocks, indices=len(rows) - stocks,

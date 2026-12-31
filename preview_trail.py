@@ -1,5 +1,6 @@
 """Rebuild only the unadjusted sessions between a frozen publication and today's preview."""
 from collections import Counter
+from math import isfinite
 from types import SimpleNamespace
 
 import duckdb
@@ -28,7 +29,31 @@ def _valid(bar):
         return False
 
 
-def _edition(db, snapshot, root, day, cutoff, *, base=False):
+def price_objection(record, sid, close):
+    """A different listing or two positive share counts do not dispute a closing price."""
+    if not isinstance(record, dict):
+        return True
+    if record.get("securityId") and record["securityId"] != sid:
+        return False
+    try:
+        if "c" in record and record["c"][1] != close:
+            return True
+        return ("v" in record and not record["v"][1] > 0) or not ("v" in record or "c" in record)
+    except (KeyError, IndexError, TypeError):
+        return True
+
+
+def settled(receipt, close, volume):
+    """Retain a previously cleared comparison when the provider file rotates."""
+    if not isinstance(receipt, dict):
+        return False
+    stamp = receipt.get("captured")
+    return (type(stamp) in (float, int) and isfinite(stamp) and stamp > 0
+            and any(receipt.get("quote") == close_review.evidence_digest((float(close), v))
+                    for v in (int(volume), int(volume) + 1)))
+
+
+def _edition(db, snapshot, root, day, cutoff, *, base=False, price_only=False):
     dated, book = ids.directory(snapshot.dbfile, day, exact=True)
     if dated != day or not book:
         raise ValueError(day + " 缺少当日证券目录")
@@ -48,6 +73,15 @@ def _edition(db, snapshot, root, day, cutoff, *, base=False):
             raise ValueError(day + " 缺少可核对的历史收盘记录")
     # A malformed per-issue receipt cannot clear a hold or affect other keys.
     veto = set(close_review.conflicts(dict(review, cta={}), items=snapshot.items)) | set(review.get("empty", ()))
+    if price_only:
+        for key in veto - set(review.get("empty", ())) - close_review.zero_pending(review, items=snapshot.items):
+            fields = review.get("conflictFields", {}).get(key)
+            if isinstance(fields, list) and fields and all(f in ("o", "h", "l", "v") for f in fields):
+                dispute = review.get("nasdaqDisputes", {}).get(key)
+                if dispute is None or (isinstance(dispute, list) and len(dispute) == 2
+                                       and dispute[0] == snapshot.items.get(key, {}).get("prev")
+                                       and type(dispute[1]) is int and dispute[1] > 0):
+                    veto.discard(key)
 
     def block(observations):
         veto.update(k for k, v in observations.items() if not isinstance(v, dict) or not v.get("securityId")
@@ -59,15 +93,26 @@ def _edition(db, snapshot, root, day, cutoff, *, base=False):
         receipts = review.get("screenReceipts", {})
         valid = {k: r for k, r in receipts.items() if isinstance(r, dict)}
         veto.update(receipts.keys() - valid.keys())
-        block(close_review.late_entries(close_review.read_late(path), day, valid))
+        entries = close_review.late_entries(close_review.read_late(path), day, valid)
+        if price_only:
+            for key, record in entries.items():
+                item = snapshot.items.get(key, {})
+                if price_objection(record, item.get("securityId"), item.get("prev")):
+                    veto.add(key)
+        else:
+            block(entries)
     return book, review, veto
 
 
-def _agrees(quotes, day, key, sid, price, volume):
+def _agrees(quotes, day, key, sid, price, volume, *, price_only=False):
     if key[2:] not in quotes:
         return True
     quote = quotes[key[2:]]
     try:
+        if price_only and key not in cta_review.WI and isinstance(quote, dict):
+            if quote.get("securityId") and quote["securityId"] != sid:
+                return True
+            return valid_print(quote, day) and quote["volume"] > 0 and quote["price"] == price
         return (valid_print(quote, day) and quote.get("securityId") == sid
                 and not quality(quote, price, volume, day)
                 and (key not in cta_review.WI or
@@ -86,9 +131,9 @@ def _installed(snapshot, day):
     return records
 
 
-def _anchors(db, snapshot, before, days, rows, root, cutoff):
+def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False):
     day, version = days[0], before["version"]
-    book, review, veto = _edition(db, snapshot, root, day, cutoff, base=True)
+    book, review, veto = _edition(db, snapshot, root, day, cutoff, base=True, price_only=price_only)
     revision = before.get("volumeRevision", before.get("update", {}).get("volumeRevision", 0))
     current = getattr(snapshot, "volume_revision", 0)
     if type(revision) is not int or not 0 <= revision <= current:
@@ -96,6 +141,7 @@ def _anchors(db, snapshot, before, days, rows, root, cutoff):
     frozen = SimpleNamespace(dbfile=snapshot.dbfile, version=version, volume_revision=revision,
                              issues=book, items=snapshot.items)
     quotes = _quotes(db, frozen, root, day, veto)
+    receipts = review.get("screenReceipts", {}) if price_only else {}
     # New observations must belong to the preview window. An amendment to
     # the published part of this symbol cannot be spliced into its old chart.
     veto.update(r[0] for r in db.execute("SELECT DISTINCT ticker FROM bars WHERE seq>? AND seq<=? AND day<=?",
@@ -134,10 +180,15 @@ def _anchors(db, snapshot, before, days, rows, root, cutoff):
             continue
         bar = saved.get(key)
         original = snapshot.original.get(key, {})
+        receipt = receipts.get(key)
+        check = key in receipts and (not isinstance(receipt, dict) or not receipt.get("securityId")
+                                     or receipt["securityId"] == sid)
         if bar:
             if (not _valid(bar) or stock and not bar.volume or original.get("last", "") >= day):
                 continue
-            if stock and not _agrees(quotes, day, key, sid, bar.close, bar.volume):
+            if stock and not _agrees(quotes, day, key, sid, bar.close, bar.volume, price_only=price_only):
+                continue
+            if stock and check and not settled(receipt, bar.close, bar.volume):
                 continue
             if key in cta_review.WI or bar.source == "cta_nyse":
                 if (not stock or bar.source != "cta_nyse" or row[-1] != "cta_nyse" or review.get("step") not in (3, 4)
@@ -151,13 +202,14 @@ def _anchors(db, snapshot, before, days, rows, root, cutoff):
                 trades = snapshot.base_trades.get(key)
                 if not trades or trades[-1][:2] != (day, original["close"]):
                     continue
-                if key[2:] in quotes:
+                if key[2:] in quotes or check:
                     # Only an installed-file anchor needs the dated volume lookup.
                     if base is None:
                         base = _installed(snapshot, day)
                     record = base.get(key)
                     if (not record or record[0] != original["close"] or not record[1]
-                            or not _agrees(quotes, day, key, sid, record[0], record[1])):
+                            or check and not settled(receipt, record[0], record[1])
+                            or not _agrees(quotes, day, key, sid, record[0], record[1], price_only=price_only)):
                         continue
             prices[key] = original["close"]
     return prices

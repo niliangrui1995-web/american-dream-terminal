@@ -105,7 +105,12 @@ window.marketSessions=(()=>{
     const close=cleanPrice(published)??cleanPrice(official);
     // A feed can repeat the unadjusted prior close and an old ledger can
     // overstate coverage. Only the preview's same-day close is a safe reference.
-    if(previewDay(t,s.day)||!s.previous||s.previous<(t.issueStart||'')||
+    // An approved split can arrive without a candle. quoteView already
+    // bound the notice to this ticker, security ID and preview calendar.
+    const missingSplit=t.last<s.day&&Array.isArray(t.pendingAdjustments)&&
+      t.pendingAdjustments.some(event=>Array.isArray(event)&&event.length===2&&
+        event[0]===s.day&&event[1]==='split');
+    if(previewDay(t,s.day)||missingSplit||!s.previous||s.previous<(t.issueStart||'')||
        s.previous<(t.first||'')||held(t,s.previous,s.day))
       return {close,previous:null,conflict:false,confirmedPrevious:false};
     // A five-day chart's previousClose refers only to its newest day. Do not

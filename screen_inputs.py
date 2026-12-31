@@ -198,10 +198,24 @@ def _evidence_signature(snapshot, root, day):
     corrections = []
     if snapshot.dbfile.is_file():
         with store.connect(snapshot.dbfile) as db:
+            db.execute("BEGIN")
             corrections = late_print.signature(db, snapshot, day)
             if getattr(snapshot, "directory_day", "") == day:
                 receipts = (session_evidence.empty_receipts(db, day),
                             sorted(session_evidence.confirmed(db, day, snapshot.issues)))
+                candidates = set(receipts[0]).union(receipts[1])
+                if candidates:
+                    objections = session_evidence.retained_trades(db, day, snapshot.issues, candidates)
+                    objections.update(session_evidence.quantity_objections(db, day, snapshot.issues, candidates))
+                    if objections:
+                        receipts += (("positive", sorted(objections)),)
+                # Only listings still awaiting their first bar require the
+                # stronger proof for recording the remaining members' ranks.
+                unbound = {k for k in receipts[1] if k not in snapshot.items}
+                if unbound:
+                    unbound -= session_evidence.confirmed(db, day, snapshot.issues, strict=True)
+                    if unbound:
+                        receipts += (("legacyHalts", sorted(unbound)),)
     acknowledgements = {}
     reviews = list(_dated_reviews(snapshot, day, acknowledgements))
     late = [(p.stem, _late_digest(p, store.file_hash(p)), close_review.evidence_digest(acknowledgements.get(p.stem, {})))

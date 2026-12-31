@@ -17,6 +17,26 @@ window.liveQuotes=(()=>{
     }
     return n;
   }
+  function liveReference(t,day,q,today){
+    const {prev}=q;
+    if(!positive(t.close)||!positive(prev)||
+        t.pendingAdjustments?.some(([d,kind])=>d===today&&kind==='split'))return null;
+    if(!t.previewRow)return model.agree(prev,t.close)?t.close:null;
+    // Yesterday's authenticated close is independent of the day before's
+    // return. Require the same units today, including float32 wire prices.
+    const row=t.previewRow,base=t.confirmed;
+    if(!Array.isArray(row)||row[0]!==day||t.last!==day||row[4]!==t.close||
+       base?.id!==t.id||base.identityIssue||base.securityId!==t.securityId||
+       (t.category!=='index'&&(!t.securityId||!Number.isSafeInteger(row[5])||row[5]<=0)))return null;
+    // The push feed subtracts two float32 fields (price and change).
+    // Their individual rounding errors can survive the subtraction.
+    const tolerance=q.source==='stream'?(q.price+Math.abs(q.price-prev)+t.close)*2**-24:0;
+    const same=value=>positive(value)&&model.agree(prev,value)&&
+      (Math.abs(value-prev)<=tolerance||Math.fround(value)===prev);
+    const move=t.previewMove;
+    if(move?.feed==='Nasdaq'&&move.preciseClose&&same(move.exactClose))return move.exactClose;
+    return same(t.close)?t.close:null;
+  }
   function book(session,version,revision,lookup,disputed){
     const prices=new Map();
     function identity(packet,requested){
@@ -75,16 +95,17 @@ window.liveQuotes=(()=>{
         live?'实时':q.source==='snapshot'&&age<=20?'快照':'末次';
       const day=t.quoteDay||(!t.pair?t.last:null);
       const ref=day===session.previous&&day>=(t.issueStart||'')&&day>=(t.first||'')&&
-        !t.previewRow&&!t.identityIssue&&!disputed(t)&&
-        !(window.quoteView?.comparisonDay??window.quoteView?.priorDay)?.(t,day,session.day)&&
-        positive(t.close)&&positive(q.prev)&&
-        model.agree(q.prev,t.close)?t.close:null;
+        !t.identityIssue&&!disputed(t)&&
+        !(window.quoteView?.comparisonDay??window.quoteView?.priorDay)?.(t,day,session.day)?
+        liveReference(t,day,q,session.day):null;
+      const precise=ref&&ref!==t.close?t.previewMove.preciseClose:'';
       const pct=change(q.price,ref),source=q.source==='stream'?'推送':'快照';
       const title=[session.day+' 美东 '+stamp,'Yahoo Finance '+source,label,'未复权',
-        ref?'较前收 '+price(ref):'前收待核，暂不比较涨跌',
+        precise?'较 '+day+' Nasdaq 精确收盘 '+precise:
+          ref?(t.previewRow?'较 '+day+' 预览收盘 ':'较前收 ')+price(ref):'缺少可比前收，暂不比较涨跌',
         q.rangeTime&&'开高低快照 '+clock(session,q.rangeTime),
         q.volumeTime&&'累计量 '+clock(session,q.volumeTime)].filter(Boolean).join(' · ');
-      return {...q,ref,pct,label,live,stamp,title,day:session.day,m:(q.ts-session.midnight)/60};
+      return {...q,ref,refDay:ref?day:null,precise,pct,label,live,stamp,title,day:session.day,m:(q.ts-session.midnight)/60};
     }
     return {add,read,identity,get:id=>prices.get(id),retain:ids=>{
       for(const id of prices.keys())if(!ids.includes(id))prices.delete(id);

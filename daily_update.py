@@ -360,12 +360,16 @@ class SessionPlan:
                     incomplete = unresolved - rejected - client.unanswered_quotes
                     if incomplete:
                         self.feed_problem(incomplete, "quote", "invalid")
-                    for k in (unresolved - rejected) & client.unanswered_quotes:
+                    for k in ((unresolved & client.unanswered_quotes) | rejected) & batch.keys():
                         result, at = self.checked.get((k, "quote"), ("", 0))
                         if result == "mismatch":
                             rejected.add(k)
                         elif (result == "empty" and batch[k] and batch[k].sid
-                              and self.checked.get((k, "quote_sid")) == (batch[k].sid, at)):
+                              and self.checked.get((k, "quote_sid")) == (batch[k].sid, at)
+                              and (k not in rejected or
+                                   session_evidence.refused_prints(client, k, batch[k], self.day) == [])):
+                            # A different exchange gave no new evidence for this listing.
+                            rejected.discard(k)
                             retained.add(k)
                 if retained:
                     # An unanswered call is not a new zero. Keep the next
@@ -404,10 +408,11 @@ class SessionPlan:
         late = self.late_candidates(latest)
         if not keys and not late:
             return
-        refreshed = set()
+        refreshed, daily_ranges = set(), {}
         try:
             prints, disputes = session_evidence.recovery_prints(
-                self.owner, client, self.day, self.owner.identities, keys | late, refreshed=refreshed)
+                self.owner, client, self.day, self.owner.identities, keys | late, refreshed=refreshed,
+                daily_ranges=daily_ranges)
         except (OSError, ValueError, TypeError, AttributeError) as exc:
             if self.day == latest:
                 raise
@@ -469,8 +474,9 @@ class SessionPlan:
                     self.record([key], "daily", "invalid", DAILY_BACKOFF)
                 elif not rows or rows[0].volume == 0:
                     self.record([key], "daily", "absent", DAILY_BACKOFF if self.age < 10 * 3600 else 7 * 86400)
-                elif key in prints and (rows[0].close != prints[key]["price"]
-                                        or rows[0].volume != prints[key]["volume"]):
+                elif ((key in prints and (rows[0].close != prints[key]["price"]
+                                          or rows[0].volume != prints[key]["volume"]))
+                      or (key in daily_ranges and (rows[0].open, rows[0].high, rows[0].low) != daily_ranges[key])):
                     self.record([key], "daily", "mismatch", DAILY_BACKOFF)
                 elif key in historical:
                     pending_rows[key] = rows[0]
@@ -1422,13 +1428,14 @@ class DailyUpdater:
             review = close_review.read(db, latest)
         empty, halted = session_evidence.no_trade(db, latest, self.identities, review, root=self.data_root / "screening")
         empty &= missing
-        disputed = set(review.get("zeroPending", {}))
+        disputed = close_review.zero_pending(review, book=self.identities)
+        conflicts = set(close_review.conflicts(review, book=self.identities))
         halted = (halted & missing) - empty
         open_keys = (missing - empty - halted) | disputed
         held = sorted(k for k in open_keys if self.blocked(k, latest))
         prior = close_review.prior_only(review, book=self.identities)
         reasons = gap_reasons.classify(db, latest, self.identities, self.data_root / "screening",
-                                       open_keys, held, prior, disputed | set(close_review.conflicts(review)))
+                                       open_keys, held, prior, conflicts)
         inactive = {k for k, rec in self.identities.items() if rec.status == identities.ABSENT
                     and self.identity_day == latest}
         retry = db.execute("SELECT min(retry) FROM runs WHERE retry IS NOT NULL").fetchone()[0]
@@ -1492,7 +1499,7 @@ class DailyUpdater:
                         comparison=review.get("comparison"),
                         volumeConfirmed=review.get("volumeConfirmed", 0),
                         combined=review.get("combined", []), primary=review.get("primary", 0),
-                        zeroPending=sorted(disputed), conflicts=sorted(close_review.conflicts(review)),
+                        zeroPending=sorted(disputed), conflicts=sorted(conflicts),
                         priorCloseOnly=sorted(prior),
                         checked=review.get("checked")),
         )

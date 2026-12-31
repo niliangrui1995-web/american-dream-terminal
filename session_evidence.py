@@ -13,8 +13,8 @@ from xml.etree import ElementTree
 import close_review
 import cta_review
 import daily_store as store
-from daily_sources import Feeds, Unavailable, qq_code, quote_matches
-from market_sessions import ET as ET, session_close
+from daily_sources import Feeds, SUFFIX, Unavailable, parse_quotes, qq_code, quote_matches
+from market_sessions import DELAY, ET as ET, calendar, session_close
 import market_cap
 from quote_identity import valid_print
 import screen_data
@@ -146,7 +146,9 @@ def _state(db, day):
 
 
 def _matches(key, issue, proof, day):
-    if (not issue or issue.status or issue.exchange_code != "Q" or issue.ticker != key
+    if (not isinstance(proof, dict)
+            or not all(isinstance(proof.get(f), str) and proof[f] for f in ("name", "symbol", "day", "start"))
+            or not issue or issue.status or issue.exchange_code != "Q" or issue.ticker != key
             or not issue.sid or proof.get("sid", issue.sid) != issue.sid
             or not issue.start <= proof["start"] <= day or proof["day"] != day
             or key != "s:" + proof["symbol"]):
@@ -161,11 +163,30 @@ def _matches(key, issue, proof, day):
             and ids.clean(issue.name) == ids.clean(full) and ids.clean(proof["name"]) == ids.clean(label))
 
 
-def confirmed(db, day, book):
+def _complete_halt(proof, day):
+    """Recheck the fields retained from a full-session T12 or pre-open deletion."""
+    try:
+        start, code, published = proof["start"], proof["code"], proof["published"]
+        at = time.fromisoformat(proof["at"])
+        close = session_close(day)
+        # A dated RSS check can run overnight until the next session rolls.
+        # Its download-time freshness check cannot be repeated on an archive.
+        _, _, rollover = calendar(day[:4] + "-01-01", close + DELAY)
+        return (code in ("T12", "D") and date.fromisoformat(start).isoformat() == start
+                and not at.tzinfo and at.isoformat() == proof["at"]
+                and (start < day or (code == "T12" and start == day and at < time(9, 30)))
+                and type(published) is int and close.timestamp() <= published < rollover.timestamp() + 900
+                and re.fullmatch(r"[A-Z][A-Z0-9]{0,6}", proof["symbol"])
+                and re.fullmatch(r"[a-f0-9]{64}", proof["sha256"]))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def confirmed(db, day, book, *, strict=False):
     """Only attest to the observed identity on this date. Never create a price."""
     proofs = _state(db, day)["proofs"]
     return {k for k, proof in proofs.items() if _matches(k, book.get(k), proof, day)
-            and book[k].sid == proof.get("sid")}
+            and book[k].sid == proof.get("sid") and (not strict or _complete_halt(proof, day))}
 
 
 def empty_receipts(db, day):
@@ -256,9 +277,7 @@ def no_trade(db, day, book, review=None, *, root=None):
     """Keep the original receipts for audit and retry, but never certify a disputed absence."""
     if review is None:
         review = close_review.read(db, day)
-    disputed = {k for k, item in review.get("zeroPending", {}).items()
-                if not isinstance(item, dict) or not item.get("securityId")
-                or k not in book or item["securityId"] == book[k].sid}
+    disputed = close_review.zero_pending(review, book=book)
     disputed.update(close_review.prior_only(review, book=book))
     empty = confirmed_empty(db, day, book)
     halted = confirmed(db, day, book)
@@ -278,9 +297,54 @@ def no_trade(db, day, book, review=None, *, root=None):
     return empty - disputed, halted - disputed
 
 
-def _check_batches(client, day, book, mapping, prints, positive):
+def refused_prints(client, key, issue, day):
+    """Only an empty list proves every rejected line belongs to another venue."""
+    code = qq_code(key)
+    venue = SUFFIX.get(issue.exchange_code)
+    lines = getattr(client, "refused_lines", {}).get(key)
+    if not lines or not code or not venue or not issue.sid or issue.status or issue.start > day or issue.ticker != key:
+        return None
+    result = []
+    for line in lines:
+        row = screen_data.parse_closing_quotes(
+            line, day, {code: key}, with_listing=True, with_english=True).get(key)
+        if not row:
+            return None
+        if row["suffix"] == venue:
+            result.append((line, row))
+    return result
+
+
+def _uncontested_day(client, key, code, issue, day, prior, daily_ranges):
+    """A rejected quote never supplies a price or clears a previous disagreement."""
+    refused = refused_prints(client, key, issue, day)
+    if refused is None:
+        return False
+    for line, row in refused:
+        if (not prior or not prior["volume"] or row["time"] >= prior["time"]
+                or (row["price"], row["volume"]) != (prior["price"], prior["volume"])
+                or not quote_matches(issue, day, key, code, row["suffix"], row["name"], english=row["english"])):
+            return False
+        # Use only a complete earlier range as a veto on the separate day.
+        # The archived print itself contains just the close and share count.
+        bars, _ = parse_quotes(line, session_close(day), {code: key}, issues={key: issue})
+        if bars:
+            candle = bars[0]
+            limits = candle.open, candle.high, candle.low
+            if daily_ranges.setdefault(key, limits) != limits:
+                return False
+    return True
+
+
+def _check_batches(client, day, book, mapping, prints, positive, *, daily_ranges=None):
     """Check this pass's closing prints in memory, before the screen archives them."""
     conflicts = set(client.rejected_quotes) if isinstance(client, Feeds) else set()
+    if daily_ranges is not None and conflicts:
+        # A separate, dated day response carries its own listing identity.
+        # Keep stricter checks for raw, third-party and no-trade decisions.
+        for code, key in mapping.items():
+            if key in conflicts and _uncontested_day(client, key, code, book[key], day, prints.get(key), daily_ranges):
+                conflicts.remove(key)
     observed = {k: (r["price"], r["volume"]) for k, r in prints.items()}
     for batch in client.closing_batches:
         fresh = screen_data.parse_closing_quotes(batch, day, mapping, with_listing=True,
@@ -307,7 +371,7 @@ def _check_batches(client, day, book, mapping, prints, positive):
         prints.pop(key, None)
 
 
-def recovery_prints(owner, client, day, book, keys, *, refreshed=None):
+def recovery_prints(owner, client, day, book, keys, *, refreshed=None, daily_ranges=None):
     """Apply the in-flight close as well as previously archived evidence."""
     prints = dated_prints(owner.data_root / "screening", day, book, keys)
     if day != owner.identity_day or not book or not getattr(client, "closing_batches", ()):
@@ -316,7 +380,7 @@ def recovery_prints(owner, client, day, book, keys, *, refreshed=None):
     mapping = {qq_code(k): k for k in keys if k in book and qq_code(k) and codes[qq_code(k)] == 1}
     positive = set()
     archived = set(prints)
-    _check_batches(client, day, book, mapping, prints, positive)
+    _check_batches(client, day, book, mapping, prints, positive, daily_ranges=daily_ranges)
     if refreshed is not None:
         # Only a positive new print agreeing with the dated, SID-bound archive
         # can resolve a previous conflict. _check_batches removes rejected rows.
