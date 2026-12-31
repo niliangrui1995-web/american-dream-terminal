@@ -293,7 +293,7 @@ class PreviewIndependence(unittest.TestCase):
 
     def test_transient_source_failure_uses_a_reverified_pair_for_raw_display_only(self):
         f = self.f
-        folder = save_events(f.root, end=f.base)
+        folder = save_events(f.root, [("OUT", f.base, "2:1")], [("OUT", f.base, .5)], end=f.base)
         manifest = screen_data.read_json(folder / "events.json")
         manifest["files"] = {key: f.base + "T21:40:00Z" for key in screen_data.EVENT_FILES}
         screen_data.save_json(folder / "events.json", manifest)

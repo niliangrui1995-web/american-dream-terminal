@@ -29,6 +29,7 @@ def different_units(book, key, day, packet):
     """A recorded split can rule out 1x even if the adjustment itself is disputed."""
     symbol = source_symbol(key[2:])
     return ((key == SLBT.ticker and day == SLBT.effective)
+            or day in getattr(book, "rejected_splits", {}).get(symbol, ())
             or ((symbol, day) not in book.adjusted and book.splits.get(symbol, {}).get(day, 1) != 1)
             or [day, "split"] in packet.get("pendingAdjustments", {}).get(key, [None, ()])[1])
 

@@ -11,7 +11,7 @@ import screen_publication
 from daily_sources import ET, Paused
 from screen_data import HOME, market_close, read_json
 from screen_inputs import INPUT, fingerprint, stock_day
-from screener import execute, quote_gaps
+from screener import execute, has_rejected_events, quote_gaps
 
 LOG = logging.getLogger("screen")
 QUOTE_RETRIES = (1800, 5400)
@@ -124,12 +124,16 @@ class ScreenService:
                     self.pending = (snapshot, batches)
                 return False
             self._read_published()
+            unchanged = None
             if not force and self.result and self.result["signature"] == self._signature(snapshot):
-                return False
+                if not has_rejected_events(self.root):
+                    return False
+                unchanged = self.result
             self.running = True
-            self.retry_at = 0
+            if unchanged is None:
+                self.retry_at = 0
             self.note, self.error = "正在准备全市场数据", ""
-            self.thread = threading.Thread(target=self._work, args=(snapshot, batches, force),
+            self.thread = threading.Thread(target=self._work, args=(snapshot, batches, force, unchanged),
                                            name="stock-screen", daemon=True)
             self.thread.start()
             return True
@@ -147,16 +151,20 @@ class ScreenService:
         with self.lock:
             self.note = message
 
-    def _work(self, snapshot, batches, force):
+    def _work(self, snapshot, batches, force, unchanged=None):
         try:
             with store.writer_lock(self.root / "screen.sqlite3") as acquired:
                 if not acquired:
                     raise ValueError("另一进程正在计算，稍后重新选股")
                 result = execute(snapshot, root=self.root, progress=self.update, stop=self.stop,
                                  source=snapshot.files["s"][0] if hasattr(snapshot,"files") else INPUT,
-                                 batches=batches, retry=force)
+                                 batches=batches, retry=force, unchanged=unchanged)
             with self.lock:
+                if unchanged is not None and result is unchanged:
+                    self.note = "没有新的已核验清单，沿用当前结果"
+                    return
                 self.result = result
+                self.retry_at = 0
                 self.note = "计算完成"
                 if self.quote_day != result["day"]:
                     self.quote_day, self.quote_attempts = result["day"], 0

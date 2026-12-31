@@ -25,6 +25,7 @@ import terminal
 import test_screener as fixtures
 from test_updates import BASE, NEXT, FakeFeeds, fixture, utc
 from test_market_cap import feed as market_feed, quote
+from test_screen_data import save_events
 from verify_screen import verify
 
 
@@ -299,6 +300,9 @@ class StagedScreen(unittest.TestCase):
         self.snap = case.snapshot
         self.snap.files = {"s": (case.src, None)}
         self.day = case.day
+        # The online supplier always provides market-wide history, including
+        # splits outside the four-stock fixture.
+        save_events(self.root, [("ZZOUT", case.days[0], "2:1")], [("ZZXA", case.days[10], 2.)], end=self.day)
         self.snap.directory_day = self.day
         self.snap.issues = {k: SimpleNamespace(status="", sid=v["securityId"]) for k, v in self.snap.items.items()}
         self.service = ScreenService(self.root)
@@ -475,7 +479,9 @@ class StagedScreen(unittest.TestCase):
 
     def test_verified_first_file_survives_second_file_failure(self):
         folder = self.root / "sources"
-        blobs = {k: b"PAR1" + k.encode() + b"PAR1" for k in screen_data.EVENT_FILES}
+        with tempfile.TemporaryDirectory() as tmp:
+            incoming = save_events(Path(tmp), [("ZZXB", self.day, "2:1")], [("ZZXC", self.day, .5)])
+            blobs = {k: (incoming / (k + ".parquet")).read_bytes() for k in screen_data.EVENT_FILES}
         hashes = {"US/" + k + ".parquet": hashlib.sha256(v).hexdigest() for k, v in blobs.items()}
         spec = dict(files={key: self.day for key in hashes}, hashes=hashes)
         requests = []

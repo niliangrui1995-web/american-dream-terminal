@@ -67,6 +67,12 @@ class LedgerCache:
             inputs.append(item["priorCloseDays"])
         if item.get("missingTradeDays"):
             inputs.append({"missingTradeDays": item["missingTradeDays"]})
+        # Include the unit boundary even when it predates the first chart bar.
+        # Clean symbols keep exactly the same cache identity.
+        for field in ("rejected_splits", "rejected_cash"):
+            blocked = [(d, reason) for d, reason in getattr(book, field, {}).get(name, {}).items() if d <= end]
+            if blocked:
+                inputs.append({field: sorted(blocked)})
         return hashlib.sha256(encode(inputs)).hexdigest()
 
     def remember(self, key, mark, extra, tail, local):

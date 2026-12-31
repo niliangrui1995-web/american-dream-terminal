@@ -42,7 +42,7 @@ test('an isolated close only corroborates a dated next-session quote and never s
   assert.equal(decode(reply([[next.open+5,5.11]],{},'recent',next.close+60),stock,next).base.previous,null);
 });
 
-function minuteCache(provider,active=s,now=active.end+1900){
+function minuteCache(provider,active=s,now=active.end+1900,ledgerFor){
   const context={window:{marketSessions:model,addEventListener(){}},Date:{now:()=>now*1000},
     document:{hidden:false,addEventListener(){}},$:()=>({addEventListener(){}}),
     AbortController,setTimeout,clearTimeout,ResizeObserver:class{observe(){}}};
@@ -51,7 +51,7 @@ function minuteCache(provider,active=s,now=active.end+1900){
     'return {ensure,entry,setup:d=>{latest=d;version=7},reset,loading,install,')+
     '\nwindow.createMinuteView',context);
   const calls=[];
-  const view=api({load:async url=>{
+  const view=api({ledgerFor,load:async url=>{
     const feed=url.split('&feed=')[1];
     calls.push(feed);
     const value=provider(feed,now);
@@ -565,6 +565,22 @@ test('a transient Nasdaq print at the exact prior close stays available without 
   assert.deepEqual(Array.from(data.points.pre,p=>!!p.isolated),[false,true,true,false,false,false,false]);
   assert.equal(data.summaries.pre.last.value,12);
 });
+test('a late action removes prior-close annotations as well as the return, without deleting prints',()=>{
+  const times=[5,14],rows=times.flatMap(h=>[13,12,12,13].map((v,i)=>
+    [(s.wall+h*3600+60*i)*1000,(h===5?'5:0'+i+' AM':'2:0'+i+' PM')+' ET',v]));
+  const message=reply(rows,{previous:'12.00'},'nasdaq');
+  const book={id:t.id,securityId:t.securityId,version:7,through:s.day,events:[],blocked:[[s.day,'拆股比例无效']]};
+  const prior=decode(message),current=model.checkCached(prior,book),known=decode(message,t,s,null,book);
+  for(const name of ['pre','post']){
+    assert.equal(prior.points[name].filter(p=>p.isolated).length,2);
+    assert.deepEqual(current.points[name],known.points[name]);
+    assert.deepEqual(current.summaries[name],known.summaries[name]);
+    assert.equal(current.points[name].length,4);
+  }
+  assert.deepEqual(current.base,known.base);
+  assert.equal(model.checkCached(current,book),current);
+  assert.equal(model.checkCached(prior,{...book,version:6}),prior);
+});
 test('newly listed or reused ticker has no pre-listing comparator, even when supplied by the provider',()=>{
   const data=reply([[s.open-60,9],[s.open,10],[s.close+60,16]],{regularTime:s.close,regular:15,previous:100});
   for(const date of ['issueStart','first']){
@@ -616,6 +632,48 @@ test('archive uses raw prices of requested day only, ignores newer regularMarket
     [[s.previous,15,15,15,15,1],[s.day,1.5,1.5,1.5,1.5,2]]);
   assert.equal(split.summaries.regular.last.value,1.5);
   assert.equal(split.summaries.regular.pct,null);
+});
+test('a matching action vetoes an unchanged feed reference on the ex-date only',()=>{
+  const rows=[[s.previous,.16,.16,.16,.16,10],[s.day,3.36,3.36,3.36,3.36,20]];
+  const issue={...t,close:3.36,pair:[s.day,3.36,.16,null,'跨期比较待核实'],quoteNote:'跨期比较待核实'};
+  const ledger={id:t.id,securityId:t.securityId,version:7,through:s.day,events:[],blocked:[]};
+  const event={...ledger,events:[[1,20,.05,'split',s.day,20]]};
+  const blocked={...ledger,blocked:[[s.day,'拆股比例无效']]};
+  const current=reply([[s.open-60,3.2],[s.open,3.29],[s.close+60,3.38]],
+    {regularTime:s.close,regular:3.36,previous:.16});
+  const tomorrow=reply([[next.open,3.4]],{regularTime:next.open,previous:3.36},'yahoo',next.open+1);
+  for(const book of [event,blocked,{...ledger,earningsSplits:[[s.day,20]]},
+    {...ledger,events:[[1,20,.05,'segment',s.day,20]]},{...ledger,blocked:undefined,issues:blocked.blocked}]){
+    const out=decode(current,issue,s,rows,book);
+    assert.equal(out.base.previous,null);
+    assert.equal(out.base.confirmedPrevious,false);
+    assert.equal(out.summaries.pre.pct,null);
+    assert.equal(out.summaries.regular.pct,null);
+    assert.equal(out.summaries.regular.last.value,3.36);
+    assert.equal(out.summaries.post.ref,3.36);
+    assert.ok(out.summaries.post.pct>0);
+    assert.equal(decode(tomorrow,issue,next,rows,book).base.previous,3.36);
+  }
+  const normal=reply([[s.open,15]],{regularTime:s.open,previous:12},'yahoo',s.open+1);
+  const daily=[[s.previous,12,12,12,12,20],[s.day,15,15,15,15,20]];
+  for(const book of [ledger,{...ledger,through:s.previous},{...ledger,issues:blocked.blocked},
+    {...blocked,securityId:'old'},{...blocked,id:'s:OTHER'},{...blocked,version:6},
+    {...ledger,blocked:[[next.day,'仅次日待核']]},{...ledger,events:[[1,.99,1,'cash',s.day,.12]]}])
+    assert.equal(decode(normal,t,s,daily,book).base.previous,12);
+  const prior=reply([[s.open,15]],{},'recent',next.end);
+  assert.equal(decode(prior,t,s,daily,{...ledger,securityId:'old'}).base.previous,null);
+});
+test('the watchlist checks a loaded ledger even when another symbol is selected',async()=>{
+  const event={id:t.id,securityId:t.securityId,version:7,through:s.day,events:[[1,2,.5,'split',s.day,2]],blocked:[]};
+  for(const ledger of [event,{...event,securityId:'other'}]){
+    const c=minuteCache((feed,now)=>{
+      if(feed!=='yahoo')throw Error('offline');
+      return reply([[s.open-60,14],[s.open,15],[s.close+60,16]],{regularTime:s.close,regular:15,previous:12},feed,now);
+    },s,s.close+120,()=>ledger);
+    const {data}=await c.read('pre');
+    assert.equal(data.summaries.pre.ref,ledger===event?null:12);
+    assert.equal(data.summaries.post.ref,15);
+  }
 });
 test('a legacy action cutoff cannot turn a raw closing preview into a historical comparison',()=>{
   const [,base,day,later]=model.calendar([28,29,30,31].map(n=>hours('2026-12-'+n)));
@@ -830,6 +888,41 @@ test('historical returns require action history for the selected issue even when
     assert.equal(ui.el('regularem').textContent,split?'—':'+3.33%');
     assert.deepEqual(ui.regular,[]);
   }
+});
+test('the latest minute tab checks its selected action ledger and preserves the same-day close',async()=>{
+  for(const blocked of [true,false]){
+    const close=blocked?3.36:.17;
+    const ui=minuteView((params,now)=>{
+      if(params.get('feed')!=='yahoo')throw Error('unavailable');
+      return reply([[s.open,close],[s.close+60,close+.01]],{regularTime:s.close,regular:close,previous:.16},'yahoo',now);
+    },s.close+120);
+    const rows=[[s.previous,.16,.16,.16,.16,10],[s.day,close,close,close,close,20]];
+    ui.open({...t,close,pair:[s.day,close,.16,blocked?null:.16,'']},rows,
+      {through:s.day,events:[],blocked:blocked?[[s.day,'拆合股口径矛盾']]:[]});
+    await settle();
+    assert.equal(ui.el('regularb').textContent,blocked?'3.36':'0.1700');
+    assert.equal(ui.el('regularem').textContent,blocked?'—':'+6.25%');
+    assert.equal(ui.el('postem').textContent,blocked?'+0.30%':'+5.88%');
+  }
+});
+test('selecting a stock withdraws a cached comparison without discarding prices or retrying',async()=>{
+  let calls=0;
+  const ui=minuteView((params,now)=>{
+    calls++;
+    if(params.get('feed')!=='yahoo')throw Error('unavailable');
+    return reply([[s.open,3.36],[s.close+60,3.37]],{regularTime:s.close,regular:3.36,previous:.16},'yahoo',now);
+  },s.close+120);
+  const issue={...t,close:3.36,pair:[s.day,3.36,.16,3.2,'']};
+  ui.open(issue);await settle();
+  const before=calls;
+  const rows=[[s.previous,.16,.16,.16,.16,10],[s.day,3.36,3.36,3.36,3.36,20]];
+  ui.open(issue,rows,{id:issue.id,securityId:issue.securityId,version:7,through:s.day,
+    events:[[1,20,.05,'split',s.day,20]],blocked:[]});
+  await settle();
+  assert.equal(calls,before);
+  assert.equal(ui.el('regularb').textContent,'3.36');
+  assert.equal(ui.el('regularem').textContent,'—');
+  assert.equal(ui.el('postem').textContent,'+0.30%');
 });
 test('unverified minute prices stay visible without a return or valuation update, including a split day',async()=>{
   for(const previous of [null,1.5]){

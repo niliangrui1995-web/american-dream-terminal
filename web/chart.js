@@ -290,6 +290,8 @@ class DailyChart{
   previousClose(i){
     const prior=this.rows[i-1]?.[4],bar=this.rows[i];
     if(this.isPreviewBar(i))return this.dailyMove(i)?.reference??null;
+    // A fallback to raw candles cannot supply an adjusted period return.
+    if(this.actionThrough!=null&&bar[0]>this.actionThrough)return null;
     if(this.priorSpan(i))return null;
     // Backward adjustment scales both prices, hiding their original float32
     // representation. Only reuse equality already checked against this pair.

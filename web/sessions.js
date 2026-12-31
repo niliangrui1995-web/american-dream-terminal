@@ -73,6 +73,19 @@ window.marketSessions=(()=>{
       }
     }
   }
+  function sameLedger(t,version,ledger){
+    return ledger&&(ledger.id==null||ledger.id===t.id)&&(ledger.securityId==null||ledger.securityId===t.securityId)&&
+      (ledger.version==null||ledger.version===version);
+  }
+  // A feed can repeat the true raw close in yesterday's share units. A
+  // dated split or block overrides that match, not the next day's close.
+  function actionGap(s,ledger){
+    if(!ledger)return false;
+    const between=d=>s.previous<d&&d<=s.day;
+    return (ledger.blocked??ledger.issues)?.some(([d])=>between(d))||
+      ledger.events?.some(e=>e[3]!=='cash'&&between(e[4]))||
+      ledger.earningsSplits?.some(([d])=>between(d));
+  }
   // Five-day responses have no dated historical previousClose. Only compare
   // two published raw bars when the selected issue's ledger covers both
   // and no change of share units or disputed interval separates them.
@@ -81,9 +94,7 @@ window.marketSessions=(()=>{
       ledger.first>s.previous||ledger.usableFrom>s.previous||ledger.earningsFrom>s.previous||
       !Array.isArray(ledger.events))return false;
     const blocked=ledger.blocked??ledger.issues;
-    return Array.isArray(blocked)&&!blocked.some(([d])=>s.previous<=d&&d<=s.day)&&
-      !ledger.events.some(e=>e[3]!=='cash'&&e[4]>s.previous&&e[4]<=s.day)&&
-      !ledger.earningsSplits?.some(([d])=>d>s.previous&&d<=s.day);
+    return Array.isArray(blocked)&&!blocked.some(([d])=>d===s.previous);
   }
   function held(t,day,through=day){
     return (window.quoteView?.comparisonDay??window.quoteView?.priorDay)?.(t,day,through)||
@@ -124,7 +135,7 @@ window.marketSessions=(()=>{
       t.pendingAdjustments.some(event=>Array.isArray(event)&&event.length===2&&
         event[0]===s.day&&event[1]==='split');
     if(previewDay(t,s.day)||missingSplit||!s.previous||s.previous<(t.issueStart||'')||
-       s.previous<(t.first||'')||held(t,s.previous,s.day))
+       s.previous<(t.first||'')||held(t,s.previous,s.day)||actionGap(s,ledger))
       return {close,previous:null,conflict:false,confirmedPrevious:false};
     // A five-day chart's previousClose refers only to its newest day. Do not
     // apply it to earlier sessions. During pre-market the quote can be yesterday's.
@@ -166,6 +177,17 @@ window.marketSessions=(()=>{
       summaries[name]={last,ref,pct:last&&ref?(last.value-ref)/ref*100:null};
     }
     return summaries;
+  }
+  function checkCached(data,ledger){
+    if(!(data?.base.previous||data?.base.conflict)||!sameLedger(data,data.version,ledger)||!actionGap(data.s,ledger))return data;
+    const base={close:data.base.close,previous:null,conflict:false,confirmedPrevious:false};
+    // Isolated dots mean "returned to yesterday's close". That attribution
+    // disappears with the comparison, while every observed print stays.
+    const points={...data.points};
+    for(const name of ['pre','post']){
+      if(points[name].some(p=>p.isolated))points[name]=points[name].map(({isolated,...point})=>point);
+    }
+    return {...data,points,base,summaries:summarize(points,base),verifiedAlternate:false};
   }
   // Called only for two decoded replies to the same security, day and snapshot.
   // A slower pre-market series can confirm yesterday's close, never replace
@@ -213,7 +235,7 @@ window.marketSessions=(()=>{
     if(dayRows)for(const row of dayRows){
       if((row[0]===s.day||row[0]===s.previous)&&row[5]>0&&positive(row[4]))daily.set(row[0],row[4]);
     }
-    const base=bases(t,s,series,feed,received,daily,ledger);
+    const base=bases(t,s,series,feed,received,daily,sameLedger(t,version,ledger)?ledger:null);
     const points={pre:[],regular:[],post:[]};
     for(const p of [...raw.values()].sort((a,b)=>a.ts-b.ts)){
       const phase=activity(s,p.ts);
@@ -251,5 +273,5 @@ window.marketSessions=(()=>{
     }
     return lo===points.length||lo>0&&minute-points[lo-1].m<points[lo].m-minute?lo-1:lo;
   }
-  return {usable,calendar,latest,activity,previewDay,isolatedPrice,decode,confirmPreMarket,regularPrice,nearest,phases,labels,clock,agree};
+  return {usable,calendar,latest,activity,previewDay,isolatedPrice,decode,checkCached,confirmPreMarket,regularPrice,nearest,phases,labels,clock,agree};
 })();

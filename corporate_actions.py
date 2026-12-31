@@ -8,13 +8,12 @@ from collections import defaultdict
 import csv
 from dataclasses import dataclass, field
 from datetime import date
-import hashlib
 from math import isclose, isfinite, log, prod
 
-import duckdb
 import numpy as np
 
-from screen_data import EVENT_FILES, HOME, cash_version_day, event_info
+from event_source import EVENT_FILES, read_pair
+from screen_data import HOME, cash_version_day, event_info
 from universe import source_symbol
 
 
@@ -63,6 +62,7 @@ class Actions:
     def __init__(self, root=HOME, *, before_cash_audit=False):
         folder = root / "sources"
         self.splits, self.cash = defaultdict(dict), defaultdict(dict)
+        self.rejected_splits, self.rejected_cash = defaultdict(dict), defaultdict(dict)
         self.flags, self.segments = defaultdict(list), defaultdict(list)
         self.approved = set()
         self.manual, self.adjusted = set(), set()
@@ -72,38 +72,17 @@ class Actions:
         self.uncertain_cash = set()
         if not self.through:
             return
-        with duckdb.connect(config={"threads": 2}) as db:
-            for key in EVENT_FILES:
-                path = folder / (key + ".parquet")
-                if (not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()
-                        != self.info.get("hashes", {}).get(key)):
-                    raise ValueError("公司行动文件与清单不一致")
-                column = "split_factor" if key == "stock_split_events" else "amount"
-                rows = db.execute(f"SELECT symbol,report_date,{column} FROM read_parquet(?) "
-                                  "ORDER BY 1,2", [str(path)]).fetchall()
-                previous = None
-                for symbol, day, value in rows:
-                    day = str(day)
-                    if previous == (symbol, day):
-                        raise ValueError(f"{symbol} {day} 同类公司行动重复，需核实后合并")
-                    previous = (symbol, day)
-                    if key == "stock_split_events":
-                        try:
-                            x, y = map(float, value.split(":"))
-                            if not all(0 < f < float("inf") for f in (x, y, y / x)):
-                                raise ValueError
-                        except (ValueError, AttributeError, ZeroDivisionError) as exc:
-                            raise ValueError(f"{symbol} {day} 拆股比例无效，等待核验") from exc
-                        if x != y:
-                            self.splits[symbol][day] = y / x
-                    else:
-                        self.cash[symbol][day] = float(value)
+        paths = {key: folder / (key + ".parquet") for key in EVENT_FILES}
+        self.splits, self.cash, rejected = read_pair(paths, self.info)
+        for symbol, day, kind, reason in rejected:
+            dest = self.rejected_splits if kind == "split" else self.rejected_cash
+            dest[symbol][day] = reason
         # Freeze the original dictionaries before translating issuer histories.
         # A previous symbol may itself have been reused by another issuer.
         aliases = read_table(folder / "event_aliases.csv")
         if len({source_symbol(r["symbol"]) for r in aliases}) != len(aliases):
             raise ValueError("同一证券存在多条承接记录")
-        for dest in (self.splits, self.cash):
+        for dest in (self.splits, self.cash, self.rejected_splits, self.rejected_cash):
             original = dest.copy()
             for r in aliases:
                 if not r["evidence"] or not r["symbol"]:
@@ -123,6 +102,7 @@ class Actions:
             adjusted_dates.add((key, day))
             if not r["evidence"] or r["action"] not in ("remove", "replace", "add"):
                 raise ValueError("公司行动订正项缺少依据或操作错误")
+            self.rejected_splits.get(key, {}).pop(day, None)
             if r["action"] == "remove":
                 self.splits[key].pop(day, None)
             else:
@@ -148,6 +128,7 @@ class Actions:
                 if not isfinite(val) or val <= 0:
                     raise ValueError("公司行动倍率或金额无效")
                 if dest is self.splits:
+                    self.rejected_splits.get(symbol, {}).pop(day, None)
                     if r.get("actual_ratio"):
                         actual = float(r["actual_ratio"])
                         if not isfinite(actual) or actual <= 0:
@@ -155,6 +136,7 @@ class Actions:
                         self.ratios[symbol, day] = actual
                     if r.get("replace_day"):
                         dest[symbol].pop(r["replace_day"], None)
+                        self.rejected_splits.get(symbol, {}).pop(r["replace_day"], None)
                     if r.get("adjusted") != "1":
                         self.manual.add((symbol, day))
                     else:
@@ -171,6 +153,8 @@ class Actions:
                             isclose(stored, float(old) * ratio, abs_tol=.000051))):
                         continue
                     val *= ratio
+                if dest is self.cash:
+                    self.rejected_cash.get(symbol, {}).pop(day, None)
                 dest[symbol][day] = val
         # Issuer-confirmed gross cash per pre-event share. On a simultaneous
         # stock dividend the declared amount is per *old* share, so include
@@ -184,6 +168,7 @@ class Actions:
                     or r["share_basis"] not in ("before", "after")):
                 raise ValueError("公告股息缺少依据、口径、金额或存在重复记录")
             confirmed.add((key, day))
+            self.rejected_cash.get(key, {}).pop(day, None)
             val *= prod(self.ratios.get((key, d), f) for d, f in self.splits.get(key, {}).items()
                         if d <= self.through and (day < d or (d == day and r["share_basis"] == "before")))
             self.cash[key][day] = val
@@ -195,6 +180,7 @@ class Actions:
             if (key, day) in confirmed:
                 raise ValueError("同一笔股息同时确认和排除")
             self.cash[key].pop(day, None)
+            self.rejected_cash.get(key, {}).pop(day, None)
         for r in read_table(folder / "price_segments.csv"):
             p, v = float(r["price_ratio"]), float(r["volume_ratio"])
             start, end = (date.fromisoformat(r[k]).isoformat() for k in ("start_et", "end_et"))
@@ -217,6 +203,8 @@ class Actions:
         if cash_day > self.through:
             self.uncertain_cash = {key for key, changes in self.splits.items()
                                    if any(self.through < d <= cash_day for d in changes)}
+            self.uncertain_cash.update(key for key, changes in self.rejected_splits.items()
+                                       if any(self.through < d <= cash_day for d in changes))
 
     def cash_units(self, key, last):
         """Convert per-share cash at the ledger horizon to the final bar's units.
@@ -225,7 +213,7 @@ class Actions:
         This conversion uses the actual share ratio, not a correction made
         to an already partially adjusted series. Never project a future event.
         """
-        if key in self.uncertain_cash:
+        if key in self.uncertain_cash or any(last < d <= self.through for d in self.rejected_splits.get(key, ())):
             return 0.  # factors() holds only dividends that depend on these units.
         return prod(self.ratios.get((key, day), ratio)
                     for day, ratio in self.splits.get(key, {}).items()
@@ -241,6 +229,17 @@ class Actions:
             return Factors([], [[last, "尚无公司行动清单"]])
         if last > self.through:
             issues.append([last, "公司行动清单尚未覆盖当日"])
+        # A bad vendor row is evidence against a comparison across that date,
+        # never a confirmed split or dividend. Do not invent a multiplier.
+        held = set()
+        split_limit = ""
+        for table, label in ((self.rejected_splits, "拆合股"), (self.rejected_cash, "股息")):
+            for when, reason in table.get(key, {}).items():
+                if first < when <= last:
+                    held.add(when)
+                    if table is self.rejected_splits:
+                        split_limit = max(split_limit, when)
+                    issues.append([when, label + ("记录重复" if reason == "duplicate" else "数值无效")])
         for r in self.flags.get(symbol, ()):
             when = r["day"]
             if not first <= when <= last:
@@ -286,8 +285,14 @@ class Actions:
             if apply and expected > .32 and after > before and not manual:
                 issues.append([when, "拆合股前后口径矛盾"])
                 apply = False
+                if days[i] == when:
+                    held.add(when)
+                    split_limit = max(split_limit, when)
             elif not apply and before > .40 and after < before:
                 issues.append([when, "拆合股倍率待核对"])
+                if days[i] == when:
+                    held.add(when)
+                    split_limit = max(split_limit, when)
             mult = ratio if apply else 1.
             split_step[i - 1] *= mult
             events.append([i, mult, 1. / mult, "split", when, actual])
@@ -297,8 +302,10 @@ class Actions:
         for when, amount in self.cash.get(key, {}).items():
             if not (first < when <= last):
                 continue
-            if not isfinite(units) or units <= 0:
+            if when <= split_limit or not isfinite(units) or units <= 0:
                 issues.append([when, "无法核实股息与前收的股数口径"])
+                if when in days:
+                    held.add(when)
                 continue
             amount /= units
             i = bisect_left(days, when)
@@ -306,10 +313,11 @@ class Actions:
             if days[i] != when:
                 issues.append([when, "除息日无有效日线"])
                 continue
-            if not (0 < amount < prev):
+            factor = 1. - amount / prev if 0 < amount < prev else 0.
+            if not 0 < factor < 1:
                 issues.append([when, "股息金额或精度异常"])
+                held.add(when)
                 continue
-            factor = 1. - amount / prev
             cash_step[i - 1] *= factor
             events.append([i, float(factor), 1., "cash", when, amount])
         # Do not guess a multiplier from a price change alone. Suspect intervals
@@ -319,4 +327,4 @@ class Actions:
             if (symbol, days[j + 1]) in self.approved:
                 continue
             issues.append([days[j + 1], "开盘与前收相差超过四倍，需核实证券或复权"])
-        return Factors(sorted(events), sorted(issues), sorted(warnings), usable_from)
+        return Factors(sorted(events), sorted(issues), sorted(warnings), usable_from, tuple(sorted(held)))

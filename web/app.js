@@ -634,6 +634,14 @@ function staleLocalBars(reply){
   // A correction can change the local OHLCV without appending a bar.
   return !publishedTerminal&&reply.volumeRevision!==undefined&&reply.volumeRevision!==volumeRevision;
 }
+// A missing manifest is a market-wide limitation, not a dated action for
+// every stock. Keep its coverage cutoff and all genuine issue-level blocks.
+function issueLedger(ledger,last){
+  if(!ledger||ledger.through>=last)return ledger;
+  const global=['公司行动清单尚未覆盖当日','尚无公司行动清单','公司行动数据校验失败','缺少公司行动'];
+  const local=([day,message])=>day!==last||!global.includes(message);
+  return {...ledger,issues:ledger.issues?.filter(local),blocked:ledger.blocked?.filter(local)};
+}
 // A symbol change cancels only the chart, not the whole market refresh.
 async function chartInputs(t,entry,parent){
   const controller=chartRead=new AbortController(),signal=controller.signal;
@@ -724,7 +732,7 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
         await refreshCatalog();return;
       }
       if(!view.verify(base,reply,ledger,basisRevision,identityRevision))throw Error('日线与证券或公司行动版本不一致');
-      entry={reply,ledger};
+      entry={reply,ledger:issueLedger(ledger,base.last)};
       if(!cache.has(id)&&cache.size>=48)cache.delete(cache.keys().next().value);
       cache.set(id,entry);
     }
@@ -756,6 +764,7 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     $('previewBasis').hidden=!canPreview;
     $('basis').value=preview?'preview':mode;$('basis').disabled=!available;
     const pendingActions=t.pendingAdjustments?.length;
+    chart.actionThrough=!isIndex(t)&&ledger&&!available&&priceMode!=='source'?ledger.through||'':null;
     // Older ledgers did not distinguish informational notes from blocks.
     const blocked=!!(t.identityIssue||(ledger?.blocked??ledger?.issues)?.length);
     $('eventsOpen').classList.toggle('warn',!!pendingActions||blocked);
@@ -1436,7 +1445,7 @@ const live=publishedTerminal&&window.liveQuotes?.create({
   transition:on=>minutes?.regular(on),refresh:()=>marketSync.check({catalog:true})
 })||null;
 const minutes=window.createMinuteView?.({
-  load,lookup:id=>byId.get(id),redrawList:drawList,live,
+  load,lookup:id=>byId.get(id),ledgerFor:t=>cache.get(t.id)?.ledger,redrawList:drawList,live,
   regularQuote:(t,point)=>valuations?.current(t,point),
   changeSort(){sortBy='';direction=1;endScreenSequence()},
   redrawQuote(){if(chart.item?.id===selected)drawQuote(chart.item)},

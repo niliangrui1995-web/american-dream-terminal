@@ -1,7 +1,7 @@
 'use strict';
 // On-demand view only. Candles, watchlist order, technical indicators and
 // screening inputs never receive minute values.
-window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQuote,closeMenus,chart,live})=>{
+window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuote,regularQuote,closeMenus,chart,live})=>{
   const model=window.marketSessions;
   const {clock,labels,phases}=model;
   const modes=['all',...phases];
@@ -19,6 +19,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
   const records=new Map(),pending=new Set(),archive=new Map(),inflight=new Map();
   const requested=()=>active?phase:'all';
   const day=()=>historyDay&&active?dates.find(s=>s.day===historyDay):latest;
+  const actions=t=>item===t?ledger:ledgerFor?.(t);
   const key=(t,d,mode=requested())=>t.securityId+'|'+t.id+'|'+d.day+'|'+mode;
   function entry(t,d,mode=requested()){
     if(!t||!d)return null;
@@ -72,7 +73,10 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
       if(seq!==generation||reply.feed!==feed||revision&&reply.cloudRevision!==revision)
         throw Error('行情批次已更新，请刷新');
     }
-    const result=model.decode(reply,t,d,version,item===t?raw:null,item===t&&d!==latest?ledger:null);
+    // Check the latest feed against dated actions too. A five-day reply
+    // still cannot supply an undated prior close for the current session.
+    const result=model.decode(reply,t,d,version,item===t?raw:null,
+      feed!=='recent'||d!==latest?actions(t):null);
     if(seq===generation)put(archive,cacheKey,reply,feed==='recent'?12:36);
     return result;
   }
@@ -190,6 +194,8 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
       retained=!failed;
       data=shown;
     }
+    // The ledger may have arrived while comparing two feeds.
+    if(data&&model.checkCached)data=model.checkCached(data,actions(t));
     put(records,k,{data,failed,retained,checked:now(),until:nextLoad(d,failed,data,mode)},96);
     if(t===item&&day()===d)render();
     if(showWatch&&watchMode!=='daily'&&watchMode!=='regular'&&d===latest){
@@ -329,9 +335,15 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
     if(!supported(t))active=false;
     toggle(false);
   }
-  function install(t,rows,actions){
+  function install(t,rows,book){
     if(!supported(t))return;
-    item=t;raw=rows;ledger=actions;
+    item=t;raw=rows;ledger=book;
+    // A watchlist may already hold quotes from before the ledger arrived.
+    // Withdraw only their comparison, even while offline.
+    if(ledger&&model.checkCached)for(const record of records.values()){
+      if(record.data?.id===t.id&&record.data.securityId===t.securityId)
+        record.data=model.checkCached(record.data,ledger);
+    }
     updateDates();strip.hidden=false;tab.hidden=false;
     toggle(active);render();
     const d=day();

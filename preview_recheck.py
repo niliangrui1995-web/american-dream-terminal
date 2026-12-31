@@ -1,4 +1,5 @@
-"""One optional prior-session price check for an online, still-pending close."""
+"""A prior-session price check, with one deferred retry if the source failed."""
+import json
 import logging
 import sqlite3
 from contextlib import closing
@@ -70,10 +71,45 @@ def _targets(db, snapshot, anchor, day, review, folder, stamp):
     return result
 
 
+def _next_attempt(db, anchor, day, stamp):
+    """Only a later scheduled run can retry. Never spend two calls in one run."""
+    mark = "preview_price_attempt:" + day
+    outcome = "preview_price_result:" + day
+    saved = dict(db.execute("SELECT name,value FROM metadata WHERE name IN (?,?)", (mark, outcome)))
+    plan = {"at": stamp, "anchor": anchor, "attempt": 1, "result": "started"}
+    if not saved:
+        return plan
+    if mark not in saved:
+        return
+    first = int(saved[mark])
+    if (str(first) != saved[mark] or stamp - first < 3600
+            or not preview_precision.final_window(day, first)):
+        return
+    # Old jobs saved only a timestamp before I/O. Without previousPrices it
+    # proves an attempt, never that the file arrived or contained no prices.
+    prior = (json.loads(saved[outcome], object_pairs_hook=sources.unique_fields) if outcome in saved
+             else {"at": first, "anchor": anchor, "attempt": 1, "result": "unknown"})
+    if (not isinstance(prior, dict) or prior.get("anchor") != anchor
+            or type(prior.get("at")) is not int or prior["at"] != first
+            or type(prior.get("attempt")) is not int or prior["attempt"] != 1 or "previous" in prior
+            or prior.get("result") not in ("unknown", "started", "unavailable", "invalid")
+            or type(prior.get("retryAt", 0)) is not int or not 0 <= prior.get("retryAt", 0) <= stamp):
+        return
+    return dict(plan, attempt=2, previous=prior)
+
+
+def _save_attempt(db, day, plan):
+    db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)",
+               ("preview_price_result:" + day, json.dumps(plan, sort_keys=True)))
+
+
 def _probe(db, snapshot, anchor, day, stamp, client):
     mark = "preview_price_attempt:" + day
-    if db.execute("SELECT 1 FROM metadata WHERE name IN (?,?,?)", (
-            mark, "market_expansion:" + anchor, "market_expansion_attempt:" + anchor)).fetchone():
+    if db.execute("SELECT 1 FROM metadata WHERE name IN (?,?)", (
+            "market_expansion:" + anchor, "market_expansion_attempt:" + anchor)).fetchone():
+        return
+    plan = _next_attempt(db, anchor, day, stamp)
+    if not plan:
         return
     prior, review = (close_review.read(db, d) for d in (anchor, day))
     if (prior.get("market") != "ready" or prior.get("step") not in (3, 4)
@@ -94,18 +130,36 @@ def _probe(db, snapshot, anchor, day, stamp, client):
     targets = _targets(db, snapshot, anchor, day, review, folder, stamp)
     if not targets or snapshot.refreshed() is not snapshot:
         return
-    # Spend this one request before I/O, including a timeout or restart.
+    # Persist the reservation before I/O, including a timeout or restart.
+    # Keep the timestamp format used to replay accepted older previews.
     with db:
-        db.execute("INSERT INTO metadata VALUES(?,?)", (mark, str(stamp)))
-    base, expanded, extra = client.market_expansion(anchor, targets)
-    if not extra or base != old:
+        db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (mark, str(stamp)))
+        _save_attempt(db, day, plan)
+    try:
+        base, expanded, extra = client.market_expansion(anchor, targets)
+    except _SKIP as exc:
+        plan["result"] = "unavailable" if isinstance(exc, sources.Unavailable) else "invalid"
+        if client.retry_at:
+            plan["retryAt"] = client.retry_at
+        if type(client.last_status) is int:
+            plan["http"] = client.last_status
+        with db:
+            _save_attempt(db, day, plan)
+        LOG.warning("%s 上日文件第 %d 次核验未完成 (%s, HTTP %s)", day, plan["attempt"],
+                    plan["result"], plan.get("http", "未知"))
+        return
+    if base != old:
+        return
+    if not extra:
+        with db:
+            _save_attempt(db, day, dict(plan, result="unchanged" if base == expanded else "no_match"))
         return
     record = {"day": day, "anchor": anchor, "at": stamp, "base": base, "expanded": expanded, "current": current}
     if extra != sources.recorded_additions(folder, anchor, targets, record):
         return
     selected = {b.ticker: targets[b.ticker][0] for b in extra if b.ticker in targets
                 and Decimal(str(b.close)) == targets[b.ticker][1]}
-    if (not selected or [old, current] != list(map(sources._market_digest, paths))
+    if ([old, current] != list(map(sources._market_digest, paths))
             or snapshot.refreshed() is not snapshot or prior != close_review.read(db, anchor)
             or review != close_review.read(db, day)
             or not db.execute("SELECT 1 FROM metadata WHERE name=? AND value=?", (mark, str(stamp))).fetchone()
@@ -115,8 +169,11 @@ def _probe(db, snapshot, anchor, day, stamp, client):
     record["issues"] = selected
     # Bind the proof to today's review only. Do not write a candle, amend an
     # earlier review, or turn the optional file into an input to screening.
-    close_review.save(db, day, dict(review, previousPrices=record, checked=stamp))
-    return stamp
+    with db:
+        _save_attempt(db, day, dict(plan, result="verified" if selected else "no_match"))
+        if selected:
+            close_review.write(db, day, dict(review, previousPrices=record, checked=stamp))
+            return stamp
 
 
 def previous_prices(snapshot, status, now):

@@ -63,6 +63,19 @@ class BatchDeferred(Unavailable):
     """No request was sent after consecutive unusable replies in this pass."""
 
 
+def _retry_at(value):
+    """Keep only a numeric lower bound from an upstream Retry-After header."""
+    if not isinstance(value, str) or not value:
+        return 0
+    try:
+        if value.isascii() and value.isdigit():
+            return int(time.time()) + int(value) + 1
+        stamp = parsedate_to_datetime(value)
+        return int(stamp.timestamp()) if stamp.tzinfo else 0
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0
+
+
 def fetch_ciks(client):
     # One bounded public directory request, never a per-issuer crawl.
     try:
@@ -618,6 +631,8 @@ class Feeds:
         self.client = requests.Session()
         self.next_time = {}
         self.attempts = 0
+        self.last_status = None
+        self.retry_at = 0
         self.failures = {}
         self.bad_responses = {}
         self.blocked = set()
@@ -662,6 +677,7 @@ class Feeds:
         self, name, url, *, headers=None, delay=0.42, limit=1_048_576, modified=None, require_range=False,
         expect_rss=False,
     ):
+        self.last_status, self.retry_at = None, 0
         if name in self.blocked:
             raise Unavailable(name)
         wait = self.next_time.get(name, 0) - time.monotonic()
@@ -670,6 +686,9 @@ class Feeds:
         self.attempts += 1
         try:
             with self.client.get(url, headers=headers, stream=True, timeout=(5, 14)) as res:
+                self.last_status = res.status_code
+                if res.status_code in (403, 429, 503):
+                    self.retry_at = _retry_at(res.headers.get("Retry-After"))
                 if res.status_code in (403, 429):
                     self.blocked.add(name)
                 if res.status_code in (304, 404, 416):

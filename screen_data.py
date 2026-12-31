@@ -1,4 +1,5 @@
 """Dated closing quotes and corporate actions for the US market."""
+from contextlib import suppress
 import csv
 from datetime import datetime, timezone
 import hashlib
@@ -12,6 +13,7 @@ import threading
 import time
 
 from daily_sources import ET, Unavailable, qq_code, quote_matches, reports_positive_size, unique_fields
+from event_source import EVENT_FILES, validate_pair
 from market_paths import ROOT
 from market_sessions import session_close, sessions
 import security_master as identities
@@ -19,7 +21,6 @@ from universe import US_DEPOSITARY
 
 HOME = ROOT / "data" / "screening"
 FEED = "https://huggingface.co/datasets/defeatbeta/yahoo-finance-data/resolve/main/"
-EVENT_FILES = ("stock_split_events", "stock_dividend_events")
 EVENT_LOCK = threading.RLock()
 OTHER = re.compile(
     r"\bfunds?\b|\bclosed[- ]end\b|\b(?:corporate|equity|tangible equity) units?\b|"
@@ -328,15 +329,28 @@ def _event_release(manifest, previous, received):
 def sync_events(root, day, feeds, *, final=False):
     """Only replace complete files verified against the supplier manifest."""
     source = root / "sources"
-    info = event_info(source)
     if not feeds:
-        return info
+        return event_info(source)
+    try:
+        return _sync_events(source, day, feeds, final)
+    except OSError as exc:
+        raise Unavailable("公司行动文件暂不可读写") from exc
+
+
+def _sync_events(source, day, feeds, final):
+    info = event_info(source)
     existing = {key: source / (key + ".parquet") for key in EVENT_FILES}
-    hashes_now = {key: hashlib.sha256(path.read_bytes()).hexdigest()
-                  for key, path in existing.items() if path.is_file()}
-    if (info.get("through", "") >= day and len(hashes_now) == len(EVENT_FILES)
-            and hashes_now == info.get("hashes") and (not final or info.get("finalCheck") == day)):
-        return info
+    if (info.get("through", "") >= day and isinstance(info.get("hashes"), dict)
+            and (not final or info.get("finalCheck") == day)):
+        # Older caches may have been promoted after checking only the hashes.
+        # A rejected event also warrants a fresh manifest on the next run.
+        try:
+            rejected = validate_pair(existing, info["hashes"], market_history="files" in info)
+        except (ValueError, OSError):
+            pass
+        else:
+            if not rejected and rejected == info.get("rejectedEvents", []):
+                return info
     raw, _ = feeds.get("公司行动清单", FEED + "spec.json")
     received = datetime.now(timezone.utc)
     try:
@@ -345,10 +359,10 @@ def sync_events(root, day, feeds, *, final=False):
         raise ValueError("公司行动清单层级异常") from exc
     except OverflowError as exc:
         raise ValueError("公司行动发布时间超出可核验范围") from exc
-    changes = {}
+    changes, candidates = {}, existing.copy()
     for key, path in existing.items():
         checksum = verified["hashes"][key]
-        if hashes_now.get(key) == checksum:
+        if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == checksum:
             continue
         # A verified first file survives a failed second transfer. The running
         # chart and the screener still see the previous complete pair.
@@ -362,18 +376,24 @@ def sync_events(root, day, feeds, *, final=False):
         if not reuse:
             atomic(cached, blob)
         changes[path] = blob
-    if final and verified["through"] >= day:
-        verified["finalCheck"] = day
-    if verified == info and not changes:
-        return info
-    info = verified
+        candidates[key] = cached
     # Do not publish the first file of a pair when the other download failed.
     with EVENT_LOCK:
+        try:
+            rejected = validate_pair(candidates, verified["hashes"], market_history=True)
+        except (ValueError, OSError) as exc:
+            raise Unavailable("公司行动文件无法完整核验") from exc
+        if rejected:
+            verified["rejectedEvents"] = rejected
+        if final and verified["through"] >= day:
+            verified["finalCheck"] = day
+        if not changes and (verified == info or not final and dict(verified, finalCheck=day) == info):
+            return info
         originals = {path: path.read_bytes() if path.is_file() else None for path in changes}
         try:
             for path, blob in changes.items():
                 atomic(path, blob)
-            save_json(source / "events.json", info)
+            save_json(source / "events.json", verified)
         except OSError:
             for path, old in originals.items():
                 if old is not None:
@@ -382,5 +402,8 @@ def sync_events(root, day, feeds, *, final=False):
                     path.unlink(missing_ok=True)
             raise
     for path in changes:
-        (source / "incoming" / path.name).unlink(missing_ok=True)
-    return info
+        # The pair is live. A busy staging copy is harmless and is always
+        # checked against the next manifest before it can be reused.
+        with suppress(OSError):
+            (source / "incoming" / path.name).unlink(missing_ok=True)
+    return verified

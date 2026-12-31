@@ -239,13 +239,14 @@ def screen_once(snapshot, day, now, progress, *, batches=(), force=False, offlin
     retry = not offline and not force and retry_due(previous, current, now, attempts)
     retry_quotes = retry and not previous.get("pendingActions")
     missing = previous and not current["preliminary"] and not archived(screen.root, previous)
-    if current["stale"] or not current["ready"] or force or retry or missing:
+    refresh = current["stale"] or not current["ready"] or force or retry or missing
+    if refresh or not offline and screener.has_rejected_events(screen.root):
         with store.writer_lock(screen.root / "screen.sqlite3") as acquired:
             if not acquired:
                 raise RuntimeError("另一进程正在选股")
             screener.execute(snapshot, root=screen.root, source=snapshot.files["s"][0],
                              online=not offline, batches=tuple(batches),
-                             retry=retry_quotes, progress=LOG.info)
+                             retry=retry_quotes, progress=LOG.info, unchanged=None if refresh else previous)
             screen = ScreenService(screen.root)
             current = screen.state(snapshot, day)
     if (not current["ready"] or current["day"] != day or current["stale"]

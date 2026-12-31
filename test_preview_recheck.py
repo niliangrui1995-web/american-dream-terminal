@@ -1,5 +1,6 @@
 """A late independent price can confirm a return, never rewrite historical data."""
 
+import json
 import unittest
 from copy import deepcopy
 from datetime import timedelta
@@ -12,6 +13,7 @@ import daily_sources as sources
 import daily_store as store
 import preview_recheck as retry
 import test_price_moves as fixtures
+from test_feed_budget import response
 from test_preview_nasdaq import DAY, KEY, OTHER, PRIOR
 from test_updates import utc
 
@@ -30,6 +32,7 @@ class PreviousPrice(unittest.TestCase):
         self.path, self.extra, _ = t.retain_append(PRIOR)
         self.original, self.new = self.path.read_bytes(), self.extra.read_bytes()
         self.extra.unlink()
+        self.get = sources.Feeds.get
         self.request = self.enterContext(patch.object(sources.Feeds, "get", return_value=(self.new, {})))
         self.enterContext(patch.object(once.requests.Session, "request", side_effect=AssertionError("network")))
 
@@ -78,16 +81,136 @@ class PreviousPrice(unittest.TestCase):
         self.t.check(True)
         self.still_original()
 
-    def test_bad_response_spends_one_attempt_without_losing_neighbor_or_redating(self):
+    def outcome(self):
+        row = self.db.execute("SELECT value FROM metadata WHERE name=?", ("preview_price_result:" + DAY,)).fetchone()
+        return json.loads(row[0])
+
+    def test_unavailable_defers_one_retry_without_losing_neighbor_or_redating(self):
         before = self.t.check(False)
         self.request.side_effect = sources.Unavailable("limited")
         self.assertIs(self.attempt(), self.status)
+        first = self.outcome()
+        self.assertEqual(first, {"at": int(self.now.timestamp()), "anchor": PRIOR, "attempt": 1,
+                                 "result": "unavailable"})
         self.request.side_effect = None
-        self.attempt(now=self.now + timedelta(hours=1))
+        self.attempt(now=self.now + timedelta(seconds=3599))
         self.request.assert_called_once()
         self.assertEqual(self.t.check(False), before)
         self.assertIn(OTHER, before["preciseMoves"])
         self.assertEqual(close_review.read(self.db, DAY), self.review)
+        later = self.now + timedelta(hours=1)
+        self.attempt(now=later)
+        self.assertEqual(self.outcome(), {"at": int(later.timestamp()), "anchor": PRIOR, "attempt": 2,
+                                          "result": "verified", "previous": first})
+        self.assertEqual(close_review.read(self.db, DAY)["previousPrices"]["at"], int(later.timestamp()))
+        self.t.check(True)
+        self.attempt(now=later + timedelta(hours=2))
+        self.assertEqual(self.request.call_count, 2)
+        self.still_original()
+
+    def test_legacy_attempt_without_a_receipt_can_recover_on_the_next_job(self):
+        old = utc("2026-12-31T18:38")
+        with self.db:
+            self.db.execute("INSERT INTO metadata VALUES(?,?)",
+                            ("preview_price_attempt:" + DAY, str(int(old.timestamp()))))
+        self.attempt(now=old + timedelta(minutes=5))
+        self.request.assert_not_called()
+        self.attempt(now=utc("2026-12-31T20:00"))
+        self.request.assert_called_once()
+        self.assertEqual(self.outcome()["previous"]["result"], "unknown")
+        self.assertEqual(self.outcome()["attempt"], 2)
+        self.t.check(True)
+        self.still_original()
+
+    def test_http_limit_is_diagnostic_only_and_server_retry_time_is_respected(self):
+        limited = response(b"", 429)
+        limited.headers["Retry-After"] = "Thu, 31 Dec 2026 15:16:05 GMT"
+        with patch.object(sources.Feeds, "get", self.get), patch.object(
+                once.requests.Session, "get", side_effect=[limited, response(self.new)]) as http:
+            self.attempt()
+            first = self.outcome()
+            stamp = utc("2026-12-31T15:16") + timedelta(seconds=5)
+            self.assertEqual((first["result"], first["http"], first["retryAt"]),
+                             ("unavailable", 429, int(stamp.timestamp())))
+            self.attempt(now=stamp - timedelta(seconds=1))
+            http.assert_called_once()
+            self.assertEqual(close_review.read(self.db, DAY), self.review)
+            self.attempt(now=stamp)
+            self.assertEqual(http.call_count, 2)
+            self.assertEqual(self.outcome()["previous"], first)
+        self.t.check(True)
+        self.still_original()
+
+    def test_retry_after_delay_has_a_safe_minimum_and_never_logs_response_content(self):
+        with patch.object(sources.time, "time", return_value=1234.7):
+            self.assertEqual(sources._retry_at("7200"), 8435)
+            for value in ("-2", "tomorrow", "", None):
+                self.assertEqual(sources._retry_at(value), 0)
+        body = b"<html>unexpected body</html>"
+        with patch.object(sources.Feeds, "get", self.get), patch.object(
+                once.requests.Session, "get", return_value=response(body)), self.assertLogs("daily", "WARNING") as log:
+            self.attempt()
+        self.assertEqual((self.outcome()["result"], self.outcome()["http"]), ("unavailable", 200))
+        self.assertNotIn("unexpected body", str(self.outcome()) + str(log.output))
+        self.assertEqual(close_review.read(self.db, DAY), self.review)
+
+    def test_retry_requires_a_current_candidate_and_a_still_open_final_window(self):
+        self.request.side_effect = sources.Unavailable("network")
+        self.attempt()
+        first = self.outcome()
+        self.request.side_effect = None
+        later = self.now + timedelta(hours=2)
+        with patch.dict(self.snap.items[KEY], securityId="new"):
+            self.attempt(now=later)
+        self.attempt(now=utc("2026-12-31T21:30"))
+        self.request.assert_called_once()
+        self.assertEqual(self.outcome(), first)
+        self.assertEqual(close_review.read(self.db, DAY), self.review)
+        self.still_original()
+
+    def test_second_failure_ends_the_budget_and_does_not_reclassify_a_stock(self):
+        before = self.t.check(False)
+        self.request.side_effect = [sources.Unavailable("network"), (b"PAR1badPAR1", {})]
+        for hours in (0, 1, 2, 5, 7):
+            self.assertIs(self.attempt(now=self.now + timedelta(hours=hours)), self.status)
+        self.assertEqual(self.request.call_count, 2)
+        self.assertEqual(self.outcome()["result"], "invalid")
+        self.assertEqual(self.t.check(False), before)
+        self.assertEqual(close_review.read(self.db, DAY), self.review)
+        self.still_original()
+
+    def test_no_new_observations_is_a_completed_check_not_a_source_failure(self):
+        self.request.return_value = self.original, {}
+        self.attempt()
+        self.assertEqual(self.outcome()["result"], "unchanged")
+        self.attempt(now=self.now + timedelta(hours=2))
+        self.request.assert_called_once()
+        self.assertEqual(close_review.read(self.db, DAY), self.review)
+        self.t.check(False)
+        self.still_original()
+
+    def test_incomplete_or_mismatched_markers_never_authorize_extra_calls(self):
+        ts = int(self.now.timestamp())
+        old = {"at": ts, "anchor": PRIOR, "attempt": 1, "result": "started"}
+        with self.db:
+            self.db.execute("INSERT INTO metadata VALUES(?,?)", ("preview_price_attempt:" + DAY, str(ts)))
+        later = self.now + timedelta(hours=2)
+        for raw in ("{", "null", '{"attempt":1,"attempt":1}', *(
+                json.dumps(dict(old, **delta)) for delta in [
+                    {"at": ts - 1}, {"attempt": True}, {"attempt": 2}, {"previous": {}}, {"retryAt": "never"},
+                    {"anchor": DAY}, {"result": "no_match"}, {"result": "verified"}, {"result": "unchanged"}])):
+            with self.subTest(raw=raw):
+                with self.db:
+                    self.db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", ("preview_price_result:" + DAY, raw))
+                self.attempt(now=later)
+                self.request.assert_not_called()
+        # A crash after reserving the first call still has a bounded recovery path.
+        with self.db:
+            retry._save_attempt(self.db, DAY, old)
+        self.attempt(now=later)
+        self.request.assert_called_once()
+        self.assertEqual(self.outcome()["attempt"], 2)
+        self.t.check(True)
         self.still_original()
 
     def test_new_file_must_verify_its_price_and_not_replace_a_previous_row(self):
@@ -96,6 +219,8 @@ class PreviousPrice(unittest.TestCase):
         self.request.return_value = self.path.read_bytes(), {}
         self.path.write_bytes(self.original)
         self.attempt()
+        self.assertEqual(self.outcome()["result"], "no_match")
+        self.attempt(now=self.now + timedelta(hours=2))
         self.request.assert_called_once()
         self.t.check(False)
         self.assertEqual(close_review.read(self.db, DAY), self.review)
@@ -118,7 +243,8 @@ class PreviousPrice(unittest.TestCase):
         for callback in (replace, invalidate):
             with self.subTest(during=callback.__name__), patch.object(sources.Feeds, "market_expansion", callback):
                 with self.db:
-                    self.db.execute("DELETE FROM metadata WHERE name=?", ("preview_price_attempt:" + DAY,))
+                    self.db.execute("DELETE FROM metadata WHERE name IN (?,?)",
+                                    ("preview_price_attempt:" + DAY, "preview_price_result:" + DAY))
                 self.extra.unlink(missing_ok=True)
                 self.assertIs(self.attempt(), self.status)
                 self.assertEqual(close_review.read(self.db, DAY), self.review)

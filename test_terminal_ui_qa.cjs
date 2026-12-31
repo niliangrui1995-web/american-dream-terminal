@@ -82,7 +82,7 @@ function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBo
     const {version}=state;
     const id=decodeURIComponent(url.split('?id=')[1]||'');
     const symbol=id.slice(2),securityId=issue(symbol);
-    const basis={version,revision:'events',identityRevision:'issuer',through:day};
+    const basis={version,revision:'events',identityRevision:'issuer',through:state.actionThrough??day};
     const signature='sig'+state.generation, generated=state.generation;
     const screening={version,day,generated,signature,ready:state.status,step:state.step,preliminary:state.preliminary,
       waitingFor:state.waitingFor,
@@ -93,7 +93,7 @@ function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBo
         if(state.paused)return new Promise(resolve=>{state.resume=()=>resolve(reply)});
         return reply;
       }
-      case '/api/quotes':return {...basis,quotes:Object.fromEntries(all.map(s=>['s:'+s,[day,12,
+      case '/api/quotes':return {...basis,quotes:Object.fromEntries(all.map(s=>['s:'+s,state.quotePair??[day,12,
         state.forReview?null:10,state.forReview?null:state.adjusted??10,state.forReview?'待核实':'']]))};
       case '/api/market-caps':return {version,identityRevision:'issuer',day,caps:{},revision:'caps',...state.marketCaps};
       case '/api/close-preview':return {...state.preview};
@@ -2882,6 +2882,66 @@ test('corporate action warnings retain an accessible entry point beside the minu
     assert.match(el('actionBody').innerHTML,/待核实/);
     el('actionDlg').close();
   }
+});
+test('a delayed or unavailable manifest is not an issue-specific action or a source-price comparison',async()=>{
+  const first='2025-12-23',day='2026-12-30';
+  for(const reason of ['公司行动清单尚未覆盖当日','尚无公司行动清单','公司行动数据校验失败','缺少公司行动']){
+    const {state,ready,run,el,errors}=fixture(2,undefined,false,{first,day});
+    const current=reason==='公司行动清单尚未覆盖当日';
+    state.stale=true;
+    state.actionThrough=current?first:'';
+    state.actionIssues=[[day,reason]];
+    if(current||reason==='尚无公司行动清单')state.actionBlocked=state.actionIssues;
+    state.quotePair=[day,12,current?0.5:null,null,'公司行动未就绪'];
+    state.bars={rows:[[first,.5,.5,.5,.5,21,'mock',false],[day,12,12,12,12,100,'mock',false]]};
+    await ready();
+    const button=el('eventsOpen');
+    assert.equal(button.classList.contains('warn'),false);
+    assert.equal(button['aria-label'],'除权记录');
+    assert.equal(run('chart.actionWarning'),'复权数据未就绪');
+    assert.equal(el('basis').value,'source');
+    assert.equal(el('basis').disabled,true);
+    button.click();
+    assert.doesNotMatch(el('actionBody').innerHTML,/screenWarnings|待复权/);
+    for(const cycle of ['day','week','month','quarter','year']){
+      el('cycles').onclick({target:{closest:()=>({dataset:{cycle}})}});
+      assert.equal(run('chart.previousClose(1)'),null);
+      assert.match(el('quote').innerHTML,/12\.00/);
+      assert.doesNotMatch(el('quote').innerHTML,/%|待复权/);
+      run('chart.describe({active:1,enabled:[],hasVol:true,split:300,x:140,H:450,W:360,cursor:true,fmt:String})');
+      assert.doesNotMatch(el('hover').innerHTML,/2,300\.00%/);
+    }
+    if(current){
+      await run("priceMode='source';select(selected,false,true)");
+      assert.equal(run('chart.previousClose(1)'),.5);
+      assert.match(el('quote').innerHTML,/2,300\.00%/);
+    }
+    state.version++;state.actionThrough=day;state.actionIssues=[];state.actionBlocked=[];
+    state.events=[[1,20,.05,'split',day,20]];state.quotePair=[day,12,.5,10,''];
+    await run("priceMode='forward';marketSync.check()");
+    assert.equal(run('chart.previousClose(1)'),10);
+    assert.match(el('quote').innerHTML,/\+20\.00%/);
+    assert.deepEqual(errors,[]);
+  }
+});
+test('a global ledger delay does not hide a real block, a verified preview or its pending action',async()=>{
+  const {state,ready,el,run}=previewFixture();
+  const base=state.preview.baseDay,day=state.preview.day;
+  state.actionThrough='2026-11-25';
+  state.actionIssues=state.actionBlocked=[[base,'公司行动清单尚未覆盖当日'],[base,'本股拆股记录重复']];
+  state.quotePair=[base,12,10,null,'公司行动未就绪'];
+  state.preview.moves={'s:QA000':['IDQA000',12,12,14,2,16.667,1]};
+  await ready();
+  const button=el('eventsOpen');
+  assert.equal(button.classList.contains('warn'),true);
+  button.click();
+  assert.match(el('actionBody').innerHTML,/本股拆股记录重复/);
+  assert.doesNotMatch(el('actionBody').innerHTML,/公司行动清单尚未覆盖当日/);
+  assert.match(el('quote').innerHTML,/\+16\.67%/);
+  state.preview.pendingAdjustments={'s:QA000':['IDQA000',[[day,'cash']]]};
+  await run('refreshCatalog()');
+  assert.match(button['aria-label'],/现金分配待复权/);
+  assert.match(el('quote').innerHTML,/\+16\.67%/);
 });
 test('only explicitly blocked actions warn when the ledger also includes neutral notes',async()=>{
   const {state,ready,el,run,errors}=fixture();

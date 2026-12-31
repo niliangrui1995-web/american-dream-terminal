@@ -9,9 +9,11 @@ from unittest.mock import patch
 import numpy as np
 
 import close_review
+from corporate_actions import Actions
 import daily_store as store
 from market_sessions import sessions
 import point_in_time as history
+from price_basis import checked_plan
 import screen_data
 import screen_inputs
 import screener
@@ -249,6 +251,75 @@ class DatedEvidenceTests(unittest.TestCase):
         row = self.result()["rows"][2]
         self.assertEqual(row["status"], "review")
         self.assertIsNone(row["values"][-1])
+
+    def test_rejected_actions_mask_only_archived_ranks_spanning_the_step(self):
+        # Yesterday's 50-day window straddles the late ex-date by one
+        # session. Today's window starts on it and is already comparable.
+        day = self.case.day
+        self.snap.baseline["s"] = self.case.days[-80]
+        clock = SimpleNamespace(time=lambda: history.end_of(day)-100, gmtime=time.gmtime, strftime=time.strftime)
+        with patch.object(screener, "time", clock):
+            previous = self.result()
+        self.assertTrue(all(r["rps50"] is not None for r in previous["rows"]))
+        archive = history.replay(self.root, day)
+        self.advance()
+        ex = self.case.days[-50]
+        self.formula("REF(EXTDATA_USER(3,0),1)>=0;", strict=False)
+        # A small suspicious step is rejected by checked_plan; a larger
+        # one is already flagged when the price factors are assembled.
+        for ratio in ("5:6", "1:2"):
+            save_events(self.root, splits=[("ZZXC", ex, ratio), ("ZZXB", self.case.days[-51], ratio)],
+                        cash=[("ZZXA", ex, -1.)], end=self.staged.day)
+            self.ready(self.staged.day)
+            report = self.result()
+            self.assertTrue(all(r["rps50"] is not None for r in report["rows"]))
+            for row in report["rows"]:
+                with self.subTest(symbol=row["symbol"], split=ratio):
+                    blocked = row["symbol"] in ("ZZXA", "ZZXC")
+                    self.assertEqual(row["status"], "review" if blocked else "pass")
+                    self.assertEqual(row["values"][-1], None if blocked else 1.)
+        self.assertEqual(history.replay(self.root, day), archive)
+        report["rows"][2]["values"][-1] = 1.
+        with self.assertRaisesRegex(ValueError, "ZZXC"):
+            verify_screen.verify(self.snap, root=self.root, source=self.case.src, report=report)
+
+    def test_held_steps_distinguish_rejected_cash_and_splits_from_checked_exceptions(self):
+        days = self.case.days[-5:]
+        prices = np.full(len(days), 10.)
+        volume = np.full(len(days), 100.)
+        book = Actions(self.root)
+
+        def plan(baseline=days[0]):
+            return checked_plan(book, "QA", days, prices, prices, volume, baseline)
+
+        book.cash["QA"] = {days[3]: .25}
+        volume[2] = 0
+        self.assertFalse(plan().held_steps)  # Identical placeholder confirmed by the last trade.
+        prices[2] = 11.
+        self.assertEqual(plan().held_steps, (days[3],))
+        prices[2], volume[2] = 10., 100.
+        book.cash["QA"] = {days[1]: .25, days[4]: .10}
+        book.splits["QA"] = {days[3]: 1.2}
+        rejected = plan()
+        self.assertEqual(rejected.held_steps, (days[3],))
+        self.assertEqual([e[4] for e in rejected.events], [days[4]])
+        book.manual.add(("QA", days[3]))
+        accepted = plan()
+        self.assertFalse(accepted.held_steps)
+        self.assertEqual([e[4] for e in accepted.events], [days[1], days[3], days[4]])
+
+        book.manual.remove(("QA", days[3]))
+        book.splits["QA"][days[3]] = 2.
+        for baseline, after, reason in ((days[0], 10., "拆合股前后口径矛盾"),
+                                        (days[-1], 30., "拆合股倍率待核对")):
+            with self.subTest(reason=reason):
+                prices[3:] = after
+                disputed = plan(baseline)
+                self.assertIn([days[3], reason], disputed.issues)
+                self.assertIn(days[3], disputed.held_steps)
+                self.assertEqual([e[4] for e in disputed.events if e[3] == "cash"], [days[4]])
+        prices[3:] = 20.
+        self.assertFalse(plan(days[-1]).held_steps)
 
     def test_zero_dispute_legacy_and_inactive_branch(self):
         day = self.case.days[-2]

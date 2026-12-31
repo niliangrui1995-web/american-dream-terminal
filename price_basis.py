@@ -85,6 +85,8 @@ def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, iss
                 failures.append([day, f"复权依赖{reason}，价格待核"])
                 continue
         if kind != "segment" and days[i] != day:
+            # A missing row alone does not contradict a prior observation.
+            # Dated evidence of an actual trade was handled above.
             failures.append([day, "除权日与日线不匹配，禁止跨日套用"])
             continue
         if kind == "cash" and volumes[i-1] <= 0:
@@ -92,6 +94,7 @@ def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, iss
             # independently gives the very same reference and units.
             if (previous < 0 or not math.isclose(closes[previous], closes[i-1], rel_tol=1e-10)
                     or any(previous < step[0] < i for step in plan.events)):
+                held_steps.add(day)
                 failures.append([day, "除息日前收缺少真实成交"])
                 continue
         if kind == "split" and day > baseline and p != 1.:
@@ -101,6 +104,8 @@ def checked_plan(actions, symbol, days, opens, closes, volumes, baseline, *, iss
             if key not in getattr(actions, "manual", ()):
                 gap = float(opens[i] / closes[i-1])
                 if abs(math.log(p)) > .18 and abs(math.log(gap)) + .06 < abs(math.log(gap/p)):
+                    held_steps.add(day)
+                    uncertain_split = max(uncertain_split, i)
                     failures.append([day, "增量拆股疑似已调整，暂停重复复权"])
                     continue
         valid.append(event)
@@ -178,6 +183,8 @@ def version(root):
 def needed(book, symbol, previous, last):
     key = source_symbol(symbol)
     return (symbol in book.flags or
+            any(previous < d <= last for table in ("rejected_splits", "rejected_cash")
+                for d in getattr(book, table, {}).get(key, ())) or
             any(a <= last and b >= previous for a, b, *_ in book.segments.get(symbol, ())) or
             any(previous < d <= last for d in book.splits.get(key, ())) or
             any(previous < d <= last for d in book.cash.get(key, ())))
@@ -277,6 +284,11 @@ class QuoteBasis:
                 for d, ratio in book.splits.get(name, {}).items()
                 if since <= d <= min(item["last"], book.through))
             safe = max(since, plan.usable_from)
+            # The latest unverified share-unit change is also a hard boundary
+            # for EPS denominators dated before the start of this chart.
+            for when in book.rejected_splits.get(name, ()):
+                if since <= when <= item["last"]:
+                    safe = max(safe, when)
             for flag in book.flags.get(symbol, ()):
                 if not since <= flag["day"] < rows[0][0] or flag.get("severity") == "warn":
                     continue

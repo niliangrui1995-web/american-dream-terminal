@@ -572,14 +572,43 @@ class ActionsPending(ValueError):
         self.day, self.through, self.quotes = day, through, quotes
 
 
+def has_rejected_events(root):
+    """A successful screen can still have individually disputed source rows."""
+    info = read_json(root / "sources" / "events.json", {})
+    return isinstance(info, dict) and bool(info.get("rejectedEvents"))
+
+
+def _event_update(root, day, feeds, review):
+    try:
+        return sync_events(root, day, feeds, final=review.get("step") == 4)
+    except (Unavailable, KeyError, ValueError, TypeError):
+        LOG.warning("未取得完整的公司行动文件")
+        return None
+
+
 def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batches=(),
-            progress=print, stop=None):
+            progress=print, stop=None, unchanged=None):
     root.mkdir(parents=True, exist_ok=True)
     history.ensure_current(root)
     screen_publication.recover(root)
     stop = stop or threading.Event()
-    pool = dict(sorted(stocks(snapshot, root).items()))
     day = stock_day(snapshot)
+    manifest = None
+    if unchanged is not None and online and unchanged["signature"] == fingerprint(snapshot, root, source):
+        # Called only on an existing post-close run. Recheck the supplier's
+        # small manifest, without reopening normal quote or screening work.
+        previous = read_json(root / "sources" / "events.json", {})
+        if not previous.get("rejectedEvents"):
+            return unchanged
+        progress(f"{day} · 复查公司行动清单")
+        feeds = Feeds(stop, root)
+        try:
+            manifest = _event_update(root, day, feeds, close_review.current(snapshot, day))
+        finally:
+            feeds.close()
+        if not manifest or manifest == previous:
+            return unchanged
+    pool = dict(sorted(stocks(snapshot, root).items()))
     # A validated fallback still allows an eligible primary retry. refresh()
     # owns the session window, backoff and final-attempt budget.
     if online and market_cap.screen_data_source(snapshot, day)[2] != "Nasdaq":
@@ -589,11 +618,8 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
     feeds = Feeds(stop, root) if online else None
     review = close_review.current(snapshot, day)
     try:
-        manifest = None
-        try:
-            manifest = sync_events(root, day, feeds, final=review.get("step") == 4)
-        except (Unavailable, KeyError, ValueError, TypeError):
-            LOG.warning("未取得完整的公司行动文件")
+        if manifest is None:
+            manifest = _event_update(root, day, feeds, review)
         # Closing prints are optional corroboration. A delayed manifest must
         # never cause a second download of the whole market.
         recheck = quote_gaps(read_json(root / "latest.json"), day) if retry else set()
