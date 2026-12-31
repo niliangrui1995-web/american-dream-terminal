@@ -1,5 +1,6 @@
 """Two synthetic when-issued sessions, from dated exchange receipts to screen inputs."""
 from decimal import Decimal
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
+import close_preview
 import close_review
 import cta_review
 import cta_summary
@@ -17,6 +19,7 @@ from market_sessions import session_close
 from market_snapshot import Snapshot
 import point_in_time
 from price_basis import QuoteBasis
+from screener import ActionsPending
 import screen_data
 import screen_inputs
 import security_master as ids
@@ -215,6 +218,78 @@ class WhenIssuedHistory(unittest.TestCase):
             self.assertEqual(payload["rows"][-1], [DAY, *values, "cta_nyse", False])
             self.assertEqual(quotes[key], [DAY, values[3], PREVIOUS[key], PREVIOUS[key], ""])
             self.assertEqual(tuple(x[f][2*i+1] for f in "ohlcv"), values)
+
+    def test_preview_requires_both_dated_when_issued_receipts(self):
+        # The first day's receipts predate openingBasis and openingParticipant.
+        legacy = {key: dict(securityId=self.first[key].sid, symbol=cta_review.WI[key][2],
+                            line=12 * n, nyseSHA256=str(n) * 64)
+                  for n, key in enumerate(EXPECTED, 1)}
+        first = dict(day=FIRST, sha256="a" * 64, whenIssued=legacy, previous={}, retry=False)
+        self.job.review_day(self.db, FIRST, 4, dict(cta=first), int(utc("2026-12-30T13:30").timestamp()),
+                            False, None, self.client)
+        self.check(3, 2)
+        now = self.plan(3).now
+        self.job.review_day(self.db, DAY, 3, close_review.read(self.db, DAY), int(now.timestamp()),
+                            False, None, self.client)
+        times = close_review.timetable(session_close(DAY), utc("2026-12-31T14:30"))
+        status = dict(day=DAY, step=3, stages=[dict(name=n, at=t) for n, t in zip(close_review.STEPS, times)])
+        before = dict(asof=FIRST, layout=2, source="b" * 40, version=self.old.version,
+                      identity=self.old.issue_stamp, update=dict(deadlines=[[DAY, times[0]]]))
+        pending = ActionsPending(DAY, FIRST, {})
+
+        def preview():
+            summary, blob, _ = close_preview.build(self.old.refreshed(), status, pending, before, now)
+            rows = json.loads(gzip.decompress(blob[4 + int.from_bytes(blob[:4], "big"):]))["rows"]
+            self.assertEqual(summary["stocks"], len(rows))
+            return rows
+
+        expected = {k: [self.first[k].sid, FIRST, 1, PREVIOUS[k], *values, "cta_nyse"]
+                    for k, values in EXPECTED.items()}
+        self.assertEqual(preview(), expected)
+        remaining = {TZIC: expected[TZIC]}
+        quote = dict(asof=DAY, time=DAY + " 16:00:01", source="tencent_us", securityId=self.first[KBR].sid,
+                     price=EXPECTED[KBR][3], volume=EXPECTED[KBR][4])
+        pending.quotes["KBR.V"] = quote
+        self.assertEqual(preview(), expected)
+        for mismatch in (dict(quote, volume=quote["volume"] + 1), dict(quote, price=quote["price"] + .03)):
+            pending.quotes["KBR.V"] = mismatch
+            self.assertEqual(preview(), remaining)
+        pending.quotes.clear()
+        for day in (FIRST, DAY):
+            review = close_review.read(self.db, day)
+            for step in (1, 2):
+                close_review.save(self.db, day, dict(review, step=step))
+                status["step"] = step if day == DAY else 3
+                with self.assertRaisesRegex(ValueError, "没有可核实"):
+                    preview()
+            status["step"] = 3
+            cta = review["cta"]
+            proof = cta["whenIssued"][KBR]
+            invalid = [None, dict(proof, securityId="other"), dict(proof, symbol="KBR"),
+                       dict(proof, nyseSHA256="bad")]
+            if day == DAY:
+                invalid.extend((legacy[KBR], dict(proof, openingParticipant="NYSE")))
+                for field in ("openingBasis", "openingParticipant"):
+                    invalid.append({k: v for k, v in proof.items() if k != field})
+            for bad in invalid:
+                with self.subTest(day=day, proof=bad):
+                    proofs = {TZIC: cta["whenIssued"][TZIC]}
+                    if bad:
+                        proofs[KBR] = bad
+                    close_review.save(self.db, day, dict(review, cta=dict(cta, whenIssued=proofs)))
+                    self.assertEqual(preview(), remaining)
+            prior = {KBR: dict(securityId=self.first[KBR].sid, previous=FIRST if day == DAY else "2026-12-28")}
+            close_review.save(self.db, day, dict(review, cta=dict(cta, previous=prior)))
+            self.assertEqual(preview(), remaining)
+            close_review.save(self.db, day, dict(review, conflicts={KBR: "价量待核"}))
+            self.assertEqual(preview(), remaining)
+            close_review.save(self.db, day, dict(review, cta=dict(cta, whenIssued={})))
+            with self.assertRaisesRegex(ValueError, "没有可核实"):
+                preview()
+            close_review.save(self.db, day, review)
+        with self.db:
+            self.db.execute("UPDATE bars SET source='tencent' WHERE day=? AND ticker=?", (FIRST, KBR))
+        self.assertEqual(preview(), remaining)
 
     def check_retry(self, rejected, repair):
         receipt = self.check(3, 1)

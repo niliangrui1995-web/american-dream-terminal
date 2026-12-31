@@ -145,6 +145,31 @@ def _targets(plan):
     return {code: key for key in keys if (code := symbol(key, book.get(key), plan.day))}
 
 
+def confirmed_when_issued(receipt, day, key, issue):
+    """Check the evidence committed with one temporary listing's source bar."""
+    code = symbol(key, issue, day) if key in WI else None
+    if not code or not isinstance(receipt, dict) or receipt.get("day") != day:
+        return False
+    try:
+        proof = receipt["whenIssued"][key]
+        if (not isinstance(receipt["previous"], dict) or key in receipt["previous"]
+                or proof["securityId"] != issue.sid or proof["symbol"] != code
+                or type(proof["line"]) is not int or proof["line"] < 3
+                or not re.fullmatch(r"[0-9a-f]{64}", receipt["sha256"])
+                or not re.fullmatch(r"[0-9a-f]{64}", proof["nyseSHA256"])):
+            return False
+        # On the first session only the primary NYSE opening was supported.
+        if day == "2026-12-29" and "openingBasis" not in proof and "openingParticipant" not in proof:
+            return True
+        basis, venue = proof["openingBasis"], proof["openingParticipant"]
+        if basis in ("quote", "history"):
+            return venue == "NYSE"
+        return (basis == "quote_and_history" and venue != "NYSE"
+                and bool(re.fullmatch(r"[A-Z0-9_]{1,24}", venue)))
+    except (KeyError, TypeError):
+        return False
+
+
 def matches_carried(receipt, day, key, issue, price, volume):
     """Veto a contradictory raw record. CTA alone never supplies a candle or its volume."""
     code = symbol(key, issue, day)
