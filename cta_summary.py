@@ -23,6 +23,8 @@ class Summary:
     high: Decimal | None
     low: Decimal | None
     line: int
+    # Optional witnesses for a NYSE history check, never a consolidated open.
+    opening_witnesses: tuple[tuple[str, Decimal], ...] = ()
 
 
 _HEADER = ("Msg Cat/Type,TransTime,SeqNum,Symbol,instrumentType,partiId,prevClosePriceDate,"
@@ -97,11 +99,26 @@ def _groups(stream):
         if sum(map(_units, participants.values())) != _units(row):
             raise ValueError(f"CTA 第 {line} 行场所成交量合计不符")
         prior_symbol, prior_seq = row[3], seq + len(participants)
-        yield line, row, participants.get(row[5])
+        yield line, row, participants
 
 
-def _qualify(day, batches):
-    line, last, primary = batches[-1]
+def _opening_witnesses(batches, low, high):
+    """A venue can corroborate an open, but cannot identify the first trade across venues."""
+    result = []
+    _, last, venues = batches[-1]
+    for venue, part in sorted(venues.items()):
+        if (venue == last[5] or part[6] or not _units(part)
+                or any(venue not in group or group[venue][6:12] != part[6:12] for _, _, group in batches)):
+            continue
+        close, top, bottom, opening = map(Decimal, part[7:11])
+        if low <= bottom <= min(opening, close) <= max(opening, close) <= top <= high:
+            result.append((venue, opening))
+    return tuple(result)
+
+
+def _qualify(day, batches, history_symbols):
+    line, last, venues = batches[-1]
+    primary = venues.get(last[5])
     previous, volume = last[6], Decimal(last[11])
     close, high, low = map(Decimal, last[7:10])
     if (last[4] != "Equity" or close <= 0
@@ -115,21 +132,29 @@ def _qualify(day, batches):
         except (ValueError, OverflowError):
             return None
         return Summary(previous, close, volume, None, None, None, line)
-    # Use the primary listing's open only for explicitly requested NYSE
-    # when-issued lines with an identical, stable primary and consolidated HLC.
+    # A when-issued candidate needs four stable consolidated and listing
+    # batches. Retain the strict primary-open path for existing callers.
     if (last[5] != "NYSE" or not last[3].endswith("w") or volume != int(volume)
-            or not primary or primary[6:10] != last[6:10] or Decimal(primary[11]) <= 0
-            or any(not p or p[6:12] != primary[6:12] or row[11] != last[11]
-                   for _, row, p in batches)):
+            or not 0 < low <= close <= high
+            or not primary or primary[6:9] != last[6:9] or not _units(primary)
+            or any(row[11] != last[11] or last[5] not in group or group[last[5]][6:12] != primary[6:12]
+                   for _, row, group in batches)):
         return None
     opening = Decimal(primary[10])
-    if 0 < low <= opening <= high and low <= close <= high:
+    if primary[9] == last[9] and low <= opening <= high:
         return Summary("", close, volume, opening, high, low, line)
+    # A listing venue can report a separate low at its open. Never mix
+    # that price into the consolidated candle. The caller must verify the
+    # actual open in both the dated history and the post-close quote.
+    if last[3] in history_symbols and 0 < opening == Decimal(primary[9]) < low:
+        witnesses = _opening_witnesses(batches, low, high)
+        if witnesses:
+            return Summary("", close, volume, None, high, low, line, witnesses)
     return None
 
 
-def parse(data: bytes, day: str, symbols: dict[str, str]) -> dict[str, Summary]:
-    """Validate a complete production file. Keys are exact, case-sensitive CQS symbols."""
+def parse(data: bytes, day: str, symbols: dict[str, str], *, history_symbols=()) -> dict[str, Summary]:
+    """Verify exact CQS symbols. Only explicit history targets can return a pending open."""
     if not isinstance(data, bytes) or len(data) > 96 * 1024 * 1024:
         raise ValueError("CTA 汇总文件过大或非字节数据")
     if not isinstance(day, str):
@@ -166,6 +191,6 @@ def parse(data: bytes, day: str, symbols: dict[str, str]) -> dict[str, Summary]:
             raise ValueError(f"CTA 第 {line} 行证券重复、批次缺失或顺序异常")
         prior, schedule = symbol, times
         if symbols.get(symbol) == row[5]:
-            if record := _qualify(day, batches):
+            if record := _qualify(day, batches, history_symbols):
                 result[symbol] = record
     return result

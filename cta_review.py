@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import re
+from typing import NamedTuple
 
 import close_review
 import cta_summary
@@ -55,47 +56,84 @@ def _price(row, field):
     return Decimal(value)
 
 
-def confirm_nyse(raw, key, day, record):
-    """Validate independent OHLC; the quote's zero volume is not a daily total."""
+class VerifiedOpen(NamedTuple):
+    price: Decimal
+    basis: str
+    participant: str
+
+
+def confirm_nyse(raw, key, day, record) -> VerifiedOpen | None:
+    """Check the exchange page against the tape. A zero quote size is never the daily total."""
+    if record.previous or record.high is None or record.low is None:
+        return None
     name, _, _, ticker, cusip = WI[key]
     data = json.loads(raw, object_pairs_hook=_unique)
     quote, history = data["quote"], data["quoteHistory"]
     if (data.get("errorMessages") or quote["exchg"] != "NYSE" or quote["dispname"] != ticker
             or not isinstance(history, dict) or history.get("symbol") != ticker or quote["cusip"] != cusip
             or ids.clean(quote["desc"]) != ids.clean(name.replace(",", "").replace(".", ""))):
-        return False
+        return None
     rows = history.get("historyList")
     if not isinstance(rows, list):
-        return False
-    expected = (record.open, record.high, record.low, record.close)
+        return None
+    historical_open = None
     seen = set()
     for row in rows:
         stamp = row.get("date") if isinstance(row, dict) else None
         if not isinstance(stamp, str) or not re.fullmatch(r"[0-9]{4}([/-])[0-9]{2}\1[0-9]{2}", stamp):
-            return False
+            return None
         try:
             trading_day = date.fromisoformat(stamp.replace("/", "-")).isoformat()
         except ValueError:
-            return False
+            return None
         if trading_day > day or trading_day in seen:
-            return False
+            return None
         seen.add(trading_day)
-        if trading_day == day and (tuple(_price(row, f) for f in ("open", "high", "low", "close")) != expected
-                                   or _price(row, "volume") != record.volume):
-            return False
+        if trading_day == day:
+            if (tuple(_price(row, f) for f in ("high", "low", "close", "volume"))
+                    != (record.high, record.low, record.close, record.volume)):
+                return None
+            historical_open = _price(row, "open")
+            if not record.low <= historical_open <= record.high:
+                return None
     # The quote is an English US Eastern wall clock, independent of the OS locale.
     close = session_close(day).astimezone(ET)
     weekday = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")[close.weekday()]
     prefix = f"{weekday}, December {close.day}, {close.year} "
     if not quote["time"].startswith(prefix):
-        return False
+        return None
     match = re.fullmatch(r"(0?[1-9]|1[0-2]):([0-5]\d):([0-5]\d) PM ET", quote["time"][len(prefix):])
     if not match:
-        return False
+        return None
     hour, minute, second = map(int, match.groups())
     stamp = close.replace(hour=12 + hour % 12, minute=minute, second=second)
-    return (stamp >= close and tuple(_price(quote, f) for f in ("open", "high", "low", "last")) == expected
-            and _price(quote, "volume") in (0, record.volume))
+    if (stamp < close or _price(quote, "last") != record.close
+            or _price(quote, "volume") not in (0, record.volume)):
+        return None
+
+    # A page with three explicit nulls needs both the listing participant
+    # and the exact historical bar. Do not combine the two exceptions.
+    fields = ("open", "high", "low")
+    if any(k not in quote for k in fields):
+        return None
+    if any(quote[k] is None for k in fields):
+        if (all(quote[k] is None for k in fields) and quote["volume"] == "0"
+                and historical_open is not None and historical_open == record.open):
+            return VerifiedOpen(historical_open, "history", "NYSE")
+        return None
+
+    opening, high, low = (_price(quote, k) for k in fields)
+    if ((high, low) != (record.high, record.low)
+            or (historical_open is not None and opening != historical_open)):
+        return None
+    if record.open is not None:
+        return VerifiedOpen(opening, "quote", "NYSE") if record.open == opening else None
+    # A different venue only corroborates the open when both NYSE
+    # sections give the same OHLC and the daily total matches the tape.
+    for venue, witnessed in record.opening_witnesses:
+        if historical_open == witnessed:
+            return VerifiedOpen(historical_open, "quote_and_history", venue)
+    return None
 
 
 def _targets(plan):
@@ -146,8 +184,13 @@ def check(plan, client, review, step, *, dated_only=False):
         # Early receipts were sufficient to withhold a price, but did not
         # store the market. Revalidate the identical file once at the final
         # checkpoint before accepting an independently supplied raw row.
-        if step < 4 or not any(k in plan.missing and not p.get("market")
-                               for k, p in done["previous"].items()):
+        legacy = any(k in plan.missing and not p.get("market") for k, p in done["previous"].items())
+        # A previous parser could discard a differing primary low before
+        # checking the exchange page, leaving neither a decision nor a retry.
+        unresolved = not dated_only and any(
+            k not in done["whenIssued"] and k not in done["previous"]
+            and symbol(k, owner.identities.get(k), day) for k in plan.missing & WI.keys())
+        if step < 4 or not (legacy or unresolved):
             return
     targets = _targets(plan)
     if not targets:
@@ -168,7 +211,8 @@ def check(plan, client, review, step, *, dated_only=False):
         payload = client.consolidated(day)
         if not payload:
             return
-        results = cta_summary.parse(payload, day, symbols)
+        history_symbols = {s for s, k in targets.items() if not dated_only and k in WI and k in plan.missing}
+        results = cta_summary.parse(payload, day, symbols, history_symbols=history_symbols)
     except (Unavailable, ValueError, InvalidOperation):
         LOG.info("%s CTA 日结文件暂不可核验", day)
         return
@@ -195,9 +239,12 @@ def check(plan, client, review, step, *, dated_only=False):
             continue
         try:
             raw = client.nyse_when_issued(WI[key][3])
-            bar = make_bar(key, day, record.open, record.high, record.low, record.close, record.volume, "cta_nyse")
-            if (not raw or not bar or not confirm_nyse(raw, key, day, record)
-                    or not owner.history_matches(db, client, key, day, [bar])):
+            opening = confirm_nyse(raw, key, day, record) if raw else None
+            if not opening:
+                retry = True
+                continue
+            bar = make_bar(key, day, opening.price, record.high, record.low, record.close, record.volume, "cta_nyse")
+            if not bar or not owner.history_matches(db, client, key, day, [bar]):
                 retry = True
                 continue
         except (Unavailable, KeyError, ValueError, TypeError, AttributeError, OverflowError, RecursionError,
@@ -205,7 +252,8 @@ def check(plan, client, review, step, *, dated_only=False):
             retry = True
             continue
         bars.append(bar)
-        accepted[key] = dict(proof, nyseSHA256=hashlib.sha256(raw).hexdigest())
+        accepted[key] = dict(proof, nyseSHA256=hashlib.sha256(raw).hexdigest(),
+                             openingBasis=opening.basis, openingParticipant=opening.participant)
     receipt = dict(day=day, sha256=digest, previous=previous, whenIssued=accepted, retry=retry)
 
     def commit(conn, count):

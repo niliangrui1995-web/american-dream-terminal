@@ -735,7 +735,7 @@ class DailyChart{
     else if(held)notes.push(held+' CTA 仅有前收，'+(this.cycle==='day'?'暂不比较涨跌':'本期价格待核'));
     if(later&&later!==held)notes.push(window.quoteView?.gapText?.(this.item,later)??later+' CTA 仅有前收，缺少该日 K 线');
     if(!this.index&&this.cycle==='day'){
-      if(r[6]==='cta_nyse')notes.push('纽交所开盘，CTA 综合高低收及全天成交量');
+      if(r[6]==='cta_nyse')notes.push('纽交所行情开盘价，CTA 综合高低收及全天成交量');
       else if(!held&&i>0&&this.unchanged?.get(r[0])===this.rows[i-1][0])notes.push('源日线四价同前收，逐笔成交价可能不同');
     }
     return notes.join(' · ');
