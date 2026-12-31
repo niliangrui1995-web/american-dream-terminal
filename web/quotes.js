@@ -175,6 +175,26 @@ window.quoteView = (() => {
       return {day,close,source,securityId,barDispute:true};
     return {day,close,source,securityId};
   }
+  // A preview verdict describes this session only. Never merge it into the
+  // frozen issue's price pair, history or action ledger.
+  function sessionNoteFor(t,packet){
+    const entry=packet.sessionNotes?.[t.id],c=packet.coverage,day=packet.day;
+    if(!Array.isArray(entry)||entry.length!==2||typeof entry[0]!=='string'||entry[0]!==t.securityId||
+       !dated(t,day)||day<=packet.baseDay||t.first>packet.baseDay||
+       new Date(day).toJSON()?.slice(0,10)!==day)return null;
+    const rejects=ids=>ids!==undefined&&(!Array.isArray(ids)||ids.includes(t.id));
+    if([c?.day,c?.review?.day].some(d=>d!==undefined&&d!==day)||
+       c?.gapReasons!==undefined&&(!c.gapReasons||typeof c.gapReasons!=='object'||Array.isArray(c.gapReasons))||
+       rejects(c?.identityHolds)||rejects(c?.gapReasons?.identity))return null;
+    const groups=[c?.review?.priorCloseOnly,c?.haltedSymbols,c?.emptySymbols,c?.missingSymbols];
+    if(!groups.every(Array.isArray))return null;
+    const [prior,halted,empty,missing]=groups.map(ids=>ids.includes(t.id));
+    // A carried close can also lack a source candle. All other combinations conflict.
+    if(Number(prior||missing)+Number(halted)+Number(empty)!==1)return null;
+    if((halted||empty)&&(rejects(c.review.conflicts)||Object.values(c.gapReasons??{}).some(rejects)))return null;
+    const kind=prior?'prior':halted?'halted':empty?'empty':'missing';
+    return entry[1]===kind?{day,kind,securityId:entry[0]}:null;
+  }
   function annotate(t, shown, packet, sessions) {
     if(!t.id.startsWith('s:')||!t.securityId||t.identityIssue||!dated(t,packet.baseDay)||
        t.last>packet.baseDay||t===shown&&Object.hasOwn(packet.rows??{},t.id))return shown;
@@ -184,7 +204,8 @@ window.quoteView = (() => {
       events.push([packet.day,'split']);
     if(t===shown){
       const isolatedClose=isolatedFor(t,packet);
-      const item=isolatedClose?{...t,isolatedClose}:t;
+      const sessionNote=isolatedClose?null:sessionNoteFor(t,packet);
+      const item=isolatedClose?{...t,isolatedClose}:sessionNote?{...t,sessionNote}:t;
       return events.length?{...item,pendingAdjustments:events}:item;
     }
     if(events.length)shown.pendingAdjustments=events;

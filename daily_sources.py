@@ -161,8 +161,15 @@ def _market_trade(values):
 
 
 def _market_additions(day, original, updated, mapping):
-    if any(updated.get(k) != values for k, values in original.items()):
-        raise ValueError("市场日文件补报删除或修改了原记录")
+    for symbol, before in original.items():
+        after = updated.get(symbol)
+        if before == after:
+            continue
+        # A provider can change its Parquet column from DOUBLE to DECIMAL.
+        # Compare the full decimal values, without a tick tolerance or rounding.
+        if after is None or any(b is None or not isfinite(b) or Decimal(str(a)) != Decimal(str(b))
+                                for a, b in zip(before, after, strict=True)):
+            raise ValueError("市场日文件补报删除或修改了原记录")
     # A broken new row affects that security alone. Never replace a base row.
     added = (updated.keys() - original.keys()) & mapping.keys()
     return tuple(bar for k in sorted(added) if _market_trade(updated[k])
@@ -173,14 +180,18 @@ def recorded_additions(folder, day, keys, record):
     """Read the recorded append-only edition, never an arbitrary newer file."""
     base, extra = record["base"], record["expanded"]
     if base == extra or not all(isinstance(x, str) and re.fullmatch("[0-9a-f]{64}", x) for x in (base, extra)):
-        return ()
+        raise ValueError("市场日文件补报摘要无效")
     paths = (folder / (day + ".parquet"), folder / "expansions" / f"{day}.{extra}.parquet")
-    if tuple(map(_market_digest, paths)) != (base, extra):
+    # Old probes could log a distinct digest for a re-encoded table without
+    # saving a supplement. This supplies no observations for either pass.
+    if "observations" not in record and record.get("candidates") == 0 and not paths[1].exists():
         return ()
+    if tuple(map(_market_digest, paths)) != (base, extra):
+        raise ValueError("市场日文件补报摘要不符")
     when = date.fromisoformat(day)
     original, updated = (_market_edition(path, when) for path in paths)
     if not all(map(_market_trade, original.values())) or tuple(map(_market_digest, paths)) != (base, extra):
-        return ()
+        raise ValueError("市场日文件补报原件无法复核")
     return _market_additions(day, original, updated, _market_codes(keys))
 
 

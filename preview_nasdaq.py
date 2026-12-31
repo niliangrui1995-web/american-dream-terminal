@@ -129,21 +129,30 @@ def read_batch(snapshot, day, base):
     return Batch(quotes, captured, {}, None)
 
 
-def _move(snapshot, day, base, key, row, review, quote, split, *, price_only=False):
-    sid, prior, close, volume = row[0], row[3], row[7], row[8]
+def checked_change(quote, close, volume):
+    """Check the provider's arithmetic. The implied prior still needs independent proof."""
     last, shares = quote["lastsale"], quote["volume"]
     change, percent = quote["netchange"], quote["pctchange"]
     if (not re.fullmatch(r"\$[0-9]{1,10}(?:\.[0-9]{1,6})?", last)
             or not re.fullmatch(r"[1-9][0-9]{0,15}", shares)
             or not _CHANGE.fullmatch(change) or not _PERCENT.fullmatch(percent)
-            or not 0 < prior <= market_cap.MAX_USD or not 0 < volume <= int(shares) <= volume + 1):
+            or not 0 < volume <= int(shares) <= volume + 1):
         return None
     price, delta, pct = Decimal(last[1:]), Decimal(change), Decimal(percent[:-1])
     comparison = price - delta
     if (price <= 0 or price != Decimal(str(close)) or comparison <= 0
-            or abs(delta * 100 - comparison * pct) > comparison * Decimal("0.0005")
+            or abs(delta * 100 - comparison * pct) > comparison * Decimal("0.0005")):
+        return None
+    return comparison, delta, pct
+
+
+def _move(snapshot, day, base, key, row, review, quote, split, *, price_only=False):
+    sid, prior, close, volume = row[0], row[3], row[7], row[8]
+    change = checked_change(quote, close, volume)
+    if (not change or not 0 < prior <= market_cap.MAX_USD
             or not _listing(snapshot, key, day, base, sid, quote["name"], price_only=price_only)):
         return None
+    comparison, delta, pct = change
     factor = 1
     if key == SLBT.ticker and day == SLBT.effective:
         if (not split or comparison == Decimal(str(prior))

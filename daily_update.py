@@ -1449,7 +1449,7 @@ class DailyUpdater:
             skipped = range(review.get("step", 0) + 1, step)
             review["combined"] = [*review.get("combined", []), *skipped]
         review.update(step=step, seq=seq, identity=identity, empty=sorted(empty))
-        if review != prior:
+        if review != prior or (step == 4 and market_recovery.later_prices(self, db, day, prior.get("checked"), stamp)):
             review["checked"] = stamp
             close_review.save(db, day, review)
             LOG.info("%s %s · 市场日文件 %s · 已对照 %d · 分歧 %d", day, close_review.STEPS[step-1],

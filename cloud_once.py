@@ -36,6 +36,7 @@ from market_sessions import DELAY
 from market_snapshot import Snapshot, encode
 from point_in_time import archived
 from price_basis import QuoteBasis, version as basis_version
+import preview_recheck
 import screener
 import screen_publication
 from screen_data import event_info, read_json, save_json
@@ -342,6 +343,7 @@ def update_once(snapshot, now, *, offline=False, cap_source=None):
     except screener.ActionsPending as pending:
         if offline:
             raise
+        status = preview_recheck.previous_prices(snapshot, status, now)
         progress["pendingReviews"][status["day"]] = ["等待拆股和分红清单覆盖当日"]
         screen = pending
     else:
@@ -441,6 +443,7 @@ def _preview_quotes(root, snapshot, day):
 def _without_price_checks(payload):
     """Reconstruct the generation that already published per-stock moves and actions."""
     packet = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    packet.pop("sessionNotes", None)
     packet.pop("isolatedCloses", None)
     packet.pop("priceMoves", None)
     return packet
@@ -466,7 +469,7 @@ def _only_display_additions(preview, payload, active, original):
         return False
     before = json.loads(gzip.decompress(blocks.extract(previous, "bars")))
     current = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
-    for name in ("priceMoves", "isolatedCloses", "pendingAdjustments"):
+    for name in ("priceMoves", "isolatedCloses", "pendingAdjustments", "sessionNotes"):
         old, new = before.get(name, {}), current.get(name, {})
         if not isinstance(old, dict) or not isinstance(new, dict) or old.keys() - new.keys():
             return False
@@ -499,16 +502,24 @@ def _same_original_moves(snapshot, root, preview, active, payload, status):
     The previous set of moves, every original bar, and all timing must reproduce
     the live digest. Never apply this migration to an already enriched packet.
     """
-    if preview["stocks"] != active.get("stocks"):
+    if preview["stocks"] != active.get("stocks") or blocks.digest(payload) != preview.get("digest"):
         return False
-    packet = _without_price_checks(payload)
+    packet = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
 
     def matches():
         original = blocks.frame({"bars": blocks.pack(encode(packet))})
         return dict(preview, digest=blocks.digest(original)) == active
 
+    # The latest layout only adds dated, SID-bound explanations. Verify the
+    # preceding layout with every already published close and move intact.
+    if "sessionNotes" in packet:
+        packet.pop("sessionNotes")
+        if matches():
+            return True
     # Try each complete historic layout. Never strip just one of the two
     # fields shipped together or replace an existing isolated closing price.
+    packet.pop("isolatedCloses", None)
+    packet.pop("priceMoves", None)
     if matches():
         return True
     if "pendingAdjustments" in packet or "sourceMoves" in packet:

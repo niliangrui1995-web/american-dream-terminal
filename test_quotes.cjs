@@ -108,6 +108,47 @@ test('双源确认的收盘价和缺日线可以并存，只有正量差异才�
     assert.equal(read({},record),stock);
 });
 
+test('预览日状态逐只核对身份与四份清单，仅允许前收和缺日线同时出现',()=>{
+  const {stock,packet}=closePreview(),{id,securityId:sid}=stock;
+  const keys=yes=>yes?[id]:[];
+  const lists=mask=>({review:{priorCloseOnly:keys(mask&1),conflicts:keys(mask&9)},
+    haltedSymbols:keys(mask&2),emptySymbols:keys(mask&4),missingSymbols:keys(mask&8)});
+  const read=(entry,coverage,extra={},item=stock)=>view.closingItem(item,
+    {...packet,rows:{},coverage,sessionNotes:{[id]:entry},...extra});
+  for(let mask=0;mask<16;mask++){
+    const allowed={1:'prior',2:'halted',4:'empty',8:'missing',9:'prior'}[mask];
+    for(const kind of ['prior','halted','empty','missing']){
+      const t=read([sid,kind],lists(mask));
+      if(kind!==allowed){assert.equal(t,stock);continue}
+      assert.deepEqual({...t.sessionNote},{day:packet.day,kind,securityId:sid});
+      assert.equal(t.pair,stock.pair);assert.equal(t.last,stock.last);assert.equal(t.close,stock.close);
+      assert.equal(t.previewRow,undefined);assert.equal(t.pendingAdjustments,undefined);
+    }
+  }
+  const prior=[sid,'prior'],coverage=lists(1);
+  for(const bad of [undefined,null,[],prior.slice(1),[...prior,packet.day],['old','prior'],[sid,'<img>']])
+    assert.equal(read(bad,coverage),stock);
+  for(const bad of [null,{}, {...coverage,review:{}},{...coverage,emptySymbols:id},{...coverage,day:packet.baseDay},
+    {...coverage,review:{...coverage.review,day:packet.baseDay}},{...coverage,identityHolds:[id]},
+    {...coverage,gapReasons:null},{...coverage,gapReasons:{identity:[id]}},{...coverage,gapReasons:{identity:id}}])
+    assert.equal(read(prior,bad),stock);
+  for(const [kind,mask] of [['empty',4],['halted',2]]){
+    const c=lists(mask);
+    for(const bad of [{...c,review:{...c.review,conflicts:[id]}},{...c,gapReasons:{positive:[id]}}])
+      assert.equal(read([sid,kind],bad),stock);
+    assert.equal(read([sid,kind],{...c,gapReasons:{positive:['s:Y']}}).sessionNote.kind,kind);
+  }
+  for(const extra of [{rows:{[id]:null}},{day:packet.baseDay},{day:'2027-02-30'},{sessionNotes:undefined}])
+    assert.equal(read(prior,coverage,extra),stock);
+  for(const patch of [{identityIssue:'待确认'},{issueStart:packet.day},{securityId:'other'}])
+    assert.equal(read(prior,coverage,{},{...stock,...patch}).sessionNote,undefined);
+  const continuous=read(prior,coverage,{rows:packet.rows});
+  assert.equal(continuous.last,packet.day);assert.equal(continuous.sessionNote,undefined);
+  const single=read([sid,'missing'],{...lists(8),review:{priorCloseOnly:[],conflicts:[]},gapReasons:{positive:[id]}},
+    {isolatedCloses:{[id]:[sid,packet.day,21,'paired_close']}});
+  assert.equal(single.isolatedClose.close,21);assert.equal(single.sessionNote,undefined);
+});
+
 test('多日包仅接收末日独立收盘，旧日及指数不补线',()=>{
   const {stock,index,other,packet,hours}=trailFixture();
   for(const step of [...packet.trail,packet])delete step.rows[other.id];

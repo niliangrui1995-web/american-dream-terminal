@@ -100,6 +100,17 @@ class MarketExpansion(unittest.TestCase):
                 _, _, bars = self.fetch(self.pack(self.old + [bad, row("ABR.D")]))
                 self.assertEqual([r.ticker for r in bars], ["s:ABR$D"])
 
+    def test_decimal_and_double_must_describe_the_same_prices_without_rounding(self):
+        old = [row("AAPL", close=11.1), row("OUT", close=9.3)]
+        decimal = "* REPLACE (CAST(close AS DECIMAL(19,6)) AS close)"
+        for initial, retry in (("*", decimal), (decimal, "*")):
+            with self.subTest(initial=initial):
+                self.base.write_bytes(self.pack(old, initial))
+                _, _, bars = self.fetch(self.pack(old + [row("BETA")], retry))
+                self.assertEqual([r.ticker for r in bars], ["s:BETA"])
+                with self.assertRaises(ValueError):
+                    self.fetch(self.pack([row("AAPL", close=11.100001), old[1], row("BETA")], retry))
+
     def test_ambiguous_codes_or_missing_original_cannot_start_a_request(self):
         with self.assertRaises(ValueError):
             self.feed.market_expansion("2026-12-27", self.keys)

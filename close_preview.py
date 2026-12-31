@@ -19,6 +19,7 @@ from market_snapshot import encode
 import preview_adjustments
 import preview_closes
 import preview_nasdaq
+import preview_notes
 import preview_source
 import preview_trail
 from quote_identity import valid_print
@@ -241,6 +242,12 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
                                                original_pricing=original_pricing)
             if isolated:
                 packet["isolatedCloses"] = isolated
+        if coverage and not original_pricing:
+            notes = preview_notes.collect(snapshot, days, rows, coverage)
+            for key in packet.get("isolatedCloses", ()):
+                notes.pop(key, None)
+            if notes:
+                packet["sessionNotes"] = notes
     payload = blocks.frame({"bars": blocks.pack(encode(packet))})
     summary = dict(day=day, baseDay=base, baseSource=original, step=status["step"],
                    version=snapshot.version, stocks=stocks, indices=len(rows) - stocks,

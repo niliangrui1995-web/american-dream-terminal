@@ -81,6 +81,7 @@ class PreviewRebuild(unittest.TestCase):
         old = packet(blob)
         old.pop("moves", None)
         old.pop("coverage", None)
+        old.pop("sessionNotes", None)  # The legacy layout had no dated explanations.
         if not include_temporary:
             for key in wi.EXPECTED:
                 old["rows"].pop(key)
@@ -117,7 +118,8 @@ class PreviewRebuild(unittest.TestCase):
                 new = packet(sent["closing"])
                 self.assertEqual({k: new["rows"][k] for k in old["rows"]}, old["rows"])
                 self.assertEqual(set(new["rows"]), set(wi.EXPECTED) | {"s:AAPL"})
-                self.assertLessEqual(new.keys() - old.keys(), {"moves", "coverage", "sourceMoves"})
+                self.assertLessEqual(new.keys() - old.keys(), {"moves", "coverage", "sourceMoves", "sessionNotes"})
+                self.assertFalse(new["rows"].keys() & new.get("sessionNotes", {}).keys())
                 self.assertEqual(set(new["sourceMoves"]), set(wi.EXPECTED))
                 for k in wi.EXPECTED:
                     row = new["rows"][k]
@@ -213,6 +215,7 @@ class PreviewRebuild(unittest.TestCase):
         summary, old, _ = close_preview.build(self.snap, self.status, self.pending, self.base, self.now,
                                                 book=once.Actions(self.f.home))
         prior = packet(old)
+        prior.pop("sessionNotes", None)  # Exercise the layout preceding per-session notes.
         self.assertIn("sourceMoves", prior)
         prior["pendingAdjustments"] = {"s:AAPL": [self.f.first["s:AAPL"].sid, [[wi.DAY, "cash"]]]}
         prices = {"s:ONLY": ["issue", wi.DAY, 5.04, "tencent_close"]}
@@ -230,6 +233,15 @@ class PreviewRebuild(unittest.TestCase):
             moves = {"s:MINI": ["m", .235, .2345, .2465, .012, 5.117, 1, wi.FIRST, "tencent_close"]}
             new = dict(prior, isolatedCloses=prices, priceMoves=moves)
             self.assertTrue(matches(new))
+            previous = dict(active, digest=once.blocks.digest(framed(new)))
+            explained = dict(new, sessionNotes={"s:WAIT": ["another-issue", "missing"]})
+            self.assertTrue(matches(explained, previous))
+            for field in ("isolatedCloses", "priceMoves", "rows", "coverage"):
+                with self.subTest(chain=chain, field=field):
+                    self.assertFalse(matches(dict(explained, **{field: {}}), previous))
+            self.assertFalse(matches(explained, dict(previous, checked=active["checked"] - 1)))
+            revised = dict(explained, sessionNotes={"s:WAIT": ["another-issue", "halted"]})
+            self.assertFalse(matches(revised, dict(previous, digest=once.blocks.digest(framed(explained)))))
             self.assertTrue(matches(dict(prior, isolatedCloses=prices)))
             self.assertTrue(matches(dict(prior, priceMoves=moves)))
             for field in ("pendingAdjustments", "sourceMoves", "moves", "rows", "coverage"):
@@ -256,11 +268,12 @@ class PreviewRebuild(unittest.TestCase):
             return dict(day=wi.DAY, stocks=3, checked=123, digest=once.blocks.digest(data)), data, {}
 
         data = dict(rows={"s:A": [11, 12]}, coverage={"missingSymbols": ["s:D"]},
+                    sessionNotes={"s:D": ["sid-D", "missing"]},
                     priceMoves={"s:A": [1]}, isolatedCloses={"s:B": [5.04]},
                     pendingAdjustments={"s:B": ["id", [[wi.DAY, "cash"]]]})
         old = stage(data)
         amended = deepcopy(data)
-        for key in ("priceMoves", "isolatedCloses", "pendingAdjustments"):
+        for key in ("priceMoves", "isolatedCloses", "pendingAdjustments", "sessionNotes"):
             amended[key]["s:NEW"+key] = [123]
         current = stage(amended)
         self.assertTrue(once._only_display_additions(*current[:2], old[0], old))

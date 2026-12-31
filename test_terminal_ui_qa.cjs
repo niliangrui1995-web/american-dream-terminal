@@ -1105,6 +1105,68 @@ function gapPreviewFixture(held,empty=false){
   return app;
 }
 
+function sessionVerdict(p,kind){
+  const id='s:QA000',list=k=>k===kind?[id]:[];
+  delete p.rows[id];if(p.moves)delete p.moves[id];
+  p.sessionNotes={[id]:['IDQA000',kind]};
+  p.coverage={missingSymbols:list('missing'),emptySymbols:list('empty'),haltedSymbols:list('halted'),
+    review:{priorCloseOnly:list('prior'),conflicts:list('prior')}};
+}
+
+test('two consecutive CTA-only sessions date today’s verdict separately from yesterday’s source volume',async()=>{
+  const {ready,run,el,state,errors}=previewFixture({first:'2026-12-28',day:'2026-12-29'}),p=state.preview;
+  p.baseDay='2026-12-29';p.day='2026-12-30';sessionVerdict(p,'prior');
+  run(`const getFrozen=fetch;
+    account.list=k=>k==='watch'?['s:QA000']:[];
+    fetch=async url=>{
+      const response=await getFrozen(url);
+      return {...response,json:async()=>{
+        const body=await response.json(),day='2026-12-29';
+        if(url==='/api/instruments')body.items[0].priorCloseDays=[day];
+        if(url==='/api/quotes')body.quotes['s:QA000']=[day,null,null,null,'CTA 仅有前收'];
+        if(url.startsWith('/api/actions?')&&body.id==='s:QA000')body.priorCloseDays=[day];
+        return body;
+      }};
+    }`);
+  await ready();
+  run("query.value='QA000';renderResults();$('dropdown').hidden=false");
+  el('eventsOpen').click();
+  assert.equal(el('barStamp').textContent,'12/29 源记录');
+  assert.match(el('quote').innerHTML,/12\/30<br>CTA 仅有前收.*历史量.*0\.01万/);
+  assert.match(el('quote').title,/历史日线 2026-12-29.*CTA.*2026-12-30.*CTA/);
+  assert.match(el('instruments').innerHTML,/12\/29 源记录.*data-feed="12\/30".*仅有前收/);
+  assert.match(el('results').innerHTML,/12\/29 源记录.*12\/30 仅有前收/);
+  assert.match(el('actionBody').innerHTML,/2026-12-30.*CTA 仅有前收.*源行情记录 2026-12-29/);
+  for(const id of ['quote','instruments','results','actionBody'])
+    assert.doesNotMatch(el(id).innerHTML,/12\.00|20\.00%|无成交|待复权|待核|暂无收盘预览/);
+  assert.equal(run('chart.rows.length'),2);
+  run('chart.describe({active:1,enabled:[],hasVol:true,split:300,x:60,H:460,W:320,cursor:true,fmt:String})');
+  assert.match(el('hover').innerHTML,/2026-12-29.*收盘.*>12<.*涨跌幅.*>—<.*CTA 仅有前收/);
+  assert.doesNotMatch(el('hover').innerHTML,/12-30/);
+  for(const [kind,label] of [['halted','全天停牌'],['empty','无成交'],['missing','缺日线']]){
+    sessionVerdict(p,kind);state.revision=kind;
+    await run('marketSync.check()');
+    assert.equal(el('barStamp').dateTime,p.baseDay);
+    for(const id of ['quote','instruments','results'])assert.ok(el(id).innerHTML.includes(label),id);
+    assert.doesNotMatch(el('quote').innerHTML,/12\.00|20\.00%|待复权|待核/);
+  }
+  state.revision='withdraw';delete p.sessionNotes;
+  await run('marketSync.check()');
+  assert.match(el('quote').title,/12-30 暂无收盘预览/);
+  assert.doesNotMatch(el('results').innerHTML,/12\/30 缺日线/);
+  assert.deepEqual(errors,[]);
+});
+
+test('a session verdict with no chart cannot convert positive CTA volume into a zero-trade message',async()=>{
+  const {ready,state,el,run}=gapPreviewFixture(false,true);
+  sessionVerdict(state.preview,'prior');
+  await ready();
+  assert.equal(run('chart.rows.length'),0);
+  assert.match(el('quote').innerHTML,/11\/30<br>CTA 仅有前收/);
+  assert.match(el('notice').textContent,/2026-11-30.*CTA 仅有前收.*暂无可绘制/);
+  assert.doesNotMatch(el('notice').textContent,/无成交|零成交/);
+});
+
 test('a separately verified close updates the card, search and price sort without joining a historical gap',async()=>{
   const {ready,el,run,state,errors}=gapPreviewFixture(true),p=state.preview,a='s:QA000',b='s:QA001';
   delete p.rows[a];
@@ -1329,6 +1391,44 @@ function trailFixture({liveQuotes,days=['2026-11-25','2026-11-27','2026-11-30','
   const hover=i=>app.run('chart.describe({active:'+i+',enabled:[],hasVol:true,split:300,x:120,H:460,W:360,cursor:true,fmt:String})');
   return {...app,cycle,hover,minutes};
 }
+
+test('a cross-year verdict keeps the dated historical quote outside today’s returns and disappears after a fill',async()=>{
+  const {ready,state,run,el,errors,hover,cycle}=trailFixture({days:['2026-12-29','2026-12-30','2026-12-31','2027-01-04']});
+  const p=state.preview,full=structuredClone(p);
+  sessionVerdict(p,'halted');
+  p.pendingAdjustments={'s:QA000':['IDQA000',[[p.trail[0].day,'cash']]]};
+  run("account.list=k=>k==='watch'?['s:QA000']:[]");
+  await ready();
+  run("query.value='QA000';renderResults();$('dropdown').hidden=false");
+  assert.match(el('instruments').innerHTML,/2026\/12\/30 历史.*data-stamp="待复权".*12\.00.*data-feed="01\/04".*全天停牌/);
+  assert.match(el('results').innerHTML,/2026\/12\/30 历史.*历史 12\.00.*01\/04 全天停牌/);
+  assert.match(el('quote').innerHTML,/12\.00.*01\/04<br>全天停牌.*历史量/);
+  assert.match(el('quote').title,/2026-12-30.*2027-01-04.*全天停牌.*2026-12-31 现金分配待复权/);
+  assert.equal(el('barStamp').textContent,'2026/12/30 历史');
+  for(const id of ['instruments','results','quote'])assert.doesNotMatch(el(id).innerHTML,/20\.00%|252\.00/);
+  assert.equal(run('chart.item.pct'),20);
+  hover(1);
+  assert.match(el('hover').innerHTML,/2026-12-30.*\+20\.00%/);
+  assert.doesNotMatch(el('hover').innerHTML,/全天停牌/);
+  await cycle('week');
+  assert.doesNotMatch(el('quote').innerHTML,/全天停牌/);
+  await cycle('day');
+  run("minutes.header=()=>'<span>minute-panel</span>';drawQuote(chart.item)");
+  assert.match(el('quote').innerHTML,/minute-panel/);
+  assert.doesNotMatch(el('quote').innerHTML,/全天停牌/);
+  run('minutes.header=()=>null');
+  delete p.pendingAdjustments;state.revision='notes-only';
+  await run('marketSync.check()');
+  assert.match(el('instruments').innerHTML,/data-stamp="历史价".*12\.00.*全天停牌/);
+  assert.doesNotMatch(el('quote').title,/待复权/);
+  state.preview=full;state.revision='repaired';
+  await run('marketSync.check()');
+  for(const id of ['instruments','results','quote']){
+    assert.match(el(id).innerHTML,/277\.20.*\+10\.00%/);
+    assert.doesNotMatch(el(id).innerHTML,/全天停牌|待复权|历史量/);
+  }
+  assert.deepEqual(errors,[]);
+});
 
 test('a price-only check keeps source volume and uses precise prices only on the matched day',async()=>{
   const {ready,el,run,errors,hover,state}=trailFixture(),id='s:QA000',p=state.preview;

@@ -109,6 +109,20 @@ function isolatedNote(p){
   return p.barDispute?'收盘价已单独核对，日线其他字段有分歧':'';
 }
 const quoteDate=day=>(day.slice(0,4)===window.asof?.slice(0,4)?day.slice(5):day).replaceAll('-','/');
+const sessionLabels={
+  prior:['仅有前收','有成交量，CTA 仅有前收'],
+  halted:['全天停牌','交易所确认全天停牌'],
+  empty:['无成交','已确认无成交'],
+  missing:['缺日线','暂无完整日线']
+};
+function previewSession(t){
+  const n=t?.sessionNote;
+  if(!n||!Object.hasOwn(sessionLabels,n.kind)||n.day!==previewDay||n.day!==window.asof||n.securityId!==t.securityId||
+     t.previewRow||t.isolatedClose||t.identityIssue||byId.get(t.id)!==t)return null;
+  const [label,text]=sessionLabels[n.kind];
+  const date=quoteDate(n.day);
+  return {date,label,card:date+'<br>'+(n.kind==='prior'?'CTA ':'')+label,title:n.day+' 美东 · '+text+' · 暂不比较涨跌'};
+}
 // Mask only the daily readout. The source bar and its volume remain available for inspection.
 function priorQuote(t){
   if(lateIndex(t))return {close:t.close,pct:null,note:'末次',name:t.last+' 末次 · '+t.short,
@@ -119,6 +133,14 @@ function priorQuote(t){
   const p=isolatedClose(t);
   if(p)return {close:p.close,pct:null,name:quoteDate(p.day)+' 仅收盘 · '+t.short,
     title:[t.name,p.day+' 美东','仅收盘',isolatedNote(p),'图表保留历史日线，暂不比较涨跌'+note+pending].filter(Boolean).join(' · ')};
+  const session=previewSession(t);
+  if(session){
+    const held=priorCloseOnly(t),history=t.quoteDay&&quoteDate(t.quoteDay)+(held?' 源记录':' 历史');
+    return {close:held||!history?null:t.close,pct:null,note:session.label,sessionDate:session.date,
+      stamp:history&&!held&&!pending?'历史价':'',
+      name:history?history+' · '+t.short:t.short,
+      title:t.name+' · '+session.title+(history?' · '+t.quoteDay+(held?' 源记录，CTA 仅有前收':' 历史收盘'):'')+note+pending};
+  }
   if(later&&t.pair&&!t.quoteDay)return {close:null,pct:null,note:view.missingDay?.(t,later)?'缺日线':'仅有前收',title:t.name+note+pending};
   if(priorCloseOnly(t))return {close:null,pct:null,note:'仅有前收',title:t.name+' · '+day+' · 有成交量，CTA 仅有前收'+note+pending};
   if(later)return {close:t.close,pct:null,note:'末次',title:t.name+' · '+view.title(t,quoteMode())+note};
@@ -334,7 +356,7 @@ function drawList(){
     const title=escapeHTML(quote?.title||t.name+' · '+view.title(t,quoteMode()));
     const formatted=quote?.note||percent(row.pct);
     const preview=!quote&&t.previewRow&&t.pair;
-    const origin=quote?.label||(preview&&t.previewMove?.feed);
+    const origin=quote?.label||quote?.sessionDate||(preview&&t.previewMove?.feed);
     const feed=origin?' data-feed="'+escapeHTML(origin)+'"':'';
     const stamp=quote?.stamp?' data-stamp="'+escapeHTML(quote.stamp)+'"':
       !sessionRows.has(id)&&t.pendingAdjustments?.length?' data-stamp="待复权"':'';
@@ -382,13 +404,15 @@ function stampQuote(notice){
   const behind=day<window.asof,unit=CYCLES[chart.cycle].unit+'K';
   const preview=chart.item?.previewRow&&day===chart.item.last;
   const prior=chart.hasPriorCloseOnly?.(day);
+  const session=chart.cycle==='day'&&previewSession(chart.item);
   const pending=preview&&chart.item.pendingAdjustments?.length;
-  const status=barNotice||(prior?'源记录':pending?'待复权':preview?'预览':behind?'末次':'');
+  const status=barNotice||(prior?'源记录':session?'历史':pending?'待复权':preview?'预览':behind?'末次':'');
   const caption=quoteDate(day)+' '+(status||unit);
   stamp.dateTime=day;
   stamp.textContent=caption;
-  stamp.classList.toggle('pending',!!status&&status!=='预览');
-  stamp.title=unit+(prior?' 源记录 · CTA 仅有前收 ':' 最新有效交易日 ')+day+' 美东'+(behind?' · 行情截至 '+window.asof:'')+
+  stamp.classList.toggle('pending',!!status&&status!=='预览'&&status!=='历史');
+  stamp.title=unit+(prior?' 源记录 · CTA 仅有前收 ':session?' 历史价量 ':' 最新有效交易日 ')+day+' 美东'+
+    (session?' · '+session.title:behind?' · 行情截至 '+window.asof:'')+
     (preview?' · '+view.title(chart.item,'source'):'')+
     (barNotice?' · '+barNotice:'');
 }
@@ -523,10 +547,12 @@ function drawQuote(t){
     document.title=t.symbol+' '+t.short+' · 分时 · 美国梦';
     return;
   }
+  const session=chart.cycle==='day'&&previewSession(t);
   if(!r){
-    $('quote').title='暂无有效 K 线';
+    $('quote').title=session?session.title:'暂无有效 K 线';
     $('quote').innerHTML='<div class="identity">'+companyMark(t)+'<div class="assetName"><div class="miniTitle">'+
-      escapeHTML(t.symbol)+starButton(t.id)+'</div><small>'+escapeHTML(t.short)+'</small></div></div>';
+      escapeHTML(t.symbol)+starButton(t.id)+'</div><small>'+escapeHTML(t.short)+'</small></div></div>'+
+      (session?'<div class="value flat"><strong>—</strong><span>'+session.card+'</span></div>':'');
     document.title=t.symbol+' '+t.short+' · 美国梦';
     return;
   }
@@ -537,12 +563,14 @@ function drawQuote(t){
   // Mask only the current card, not a historical hover or a deliberate
   // switch to verified history for a stock that has a preview.
   const missingDaily=chart.cycle==='day'&&(lateIndex(t)||missingStocks.has(t)||r[0]<previewDay&&!byId.get(t.id)?.previewRow);
-  const warning=[missingDaily?window.asof+(previewDay?' 暂无收盘预览':isIndex(t)?' 暂无指数日线':' 日线待补')+'，显示末次日线':'',
-    prior||chart.laterPrior?.(i)?chart.dailyNote(i):t.previewRow?view.title(t,quoteMode()):view.adjustmentNote?.(t),
-    t.quoteGap].filter(Boolean).join(' · ');
+  const held=prior||chart.laterPrior?.(i);
+  const warning=[missingDaily&&!session?window.asof+(previewDay?' 暂无收盘预览':isIndex(t)?' 暂无指数日线':' 日线待补')+'，显示末次日线':'',
+    held?chart.dailyNote(i):t.previewRow?view.title(t,quoteMode()):'',
+    session?.title,session||!held&&!t.previewRow?view.adjustmentNote?.(t):'',t.quoteGap].filter(Boolean).join(' · ');
   const pc=unverified||prior||missingDaily?null:chart.previousClose(i),diff=verified?.pct??change(c,pc),cl=trend(diff);
   const field=value=>dailyPrior||onlyClose(r)?'—':price(value);
-  const move=prior?(dailyPrior?'有成交量<br>CTA 仅有前收':chart.cycle==='day'?'前收待核<br>暂不比较':cycle.unit+'线<br>价格待核'):
+  const move=session?session.card:
+    prior?(dailyPrior?'有成交量<br>CTA 仅有前收':chart.cycle==='day'?'前收待核<br>暂不比较':cycle.unit+'线<br>价格待核'):
     missingDaily?(previewDay?'暂无预览':'缺当日日线')+'<br>涨跌 —':
     (verified?.net??priceDiff(c,pc))+'<br><small class="quoteUnit">'+(verified?.feed??cycle.unit)+'</small>'+percent(diff);
   const prefix=chart.cycle==='day'?'':cycle.unit;
@@ -573,9 +601,9 @@ function drawQuote(t){
     '<div class="stats">'+metric(prefix+'开盘',field(o),cmp(o))+metric(prefix+'最高',field(h),cmp(h))+metric(prefix+'最低',field(l),cmp(l))+
     (verified?metric(verified.preciseClose?'精确比较价':verified.factor===1?'上日比较价':'合股比较价',verified.value,'',warning):
       metric(cycle.previous,price(pc),'','前一根'+cycle.unit+'K收盘价'))+
-    metric(verified?.priceOnly?'源成交量':prefix+'成交量',volume(v),'',
+    metric(session?'历史量':verified?.priceOnly?'源成交量':prefix+'成交量',volume(v),'',
       v==null?'指数不提供成交量':volume(v)+'股'+volumeNote+(verified?.priceOnly?' · 成交量沿用源日线':''))+cap+'</div>';
-  $('quote').title='最新'+cycle.unit+'线 '+barDates(r)+(isIndex(t)?'':' · 美元')+(warning?' · '+warning:'');
+  $('quote').title=(session?'历史':'最新')+cycle.unit+'线 '+barDates(r)+(isIndex(t)?'':' · 美元')+(warning?' · '+warning:'');
   stampQuote();
   document.title=t.symbol+' '+t.short+' · 美国梦';
 }
@@ -749,7 +777,9 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     minutes?.install(t,t.previewRow?[...raw,...extension]:raw,ledger);
     if(!chart.rows.length){
       const pending=(view.laterGap??view.laterPrior)?.(shown,window.asof);
+      const session=previewSession(shown);
       $('notice').textContent=isolatedClose(shown)?'当日仅显示收盘价，暂无可绘制的历史日线。':
+        session?session.title+'，暂无可绘制的历史日线。':
         pending&&view.missingDay?.(shown,pending)?view.gapText(shown,pending)+'。':
         pending?pending+' 有成交量，CTA 仅有前收，暂无可核实的 K 线。':
         ledger?.usableFrom?'证券或复权资料待核实，暂不绘制存疑区间。':'当前仅有零成交记录，暂无可核实的 K 线。';
@@ -787,7 +817,8 @@ function renderResults(reset=true){
     return '<div role="option" id="result'+i+'" class="result '+(i===focusRow?'focused':'')+'" data-k="'+i+'" data-id="'+t.id+'" aria-selected="'+(i===focusRow)+'">'+companyMark(t)+
     '<div class="labels"><strong class="ellipsis">'+escapeHTML(t.symbol)+'<span>'+escapeHTML(quote?.name||view.subtitle(t,window.asof))+'</span></strong><small class="ellipsis">'+escapeHTML(t.name)+'</small></div>'+
     '<span class="type">'+(cats[t.category]||'证券')+'</span><span class="resultQuote" title="'+escapeHTML(quote?.title||view.title(t,quoteMode()))+'">'+
-    price(row.close)+'<small class="'+trend(row.pct)+'">'+(quote?.note||percent(row.pct))+'</small></span>'+starButton(t.id)+'</div>';
+    (quote?.sessionDate&&row.close!=null?'历史 ':'')+price(row.close)+'<small class="'+trend(row.pct)+'">'+(quote?.sessionDate?quote.sessionDate+' ':'')+
+    (quote?.note||percent(row.pct))+'</small></span>'+starButton(t.id)+'</div>';
   }).join('')||'<div class="blank">没有匹配的标的<br>可试试代码、英文名、中文名或拼音首字母</div>';
   if(found.length)query.setAttribute('aria-activedescendant','result'+focusRow);else query.removeAttribute('aria-activedescendant');
   document.querySelectorAll('#filters button').forEach(b=>b.classList.toggle('on',b.dataset.group===filter));

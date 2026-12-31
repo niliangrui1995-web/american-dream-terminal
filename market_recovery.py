@@ -3,6 +3,7 @@ from collections import Counter
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import logging
+import sqlite3
 
 import duckdb
 
@@ -11,6 +12,7 @@ import cta_review
 import daily_sources
 import daily_store
 import market_cap
+from market_sessions import DELAY, session_close
 import security_master as ids
 import session_evidence
 
@@ -56,10 +58,13 @@ def _evidence(plan, record):
     try:
         if record is not None:
             cache = owner.path.parent / "incoming"
-            expanded = cache / "expansions" / f"{day}.{record['expanded']}.parquet"
-            if (daily_sources._market_digest(cache / (day + ".parquet")) != record["base"]
-                    or daily_sources._market_digest(expanded) != record["expanded"]):
-                raise ValueError("市场日文件或补报原件发生变化")
+            if daily_sources._market_digest(cache / (day + ".parquet")) != record["base"]:
+                raise ValueError("市场日文件发生变化")
+            for edition in (record, record.get("previous")):
+                if edition:
+                    expanded = cache / "expansions" / f"{day}.{edition['expanded']}.parquet"
+                    if daily_sources._market_digest(expanded) != edition["expanded"]:
+                        raise ValueError("市场补报原件发生变化")
         return (ids.stamp(owner.path), close_review.read(db, day).get("cta"),
                 *(daily_store.file_hash(p) if p.is_file() else None for p in (cap, prints)))
     except OSError as exc:
@@ -178,6 +183,79 @@ def _write(db, day, record):
                ("market_expansion:" + day, json.dumps(record, sort_keys=True)))
 
 
+def _receipt(db, day):
+    row = db.execute("SELECT value FROM metadata WHERE name=?", ("market_expansion:" + day,)).fetchone()
+    if not row:
+        return {}
+    record = json.loads(row[0], object_pairs_hook=daily_sources.unique_fields)
+    if not isinstance(record, dict) or not record:
+        raise ValueError("市场日文件补查回执格式不符")
+    return record
+
+
+def _attempt(db, day):
+    row = db.execute("SELECT value FROM metadata WHERE name=?", ("market_expansion_attempt:" + day,)).fetchone()
+    if not row:
+        return {}
+    last = json.loads(row[0], object_pairs_hook=daily_sources.unique_fields)
+    if type(last["at"]) is not int or type(last["attempt"]) is not int or last["attempt"] not in (1, 2):
+        raise ValueError("市场补报尝试标记格式不符")
+    return last
+
+
+def _first(record, day, stamp):
+    return (type(record.get("attempt")) is int and record["attempt"] == 1
+            and not record.get("accepted") and "previous" not in record
+            and type(record.get("at")) is int
+            and (session_close(day) + DELAY).timestamp() <= record["at"] <= stamp - 3600)
+
+
+def _earlier(folder, day, keys, previous, base, stamp):
+    """A mismatched first receipt must never become an absence of objections."""
+    if not _first(previous, day, stamp):
+        raise ValueError("市场补报首批时间或次数异常")
+    if previous.keys() == {"at", "attempt"}:  # Legacy failed request.
+        return {}
+    if previous["base"] != base:
+        raise ValueError("市场补报原始文件不一致")
+    empty = ("observations" not in previous and type(previous.get("candidates")) is int
+             and previous["candidates"] == 0)
+    if empty and previous["expanded"] == base:  # Legacy unchanged file.
+        return {}
+    rows = daily_sources.recorded_additions(folder, day, keys, previous)
+    if not rows and not empty:
+        raise ValueError("市场补报首批原件缺少已登记的记录")
+    return {r.ticker: r for r in rows}
+
+
+def later_prices(owner, db, day, last, stamp):
+    """A verified edition may add independent prices without changing a single candle."""
+    try:
+        record = _receipt(db, day)
+        if (type(last) is not int or type(record.get("at")) is not int or not last < record["at"] <= stamp
+                or type(record.get("attempt")) is not int or record["attempt"] not in (1, 2)
+                or record["at"] < (session_close(day) + DELAY).timestamp()
+                or owner.identity_day != day or close_review.read(db, day).get("step") != 4):
+            return False
+        marker = _attempt(db, day)
+        # Only an unsuccessful later probe may have left an older receipt.
+        if (marker and (marker["at"], marker["attempt"]) != (record["at"], record["attempt"])
+                and (marker["at"] > stamp or marker["attempt"] != 2 or not _first(record, day, marker["at"]))):
+            return False
+        edition, book = ids.directory(owner.path, day, exact=True)
+        if edition != day or not book:
+            return False
+        folder = owner.path.parent / "incoming"
+        if "previous" in record and (record["attempt"] != 2 or not _earlier(
+                folder, day, book, record["previous"], record["base"], record["at"])):
+            return False
+        # Old receipts have no observations count. Even zero candidates for
+        # insertion can include a new price for an already covered security.
+        return bool(daily_sources.recorded_additions(folder, day, book, record))
+    except _UNAVAILABLE + (sqlite3.Error,):
+        return False
+
+
 def due(owner, db, client, day, review, stamp):
     """One final check and at most one later opportunity on an existing run."""
     if (not isinstance(client, daily_sources.Feeds) or day <= owner.baseline["s"]
@@ -185,16 +263,14 @@ def due(owner, db, client, day, review, stamp):
             or review.get("step", 0) < 3 or review.get("market") != "ready"
             or not (client.cache / (day + ".parquet")).is_file()):
         return 0
-    receipt = db.execute("SELECT value FROM metadata WHERE name=?", ("market_expansion:" + day,)).fetchone()
     # Older archives used the receipt itself to remember the latest attempt.
-    attempt = db.execute("SELECT value FROM metadata WHERE name=?", ("market_expansion_attempt:" + day,)).fetchone()
-    if not (receipt or attempt):
-        return 1
     try:
-        saved = json.loads(receipt[0]) if receipt else {}
-        last = json.loads(attempt[0]) if attempt else saved
-        if (type(last["attempt"]) is int and last["attempt"] == 1 and not saved.get("accepted")
-                and type(last["at"]) is int and stamp >= last["at"] + 3600):
+        saved = _receipt(db, day)
+        last = _attempt(db, day) or saved
+        if not last:
+            return 1
+        if (_first(last, day, stamp)
+                and (not saved or (_first(saved, day, stamp) and saved["at"] == last["at"]))):
             return 2
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         LOG.warning("%s 市场日文件补查回执不可读，保留原核验", day)
@@ -220,16 +296,27 @@ def supplement(plan, client, review, attempt):
                    ("market_expansion_attempt:" + day, json.dumps(record, sort_keys=True)))
     identity = ids.stamp(owner.path)
     try:
-        base, expanded, rows = client.market_expansion(day, owner.universe["s"] | book.keys())
-        targets = [row for row in rows if row.ticker in keys]
+        universe = owner.universe["s"] | book.keys()
+        base, expanded, rows = client.market_expansion(day, universe)
+        if not rows:
+            return  # The retry was spent. An empty batch cannot erase a dated observation.
+        previous = _receipt(db, day) if attempt == 2 else {}
+        earlier = {}
+        if previous:
+            earlier = _earlier(client.cache, day, universe, previous, base, plan.stamp)
+            if earlier:
+                record["previous"] = {k: previous[k] for k in ("at", "attempt", "base", "expanded")}
+        # A later response can omit an addition. A different candle, however,
+        # is contradictory evidence for that instrument alone.
+        targets = [row for row in rows if row.ticker in keys and earlier.get(row.ticker, row) == row]
         if targets and any(book[row.ticker].exchange_code in cta_review.MARKETS for row in targets):
             # An upgrade may only have the previous-close and when-issued proofs.
             cta_review.check(plan, client, review, 4, dated_only=True, need_regular=True)
         if identity != ids.stamp(owner.path) or owner.identity_day != day:
             raise ValueError("市场补行期间原始文件或证券目录变化")
-        record.update(base=base, expanded=expanded, candidates=len(targets))
+        record.update(base=base, expanded=expanded, candidates=len(targets), observations=len(rows))
         added = _commit(plan, targets, record) if targets else 0
-        if not added:
+        if not added and any(earlier.get(row.ticker) != row for row in rows):
             with db:
                 _write(db, day, record)
         LOG.info("%s 市场日文件补查，新增候选 %d，核准 %d", day, len(targets), added)

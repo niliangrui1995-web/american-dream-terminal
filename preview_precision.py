@@ -7,10 +7,10 @@ import sqlite3
 import duckdb
 
 import close_review
-from daily_sources import market_file, recorded_additions, unique_fields
+from daily_sources import _market_digest, market_file, recorded_additions, unique_fields
 import daily_store as store
 from listing_continuity import SLBT
-from market_sessions import DELAY, session_close
+from market_sessions import DELAY, session_close, session_hours
 import preview_trail
 import security_master as ids
 
@@ -49,16 +49,69 @@ def _add_missing(db, folder, day, keys, market, cutoff):
             return
         record = json.loads(saved[0], object_pairs_hook=unique_fields)
         at = record["at"]
-        if (type(at) is not int or not (session_close(day) + DELAY).timestamp() <= at <= cutoff
+        earliest = (session_close(day) + DELAY).timestamp()
+        if (type(at) is not int or at < earliest
                 or type(record["attempt"]) is not int or record["attempt"] not in (1, 2)):
             return
+        selected = {}
+        if "previous" in record:
+            prior = record["previous"]
+            if (record["attempt"] != 2 or type(prior["attempt"]) is not int or prior["attempt"] != 1
+                    or type(prior["at"]) is not int or not earliest <= prior["at"] <= at - 3600
+                    or prior["base"] != record["base"] or "previous" in prior):
+                return
+            if prior["at"] <= cutoff:
+                selected = {r.ticker: r for r in recorded_additions(folder, day, missing, prior)}
+        if at <= cutoff:
+            for bar in recorded_additions(folder, day, missing, record):
+                # A different high/low is not a different closing print.
+                # Never choose between two distinct, authenticated closes.
+                if bar.ticker in selected and bar.close != selected[bar.ticker].close:
+                    del selected[bar.ticker]
+                else:
+                    selected[bar.ticker] = bar
         # Only supply an independent price observation. It must still pass
         # the same issue, volume, tape, receipt and Nasdaq tests as an original.
-        additions = recorded_additions(folder, day, missing, record)
-        market.update((b.ticker, b) for b in additions)
+        market.update(selected)
     except (ValueError, ArithmeticError, OSError, KeyError, AttributeError, TypeError, RecursionError,
             sqlite3.Error, duckdb.Error):
         # An unusable supplement has no bearing on the original comparison set.
+        return
+
+
+def final_window(day, stamp):
+    """The last check starts an hour before the next session, including holidays."""
+    year = int(day[:4])
+    for when, opening, close in session_hours(day[:4] + "-01-01", year):
+        if when > day:
+            final = close_review.timetable(session_close(day), opening)[-1]
+            return final <= stamp < (close + DELAY).timestamp()
+    return False
+
+
+def _prior_observations(db, folder, base, day, review, rows, keys, market):
+    """Read an extra comparison file only for the adjacent session that requested it."""
+    if "previousPrices" not in review or review.get("step") != 4:
+        return
+    try:
+        record = review["previousPrices"]
+        stamp = record["at"]
+        if (record["day"] != day or record["anchor"] != base or type(stamp) is not int
+                or not final_window(day, stamp) or stamp > review["checked"]
+                or _market_digest(folder / (day + ".parquet")) != record["current"]
+                or not isinstance(record["issues"], dict)):
+            return
+        attempted = db.execute("SELECT value FROM metadata WHERE name=?",
+                               ("preview_price_attempt:" + day,)).fetchone()
+        if (not attempted or attempted[0] != str(stamp) or db.execute(
+                "SELECT 1 FROM metadata WHERE name IN (?,?)",
+                ("market_expansion:" + base, "market_expansion_attempt:" + base)).fetchone()):
+            return
+        missing = {k for k in keys - market.keys() if rows[k][0] and record["issues"].get(k) == rows[k][0]}
+        if missing:
+            market.update((b.ticker, b) for b in recorded_additions(folder, base, missing, record))
+    except (ValueError, ArithmeticError, OSError, KeyError, AttributeError, TypeError, IndexError,
+            RecursionError, sqlite3.Error, duckdb.Error):
         return
 
 
@@ -161,6 +214,7 @@ def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen, pr
         with store.connect(snapshot.dbfile) as db:
             if price_only and supplements:
                 _add_missing(db, folder, base, candidates, previous, review.get("checked"))
+                _prior_observations(db, folder, base, day, review, rows, candidates, previous)
             # The single-day path needs the same dated objections as a trail,
             # including those received after the preceding session's review.
             prior, checked, denied = preview_trail._edition(db, snapshot, root, base, review.get("checked", 0),

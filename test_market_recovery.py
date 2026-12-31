@@ -14,6 +14,7 @@ import daily_store as store
 from daily_update import DailyUpdater, remember
 import market_recovery as recovery
 from market_snapshot import Snapshot
+import preview_precision
 import security_master as ids
 import test_cta_review as cta
 from test_cta_regular import regular
@@ -104,6 +105,207 @@ class LateFile(unittest.TestCase):
         self.f.now += timedelta(hours=1)
         self.assertEqual(self.attempt(), 1)
 
+    def receipt(self):
+        return json.loads(self.f.db.execute("SELECT value FROM metadata WHERE name=?",
+                                             ("market_expansion:" + NEXT,)).fetchone()[0])
+
+    def supplemental_prices(self, cutoff):
+        result = {}
+        preview_precision._add_missing(self.f.db, self.feed.cache, NEXT, {self.f.key, self.f.pref},
+                                       result, cutoff)
+        return {k: b.close for k, b in result.items()}
+
+    def no_growth(self, response):
+        f = self.f
+        f.write_nasdaq(12346)
+        self.feed.get.side_effect = [(self.more, {}), (response, {})]
+        self.assertEqual(self.attempt(), 0)
+        before = self.receipt()
+        self.assertEqual(self.supplemental_prices(before["at"]), {f.key: 11})
+        f.now += timedelta(hours=1)
+        self.assertEqual(self.attempt(), 0)
+        self.assertEqual(self.receipt(), before)
+        self.assertEqual(self.supplemental_prices(before["at"]), {f.key: 11})
+        self.assertEqual(self.supplemental_prices(before["at"] - 1), {})
+        f.now += timedelta(hours=2)
+        self.assertEqual(self.attempt(), 0)
+        self.assertEqual(self.feed.get.call_count, 2)
+
+    def test_regressed_reply_does_not_withdraw_an_earlier_observation(self):
+        self.no_growth(self.original)
+
+    def test_old_receipt_without_any_archived_addition_does_not_veto_a_later_file(self):
+        # Earlier versions also recorded distinct digests for empty additions.
+        # Such a response did not create an expansion on disk.
+        f = self.f
+        first = {"at": int(f.now.timestamp()), "attempt": 1, "base": hashlib.sha256(self.original).hexdigest(),
+                     "expanded": "a"*64, "candidates": 0}
+        with f.db:
+            recovery._write(f.db, NEXT, first)
+        f.now += timedelta(hours=1)
+        f.write_close()
+        self.assertEqual(self.attempt(), 1)
+        self.assertEqual(self.receipt()["attempt"], 2)
+        self.feed.get.assert_called_once()
+
+    def test_identical_rows_in_another_order_preserve_the_receipt(self):
+        reordered = self.source.pack([files.row("AAPL"), files.row("ABR.D")])
+        self.assertNotEqual(reordered, self.more)
+        self.no_growth(reordered)
+
+    def test_identical_reply_does_not_redate_the_first_observation(self):
+        self.no_growth(self.more)
+
+    def two_editions(self, *changes):
+        f = self.f
+        base = [files.row("XYZ")]
+        self.original = self.source.pack(base)
+        self.main.write_bytes(self.original)
+        first = self.source.pack(base + [files.row("AAPL")])
+        second = self.source.pack(base + [files.row("ABR.D"), *changes])
+        self.feed.get.side_effect = [(first, {}), (second, {})]
+        f.write_nasdaq(12346)
+        self.assertEqual(self.attempt(), 0)
+        at = self.receipt()["at"]
+        f.now += timedelta(hours=1)
+        self.assertEqual(self.attempt(), 0)
+        self.assertEqual(self.feed.get.call_count, 2)
+        self.assertEqual(self.supplemental_prices(at - 1), {})
+        self.assertEqual(self.supplemental_prices(at), {f.key: 11})
+        self.assertEqual(self.supplemental_prices(at + 3599), {f.key: 11})
+        self.assertFalse(store.read_rows(f.key, path=f.path))
+        return self.supplemental_prices(at + 3600)
+
+    def test_two_subsets_reconstruct_only_observations_available_at_the_cutoff(self):
+        self.assertEqual(self.two_editions(), {self.f.key: 11, self.f.pref: 11})
+
+    def test_changed_close_excludes_that_price_only(self):
+        self.assertEqual(self.two_editions(files.row("AAPL", close=12)), {self.f.pref: 11})
+
+    def test_changed_high_does_not_refute_a_matching_close(self):
+        amended = (*files.row("AAPL")[:4], 14., *files.row("AAPL")[5:])
+        self.assertEqual(self.two_editions(amended), {self.f.key: 11, self.f.pref: 11})
+
+    def test_bad_previous_reference_cannot_allow_a_superseded_close(self):
+        self.assertEqual(self.two_editions(files.row("AAPL", close=12)), {self.f.pref: 11})
+        record = self.receipt()
+        for changes in ({"at": record["at"]}, {"base": "0"*64}, {"attempt": True},
+                        {"previous": {}}, {"expanded": "not-a-digest"}, {"expanded": record["base"]}):
+            with self.subTest(changes=changes), self.f.db as db:
+                recovery._write(db, NEXT, dict(record, previous=dict(record["previous"], **changes)))
+                self.assertNotIn(self.f.key, self.supplemental_prices(record["at"]))
+
+    def test_later_price_observations_are_rechecked_even_without_a_new_candle(self):
+        f = self.f
+        f.write_nasdaq(12346)
+        job = self.set_stopped(4)
+        self.feed.get.side_effect = [(self.original, {}), (self.more, {})]
+        start = int(f.now.timestamp())
+        for offset in range(4):
+            with self.subTest(hour=offset):
+                self.assertTrue(job.run(f.now + timedelta(hours=offset)))
+                review = close_review.read(f.db, NEXT)
+                self.assertEqual(review["checked"], start + min(offset, 1) * 3600)
+                self.assertEqual(self.supplemental_prices(review["checked"]), {f.key: 11} if offset else {})
+                self.assertEqual(review["step"], 4)
+                self.assertFalse(store.read_rows(f.key, path=f.path))
+        self.assertEqual(self.feed.get.call_count, 2)
+
+    def test_legacy_zero_candidate_price_edition_advances_final_review_once(self):
+        f = self.f
+        f.plan().save([make_bar(f.key, NEXT)])
+        job = self.set_stopped(4)
+        self.assertTrue(job.run(f.now))
+        before = close_review.read(f.db, NEXT)
+        f.now += timedelta(hours=1)
+        base, expanded, _ = self.feed.market_expansion(NEXT, f.job.identities)
+        # Pre-upgrade receipt, price for an already covered stock.
+        record = {"at": int(f.now.timestamp()), "attempt": 2, "base": base, "expanded": expanded, "candidates": 0}
+        with f.db:
+            recovery._write(f.db, NEXT, record)
+        self.assertEqual(self.supplemental_prices(before["checked"]), {})
+        for offset in (0, 1):
+            self.assertTrue(job.run(f.now + timedelta(hours=offset)))
+            after = close_review.read(f.db, NEXT)
+            self.assertEqual(after, dict(before, checked=record["at"]))
+            self.assertEqual(self.supplemental_prices(after["checked"]), {f.key: 11})
+        self.feed.get.assert_called_once()
+        self.assertEqual(self.receipt(), record)
+
+    def test_observation_count_cannot_replace_a_dated_authenticated_file(self):
+        f = self.f
+        f.write_nasdaq(12346)
+        self.assertFalse(self.attempt())
+        record = self.receipt()
+        at = record["at"]
+
+        def later(last=at-1, stamp=at):
+            return recovery.later_prices(f.job, f.db, NEXT, last, stamp)
+
+        self.assertFalse(later())  # Still at stage 3.
+        close_review.save(f.db, NEXT, dict(self.step, step=4, checked=at-1))
+        self.assertTrue(later())
+        self.assertFalse(later(last=at))
+        self.assertFalse(later(stamp=at-1))
+        with patch.object(ids, "directory", return_value=(BASE, f.job.identities)):
+            self.assertFalse(later())
+        with patch.object(ids, "directory", return_value=(NEXT, {f.pref: f.job.identities[f.pref]})):
+            self.assertFalse(later())
+        with f.db:
+            recovery._write(f.db, NEXT, dict(record, at=at+1))
+            self.assertFalse(later(stamp=at+1))
+        for changes in ({"attempt": True}, {"base": "a"*64}, {"expanded": "b"*64},
+                        {"previous": {}}, {"expanded": record["base"]}):
+            with self.subTest(changes=changes), f.db:
+                recovery._write(f.db, NEXT, dict(record, **changes))
+                self.assertFalse(later())
+        with f.db:
+            recovery._write(f.db, NEXT, record)
+        f.now += timedelta(hours=1)
+        self.feed.get.side_effect = Unavailable("busy")
+        self.assertFalse(self.attempt())
+        self.assertEqual(self.feed.get.call_count, 2)
+        self.assertFalse(later(stamp=at+3599))  # An attempt from the future is inconsistent.
+        self.assertTrue(later(stamp=at+3600))  # A failed second request leaves the first proof valid.
+        self.main.write_bytes(b"damaged original")
+        self.assertFalse(later(stamp=at+3600))
+
+    def test_invalid_first_receipt_cannot_be_treated_as_a_missing_attempt(self):
+        f = self.f
+        changed = self.source.pack([files.row("ABR.D"), files.row("AAPL", close=12)])
+        self.feed.get.side_effect = [(changed, {}), (self.more, {})]
+        self.assertFalse(self.attempt())
+        first = self.receipt()
+        f.now += timedelta(hours=1)
+        f.write_close()
+        for changes in ({"at": first["at"]+1}, {"at": first["at"]-1},
+                        {"attempt": False}, {"attempt": 2}, {"previous": {}}):
+            with self.subTest(changes=changes):
+                with f.db:
+                    recovery._write(f.db, NEXT, dict(first, **changes))
+                self.assertFalse(self.attempt())
+                self.feed.get.assert_called_once()
+        with f.db:
+            recovery._write(f.db, NEXT, first)
+        # Re-encoding the base preserves all values but breaks the proof chain.
+        self.original = self.source.pack([files.row("ABR.D")],
+                                         "* REPLACE(CAST(close AS DECIMAL(19,6)) AS close)")
+        self.main.write_bytes(self.original)
+        self.assertFalse(self.attempt())
+        self.assertEqual(self.receipt(), first)
+        self.assertFalse(store.read_rows(f.key, path=f.path))
+
+    def test_newer_file_cannot_replace_a_different_supplementary_candle(self):
+        f = self.f
+        changed = self.source.pack([files.row("ABR.D"), files.row("AAPL", close=12)])
+        self.feed.get.side_effect = [(changed, {}), (self.more, {})]
+        self.assertFalse(self.attempt())
+        f.now += timedelta(hours=1)
+        f.write_close()
+        self.assertFalse(self.attempt())
+        self.assertEqual(self.supplemental_prices(int(f.now.timestamp())), {})
+        self.assertFalse(store.read_rows(f.key, path=f.path))
+
     def test_legacy_first_attempt_and_newer_retry_share_one_budget(self):
         f = self.f
         first = dict(at=int(f.now.timestamp()), attempt=1)
@@ -116,6 +318,17 @@ class LateFile(unittest.TestCase):
         self.assertFalse(self.attempt())
         f.now += timedelta(hours=2)
         self.assertFalse(self.attempt())
+        self.feed.get.assert_called_once()
+
+    def test_legacy_unchanged_file_allows_the_one_later_attempt(self):
+        f = self.f
+        base = hashlib.sha256(self.original).hexdigest()
+        first = {"at": int(f.now.timestamp()), "attempt": 1, "base": base, "expanded": base, "candidates": 0}
+        with f.db:
+            recovery._write(f.db, NEXT, first)
+        f.now += timedelta(hours=1)
+        self.assertEqual(self.attempt(), 1)
+        self.assertNotIn("previous", self.receipt())
         self.feed.get.assert_called_once()
 
     def test_evidence_disagreement_is_not_forgotten(self):
