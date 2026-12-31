@@ -1,17 +1,33 @@
-"""Confirm later closing volumes without rewriting early, timestamped prints."""
+"""Confirm later closing volumes and ranges without rewriting timestamped prints."""
 from collections import Counter
 import json
+import logging
 import re
 
+import close_review
+import closing_proof
 import daily_store as store
 from daily_sources import SUFFIX, Unavailable, parse_quotes, qq_code
+import market_cap
 from market_sessions import session_close
 from quote_identity import valid_print
-from screen_data import parse_closing_quotes
+from screen_data import parse_closing_quotes, read_json
 import security_master as identities
 
 
-def _targets(owner, db, day, refs):
+def _original(row):
+    return [*(row[k] for k in closing_proof.PRICES), int(row["volume"])]
+
+
+def _values(bar):
+    return [bar.open, bar.high, bar.low, bar.close, int(bar.volume)]
+
+
+def _near(row, ref):
+    return all(abs(row[k] - getattr(ref, k)) <= .0101 for k in closing_proof.PRICES)
+
+
+def _targets(owner, db, day, refs, *, ranges):
     mapped = Counter(qq_code(key) for key in set(owner.universe["s"]).union(owner.identities))
     planned = {}
     for ref in refs:
@@ -33,25 +49,117 @@ def _targets(owner, db, day, refs):
                 or not row["volume"] < ref.volume < 2**53
                 or int(row["volume"]) != row["volume"] or int(ref.volume) != ref.volume):
             continue
-        if all(abs(row[k] - getattr(ref, k)) <= .0101 for k in ("open", "high", "low", "close")):
+        if _near(row, ref) or (ranges and closing_proof.wider(_original(row), _values(ref))):
             targets[code] = (row, issue, ref)
     return targets
 
 
-def reconcile(owner, db, day, refs, client, stamp):
+def _range_candidates(owner, day, targets, review):
+    """Preserve the timestamp, identity and exact quantity of a prior dated print."""
+    prior = close_review.prior_only(review, book=owner.identities)
+    wider = [(row, issue, ref) for row, issue, ref in targets.values()
+             if issue.ticker not in prior and closing_proof.wider(_original(row), _values(ref))]
+    if not wider:
+        return {}
+    try:
+        archive = read_json(owner.data_root / "screening" / "closing_quotes" / (day + ".json"), {})
+        if not isinstance(archive, dict):
+            raise ValueError("收盘记录格式错误")
+    except (OSError, ValueError, RecursionError):
+        logging.getLogger("feeds").warning("%s 收盘记录不可读，暂不订正最高最低价", day)
+        return {}
+    eligible = {}
+    for row, issue, ref in wider:
+        key = issue.ticker
+        record = archive.get(key[2:])
+        if key[2:] in archive and (not valid_print(record, day) or record.get("securityId") != issue.sid
+                                   or record["price"] != ref.close
+                                   or record["volume"] not in (row["volume"], ref.volume)):
+            continue
+        eligible[key] = record["time"] if record else ""
+    return eligible
+
+
+class PendingRanges:
+    """Hold price changes until this checkpoint's independent close has arrived."""
+
+    def __init__(self, review):
+        self.review = review
+        self.before = None
+        self.rows = []
+
+    def confirm(self, owner, db, day):
+        if not self.rows:
+            return 0
+        path = close_review.late_path(owner.data_root / "screening", day)
+        receipts = self.review.get("screenReceipts", {})
+        try:
+            entries = close_review.late_entries(close_review.read_late(path), day, receipts) if path.is_file() else {}
+            # secondary_closes has removed older and conflicting equal-time batches.
+            fresh, batch = owner.secondary_closes(day, self.review)
+            secondary = close_review.retain_disputes(owner, self.review, fresh)
+            pending = {} if batch else market_cap.pending_objections(
+                owner.path.parent / "market_caps", day, owner.directory, self.before, store.volume_version(db))
+            proofs = []
+            for issue, ref, proof in self.rows:
+                key = issue.ticker
+                expected = (float(ref.close), int(ref.volume))
+                if key in pending and pending[key] != expected:
+                    continue
+                if key not in fresh:
+                    previous = close_review.retained_print(entries, key, issue.sid, *expected)
+                    if previous and previous != expected:
+                        continue
+                    receipt = receipts.get(key)
+                    if (receipt and receipt["securityId"] == issue.sid
+                            and receipt["quote"] != close_review.evidence_digest(expected)):
+                        continue
+                if key in secondary:
+                    if not secondary[key] or tuple(secondary[key]) != expected:
+                        continue
+                elif close_review.unresolved(self.review, key, issue).get("nasdaq"):
+                    continue
+                proofs.append(proof)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, RecursionError):
+            logging.getLogger("feeds").warning("%s 补充收盘凭据不可读，暂不订正最高最低价", day)
+            return 0
+        return _save(owner, db, self.before, proofs)
+
+
+def _receipt(row, issue, ref, bar, result, candidates):
+    evidence = dict(time=result["time"], exchange=result["suffix"], source=ref.source)
+    initial, late, reference = _original(row), _values(bar), _values(ref)
+    if initial[:4] == late[:4]:
+        # Retain the volume-only path and its historical reference-price tolerance.
+        return json.dumps(dict(evidence, ohlc=reference[:4])) if _near(row, ref) else None
+    key = issue.ticker
+    if key not in candidates or result["time"] < candidates[key]:
+        return None
+    evidence["range"] = dict(version=1, seq=row["seq"], ticker=key, day=bar.day,
+                             securityId=issue.sid, market=issue.exchange_code,
+                             original=initial, late=late, reference=reference)
+    raw = json.dumps(evidence, allow_nan=False)
+    if closing_proof.valid_range(raw, row["seq"], key, bar.day, issue, initial, bar.volume):
+        return raw
+    return None
+
+
+def reconcile(owner, db, day, refs, client, stamp, *, ranges=None):
     """Only request rechecks for disputed, unconfirmed volumes on this session."""
     if (day <= owner.baseline["s"] or owner.identity_day != day or not owner.identities
             or owner.directory_error or owner.identity_missing
             or "腾讯收盘" in client.blocked or "腾讯收盘复核" in client.blocked):
         return 0
     before = identities.stamp(owner.path)
-    targets = _targets(owner, db, day, refs)
+    targets = _targets(owner, db, day, refs, ranges=ranges is not None)
     if not targets:
         return 0
     dated, book = identities.directory(owner.path, day, exact=True)
     if dated != day or any(book.get(issue.ticker) != issue for _, issue, _ in targets.values()):
         raise ValueError("复核成交量时缺少对应交易日的证券身份")
-    codes = sorted(targets)
+    candidates = _range_candidates(owner, day, targets, ranges.review) if ranges is not None else {}
+    codes = sorted(code for code, (row, issue, ref) in targets.items()
+                   if _near(row, ref) or issue.ticker in candidates)
     close = session_close(day)
     proofs = []
     for start in range(0, len(codes), 75):
@@ -71,13 +179,22 @@ def reconcile(owner, db, day, refs, client, stamp):
             if (counts[key] != 1 or key in empty or not result
                     or result["suffix"] != SUFFIX.get(issue.exchange_code)
                     or result["volume"] != bar.volume or bar.volume != ref.volume
-                    or result["price"] != bar.close or bar.day != day
-                    or any(row[k] != getattr(bar, k) for k in ("open", "high", "low", "close"))):
+                    or result["price"] != bar.close or bar.day != day):
                 continue
-            evidence = dict(time=result["time"], exchange=result["suffix"],
-                            source=ref.source, ohlc=[ref.open, ref.high, ref.low, ref.close])
-            proofs.append((row["seq"], key, day, issue.sid, bar.close, int(row["volume"]),
-                           int(bar.volume), int(ref.volume), stamp, json.dumps(evidence)))
+            proof = _receipt(row, issue, ref, bar, result, candidates)
+            if not proof:
+                continue
+            entry = (row["seq"], key, day, issue.sid, bar.close, int(row["volume"]),
+                     int(bar.volume), int(ref.volume), stamp, proof)
+            if row["high"] != bar.high or row["low"] != bar.low:
+                ranges.before = before
+                ranges.rows.append((issue, ref, entry))
+            else:
+                proofs.append(entry)
+    return _save(owner, db, before, proofs)
+
+
+def _save(owner, db, before, proofs):
     if proofs:
         if identities.stamp(owner.path) != before:
             raise ValueError("成交量复核期间证券身份已发生变化")
@@ -99,6 +216,7 @@ def confirmed_quotes(snapshot, day, quotes):
         for key, sid, price, initial, final, proof in db.execute(f"""
                 SELECT v.ticker,v.sid,v.price,v.original,v.confirmed,v.proof
                 FROM volume_proofs v JOIN {table} b ON b.seq=v.seq AND b.volume=v.confirmed
+                JOIN bars raw ON raw.seq=v.seq AND raw.volume=v.original
                 WHERE v.day=? AND v.revision<=? AND v.seq<=?""", (day, revision, snapshot.version)):
             entry = quotes.get(key[2:])
             if (entry and valid_print(entry, day) and entry.get("securityId") == sid

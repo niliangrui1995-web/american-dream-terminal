@@ -13,6 +13,7 @@ import pandas as pd
 
 from corporate_actions import ledger_files
 import close_review
+from close_review import retained_print
 import daily_store as store
 import market_cap
 from market_sessions import sessions
@@ -93,14 +94,6 @@ def gap_volumes(snapshot, root, day, missing, secondary):
         if type(b) is int and a > 0 and b > 0 and a != b:
             result[key[2:]] = {"tencent": a, "nasdaq": b}
     return result
-
-
-def retained_print(entries, key, sid, close, volume):
-    """Recheck just the contested fields against the current unadjusted bar."""
-    record = entries.get(key)
-    if record and record["securityId"] == sid:
-        return (record["c"][1] if "c" in record else close,
-                record["v"][1] if "v" in record else volume)
 
 
 def save_late(root, day, review, entries, previous):
@@ -350,7 +343,7 @@ def screen_identity(snapshot, root=HOME, source=INPUT):
     files += [Path(__file__).with_name(n + ".py") for n in (
         "screener", "screen_inputs", "daily_store", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
         "tencent_caps", "daily_sources",
-        "security_master", "listing_continuity", "price_basis", "point_in_time", "close_review", "volume_review",
+        "security_master", "listing_continuity", "price_basis", "point_in_time", "close_review", "volume_review", "closing_proof",
         "verify_screen", "universe",
         "market_sessions", "session_evidence", "cta_review", "cta_summary", "screen_publication", "screen_review",
         "zero_review", "strategy_modes",

@@ -14,6 +14,7 @@ from urllib.parse import quote
 import duckdb
 import requests
 
+from closing_proof import SUFFIX
 from daily_store import DailyBar
 from listing_continuity import SLBT
 from market_sessions import ET
@@ -41,7 +42,6 @@ CNYES = {
     "SOX": "SOX",
 }
 KAGGLE = {"SPX": "GSPC", **{s: s for s in ("RUA", "SP600", "RUI", "RUT", "MID", "DJI", "IXIC", "VIX")}}
-SUFFIX = {"Q": "OQ", "N": "N", "A": "AM", "P": "AM", "Z": "AM", "F": "N"}
 
 
 class Paused(Exception):

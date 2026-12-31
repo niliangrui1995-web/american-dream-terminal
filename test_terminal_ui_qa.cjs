@@ -99,7 +99,8 @@ function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBo
       case '/api/sparks':return {};
       case '/api/bars':
         if(state.failBars)throw Error('mock transient failure');
-        return {version,id,securityId,rows:[[first,10,10,10,10,100,'mock',false],[day,12,12,12,12,100,'mock',false]]};
+        return {version,id,securityId,rows:[[first,10,10,10,10,100,'mock',false],[day,12,12,12,12,100,'mock',false]],
+          ...state.bars};
       case '/api/actions':
         if(state.failActions)throw Error('mock unavailable action plan');
         return {...basis,id,securityId,first,count:2,issues:state.actionIssues||[],events:state.events||[]};
@@ -927,17 +928,121 @@ test('CTA volume with prior close is distinct from gaps, conflicts, halts and em
   }
 });
 
+test('local bars from a newer correction refresh the catalog even when the price sequence is unchanged',async()=>{
+  const {ready,state,run,log}=fixture(2);
+  state.volumeRevision=0;
+  state.bars={volumeRevision:0};
+  await ready();
+  state.volumeRevision=1;
+  state.bars={volumeRevision:1,rows:[['2026-11-25',10,10,10,10,100,'mock',false],
+    ['2026-11-27',12,13,11,12,150,'mock',false]]};
+  await run("select('s:QA001',false)");
+  assert.equal(log.filter(x=>x==='/api/instruments').length,2);
+  assert.equal(run('catalogVersion'),1);
+  assert.equal(run('volumeRevision'),1);
+  assert.equal(run('chart.source.volumeRevision'),1);
+  assert.equal(run('chart.rows.at(-1).slice(1,6).join()'),'12,13,11,12,150');
+  assert.equal(run('cache.size'),1);
+});
+
+test('stale local bars fail after one catalog retry and recover on a matching poll',async()=>{
+  const {ready,state,run,log,el}=fixture(2);
+  state.volumeRevision=1;
+  await ready(); // Old servers can omit the revision on /bars.
+  state.bars={volumeRevision:0};
+  await run("select('s:QA001',false)");
+  assert.equal(log.filter(x=>x==='/api/instruments').length,2);
+  assert.equal(run('chartPending'),'s:QA001');
+  assert.equal(run('cache.has(selected)'),false);
+  assert.equal(el('notice').hidden,false);
+  state.bars.volumeRevision=1;
+  await run('marketSync.check()');
+  assert.equal(run('chartPending'),'');
+  assert.equal(run('chart.source.volumeRevision'),1);
+  assert.equal(el('notice').hidden,true);
+});
+
+test('complete and ledger-only cache hits cannot reuse another local bar revision',async()=>{
+  const {ready,state,run,log}=fixture();
+  state.volumeRevision=2;
+  state.bars={volumeRevision:2};
+  await ready();
+  const reads=()=>log.filter(x=>x.startsWith('/api/bars?')).length;
+  await run('select(selected,false)');
+  assert.equal(reads(),1);
+  for(const missingLedger of [false,true]){
+    const before=reads();
+    run('cache.get(selected).reply={...cache.get(selected).reply,volumeRevision:1}');
+    if(missingLedger)run('cache.get(selected).ledger=null');
+    await run('select(selected,false)');
+    assert.equal(reads(),before+1);
+    assert.equal(run('chart.source.volumeRevision'),2);
+  }
+});
+
+test('a delayed local status cannot restore cached picks across an OHLCV correction',async()=>{
+  for(const chartFirst of [true,false]){
+    const {ready,state,run,el,settle}=fixture(2);
+    state.volumeRevision=0;
+    state.bars={volumeRevision:0};
+    await ready();
+    el('screenOpen').click();
+    await settle();
+    assert.equal(run('screenBadges.size'),2);
+    assert.equal(el('screenSave').disabled,false);
+    run(`const originalFetch=fetch;let releaseStatus;
+      fetch=async(url,opts)=>{
+        const reply=await originalFetch(url,opts);
+        if(url!=='/api/update/status')return reply;
+        fetch=originalFetch;
+        const older=await reply.json();
+        return new Promise(done=>{releaseStatus=()=>done({...reply,json:()=>older})});
+      }`);
+    // The old status can arrive either after a symbol switch loaded a new
+    // catalog or just before its own catalog request sees the next revision.
+    if(!chartFirst)state.volumeRevision=1;
+    const check=run('marketSync.check()');
+    await settle();
+    state.volumeRevision++;
+    state.generation++;
+    state.stale=true;
+    state.bars={volumeRevision:state.volumeRevision,rows:[['2026-11-25',10,10,10,10,100,'mock',false],
+      ['2026-11-27',12,13,11,12,150,'mock',false]]};
+    if(chartFirst){
+      await run("select('s:QA001',false)");
+      await settle();
+      assert.equal(run('chart.rows.at(-1)[5]'),150);
+      assert.equal(el('screenSave').disabled,true);
+    }
+    run('releaseStatus()');
+    await check;
+    await settle();
+    assert.equal(el('screenSave').disabled,true);
+    assert.equal(run('screenBadges.size'),0);
+    state.stale=false;
+    state.changes={QA000:{volume:150},QA001:{volume:150}};
+    await run('marketSync.check()');
+    await settle();
+    assert.equal(run('chart.source.volumeRevision'),state.volumeRevision);
+    assert.equal(run('screenBadges.size'),2);
+    assert.equal(el('screenSave').disabled,false);
+  }
+});
+
 test('a volume-only update invalidates bars exactly once and reports verified changes',async()=>{
   const {ready,el,state,run,log}=publishedFixture();
   await ready();
   const catalogs=()=>log.filter(x=>x==='/api/instruments').length;
   const count=catalogs();
   state.volumeRevision=17;
+  state.bars={volumeRevision:0}; // The cloud response is bound by the manifest revision.
   state.audit={market:'ready',compared:120,volumeConfirmed:17};
   state.stages=[{name:'交叉核验',at:1700000000}];
   await run('marketSync.check()');
   assert.equal(catalogs(),count+1);
   assert.equal(run('volumeRevision'),17);
+  assert.equal(run('chartPending'),'');
+  assert.equal(run('chart.source.cloudRevision'),state.revision);
   assert.match(el('syncVerdict').textContent,/跨源比对 120 只 · 成交量订正 17 只/);
   await run('marketSync.check()');
   assert.equal(catalogs(),count+1);

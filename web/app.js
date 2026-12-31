@@ -513,6 +513,10 @@ function isolateSelection(id){
     notice.querySelector('button').onclick=()=>select(id);
   }
 }
+function staleLocalBars(reply){
+  // A correction can change the local OHLCV without appending a bar.
+  return !publishedTerminal&&reply.volumeRevision!==undefined&&reply.volumeRevision!==volumeRevision;
+}
 // A symbol change cancels only the chart, not the whole market refresh.
 async function chartInputs(t,entry,parent){
   const controller=chartRead=new AbortController(),signal=controller.signal;
@@ -564,11 +568,15 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
   $('hover').hidden=true;
   try{
     let entry=cache.get(id);
+    if(entry&&staleLocalBars(entry.reply)){
+      cache.delete(id);
+      entry=null;
+    }
     if(!entry||(!entry.ledger&&!isIndex(t))){
       const [reply,ledger]=await chartInputs(t,entry,options?.signal);
       if(req!==requestNo)return;
       if(options?.signal?.aborted)throw options.signal.reason;
-      if(reply.version!==catalogVersion||(ledger&&ledger.version!==catalogVersion)||
+      if(reply.version!==catalogVersion||staleLocalBars(reply)||(ledger&&ledger.version!==catalogVersion)||
          (catalogRevision&&(reply.cloudRevision!==catalogRevision||ledger&&ledger.cloudRevision!==catalogRevision))){
         if(refresh)throw Error('行情版本已更新，请重试');
         await refreshCatalog();return;
@@ -974,14 +982,19 @@ async function refreshCatalog(initial=false,options,update){
        preview.baseIdentity!==payload.identityRevision||preview.baseVersion!==payload.version||
        !Number.isSafeInteger(preview.version)||preview.version<=payload.version||!preview.rows||
        typeof preview.rows!=='object'||Array.isArray(preview.rows)))throw Error('收盘预览与正式行情版本不符');
+    const nextVolumeRevision=payload.volumeRevision||0;
     if((payload.identityRevision&&(!basis||basis.version!==payload.version||basis.identityRevision!==payload.identityRevision))||
        (payload.priorRevision||'')!==(basis?.priorRevision||'')||
        (update&&(update.priorRevision||'')!==(payload.priorRevision||''))||
+       (!publishedTerminal&&update?.volumeRevision!=null&&update.volumeRevision!==nextVolumeRevision)||
        (payload.cloudRevision&&[basis,marketCaps].some(x=>x&&x.cloudRevision!==payload.cloudRevision))){
       throw Error('行情目录和复权基准正在更新');
     }
+    // A symbol switch can discover the correction before the pending status
+    // request returns. The market-ready event will request a matching status.
+    if(!publishedTerminal&&!update&&catalogVersion>=0&&volumeRevision!==nextVolumeRevision)marketSync.stop();
     basisRevision=basis?.revision||'';identityRevision=payload.identityRevision||'';priorRevision=payload.priorRevision||'';
-    volumeRevision=payload.volumeRevision||0;
+    volumeRevision=nextVolumeRevision;
     catalogVersion=payload.version;catalogRevision=payload.cloudRevision||'';capBatch=marketCaps;
     minutes?.reset(payload.marketHours,catalogVersion,catalogRevision);
     window.dispatchEvent(new CustomEvent('market-changing'));

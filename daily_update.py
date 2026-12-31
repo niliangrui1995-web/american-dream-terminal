@@ -1152,8 +1152,9 @@ class DailyUpdater:
             if not refs and not audit:
                 refs = close_review.references(self, client, day, self.universe["s"], download=False)
         if live:
+            ranges = volume_review.PendingRanges(review)
             if refs and step >= 3 and (audit or final):
-                confirmed = volume_review.reconcile(self, db, day, refs, client, stamp)
+                confirmed = volume_review.reconcile(self, db, day, refs, client, stamp, ranges=ranges)
                 if confirmed:
                     LOG.info("%s 复核了 %d 条收盘后补报成交量，原始快照已保留", day, confirmed)
                     self.refresh(True)
@@ -1183,6 +1184,15 @@ class DailyUpdater:
                     self.show(added=self.info["added"] + repaired)
                     self.refresh(True)
                     if self.prepare_closes:
+                        self.prepare_closes()
+                wider = ranges.confirm(self, db, day)
+                if wider:
+                    review["volumeConfirmed"] += wider
+                    self.checkpoint["volumeConfirmed"] = review["volumeConfirmed"]
+                    LOG.info("%s 双源核实 %d 条扩大日内高低范围的补报，原记录已保留", day, wider)
+                    self.refresh(True)
+                    if self.prepare_closes:
+                        self.checkpoint["cachedOnly"] = True
                         self.prepare_closes()
             finally:
                 self.checkpoint = None

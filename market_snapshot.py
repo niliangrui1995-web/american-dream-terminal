@@ -45,8 +45,8 @@ class Snapshot:
         self.sparks = {}
         self.tails = {}
         self.baseline = {}
-        self.version, updates = store.new_closes(self.dbfile, book=self.issues)
-        self.volume_revision = store.volume_cutoff(self.dbfile)
+        self.version, self.volume_revision = store.bar_versions(self.dbfile)
+        _, updates = store.new_closes(self.dbfile, book=self.issues, through=self.version)
         self.repaired = store.replacement_keys(self.dbfile, self.version, self.issues, base=self.files["s"][0])
         with duckdb.connect(config={"threads": 4}) as db:
             install_boundaries(db)
@@ -99,10 +99,10 @@ class Snapshot:
         self._build(updates)
 
     def refreshed(self):
+        seq, revision = store.bar_versions(self.dbfile)
         if (self.issue_stamp != identities.stamp(self.dbfile) or
-                getattr(self, "volume_revision", 0) != store.volume_cutoff(self.dbfile)):
+                getattr(self, "volume_revision", 0) != revision):
             return Snapshot(self.dbfile, **({"data_dir": self.data_dir} if getattr(self, "data_dir", None) else {}))
-        seq, updates = store.new_closes(self.dbfile, self.version, book=self.issues)
         # Evidence can change in a transaction with no new bar (and no
         # volume correction). Do not reuse the old quote or action cache.
         if seq == self.version:
@@ -114,9 +114,10 @@ class Snapshot:
             return Snapshot(self.dbfile, data_dir=self.data_dir)
         if seq < self.version or store.replacement_keys(self.dbfile, seq, self.issues) != self.repaired:
             return Snapshot(self.dbfile, data_dir=self.data_dir)
+        _, updates = store.new_closes(self.dbfile, self.version, book=self.issues, through=seq)
         other = object.__new__(Snapshot)
         other.dbfile, other.version = self.dbfile, seq
-        other.volume_revision = getattr(self, "volume_revision", 0)
+        other.volume_revision = revision
         other.files, other.data_dir = self.files, self.data_dir
         other.repaired = self.repaired
         other.original, other.base_closes = self.original, self.base_closes
@@ -235,5 +236,6 @@ class Snapshot:
                 or any(a[0] >= b[0] for a, b in zip(rows, rows[1:]))):
             raise ValueError("日线与当前证券档案不一致")
         payload = encode(dict(id=key, rows=rows, version=self.version,
+                              volumeRevision=getattr(self, "volume_revision", 0),
                               securityId=self.items[key].get("securityId")))
         return payload, compressed(payload)

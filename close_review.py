@@ -92,6 +92,14 @@ def late_entries(saved, day, receipts):
             if receipts.get(key, {}).get("proof") != evidence_digest([day, key, record])}
 
 
+def retained_print(entries, key, sid, close, volume):
+    """Recheck just the contested fields against the current unadjusted bar."""
+    record = entries.get(key)
+    if record and record["securityId"] == sid:
+        return (record["c"][1] if "c" in record else close,
+                record["v"][1] if "v" in record else volume)
+
+
 def current_observations(prices, captured, entries, receipts, security_id):
     """Reject restored batches. Equal timestamps may only repeat the same evidence."""
     if not entries and not receipts:
@@ -343,7 +351,7 @@ def retain_disputes(owner, review, secondary):
     return result
 
 
-def _unresolved(review, key, security):
+def unresolved(review, key, security):
     """A missing source cannot retract a field-specific objection made by that source."""
     sid = review.get("conflictIds", {}).get(key)
     if sid and (not security or sid != security.sid):
@@ -381,7 +389,7 @@ def compare(owner, db, day, refs, *, secondary=None, prior=None, fresh_late=None
             continue
         bar = local[key]
         security = owner.identities.get(key)
-        previous = _unresolved(prior, key, security)
+        previous = unresolved(prior, key, security)
         ref = by_key.get(key)
         if ref:
             primary += int(bar[5] == ref.source)

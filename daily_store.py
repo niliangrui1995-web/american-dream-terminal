@@ -10,6 +10,7 @@ from pathlib import Path
 import os
 import sqlite3
 import time
+import closing_proof
 from listing_history import valid_identity
 from market_sessions import session_close
 import security_master as identities
@@ -185,7 +186,7 @@ def connect(path=DB, *, write=False):
 
 
 def volume_version(db):
-    """The price sequence never changes for a volume-only confirmation."""
+    """A later closing proof does not append another bar or change its sequence."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='volume_proofs'").fetchone():
         return 0
     return db.execute("SELECT coalesce(max(revision),0) FROM volume_proofs").fetchone()[0]
@@ -211,15 +212,40 @@ def observed_bars(db, book, cutoff=None):
         issue = book.get(key)
         return bool(issue and issue.sid == sid and not issue.status and issue.start <= day)
 
+    filename = db.execute("PRAGMA database_list").fetchone()[2]
+
+    def market_at(key, day, sid):
+        # A reviewed exchange transfer keeps its SID. Only a venue mismatch
+        # requires the point lookup. A pending or reissued ticker cannot use it.
+        if filename and (path := identities.path_for(filename)).is_file():
+            with connect(path) as master:
+                row = master.execute("""SELECT observed_exchange FROM observations
+                                        WHERE day=? AND ticker=? AND sid=? AND status=''""",
+                                     (day, key, sid)).fetchone()
+                return row[0] if row else None
+
+    def range_matches(proof, seq, key, day, o, h, low, c, volume, confirmed):
+        return closing_proof.valid_range(proof, seq, key, day, book.get(key), [o, h, low, c, volume],
+                                         confirmed, market_at=market_at)
+
     db.create_function("volume_issue", 3, matches, deterministic=True)
-    return f"""(SELECT b.seq,b.ticker,b.day,b.open,b.high,b.low,b.close,
+    db.create_function("range_matches", 10, range_matches, deterministic=True)
+    # Legacy ohlc contains the reference provider's prices, which can differ by
+    # a cent. Only the separately bound range receipt can change a high or low.
+    return f"""(SELECT b.seq,b.ticker,b.day,b.open,
+                coalesce(json_extract(v.proof,'$.range.late[1]'),b.high) AS high,
+                coalesce(json_extract(v.proof,'$.range.late[2]'),b.low) AS low,b.close,
                 coalesce(v.confirmed,b.volume) AS volume,b.source
                 FROM bars b LEFT JOIN volume_proofs v
                   ON v.seq=b.seq AND v.revision<={cutoff}
                   AND v.ticker=b.ticker AND v.day=b.day AND v.price=b.close
                   AND b.source='tencent_close' AND v.original=b.volume
                   AND v.confirmed=v.reference AND v.confirmed>v.original
-                  AND volume_issue(b.ticker,b.day,v.sid))"""
+                  AND volume_issue(b.ticker,b.day,v.sid)
+                  AND CASE WHEN NOT json_valid(v.proof) THEN 0
+                    WHEN json_type(v.proof,'$.range') IS NULL THEN json_type(v.proof,'$.ohlc')='array'
+                    ELSE range_matches(v.proof,b.seq,b.ticker,b.day,b.open,b.high,b.low,b.close,
+                                       b.volume,v.confirmed) END)"""
 
 
 def snapshot_bars(db, snapshot):
@@ -378,12 +404,24 @@ def read_rows(key, *, path=DB, version=None, start="0001-01-01", end="9999-12-31
         ]
 
 
-def new_closes(path, version=0, *, book=None):
-    """Only load changed closes and the 21 newest values per instrument on initial load."""
+def bar_versions(path):
+    """Freeze append and correction cutoffs in the same SQLite read transaction."""
     if not path.is_file():
+        return 0, 0
+    with connect(path) as db:
+        db.execute("BEGIN")
+        seq = db.execute("SELECT coalesce(max(seq),0) FROM bars").fetchone()[0]
+        return seq, volume_version(db)
+
+
+def new_closes(path, version=0, *, book=None, through=None):
+    """Only load changed closes and the 21 newest values per instrument on initial load."""
+    if through == 0 or not path.is_file():
         return 0, {}
     with connect(path) as db:
-        seq = db.execute("SELECT coalesce(max(seq),0) FROM bars").fetchone()[0]
+        seq = through
+        if seq is None:
+            seq = db.execute("SELECT coalesce(max(seq),0) FROM bars").fetchone()[0]
         values = {}
         if seq > version:
             if book is None:

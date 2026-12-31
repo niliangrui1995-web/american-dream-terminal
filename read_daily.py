@@ -14,23 +14,16 @@ import security_master as identities
 IDENTITY_FIELDS = ["security_id", "identity_issue"]
 
 
-def _bar_version(dbfile):
-    if not dbfile.is_file():
-        return 0
-    with store.connect(dbfile) as updates:
-        return updates.execute("SELECT coalesce(max(seq),0) FROM bars").fetchone()[0]
-
-
 def source_bars(
     symbol, start="0001-01-01", end=None, index=False, *, dbfile=None, data_dir=store.ROOT / "data",
-    precise=False, _directory=None, _version=None
+    precise=False, _directory=None, _version=None, _volume_revision=None
 ):
     end = end or date.max
     require_ready(data_dir)
     dbfile = updates_db(data_dir, dbfile)
     symbol = symbol.strip().upper()
     book, masked = {}, ()
-    version = _bar_version(dbfile) if _version is None else _version
+    version, revision = store.bar_versions(dbfile) if _version is None else (_version, _volume_revision)
     if not index:
         directory_day, book = identities.directory(dbfile) if _directory is None else _directory
         start = max(str(start), identities.effective_start("s:" + symbol, book))
@@ -64,7 +57,8 @@ def source_bars(
                 if last[c] == entry[1] and last[v] == entry[2]:
                     last[v] = entry[3]
                     rows[-1] = tuple(last)
-        extra = store.read_rows(key, path=dbfile, start=start, end=end, version=version, book=book)
+        extra = store.read_rows(key, path=dbfile, start=start, end=end, version=version, book=book,
+                                volume_revision=revision)
         category = "index"
         issue = book.get(key)
         conflict = False
@@ -139,9 +133,9 @@ def bars(symbol, start="0001-01-01", end=None, index=False, *, dbfile=None,
     book = directory[1]
     # The source series and absence checks must agree even if a backfill
     # commits while a long adjusted export is reading the base file.
-    version = _bar_version(dbfile)
+    version, revision = store.bar_versions(dbfile)
     columns, rows = source_bars(symbol, dbfile=dbfile, data_dir=data_dir, precise=True,
-                                _directory=directory, _version=version)
+                                _directory=directory, _version=version, _volume_revision=revision)
     if not rows:
         return columns, rows
     with duckdb.connect() as db:

@@ -511,6 +511,22 @@ def _save_source(snapshot, batch, validated):
     screen_data.save_json(path, batch)
 
 
+def _listed_closes(payload, day, directory):
+    _, rows = _feed(payload, day)
+    prices = {}
+    for symbol, row in rows.items():
+        key = "s:" + symbol
+        name = directory.get(key, {}).get("name")
+        if (not row or not name or not isinstance(row["name"], str)
+                or not _same_listing(name, row["name"])
+                or not str(row["lastsale"]).strip().startswith("$")):
+            continue
+        price, volume = _amount(row["lastsale"]), _amount(row["volume"])
+        if price and volume and int(volume) == volume:
+            prices[key] = (float(price), int(volume))
+    return prices
+
+
 def cached_closes(folder, day, directory, *, raw=None, strict=False):
     """Read corroborating close and volume from an already validated Nasdaq response."""
     try:
@@ -521,19 +537,7 @@ def cached_closes(folder, day, directory, *, raw=None, strict=False):
             if strict and raw and json.loads(raw)["day"] == day:
                 raise ValueError("原始收盘批次核验失败")
             return {}
-        _, rows = _feed(payload, day)
-        prices = {}
-        for symbol, row in rows.items():
-            key = "s:" + symbol
-            name = directory.get(key, {}).get("name")
-            if (not row or not name or not isinstance(row["name"], str)
-                    or not _same_listing(name, row["name"])
-                    or not str(row["lastsale"]).strip().startswith("$")):
-                continue
-            price, volume = _amount(row["lastsale"]), _amount(row["volume"])
-            if price and volume and int(volume) == volume:
-                prices[key] = (float(price), int(volume))
-        return prices
+        return _listed_closes(payload, day, directory)
     except (KeyError, ValueError, TypeError, AttributeError, OSError):
         if strict:
             raise
@@ -600,17 +604,16 @@ def _retry_allowed(day, stamp, previous, count, retry_at, final):
             and close < retry_at <= close + LATE_WINDOW)
 
 
-def _recheck_pending(snapshot, day, folder):
-    """An unverified response is never a cache hit. Re-run the full same-day validator."""
-    revision = getattr(snapshot, "volume_revision", 0)
+def _pending_batch(folder, day, identity, revision):
+    """Return only the original payload eligible for a full check at this revision."""
     if not revision:
         return None
     try:
         batch = screen_data.read_json(folder / "pending-volume.json", {})
         if (batch.get("day") != day or batch.get("verified") is not False
                 or batch.get("transport") not in ("direct", "worker")
-                or not 0 <= batch["volumeRevision"] < revision
-                or batch["identityRevision"] != str(snapshot.issue_stamp)):
+                or type(batch["volumeRevision"]) is not int or not 0 <= batch["volumeRevision"] < revision
+                or batch["identityRevision"] != str(identity)):
             return None
         stamp = datetime.fromisoformat(batch["captured"])
         if stamp.tzinfo is None or stamp > _now() or not _fetch_window(stamp, day):
@@ -618,6 +621,28 @@ def _recheck_pending(snapshot, day, folder):
         payload = batch["payload"].encode("utf-8")
         if len(payload) > MAX_FEED_BYTES or hashlib.sha256(payload).hexdigest() != batch["sha256"]:
             return None
+        return batch, payload
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError):
+        return None
+
+
+def pending_objections(folder, day, directory, identity, revision):
+    """Veto only. The proposed revision must not help qualify a batch that disagrees with it."""
+    pending = _pending_batch(folder, day, identity, revision + 1)
+    if not pending:
+        return {}
+    _, payload = pending
+    return _listed_closes(payload, day, directory)
+
+
+def _recheck_pending(snapshot, day, folder):
+    """An unverified response is never a cache hit. Re-run the full same-day validator."""
+    revision = getattr(snapshot, "volume_revision", 0)
+    pending = _pending_batch(folder, day, snapshot.issue_stamp, revision)
+    if not pending:
+        return None
+    batch, payload = pending
+    try:
         result = _validate(snapshot, day, payload, captured=batch["captured"])
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError):
         return None
@@ -726,7 +751,7 @@ def _refresh(snapshot, day, secondary=None, *, checkpoint=None):
                 LOG.info("%s 已存市值批次未通过新行情复核，检查是否允许重新取数", day)
         if result is None and not record:
             result = _recheck_pending(snapshot, day, folder)
-        if result is None:
+        if result is None and not (checkpoint and checkpoint.get("cachedOnly")):
             result = _fetch_validated(snapshot, day, folder, secondary if not record else None,
                                       checkpoint=checkpoint)
         if result and _current(snapshot, day):
