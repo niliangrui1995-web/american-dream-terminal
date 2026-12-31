@@ -116,7 +116,7 @@ def _opening_witnesses(batches, low, high):
     return tuple(result)
 
 
-def _qualify(day, batches, history_symbols):
+def _qualify(day, batches, history_symbols, regular_symbols):
     line, last, venues = batches[-1]
     primary = venues.get(last[5])
     previous, volume = last[6], Decimal(last[11])
@@ -132,6 +132,13 @@ def _qualify(day, batches, history_symbols):
         except (ValueError, OverflowError):
             return None
         return Summary(previous, close, volume, None, None, None, line)
+    # Regular-way cross-checks use the consolidated tape only. Extended
+    # trading can increase the cumulative size without changing HLC.
+    if last[3] in regular_symbols and re.fullmatch(r"[A-Z]{1,5}(?:\.[AB])?", last[3]):
+        sizes = [_units(row) for _, row, _ in batches]
+        if not 0 < low <= close <= high or sizes != sorted(sizes):
+            return None
+        return Summary("", close, volume, None, high, low, line)
     # A when-issued candidate needs four stable consolidated and listing
     # batches. Retain the strict primary-open path for existing callers.
     if (last[5] != "NYSE" or not last[3].endswith("w") or volume != int(volume)
@@ -153,8 +160,9 @@ def _qualify(day, batches, history_symbols):
     return None
 
 
-def parse(data: bytes, day: str, symbols: dict[str, str], *, history_symbols=()) -> dict[str, Summary]:
-    """Verify exact CQS symbols. Only explicit history targets can return a pending open."""
+def parse(data: bytes, day: str, symbols: dict[str, str], *,
+          history_symbols=(), regular_symbols=()) -> dict[str, Summary]:
+    """Verify exact CQS listings. Opt-in regular-way summaries never supply an open."""
     if not isinstance(data, bytes) or len(data) > 96 * 1024 * 1024:
         raise ValueError("CTA 汇总文件过大或非字节数据")
     if not isinstance(day, str):
@@ -177,6 +185,7 @@ def parse(data: bytes, day: str, symbols: dict[str, str], *, history_symbols=())
             or stamp[5:] != [str(d.year), "prod"] or _read(stream) != _HEADER):
         raise ValueError("CTA 汇总日期、生产标志或列名不符")
 
+    regular_symbols = frozenset((regular_symbols,) if isinstance(regular_symbols, str) else regular_symbols)
     result, prior, schedule = {}, "", None
     groups = _groups(stream)
     for first in groups:
@@ -191,6 +200,6 @@ def parse(data: bytes, day: str, symbols: dict[str, str], *, history_symbols=())
             raise ValueError(f"CTA 第 {line} 行证券重复、批次缺失或顺序异常")
         prior, schedule = symbol, times
         if symbols.get(symbol) == row[5]:
-            if record := _qualify(day, batches, history_symbols):
+            if record := _qualify(day, batches, history_symbols, regular_symbols):
                 result[symbol] = record
     return result

@@ -18,6 +18,7 @@ import cta_review
 import gap_reasons
 import late_print
 import market_cap
+import market_recovery
 from daily_sources import (CBOE, CNYES, KAGGLE, ET, BatchDeferred, Feeds, Paused, Unavailable,
                            fetch_ciks, mh_code, qq_code)
 import daily_store as store
@@ -289,7 +290,7 @@ class SessionPlan:
                     self.owner, client, self.day, eligible,
                     download=request_file and self.day > self.owner.baseline["s"])
                 if self.references:
-                    self.save(self.references)
+                    market_recovery.save_primary(self, self.references, latest, cached=cached)
             except ISSUES as exc:
                 self.failed("市场日文件", exc)
         if self.day != latest:
@@ -859,6 +860,9 @@ class DailyUpdater:
                     plan = SessionPlan(self, db, day, schedule[day], now, None, finalizing=True)
                     audit = review.get("market") not in ("ready", "installed")
                     cta_review.check(plan, client, review, 4, dated_only=True)
+                    attempt = market_recovery.due(self, db, client, day, review, plan.stamp)
+                    if attempt:
+                        market_recovery.supplement(plan, client, review, attempt)
                     plan.stocks(client, latest, audit=audit)
                     # This is the last pass with the original directory and
                     # cached closes. Never ask today's RSS to certify yesterday.
@@ -962,6 +966,14 @@ class DailyUpdater:
                     # Retry the dated check even if no symbol needs a new row.
                     if current_plan and step >= 3:
                         cta_review.check(current_plan, client, review, step)
+                    if step == 4:
+                        attempt = market_recovery.due(self, db, client, latest, review, stamp)
+                        if attempt:
+                            # An upgraded installation may already have exhausted
+                            # ordinary session retries. Do not wake the full sweep.
+                            probe = current_plan or SessionPlan(
+                                self, db, latest, schedule[latest], now, runs.get(latest), finalizing=True)
+                            market_recovery.supplement(probe, client, review, attempt)
                     for p in plans:
                         self.show(phase="loading", message=f"{p.day} · 检查股票和指数")
                         p.stocks(client, latest, audit=audit and p.day == latest,

@@ -14,7 +14,7 @@ from market_sessions import ET, session_close
 import security_master as ids
 
 LOG = logging.getLogger("daily")
-MARKETS = {"N": "NYSE", "A": "NYSE_MKT", "P": "ARCA"}
+MARKETS = {"N": "NYSE", "A": "NYSE_MKT", "P": "ARCA", "F": "TXSE"}
 # Dated NYSE when-issued markets, not ordinary KBR or regular-way TZIC.
 # https://www.sec.gov/Archives/edgar/data/1357615/000114036126048343/ef20087755_ex99-1.htm
 # The 2026-12-29 Nasdaq Trader directory and NYSE XNYS quotes identify
@@ -198,7 +198,28 @@ def matches_carried(receipt, day, key, issue, price, volume):
         return False
 
 
-def check(plan, client, review, step, *, dated_only=False):
+def market_match(receipt, bar, issue):
+    """Corroborate a new market-file row. CTA never supplies the open."""
+    key, day = bar.ticker, bar.day
+    code = symbol(key, issue, day)
+    if not code or key in WI or not isinstance(receipt, dict) or receipt.get("day") != day:
+        return False
+    try:
+        proof = receipt["regular"][key]
+        if (key in receipt["previous"] or proof["securityId"] != issue.sid or proof["symbol"] != code
+                or proof["market"] != MARKETS[issue.exchange_code] or type(proof["line"]) is not int
+                or proof["line"] < 3 or not re.fullmatch(r"[a-f0-9]{64}", receipt["sha256"])):
+            return False
+        for name in ("high", "low", "close", "volume"):
+            if not re.fullmatch(r"\d{1,14}\.\d{6}", proof[name]):
+                return False
+        return (0 < bar.volume == int(Decimal(proof["volume"]))
+                and all(Decimal(proof[f]) == Decimal(str(getattr(bar, f))) for f in ("high", "low", "close")))
+    except (KeyError, TypeError, ValueError, InvalidOperation):
+        return False
+
+
+def check(plan, client, review, step, *, dated_only=False, need_regular=False):
     """Keep one dated decision. A network miss never certifies a price or an absence."""
     owner, db, day = plan.owner, plan.db, plan.day
     if (step < 3 or owner.identity_day != day or owner.identity_missing or owner.directory_error
@@ -215,7 +236,7 @@ def check(plan, client, review, step, *, dated_only=False):
         unresolved = not dated_only and any(
             k not in done["whenIssued"] and k not in done["previous"]
             and symbol(k, owner.identities.get(k), day) for k in plan.missing & WI.keys())
-        if step < 4 or not (legacy or unresolved):
+        if step < 4 or not (legacy or unresolved or (need_regular and "regular" not in done)):
             return
     targets = _targets(plan)
     if not targets:
@@ -237,7 +258,9 @@ def check(plan, client, review, step, *, dated_only=False):
         if not payload:
             return
         history_symbols = {s for s, k in targets.items() if not dated_only and k in WI and k in plan.missing}
-        results = cta_summary.parse(payload, day, symbols, history_symbols=history_symbols)
+        regular = {s for s, k in targets.items() if k in plan.missing and k not in WI}
+        results = cta_summary.parse(payload, day, symbols, history_symbols=history_symbols,
+                                    regular_symbols=regular)
     except (Unavailable, ValueError, InvalidOperation):
         LOG.info("%s CTA 日结文件暂不可核验", day)
         return
@@ -248,6 +271,7 @@ def check(plan, client, review, step, *, dated_only=False):
         return
     previous = dict(done["previous"]) if done else {}
     accepted = dict(done["whenIssued"]) if done else {}
+    regular = dict(done.get("regular", {})) if done else {}
     retry = False
     bars = []
     for cqs, record in results.items():
@@ -258,6 +282,10 @@ def check(plan, client, review, step, *, dated_only=False):
             if record.previous >= issue.start:
                 previous[key] = dict(proof, market=symbols[cqs], previous=record.previous,
                                      last=str(record.close), volume=str(record.volume))
+            continue
+        if key not in WI:
+            regular[key] = dict(proof, market=symbols[cqs], high=str(record.high), low=str(record.low),
+                                close=str(record.close), volume=str(record.volume))
             continue
         if (dated_only or key not in WI or key not in plan.missing or key in plan.halted or key in plan.disputed_empty
                 or plan.checked.get((key, "quote"), ("",))[0] == "empty" or owner.blocked(key, day)):
@@ -279,7 +307,7 @@ def check(plan, client, review, step, *, dated_only=False):
         bars.append(bar)
         accepted[key] = dict(proof, nyseSHA256=hashlib.sha256(raw).hexdigest(),
                              openingBasis=opening.basis, openingParticipant=opening.participant)
-    receipt = dict(day=day, sha256=digest, previous=previous, whenIssued=accepted, retry=retry)
+    receipt = dict(day=day, sha256=digest, previous=previous, whenIssued=accepted, retry=retry, regular=regular)
 
     def commit(conn, count):
         if identity != ids.stamp(owner.path):

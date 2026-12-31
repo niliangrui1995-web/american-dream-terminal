@@ -1,0 +1,135 @@
+"""The second MarketParquet batch may append rows, never replace earlier evidence."""
+from datetime import date
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+import unittest
+from unittest.mock import Mock, patch
+
+import duckdb
+
+from daily_sources import Feeds, Unavailable, market_file
+from test_updates import NEXT
+
+
+def row(code, *, day=NEXT, kind="Stock", close=11., volume=12345.):
+    return date.fromisoformat(day), code, kind, 10., 13., 9., close, volume
+
+
+class MarketExpansion(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.cache = self.root / "incoming"
+        self.cache.mkdir()
+        self.feed = Feeds(Event(), self.cache)
+        self.addCleanup(self.feed.close)
+        self.feed.get = Mock()
+        self.old = [row("AAPL"), row("OUT")]
+        self.keys = {"s:AAPL", "s:ABR$D", "s:BETA", "i:BETA"}
+        self.db = self.enterContext(duckdb.connect(config={"threads": 1}))
+        self.db.execute("""CREATE TABLE quotes AS SELECT * FROM (VALUES
+             (DATE '2000-01-03', 'X', 'Stock', 1::DOUBLE, 1::DOUBLE, 1::DOUBLE, 1::DOUBLE, 1::DOUBLE))
+             AS q(date,symbol,asset_type,open,high,low,close,volume) LIMIT 0""")
+        self.base = self.cache / (NEXT + ".parquet")
+        self.original = self.pack(self.old)
+        self.base.write_bytes(self.original)
+
+    def pack(self, rows, select="*"):
+        path = self.root / "reply.parquet"
+        self.db.execute("DELETE FROM quotes")
+        self.db.executemany("INSERT INTO quotes VALUES(?,?,?,?,?,?,?,?)", rows)
+        self.db.execute(f"COPY (SELECT {select} FROM quotes) TO ? (FORMAT PARQUET)", [str(path)])
+        return path.read_bytes()
+
+    def fetch(self, data):
+        self.feed.get.return_value = data, {}
+        return self.feed.market_expansion(NEXT, self.keys)
+
+    def test_append_only_full_universe_preferred_mapping_and_verified_reuse(self):
+        raw = self.pack([row("BETA"), *reversed(self.old), row("ABR.D"), row("NOTINBOOK")])
+        old, new, additions = self.fetch(raw)
+        self.feed.get.assert_called_once_with(
+            "MarketParquet", f"https://marketparquet.com/api/data/download/stock_daily/{NEXT}.parquet",
+            limit=8_388_608, delay=1.15)
+        self.assertEqual((old, new), (hashlib.sha256(self.original).hexdigest(), hashlib.sha256(raw).hexdigest()))
+        self.assertIsInstance(additions, tuple)
+        self.assertEqual([r.ticker for r in additions], ["s:ABR$D", "s:BETA"])
+        saved = self.cache / "expansions" / f"{NEXT}.{new}.parquet"
+        self.assertEqual(saved.read_bytes(), raw)
+        self.assertEqual(set(additions), set(market_file(saved, NEXT, self.keys - {"s:AAPL"})))
+        with patch.object(Path, "replace", side_effect=AssertionError("rewrote existing archive")):
+            self.assertEqual(self.fetch(raw), (old, new, additions))
+        saved.write_bytes(b"corrupt")
+        with self.assertRaises((ValueError, Unavailable)):
+            self.fetch(raw)
+        self.assertEqual(self.base.read_bytes(), self.original)
+        self.assertFalse(list(self.cache.rglob("*.part")))
+
+    def test_identical_table_or_no_eligible_addition_is_not_a_trade(self):
+        for payload in (self.original, self.pack(list(reversed(self.old))),
+                        self.pack(self.old + [row("UNLISTED"), row("BETA", volume=0)])):
+            old, new, bars = self.fetch(payload)
+            self.assertEqual((old, new, bars), (hashlib.sha256(self.original).hexdigest(),
+                                                 hashlib.sha256(payload).hexdigest(), ()))
+        self.assertEqual(list(self.cache.rglob("*.parquet")), [self.base])
+
+    def test_reject_deletion_changed_unmapped_row_or_structural_ambiguity(self):
+        extra = row("BETA")
+        for raw in (b"", b"bad file", b"PAR1brokenPAR1", b"PAR1" + bytes(8_388_608) + b"PAR1",
+                    self.pack([self.old[0], extra]),
+                    self.pack([self.old[0], row("OUT", close=11.0000000001), extra]),
+                    self.pack([self.old[0], row("OUT", volume=12344), extra]),
+                    self.pack(self.old + [extra, extra]),
+                    self.pack(self.old + [extra, row("OTHER", day="2026-12-29")]),
+                    self.pack(self.old + [extra, row("OTHER", kind="ETF")]),
+                    self.pack(self.old + [extra, row("OTHER", volume=0), row("OTHER", volume=1)]),
+                    self.pack(self.old + [extra], "* EXCLUDE (high)"),
+                    self.pack(self.old + [extra], "* REPLACE (date::TIMESTAMP AS date)"),
+                    self.pack(self.old + [extra], "* REPLACE (volume::VARCHAR AS volume)")):
+            with self.subTest(size=len(raw)), self.assertRaises((ValueError, Unavailable)):
+                self.fetch(raw)
+            self.assertEqual(self.base.read_bytes(), self.original)
+            self.assertFalse(list(self.cache.rglob("*.part")))
+        self.assertEqual(list(self.cache.rglob("*.parquet")), [self.base])
+
+    def test_invalid_new_quote_does_not_mask_a_valid_neighbor(self):
+        for bad in (row("BETA", close=None), row("BETA", close=14), row("BETA", volume=1.5),
+                    row("BETA", volume=float("nan")), row("BETA", volume=2**53)):
+            with self.subTest(row=bad):
+                _, _, bars = self.fetch(self.pack(self.old + [bad, row("ABR.D")]))
+                self.assertEqual([r.ticker for r in bars], ["s:ABR$D"])
+
+    def test_ambiguous_codes_or_missing_original_cannot_start_a_request(self):
+        with self.assertRaises(ValueError):
+            self.feed.market_expansion("2026-12-27", self.keys)
+        self.keys.add("s:ABR.D")
+        with self.assertRaises(ValueError):
+            self.fetch(self.original)
+        self.keys.remove("s:ABR.D")
+        self.base.unlink()
+        with self.assertRaises((ValueError, Unavailable)):
+            self.fetch(self.original)
+        self.base.write_bytes(self.pack([row("OUT", close=17)]))
+        with self.assertRaises((ValueError, Unavailable)):
+            self.fetch(self.original)
+        self.feed.get.assert_not_called()
+
+    def test_rotation_during_request_and_failed_atomic_write_leave_no_partial_evidence(self):
+        raw = self.pack(self.old + [row("BETA")])
+
+        def rotated(*args, **kwargs):
+            self.base.write_bytes(b"changed")
+            return raw, {}
+
+        self.feed.get.side_effect = rotated
+        with self.assertRaises((ValueError, Unavailable)):
+            self.fetch(raw)
+        self.assertEqual(self.base.read_bytes(), b"changed")
+        self.feed.get.side_effect = None
+        self.base.write_bytes(self.original)
+        with patch.object(Path, "replace", side_effect=OSError("write failed")), self.assertRaises(OSError):
+            self.fetch(raw)
+        self.assertEqual(self.base.read_bytes(), self.original)
+        self.assertEqual(list(self.cache.rglob("*.parquet")), [self.base])
+        self.assertFalse(list(self.cache.rglob("*.part")))

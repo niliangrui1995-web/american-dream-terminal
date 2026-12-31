@@ -5,11 +5,13 @@ import csv
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from email.utils import format_datetime, parsedate_to_datetime
+import hashlib
 import json
 import logging
 from math import isfinite
 from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
 import time
 from urllib.parse import quote
 
@@ -19,12 +21,14 @@ import requests
 from closing_proof import SUFFIX
 from daily_store import DailyBar
 from listing_continuity import SLBT, SLGL
-from market_sessions import ET
+from market_sessions import ET, session_close
 from security_master import SEC, clean, issue_id, parse_listings, parse_sec
 
 UTC = timezone.utc
 LOG = logging.getLogger("feeds")
 BAD_RESPONSE_LIMIT = 8
+MARKET_LIMIT = 8_388_608
+MARKET_URL = "https://marketparquet.com/api/data/download/stock_daily/{}.parquet"
 CBOE = set(
     (
         "XSP VIX VIX1D VIX9D VIX3M VIX6M VIX1Y VXN RVX VXD VXAPL VXAZN VXIBM VXGS VXGOG "
@@ -81,10 +85,19 @@ def make_bar(key, day, o, h, l, c, v, source):
         return None
 
 
+def _market_codes(keys):
+    mapping = {}
+    for key in keys:
+        if key.startswith("s:"):
+            symbol = key[2:].replace("$", ".")
+            if symbol in mapping:
+                raise ValueError("不同证券映射到相同报价代码")
+            mapping[symbol] = key
+    return mapping
+
+
 def market_file(path, day, keys):
-    mapping = {key[2:].replace("$", "."): key for key in keys if key.startswith("s:")}
-    if len(mapping) != sum(key.startswith("s:") for key in keys):
-        raise ValueError("不同证券映射到相同报价代码")
+    mapping = _market_codes(keys)
     with duckdb.connect(config={"threads": 2, "memory_limit": "256MB"}) as con:
         rows = con.execute(
             """
@@ -103,6 +116,48 @@ def market_file(path, day, keys):
         if symbol in mapping
         if (b := make_bar(mapping[symbol], day, *ohlcv, "marketparquet"))
     ]
+
+
+def _market_digest(path):
+    if not path.is_file() or not 8 <= path.stat().st_size <= MARKET_LIMIT:
+        raise ValueError("市场日文件缺失或大小异常")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _market_edition(path, day):
+    """Keep every symbol and the original numeric values until the subset check."""
+    fields = ("symbol", "date", "asset_type", "open", "high", "low", "close", "volume")
+    try:
+        with duckdb.connect(config={"threads": 2, "memory_limit": "256MB"}) as con:
+            result = con.execute("SELECT * FROM read_parquet(?) LIMIT 50001", [str(path)])
+            columns = [r[0] for r in result.description]
+            if sorted(columns) != sorted(fields):
+                raise ValueError("市场日文件字段不符")
+            indices = [columns.index(name) for name in fields]
+            types = [result.description[i][1].id for i in indices]
+            numeric = {"integer", "bigint", "smallint", "tinyint", "float", "double", "decimal",
+                       "uinteger", "ubigint", "usmallint", "utinyint", "hugeint", "uhugeint"}
+            if types[:3] != ["varchar", "date", "varchar"] or not set(types[3:]) <= numeric:
+                raise ValueError("市场日文件字段类型异常")
+            rows = result.fetchall()
+    except duckdb.Error as exc:
+        raise ValueError("市场日文件无法读取") from exc
+    if not 0 < len(rows) <= 50000:
+        raise ValueError("市场日文件行数异常")
+    edition = {}
+    for row in rows:
+        symbol, when, kind, *values = (row[i] for i in indices)
+        if (when != day or kind != "Stock" or not symbol or symbol in edition
+                or not re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,19}", symbol)):
+            raise ValueError("市场日文件日期、类型或证券代码异常")
+        edition[symbol] = values
+    return edition
+
+
+def _market_trade(values):
+    o, h, l, c, v = values
+    return (all(x is not None and isfinite(x) for x in values) and 0 < l <= o <= h and l <= c <= h
+            and 0 < v < 2**53 and int(v) == v)
 
 
 def qq_code(ticker):
@@ -626,8 +681,7 @@ class Feeds:
                 return market_file(final, day, keys)
             except (ValueError, duckdb.Error):
                 final.unlink()
-        url = f"https://marketparquet.com/api/data/download/stock_daily/{day}.parquet"
-        data, _ = self.get("MarketParquet", url, limit=8_388_608, delay=1.15)
+        data, _ = self.get("MarketParquet", MARKET_URL.format(day), limit=MARKET_LIMIT, delay=1.15)
         if not data:
             return []
         if data[:4] != b"PAR1" or data[-4:] != b"PAR1":
@@ -640,6 +694,50 @@ class Feeds:
                 raise Unavailable("日文件无对应证券")
             draft.replace(final)
             return rows
+        finally:
+            draft.unlink(missing_ok=True)
+
+    def market_expansion(self, day, keys):
+        """Check a later batch without replacing the first dated comparison file."""
+        session_close(day)
+        when = date.fromisoformat(day)
+        mapping = _market_codes(keys)
+        base = self.cache / (day + ".parquet")
+        initial = _market_digest(base)
+        original = _market_edition(base, when)
+        if not all(_market_trade(row) for row in original.values()):
+            raise ValueError("原市场日文件价量异常")
+        data, _ = self.get("MarketParquet", MARKET_URL.format(day), limit=MARKET_LIMIT, delay=1.15)
+        if not data or len(data) > MARKET_LIMIT or data[:4] != b"PAR1" or data[-4:] != b"PAR1":
+            raise Unavailable("市场日文件补报不完整")
+        digest = hashlib.sha256(data).hexdigest()
+        if _market_digest(base) != initial:
+            raise ValueError("补报期间原市场日文件发生变化")
+        if digest == initial:
+            return initial, digest, ()
+        tmp = NamedTemporaryFile(dir=self.cache, prefix=day + ".", suffix=".part", delete=False)
+        draft = Path(tmp.name)
+        try:
+            with tmp:
+                tmp.write(data)
+            updated = _market_edition(draft, when)
+            if _market_digest(draft) != digest or _market_digest(base) != initial:
+                raise ValueError("补报核验期间文件发生变化")
+            if any(updated.get(k) != values for k, values in original.items()):
+                raise ValueError("市场日文件补报删除或修改了原记录")
+            # Only bad *new* OHLCV can be isolated to a single symbol.
+            added = (updated.keys() - original.keys()) & mapping.keys()
+            additions = tuple(bar for k in sorted(added) if _market_trade(updated[k])
+                              and (bar := make_bar(mapping[k], day, *updated[k], "marketparquet")))
+            if additions:
+                saved = self.cache / "expansions" / f"{day}.{digest}.parquet"
+                saved.parent.mkdir(exist_ok=True)
+                if saved.exists():
+                    if _market_digest(saved) != digest:
+                        raise ValueError("已有市场补报原件摘要不符")
+                else:
+                    draft.replace(saved)
+            return initial, digest, additions
         finally:
             draft.unlink(missing_ok=True)
 
