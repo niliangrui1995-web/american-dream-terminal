@@ -53,7 +53,7 @@ def settled(receipt, close, volume):
                     for v in (int(volume), int(volume) + 1)))
 
 
-def _edition(db, snapshot, root, day, cutoff, *, base=False, price_only=False):
+def _edition(db, snapshot, root, day, cutoff, *, base=False, price_only=False, market=None):
     dated, book = ids.directory(snapshot.dbfile, day, exact=True)
     if dated != day or not book:
         raise ValueError(day + " 缺少当日证券目录")
@@ -78,8 +78,12 @@ def _edition(db, snapshot, root, day, cutoff, *, base=False, price_only=False):
             fields = review.get("conflictFields", {}).get(key)
             if isinstance(fields, list) and fields and all(f in ("o", "h", "l", "v") for f in fields):
                 dispute = review.get("nasdaqDisputes", {}).get(key)
+                # The separate market-price comparison must still reproduce
+                # the saved Tencent value by exact decimal rounding.
+                current = snapshot.items.get(key, {}).get("prev")
+                exact = market[key].close if market and key in market else current
                 if dispute is None or (isinstance(dispute, list) and len(dispute) == 2
-                                       and dispute[0] == snapshot.items.get(key, {}).get("prev")
+                                       and dispute[0] in (current, exact)
                                        and type(dispute[1]) is int and dispute[1] > 0):
                     veto.discard(key)
 

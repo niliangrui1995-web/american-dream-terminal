@@ -3,7 +3,7 @@ from collections import OrderedDict
 from datetime import date, timedelta
 import hashlib
 import json
-from math import ulp
+from math import isfinite, ulp
 import threading
 
 import duckdb
@@ -88,10 +88,15 @@ def late_entries(saved, day, receipts):
     if (saved.get("day") != day or not isinstance(entries, dict)
             or saved.get("digest") != evidence_digest([day, entries])):
         raise ValueError(day + " 补充收盘证据校验失败")
+
     def acknowledged(key, record):
         receipt = receipts.get(key)
-        return (isinstance(record, dict) and isinstance(receipt, dict)
-                and record.get("securityId") and record["securityId"] == receipt.get("securityId")
+        if not isinstance(record, dict) or not isinstance(receipt, dict):
+            return False
+        observed, checked = record.get("captured"), receipt.get("captured")
+        return (record.get("securityId") and record["securityId"] == receipt.get("securityId")
+                and all(type(t) in (int, float) and 0 < t < 2**53 and isfinite(t) for t in (observed, checked))
+                and observed <= checked
                 and receipt.get("proof") == evidence_digest([day, key, record]))
 
     return {key: record for key, record in entries.items() if not acknowledged(key, record)}

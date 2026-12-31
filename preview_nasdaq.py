@@ -13,6 +13,7 @@ from listing_continuity import AWP, SLBT
 import market_cap
 from market_sessions import calendar
 import preview_precision
+import preview_source
 import preview_trail
 import security_master as ids
 
@@ -65,7 +66,7 @@ def _verified(snapshot, day, base):
     return _quotes(payload, day), captured.timestamp()
 
 
-def _listing(snapshot, key, day, base, sid, name):
+def _listing(snapshot, key, day, base, sid, name, *, price_only=False):
     issue = snapshot.issues[key]
     item = snapshot.items[key]
     if (not sid or issue.ticker != key or issue.sid != sid or issue.status or issue.start > base
@@ -81,6 +82,11 @@ def _listing(snapshot, key, day, base, sid, name):
                 and issue.category == "equity_candidate"
                 and sid == ids.issue_id(key, AWP.before, issue.category, AWP.venue, issue.start)
                 and key in ids.reviewed_continuity(snapshot.dbfile, day).get(AWP.observed, ()))
+    if price_only:
+        # The same dated class can have a verifiable price without being
+        # eligible for an ordinary-share market capitalization.
+        return (item["symbol"] == key[2:] and item.get("issuerCik") == issue.cik
+                and preview_source._same(issue.name, {"name": name}))
     return (market_cap._eligible(item, day) and market_cap._same_listing(issue.name, name)
             and market_cap.CLASS.findall(issue.name.casefold()) == market_cap.CLASS.findall(name.casefold()))
 
@@ -123,7 +129,7 @@ def read_batch(snapshot, day, base):
     return Batch(quotes, captured, {}, None)
 
 
-def _move(snapshot, day, base, key, row, review, quote, split):
+def _move(snapshot, day, base, key, row, review, quote, split, *, price_only=False):
     sid, prior, close, volume = row[0], row[3], row[7], row[8]
     last, shares = quote["lastsale"], quote["volume"]
     change, percent = quote["netchange"], quote["pctchange"]
@@ -136,7 +142,7 @@ def _move(snapshot, day, base, key, row, review, quote, split):
     comparison = price - delta
     if (price <= 0 or price != Decimal(str(close)) or comparison <= 0
             or abs(delta * 100 - comparison * pct) > comparison * Decimal("0.0005")
-            or not _listing(snapshot, key, day, base, sid, quote["name"])):
+            or not _listing(snapshot, key, day, base, sid, quote["name"], price_only=price_only)):
         return None
     factor = 1
     if key == SLBT.ticker and day == SLBT.effective:
@@ -147,6 +153,58 @@ def _move(snapshot, day, base, key, row, review, quote, split):
     elif comparison != Decimal(str(prior)):
         return None
     return [sid, prior, float(comparison), close, float(delta), float(pct), factor]
+
+
+def price_moves(snapshot, before, days, packet, review, book, batch, prints):
+    """Confirm the price comparison separately from the source bar's share count."""
+    base, day = days[-2:]
+    try:
+        if (day != snapshot.asof or day != snapshot.directory_day or base >= day
+                or review.get("identity") != snapshot.issue_stamp or not batch.captured):
+            return {}
+        quotes, rows = batch.eligible(), packet["rows"]
+        keys = rows.keys() & quotes.keys()
+        for name in ("moves", "preciseMoves", "sourceMoves"):
+            keys.difference_update(packet.get(name, ()))
+        if not keys:
+            return {}
+        root = market_cap._root(snapshot)
+        receipts = review.get("screenReceipts", {})
+        path = close_review.late_path(root, day)
+        entries = close_review.late_entries(close_review.read_late(path), day, receipts) if path.is_file() else {}
+        exact = preview_precision.matched(snapshot, day, base, rows, review, quotes, keys, root=root,
+                                          frozen=before if len(days) == 2 else None, price_only=True)
+    except _ERRORS:
+        return {}
+    result = {}
+    for key, (prior, close, volume, source) in exact.items():
+        try:
+            row, quote = rows[key], quotes[key]
+            if (preview_source.different_units(book, key, day, packet)
+                    or not any(preview_trail._agrees(prints, day, key, row[0], p, row[8], price_only=True)
+                               for p in (row[7], close))):
+                continue
+            # Match both prices AND the latest market file's own volume to the
+            # dated Nasdaq batch. The source row's independent volume is never
+            # substituted on the chart or in the strategy inputs.
+            market = list(row)
+            market[3], market[7], market[8] = prior, close, volume
+            move = _move(snapshot, day, base, key, market, review, quote, None, price_only=True)
+            if not move:
+                continue
+            if key in entries and preview_trail.price_objection(entries[key], row[0], close):
+                continue
+            if key in entries or key in receipts:
+                if (key in receipts and (not isinstance(receipts[key], dict) or not receipts[key].get("securityId"))
+                        or not close_review.current_observations(
+                            {key: (float(close), int(quote["volume"]))}, batch.captured,
+                            entries, receipts, lambda _: row[0])):
+                    continue
+            move[1] = row[3]
+            result[key] = [*move, base, source]
+        except _ERRORS:
+            continue
+    return result
 
 
 def _prior_holds(snapshot, root, base, moves):

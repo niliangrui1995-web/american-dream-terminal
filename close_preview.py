@@ -17,6 +17,7 @@ from market_paths import DATA
 from market_sessions import calendar, DELAY
 from market_snapshot import encode
 import preview_adjustments
+import preview_closes
 import preview_nasdaq
 import preview_source
 import preview_trail
@@ -156,6 +157,7 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
         raise ValueError("预览缺少相邻交易日证券目录或当日核验记录")
     excluded = set(close_review.conflicts(review, items=snapshot.items)) | set(review.get("empty", ()))
     rows = {}
+    today = {}
     with store.connect(snapshot.dbfile) as db:
         checked = db.execute("SELECT max(seq) FROM bars WHERE day=? AND ticker LIKE 's:%'", (day,)).fetchone()[0]
         if checked != review.get("seq"):
@@ -163,15 +165,18 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
         cutoff = before["version"] if anchor == base else snapshot.version
         qualified = _when_issued(db, snapshot, prior, anchor, cutoff, day, review) if when_issued else ()
         table = store.snapshot_bars(db, snapshot)
-        for row in db.execute(f"""SELECT ticker,day,open,high,low,close,volume,source FROM {table} AS b
-                                WHERE day=? AND seq>? AND seq<=? AND NOT EXISTS (
+        for row in db.execute(f"""SELECT ticker,day,open,high,low,close,volume,source, NOT EXISTS (
                                   SELECT 1 FROM bars AS late WHERE late.ticker=b.ticker
-                                  AND late.day<=? AND late.seq>? AND late.seq<=?) ORDER BY ticker""",
-                              (day, before["version"], snapshot.version, base, before["version"], snapshot.version)):
-            if row[0] not in excluded:
-                record = _row(snapshot, store.DailyBar(*row), prior, anchor, pending.quotes, qualified)
+                                  AND late.day<=? AND late.seq>? AND late.seq<=?)
+                                FROM {table} AS b WHERE day=? AND seq>? AND seq<=? ORDER BY ticker""",
+                              (base, before["version"], snapshot.version, day, before["version"], snapshot.version)):
+            bar = store.DailyBar(*row[:-1])
+            if moves and book is not None and bar.ticker.startswith("s:"):
+                today[bar.ticker] = bar
+            if row[-1] and bar.ticker not in excluded:
+                record = _row(snapshot, bar, prior, anchor, pending.quotes, qualified)
                 if record:
-                    rows[row[0]] = record
+                    rows[bar.ticker] = record
     trail = []
     if anchor != base:
         root = (getattr(snapshot, "data_dir", None) or DATA) / "screening"
@@ -222,6 +227,14 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
             raw = preview_source.comparisons(snapshot, before, days, packet, review, book, batch, pending.quotes)
             if raw:
                 packet["sourceMoves"] = raw
+            prices = preview_nasdaq.price_moves(snapshot, before, days, packet, review, book, batch, pending.quotes)
+            if prices:
+                packet["priceMoves"] = prices
+            # Keep today's independent close out of all historical and return paths.
+            isolated = preview_closes.collect(snapshot, days, today, rows, prior, qualified,
+                                               review, pending.quotes, batch, now, coverage=coverage)
+            if isolated:
+                packet["isolatedCloses"] = isolated
     payload = blocks.frame({"bars": blocks.pack(encode(packet))})
     summary = dict(day=day, baseDay=base, baseSource=original, step=status["step"],
                    version=snapshot.version, stocks=stocks, indices=len(rows) - stocks,

@@ -206,6 +206,41 @@ class PreviewRebuild(unittest.TestCase):
         self.sender.publish.assert_not_called()
         self.assertEqual(read_json(self.progress)["lastSuccess"], self.saved["lastSuccess"])
 
+    def test_only_independent_price_fields_can_be_added_to_a_published_comparison(self):
+        def framed(data):
+            return once.blocks.frame({"bars": once.blocks.pack(once.encode(data))})
+
+        summary, old, _ = close_preview.build(self.snap, self.status, self.pending, self.base, self.now,
+                                                book=once.Actions(self.f.home))
+        prior = packet(old)
+        self.assertIn("sourceMoves", prior)
+        prior["pendingAdjustments"] = {"s:AAPL": [self.f.first["s:AAPL"].sid, [[wi.DAY, "cash"]]]}
+        prices = {"s:ONLY": ["issue", wi.DAY, 5.04, "tencent_close"]}
+        for chain in (False, True):
+            if chain:
+                prior["trail"] = [dict(day=wi.FIRST, rows=deepcopy(prior["rows"]))]
+                summary["trail"] = [wi.FIRST]
+            active = dict(summary, digest=once.blocks.digest(framed(prior)))
+
+            def matches(new, current=active):
+                blob = framed(new)
+                actual = dict(summary, digest=once.blocks.digest(blob))
+                return once._same_original_moves(self.snap, self.f.home, actual, current, blob, self.status)
+
+            moves = {"s:MINI": ["m", .235, .2345, .2465, .012, 5.117, 1, wi.FIRST, "tencent_close"]}
+            new = dict(prior, isolatedCloses=prices, priceMoves=moves)
+            self.assertTrue(matches(new))
+            self.assertTrue(matches(dict(prior, isolatedCloses=prices)))
+            self.assertTrue(matches(dict(prior, priceMoves=moves)))
+            for field in ("pendingAdjustments", "sourceMoves", "moves", "rows", "coverage"):
+                with self.subTest(chain=chain, field=field):
+                    self.assertFalse(matches(dict(new, **{field: {}})))
+            wrong = dict(prior, isolatedCloses={"s:ONLY": ["issue", wi.DAY, 5.05, "tencent_close"]})
+            self.assertFalse(matches(new, dict(active, digest=once.blocks.digest(framed(wrong)))))
+            self.assertFalse(matches(new, dict(active, checked=active["checked"] - 1)))
+            if chain:
+                self.assertFalse(matches(dict(new, trail=[])))
+
     def test_optional_comparison_cannot_modify_the_source_row(self):
         def alter(snapshot, day, base, rows, review, **kwargs):
             rows["s:AAPL"][8] += 1

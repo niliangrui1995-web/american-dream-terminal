@@ -407,7 +407,7 @@ window.createMinuteView=({load,lookup,redrawList,changeSort,redrawQuote,regularQ
       time.textContent=q.stamp;
       time.dataset.basis=' · '+q.label;
       button.title=q.title+' · 点击看分时';
-      if(q.ref)regularQuote?.(item,{day:q.day,price:q.price,ts:q.ts,stamp:q.title});
+      if(q.ref&&!q.isolated)regularQuote?.(item,{day:q.day,price:q.price,ts:q.ts,stamp:q.title});
     }else if(button?.dataset.feed){
       delete button.dataset.feed;
       render();

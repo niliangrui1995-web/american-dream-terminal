@@ -55,8 +55,8 @@ window.quoteView = (() => {
     if(t.previewRow)return [t.last,'收盘预览','源行情',t.previewMove?.note||
       (t.pair?'暂不比较涨跌':''),adjustmentNote(t)].filter(Boolean).join(' · ');
     if (!t.pair) return t.last;
-    if(!t.quoteDay)return ['暂无有效成交记录',t.identityIssue,adjustmentNote(t)].filter(Boolean).join(' · ');
-    return [t.quoteDay, mode === 'source' ? '源行情日涨跌' : '复权日涨跌',
+    if(!t.quoteDay)return [t.quoteGap||'暂无有效成交记录',t.identityIssue,adjustmentNote(t)].filter(Boolean).join(' · ');
+    return [t.quoteDay, t.quoteGap?'':mode === 'source' ? '源行情日涨跌' : '复权日涨跌',
       t.quoteNote, t.quoteDay && t.quoteDay !== t.last ? '已跳过零成交记录' : '',
       adjustmentNote(t),t.securityId ? '证券 ID ' + t.securityId : ''].filter(Boolean).join(' · ');
   }
@@ -64,28 +64,37 @@ window.quoteView = (() => {
   // rescale historical bars with a preview's comparison price.
   const movePrice=new Intl.NumberFormat('en-US',{minimumFractionDigits:2,maximumFractionDigits:6});
   const tencent=source=>source==='tencent'||source==='tencent_close';
-  function exactOrRounded(exact,raw,source){
-    // Round the decimal digits, not exact*100 (e.g. 1.005), and never
-    // substitute an absolute tolerance for the direction of a half cent.
+  const marketSources=new Set(['tencent','tencent_close','marketparquet','market_history']);
+  const stockSources=new Set([...marketSources,'cta_nyse']);
+  function exactOrRounded(exact,raw,source,priceOnly=false){
+    // Use decimal HALF_UP. Only the newer price check allows three
+    // decimal places for sub-dollar prices. Older packets use cents.
     const text=String(exact);
     if(!/^\d+(?:\.\d{1,6})?$/.test(text))return false;
     if(exact===raw)return true;
     if(source!=null&&!tencent(source))return false;
-    const [whole,part='']=text.split('.'),digits=part.padEnd(3,'0');
-    const cents=Number(whole+digits.slice(0,2))+Number(digits[2]>='5');
-    return Number.isSafeInteger(cents)&&cents/100===raw;
+    const places=priceOnly&&exact<1?3:2;
+    const [whole,part='']=text.split('.'),digits=part.padEnd(places+1,'0');
+    const units=Number(whole+digits.slice(0,places))+Number(digits[places]>='5');
+    return Number.isSafeInteger(units)&&units/10**places===raw;
   }
   function checkedMove(t,packet,c,source){
     const precise=!Object.hasOwn(packet.moves??{},t.id);
-    const record=(precise?packet.preciseMoves:packet.moves)?.[t.id];
-    if(!Array.isArray(record)||record.length!==7)return null;
-    const [sid,base,reference,close,amount,pct,factor]=record;
+    const priceOnly=Object.hasOwn(packet.priceMoves??{},t.id);
+    if(priceOnly&&(!precise||[packet.preciseMoves,packet.sourceMoves,packet.isolatedCloses]
+       .some(set=>Object.hasOwn(set??{},t.id))))return null;
+    const record=(priceOnly?packet.priceMoves:precise?packet.preciseMoves:packet.moves)?.[t.id];
+    if(!Array.isArray(record)||record.length!==(priceOnly?9:7))return null;
+    const [sid,base,reference,close,amount,pct,factor,anchor,priorSource]=record;
     if(sid!==t.securityId||base!==t.close||![base,reference,close,amount,pct,factor].every(Number.isFinite)||
        base<=0||reference<=0||close<=0)return null;
     const split=t.id==='s:SLBT'&&packet.day==='2026-12-30';
     if(precise){
+      if(priceOnly&&(anchor!==packet.baseDay||!marketSources.has(priorSource)||!marketSources.has(source)||
+         t.previewRow&&t.previewRow[6]!==priorSource))return null;
       if(split||factor!==1||(reference===base&&close===c)||
-         !exactOrRounded(reference,base,t.previewRow?.[6])||!exactOrRounded(close,c,source))return null;
+         !exactOrRounded(reference,base,priceOnly?priorSource:t.previewRow?.[6],priceOnly)||
+         !exactOrRounded(close,c,source,priceOnly))return null;
     }else if(close!==c)return null;
     else if(split){
       if(packet.baseDay!=='2026-12-29'||factor!==20||![.16,.1599].includes(base)||
@@ -95,20 +104,20 @@ window.quoteView = (() => {
     if(Math.abs(delta-amount)>1e-8||Math.sign(amount)!==Math.sign(delta)||
        (pct!==0&&Math.sign(pct)!==Math.sign(delta))||
        Math.abs(delta/reference*100-pct)>.0005+1e-9)return null;
-    const label=(precise?'Nasdaq 精确涨跌':'Nasdaq 涨跌')+(factor===1?'':' · 20 股合 1 股');
+    const label=(precise?'Nasdaq 精确涨跌':'Nasdaq 涨跌')+(factor===1?'':' · 20 股合 1 股')+(priceOnly?' · 源量':'');
     const value=movePrice.format(reference),net=(amount>0?'+':'')+movePrice.format(amount);
     const preciseClose=precise?movePrice.format(close):'';
     const prices=precise?'与源日线展示精度不同 · 上日精确比较价 '+value+' 美元 · 当日精确收盘 '+preciseClose:'上日比较价 '+value;
-    const note=label+' · '+prices+' 美元 · '+net+' 美元（'+(pct>0?'+':'')+pct+'%）';
-    return {reference,amount,pct,factor,label,value,net,note,preciseClose,
+    const note=label+' · '+prices+' 美元 · '+net+' 美元（'+(pct>0?'+':'')+pct+'%）'+
+      (priceOnly?' · 涨跌按两日市场原价核对，成交量沿用源日线':'');
+    return {reference,amount,pct,factor,label,value,net,note,preciseClose,priceOnly,priorSource,
       exactClose:precise?close:null,feed:'Nasdaq'};
   }
-  const stockSources=new Set(['tencent','tencent_close','marketparquet','market_history','cta_nyse']);
   function sourceMove(t, packet, anchor) {
     // Never replace a rejected provider record by silently changing the basis.
     const pair=packet.sourceMoves?.[t.id];
     if(!Array.isArray(pair)||pair.length!==5||Object.hasOwn(packet.moves??{},t.id)||
-       Object.hasOwn(packet.preciseMoves??{},t.id)||!stockSources.has(t.previewRow[6])||
+       Object.hasOwn(packet.preciseMoves??{},t.id)||Object.hasOwn(packet.priceMoves??{},t.id)||!stockSources.has(t.previewRow[6])||
        (t.id==='s:SLBT'&&packet.day==='2026-12-30'))return null;
     const [sid,base,prior,day,close]=pair;
     if(!sid||sid!==t.securityId||base!==anchor||day!==packet.day||day!==t.last||
@@ -136,6 +145,32 @@ window.quoteView = (() => {
     }
     return events;
   }
+  // This price has no continuous path back to the frozen chart. Keep its
+  // identity and date separate from the historical pair and daily candles.
+  function isolatedFor(t,packet) {
+    const entry=packet.isolatedCloses?.[t.id];
+    if(!Array.isArray(entry)||entry.length!==4)return null;
+    const [securityId,day,close,source]=entry,paired=source==='paired_close';
+    if(typeof securityId!=='string'||securityId!==t.securityId||!dated(t,day)||day!==packet.day||
+       day<=packet.baseDay||t.first>packet.baseDay||!Number.isFinite(close)||close<=0||
+       close>Number.MAX_SAFE_INTEGER||(!paired&&!stockSources.has(source))||comparisonDay(t,day)||
+       [packet.moves,packet.preciseMoves,packet.priceMoves,packet.sourceMoves].some(set=>Object.hasOwn(set??{},t.id)))return null;
+    // A conflict can concern volume or the range alone. Veto only evidence
+    // contradicting a current trade, its identity or its closing price.
+    const c=packet.coverage,r=c?.review,g=c?.gapReasons;
+    if([paired?r?.conflicts:c?.missingSymbols,c?.emptySymbols,c?.haltedSymbols,r?.priorCloseOnly,r?.zeroPending,
+        g?.zero,g?.prior,g?.identity].some(keys=>keys!=null&&(!Array.isArray(keys)||keys.includes(t.id))))return null;
+    if(paired){
+      // This source requires two agreeing closes AND an explicitly missing
+      // candle. Keep its original gap classification and volume warning.
+      if(!Array.isArray(c?.missingSymbols)||!c.missingSymbols.includes(t.id)||!g||
+         ![c.emptySymbols,c.haltedSymbols,r?.priorCloseOnly,r?.conflicts].every(Array.isArray))return null;
+      const groups=Object.keys(g).filter(k=>!Array.isArray(g[k])||g[k].includes(t.id));
+      if(groups.length!==1||!['positive','conflict'].includes(groups[0])||!Array.isArray(g[groups[0]]))return null;
+      return {day,close,source,securityId,volumeDispute:groups[0]==='conflict'};
+    }
+    return {day,close,source,securityId};
+  }
   function annotate(t, shown, packet, sessions) {
     if(!t.id.startsWith('s:')||!t.securityId||t.identityIssue||!dated(t,packet.baseDay)||
        t.last>packet.baseDay||t===shown&&Object.hasOwn(packet.rows??{},t.id))return shown;
@@ -143,9 +178,13 @@ window.quoteView = (() => {
     // Old packets have only the individually authenticated 1-for-20 comparison.
     if(packet.pendingAdjustments===undefined&&shown.previewMove?.factor===20)
       events.push([packet.day,'split']);
-    if(t===shown)return events.length?{...t,pendingAdjustments:events}:t;
+    if(t===shown){
+      const isolatedClose=isolatedFor(t,packet);
+      const item=isolatedClose?{...t,isolatedClose}:t;
+      return events.length?{...item,pendingAdjustments:events}:item;
+    }
     if(events.length)shown.pendingAdjustments=events;
-    if(events.some(([d,k])=>d===packet.day&&k==='split')&&shown.previewMove?.factor!==20){
+    if(t.quoteGap||events.some(([d,k])=>d===packet.day&&k==='split')&&shown.previewMove?.factor!==20){
       clearMove(shown);
     }else if(!shown.previewMove){
       const raw=sourceMove(shown,packet,sessions.at(-2)??packet.baseDay);
@@ -191,8 +230,8 @@ window.quoteView = (() => {
     const steps=[...trail,packet].map((part,i)=>{
       if(part?.day!==sessions[i+1].day||!part.rows||typeof part.rows!=='object'||Array.isArray(part.rows))
         throw Error('收盘预览交易日不连续');
-      return {day:part.day,baseDay:sessions[i].day,rows:part.rows,moves:i===trail.length?packet.moves:null,
-        preciseMoves:i===trail.length?packet.preciseMoves:null};
+      return i===trail.length?{...packet,trail:undefined,baseDay:sessions[i].day}:
+        {day:part.day,baseDay:sessions[i].day,rows:part.rows};
     });
     const indexSources=new Set(['cnyes','cboe','benjaminpo','tencent']);
     const dates=steps.map(s=>s.day);
@@ -215,7 +254,7 @@ window.quoteView = (() => {
   function subtitle(t, asof) {
     if (!t.pair) return t.short;
     if (t.identityIssue) return '身份待核 · ' + t.short;
-    if (!t.quoteDay) return (laterGap(t,asof)?'暂无有效日线':'暂无有效成交记录')+' · '+t.short;
+    if (!t.quoteDay) return (t.quoteGap||(laterGap(t,asof)?'暂无有效日线':'暂无有效成交记录'))+' · '+t.short;
     if (priorDay(t,t.quoteDay)) return t.quoteDay+' 源日线 · '+t.short;
     if (missingDay(t,t.quoteDay,asof)) return t.quoteDay+' 末次日线 · '+t.short;
     return t.quoteDay < asof ? t.quoteDay + ' 末次成交 · ' + t.short : t.short;
@@ -276,6 +315,7 @@ window.quoteView = (() => {
     if(t.previewRow&&t.previewMove){
       const previous=t.previewRows?.at(-2);
       if(!held&&mode==='source'&&prev?.[0]===(previous?.[0]??t.confirmed.last)&&
+         (!t.previewMove.priceOnly||prev[6]===t.previewMove.priorSource)&&
          (!t.previewMove.preciseClose||t.previewMove.reference===prev[4]||prev[6]==null||tencent(prev[6]))&&
          prev[4]===(previous?.[4]??t.confirmed.close)&&last[4]===t.close)return;
       clearMove(t);

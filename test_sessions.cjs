@@ -18,6 +18,30 @@ function reply(rows,extra={},feed='yahoo',received=s.end+1800){
 }
 const decode=(r,stock=t,day=s,daily,ledger)=>model.decode(r,stock,day,7,daily,ledger);
 
+test('an isolated close only corroborates a dated next-session quote and never supplies archived minutes',()=>{
+  const last='2026-12-16',isolatedClose={day:s.day,close:5.04,source:'tencent_close',securityId:t.securityId};
+  const stock={...t,last,quoteDay:last,close:5.13,pair:[last,5.13,null,null,''],isolatedClose};
+  const pre=n=>decode(reply([[next.start+30,5.1]],{regularTime:s.close,regular:n},'yahoo',next.open-200),stock,next);
+  assert.equal(pre(5.14).base.conflict,true);
+  assert.equal(pre(5.041).summaries.pre.ref,null);
+  assert.equal(pre(5.04).summaries.pre.ref,5.04);
+  const regular=(n,issue=stock)=>decode(reply([[next.open+5,5.11]],
+    {regularTime:next.open+5,previous:n},'yahoo',next.open+6),issue,next);
+  const ok=regular(Math.fround(5.04));
+  assert.equal(ok.summaries.regular.ref,5.04);
+  assert.equal(model.regularPrice(stock,next,ok),null);
+  assert.equal(model.regularPrice({...stock,quoteDay:s.day,close:5.04},next,ok),null);
+  assert.equal(regular(5.13).base.previous,null);
+  assert.equal(regular(undefined).base.previous,null);
+  assert.equal(regular(5.04,{...stock,pendingAdjustments:[[next.day,'split']]}).base.previous,null);
+  assert.equal(regular(5.04,{...stock,isolatedClose:{...isolatedClose,securityId:'prior'}}).base.previous,null);
+  const same=decode(reply([[s.open+2,5.05]],{regularTime:s.open+2,previous:5.13}),stock);
+  assert.equal(same.base.previous,null);
+  assert.equal(same.base.close,null);
+  assert.equal(same.points.regular.length,1);
+  assert.equal(decode(reply([[next.open+5,5.11]],{},'recent',next.close+60),stock,next).base.previous,null);
+});
+
 function minuteCache(provider,active=s,now=active.end+1900){
   const context={window:{marketSessions:model,addEventListener(){}},Date:{now:()=>now*1000},
     document:{hidden:false,addEventListener(){}},$:()=>({addEventListener(){}}),

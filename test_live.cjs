@@ -88,6 +88,36 @@ test('stream freshness expires, disconnect downgrades immediately, delayed price
   assert.equal(v.volume,undefined);
   assert.equal(v.live,false);
 });
+test('next-session ticks can corroborate an isolated close without borrowing the last candle',()=>{
+  const {book,add}=setup(),last='2026-11-19';
+  const isolatedClose={day:previous,close:5.04,securityId:a.securityId,source:'tencent_close'};
+  const stock={...a,quoteDay:last,last,close:5.13,isolatedClose,pair:[last,5.13,5.1,null,'']};
+  const original=JSON.stringify(stock);
+  add({...tick,prev:Math.fround(5.04),price:5.12});
+  const quote=book.read(stock,at,true);
+  assert.equal(quote.ref,5.04);
+  assert.equal(quote.refDay,previous);
+  assert.equal(quote.isolated,true);
+  assert.equal(quote.precise,'');
+  assert.match(quote.title,/2026-11-25 单日收盘 5.04/);
+  assert.ok(Math.abs(quote.pct-(5.12/5.04-1)*100)<1e-10);
+  for(const over of [{day:last},{day},{securityId:'other'},{close:0},{close:5.0402}]){
+    assert.equal(book.read({...stock,isolatedClose:{...isolatedClose,...over}},at,true).ref,null);
+  }
+  for(const over of [{last:previous},{previewRow:[previous]},{identityIssue:'pending'},
+      {pendingAdjustments:[[day,'split']]}]){
+    assert.equal(book.read({...stock,...over},at,true).ref,null);
+  }
+  const conflict=setup((t,d)=>d===previous);
+  conflict.add({...tick,prev:5.04});
+  assert.equal(conflict.book.read(stock,at,true).ref,null);
+  for(const prev of [5.13,5.041,null]){
+    add({...tick,prev,ts:at});
+    assert.equal(book.read(stock,at,true).pct,null);
+  }
+  assert.equal(JSON.stringify(stock),original);
+});
+
 test('trade order survives late snapshots, float32 round trips, volume corrections and conflicting split bases',()=>{
   const {book,add}=setup();
   add({...tick,price:Math.fround(10.3),prev:Math.fround(9.999999)});

@@ -998,23 +998,149 @@ test('a stock missing from the preview keeps its dated historical card but never
   }
 });
 
+function gapPreviewFixture(held,empty=false){
+  const app=previewFixture();
+  app.run(`const getQuoteData=fetch,held=${held},empty=${empty},close=held?12:10;
+    fetch=async url=>{
+      const response=await getQuoteData(url);
+      return {...response,json:async()=>{
+        const body=await response.json(),first='2026-11-24',last='2026-11-25';
+        const meta={first,priorCloseDays:held?['2026-11-27']:[]};
+        if(url==='/api/instruments')Object.assign(body.items[0],meta,{last,close});
+        if(url==='/api/quotes')body.quotes['s:QA000']=empty?[null,null,null,null,'']:[last,close,10,10,''];
+        if(url.startsWith('/api/actions?')&&body.id==='s:QA000')Object.assign(body,meta);
+        if(url.startsWith('/api/bars?')&&body.id==='s:QA000')
+          body.rows=[[first,10,10,10,10,empty?0:100,'mock',false],[last,close,close,close,close,empty?0:120,'mock',false]];
+        return body;
+      }};
+    }`);
+  return app;
+}
+
+test('a separately verified close updates the card, search and price sort without joining a historical gap',async()=>{
+  const {ready,el,run,state,errors}=gapPreviewFixture(true),p=state.preview,a='s:QA000',b='s:QA001';
+  delete p.rows[a];
+  p.rows[b]=['IDQA001','2026-11-25',2,12,8,8,8,8,120,'tencent'];
+  p.moves={[b]:['IDQA001',12,12,8,-4,-33.333,1]};
+  p.isolatedCloses={[a]:['IDQA000',p.day,5.04,'tencent_close']};
+  p.coverage={review:{conflicts:[a]}};
+  await ready();
+  assert.equal(run('window.closingCoverage.isolatedCloses'),1);
+  assert.equal(run('window.closingCoverage.moves'),1);
+  assert.match(el('syncNote').textContent,/另有 1 只.*仅收盘/);
+  const check=()=>{
+    assert.equal(el('barStamp').textContent,'11/30 仅收盘');
+    assert.match(el('quote').innerHTML,/<strong>5\.04<\/strong>.*涨跌 —.*图至 11\/25/);
+    assert.doesNotMatch(el('quote').innerHTML,/12\.00|成交量|开盘|市值|%|待复权/);
+    assert.match(el('quote').title,/2026-11-30.*仅收盘.*2026-11-27 CTA 仅有前收/);
+    assert.equal(run('chart.rows.length'),2);
+    assert.equal(run('chart.rows.at(-1)[0]'),'2026-11-25');
+    assert.equal(run('chart.item.pair[1]'),12);
+    assert.equal(run('chart.item.pct'),20);
+  };
+  check();
+  run("watch=historyOrder=['s:QA000','s:QA001'];screenLists.set('pass',new Set(watch))");
+  for(const tab of ['watch','history','screen']){
+    run("tab='"+tab+"';sortBy='close';direction=1;drawList()");
+    assert.equal(run('visibleIds[0]'),a);
+    assert.match(el('instruments').innerHTML,/QA000.*仅收盘.*5\.04.*—/);
+    assert.doesNotMatch(el('instruments').innerHTML,/20\.00%|待复权/);
+    run("sortBy='pct';drawList()");
+    assert.equal(run('visibleIds.at(-1)'),a);
+  }
+  run("query.value='QA000';renderResults();$('dropdown').hidden=false");
+  assert.match(el('results').innerHTML,/仅收盘.*5\.04.*—/);
+  assert.doesNotMatch(el('results').innerHTML,/20\.00%|末次成交|12\.00/);
+  run('chart.describe({active:1,enabled:[],hasVol:true,split:300,x:60,H:460,W:320,cursor:true,fmt:String})');
+  assert.match(el('hover').innerHTML,/\+20\.00%/);
+  assert.doesNotMatch(el('hover').innerHTML,/5\.04/);
+  const cycle=name=>el('cycles').onclick({target:{closest:()=>({dataset:{cycle:name}})}});
+  await cycle('week');
+  assert.doesNotMatch(el('quote').innerHTML,/5\.04/);
+  await cycle('day');check();
+  el('basis').value='source';el('basis').onchange();check();
+  state.revision='retracted';delete p.isolatedCloses;
+  await run('marketSync.check()');
+  assert.doesNotMatch(el('syncNote').textContent,/仅收盘/);
+  assert.match(el('quote').innerHTML,/12\.00.*暂无预览/);
+  assert.equal(el('barStamp').textContent,'11/25 末次');
+  assert.doesNotMatch(el('results').innerHTML,/5\.04/);
+  assert.deepEqual(errors,[]);
+});
+
+test('a current close is independent of an empty historical chart',async()=>{
+  const {ready,run,el,state}=gapPreviewFixture(false,true),p=state.preview;
+  delete p.rows['s:QA000'];
+  p.isolatedCloses={'s:QA000':['IDQA000',p.day,5.04,'tencent_close']};
+  await ready();
+  assert.equal(run('chart.rows.length'),0);
+  assert.equal(el('barStamp').textContent,'11/30 仅收盘');
+  assert.match(el('quote').innerHTML,/5\.04.*涨跌 —.*暂无历史日线/);
+  assert.match(el('notice').textContent,/暂无可绘制的历史日线/);
+});
+
+test('an open actions dialog separates a dual-source close from its historical comparison and follows withdrawals',async()=>{
+  const {ready,run,el,state,errors}=previewFixture(),p=state.preview,id='s:QA000';
+  delete p.rows[id];
+  p.isolatedCloses={[id]:['IDQA000',p.day,5.04,'paired_close']};
+  p.coverage={missingSymbols:[id],emptySymbols:[],haltedSymbols:[],review:{priorCloseOnly:[],conflicts:[]},
+    gapReasons:{conflict:[id]}};
+  await ready();
+  el('eventsOpen').click();
+  for(const dispute of [true,false]){
+    if(!dispute){
+      p.coverage.gapReasons={positive:[id]};
+      state.revision='positive';
+      await run('marketSync.check()');
+    }
+    for(const note of [el('quote').title,el('actionBody').innerHTML]){
+      assert.match(note,/双源收盘价一致，未合成日线/);
+      assert.equal(note.includes('成交股数有分歧'),dispute);
+    }
+    assert.match(el('actionBody').innerHTML,/2026-11-30 · 仅收盘 5\.04.*暂不比较涨跌.*正式行情末次成交 2026-11-27 · 收盘 12\.00/);
+    assert.doesNotMatch(el('actionBody').innerHTML,/源行情前收|复权比较基准|最近成交|待复权/);
+  }
+  state.preview=null;state.revision='full';
+  await run('marketSync.check()');
+  assert.match(el('actionBody').innerHTML,/最近成交 2026-11-27.*源行情前收 10\.00/);
+  assert.doesNotMatch(el('actionBody').innerHTML,/仅收盘|双源|5\.04|分歧/);
+  assert.deepEqual(errors,[]);
+});
+
+test('live and minute headers override an isolated close without reusing a prior market cap',async()=>{
+  let tick,header,disputed;
+  const live={quote:()=>tick,active:()=>true,pick(){},reset(){}};
+  const {ready,run,el,minutes,state,errors}=trailFixture({liveQuotes:{create:opts=>{disputed=opts.disputed;return live}}});
+  const p=state.preview,id='s:QA000';
+  delete p.rows[id];delete p.trail[0].rows[id];delete p.moves[id];
+  p.isolatedCloses={[id]:['IDQA000',p.day,5.04,'market_history']};
+  state.marketCaps={source:'Nasdaq',caps:{[id]:10000000000}};
+  Object.assign(minutes,{liveHeader:()=>true,current:()=>true,header:()=>header});
+  await ready();
+  const t=run('chart.item');
+  assert.equal(run('capValue(chart.item)'),10000000000);
+  assert.equal(minutes.bars.length,2);
+  assert.equal(t.last,p.baseDay);
+  assert.equal(t.isolatedClose.close,5.04);
+  header='<span>分时</span>';run('drawQuote(chart.item)');
+  assert.match(el('quote').innerHTML,/分时/);
+  tick={id,day:'2026-12-02',price:6.30,refDay:p.day,ref:5.04,pct:25,isolated:true,
+    stamp:'09:45',label:'实时',live:true,title:'live'};
+  run('drawQuote(chart.item)');
+  assert.match(el('quote').innerHTML,/6\.30.*实时.*\+25\.00%.*5\.04/);
+  assert.doesNotMatch(el('quote').innerHTML,/100\.0亿|10,000,000,000/);
+  assert.equal(run('chart.marketMarker'),null);
+  header=tick=null;run('drawQuote(chart.item)');
+  assert.equal(el('barStamp').textContent,'12/01 仅收盘');
+  run("conflictDay='2026-12-01';conflicts.add(selected)");
+  assert.equal(disputed(t,p.day),true);
+  assert.equal(disputed(t),false);
+  assert.deepEqual(errors,[]);
+});
+
 test('a last trade before the published market cannot supply a flat or positive preview return',async()=>{
   for(const held of [false,true]){
-    const {ready,el,run,errors}=previewFixture();
-    run(`const oldFetch=fetch,held=${held},close=held?12:10;
-      fetch=async url=>{
-        const response=await oldFetch(url);
-        return {...response,json:async()=>{
-          const body=await response.json(),first='2026-11-24',last='2026-11-25';
-          const meta={first,priorCloseDays:held?['2026-11-27']:[]};
-          if(url==='/api/instruments')Object.assign(body.items[0],meta,{last,close});
-          if(url==='/api/quotes')body.quotes['s:QA000']=[last,close,10,10,''];
-          if(url.startsWith('/api/actions?'))Object.assign(body,meta);
-          if(url.startsWith('/api/bars?'))body.rows=[[first,10,10,10,10,100,'mock',false],
-            [last,close,close,close,close,120,'mock',false]];
-          return body;
-        }};
-      }`);
+    const {ready,el,run,errors}=gapPreviewFixture(held);
     await ready();
     assert.equal(el('barStamp').textContent,'11/25 末次');
     assert.match(el('quote').innerHTML,/<strong>(10|12)\.00<\/strong>.*暂无预览/);
@@ -1093,13 +1219,62 @@ function trailFixture({liveQuotes,days=['2026-11-25','2026-11-27','2026-11-30','
   return {...app,cycle,hover,minutes};
 }
 
-for(const exact of [false,true])test('live reference stays on the latest session across chart modes, precision '+exact,async()=>{
+test('a price-only check keeps source volume and uses precise prices only on the matched day',async()=>{
+  const {ready,el,run,errors,hover,state}=trailFixture(),id='s:QA000',p=state.preview;
+  delete p.moves[id];
+  p.trail[0].rows[id].splice(4,4,.396,.396,.396,.396);
+  p.rows[id].splice(3,5,.396,.396,.396,.396,.396);
+  p.priceMoves={[id]:['IDQA000',.396,.3955,.3964,.0009,.228,1,p.trail[0].day,'tencent_close']};
+  await ready();
+  assert.equal(run('window.closingCoverage.priceMoves'),1);
+  assert.equal(run('window.closingCoverage.moves+window.closingCoverage.sourceMoves'),0);
+  assert.match(el('syncNote').textContent,/1 只按两日市场原价核对 Nasdaq 涨跌，成交量沿用源日线/);
+  assert.equal(run('chart.rows.at(-1)[5]'),190);
+  assert.equal(run('chart.previousClose(3)'),.3955);
+  assert.equal(run('chart.barDirection(3)'),.0009);
+  assert.match(el('quote').innerHTML,/<strong>0\.3960<\/strong>.*Nasdaq<\/small>\+0\.23%.*源成交量/);
+  assert.match(el('quote').title,/0\.3955.*0\.3964.*涨跌按两日市场原价核对，成交量沿用源日线/);
+  run("query.value='QA000';renderResults();watch=['s:QA000'];drawList()");
+  for(const id of ['instruments','results'])assert.match(el(id).innerHTML,/成交量沿用源日线.*\+0\.23%/);
+  hover(3);assert.match(el('hover').innerHTML,/精确收盘.*0\.3964.*Nasdaq 精确涨跌 · 源量/);
+  hover(2);assert.doesNotMatch(el('hover').innerHTML,/源量|Nasdaq/);
+  for(const mode of ['forward','preview']){
+    el('basis').value=mode;el('basis').onchange();
+    assert.equal(el('quote').innerHTML.includes('源成交量'),mode==='preview');
+  }
+  p.priceMoves[id][8]='market_history';state.revision='wrong-source';
+  await run('marketSync.check()');
+  assert.equal(run('chart.item.pct'),null);
+  assert.doesNotMatch(el('quote').innerHTML+el('syncNote').textContent,/源成交量|两日市场原价/);
+  assert.deepEqual(errors,[]);
+});
+
+test('a frozen bar with a different source withdraws the move from the card, open search and coverage',async()=>{
+  const {ready,el,run,state}=previewFixture(),id='s:QA001',p=state.preview;
+  p.rows[id]=['IDQA001','2026-11-25',2,12,12,12,12,12,25,'tencent'];
+  p.priceMoves={[id]:['IDQA001',12,12.001,12.003,.002,.017,1,p.baseDay,'tencent_close']};
+  state.bars={rows:[['2026-11-25',10,10,10,10,100,'mock',false],
+    [p.baseDay,12,12,12,12,100,'market_history',false]]};
+  await ready();
+  run("query.value='QA001';renderResults();$('dropdown').hidden=false");
+  assert.match(el('results').innerHTML,/两日市场原价/);
+  assert.match(el('syncNote').textContent,/1 只按两日市场原价/);
+  await run("select('s:QA001',false,true)");
+  assert.equal(run('window.closingCoverage.priceMoves'),0);
+  assert.equal(run('chart.item.pct'),null);
+  assert.doesNotMatch(el('quote').innerHTML+el('results').innerHTML+el('syncNote').textContent,/两日市场原价/);
+});
+
+for(const kind of ['moves','preciseMoves','priceMoves'])test('live reference stays on the latest session across chart modes, '+kind,async()=>{
+  const exact=kind!=='moves';
   const live={active:()=>true,pick(){},reset(){},quote:()=>null};
   const {ready,run,el,minutes,settle,errors,state}=trailFixture({liveQuotes:{create:()=>live}});
   const id='s:QA000',prev=exact?277.204:277.2;
   if(exact){
     delete state.preview.moves[id];
-    state.preview.preciseMoves={[id]:['IDQA000',252,252,prev,25.204,10.002,1]};
+    const move=['IDQA000',252,252,prev,25.204,10.002,1];
+    if(kind==='priceMoves')move.push(state.preview.trail[0].day,'tencent_close');
+    state.preview[kind]={[id]:move};
   }
   Object.assign(minutes,{liveHeader:()=>run("chart.cycle==='day'"),current:()=>true,pulse(){},watchingLive:()=>false});
   run(readFileSync(join(__dirname,'web','live.js'),'utf8'));
@@ -1438,6 +1613,160 @@ test('rejected trail or mixed scripts leave the last good loaded catalog and cha
     assert.equal(run('catalogRevision'),'current');
     assert.equal(run('chart.rows.length'),4);
   }
+});
+
+test('a malformed catalog is atomic and a single bad comparison cannot strand a cross-year preview',async()=>{
+  const {ready,run,state,el,errors,settle}=trailFixture({days:['2026-12-29','2026-12-30','2026-12-31','2027-01-04']});
+  const a='s:QA000',b='s:QA001',next=state.preview,first=next.trail[0];
+  const single={...next,...first,pendingAdjustments:{[a]:['IDQA000',[[first.day,'split']]]},
+    isolatedCloses:{[b]:['IDQA001',first.day,5.04,'tencent_close']}};
+  delete single.trail;delete single.moves;
+  delete next.rows[b];delete next.moves[b];
+  next.version++;
+  next.isolatedCloses={[b]:['IDQA001',next.day,5.31,'tencent_close']};
+  run(`account.list=k=>k==='watch'?['s:QA000','s:QA001']:[];
+    const current=fetch;let fault='',full=false;
+    fetch=async url=>{
+      const response=await current(url);
+      return {...response,json:async()=>{
+        const body=await response.json(),day='2027-01-04';
+        if(full){
+          if(url==='/api/instruments'){
+            body.asof=day;
+            for(const item of body.items)Object.assign(item,{last:day,count:4,close:15});
+          }
+          if(url==='/api/quotes'){
+            body.through=day;
+            for(const id in body.quotes)body.quotes[id]=[day,15,12,12,''];
+            if(fault==='negative')body.quotes['s:QA001'][1]=-1;
+          }
+          if(url.startsWith('/api/actions?'))Object.assign(body,{through:day,count:4});
+          if(url.startsWith('/api/bars?'))body.rows.push(['2026-12-31',12,12,12,12,100,'mock',false],
+            [day,15,15,15,15,200,'mock',false]);
+          if(url==='/api/update/status')body.day=body.screening.day=day;
+        }
+        if(url==='/api/instruments'&&fault==='duplicate')body.items.push({...body.items[0]});
+        if(url==='/api/quotes'&&fault==='shape')body.quotes=[];
+        if(url==='/api/quotes'&&fault==='identity')body.identityRevision='old';
+        return body;
+      }};
+    }`);
+  async function changeTo(preview,revision){
+    Object.assign(state,{preview,revision,stale:!!preview,status:!preview,overdue:preview?'market':null});
+    await run('marketSync.check()');await settle();
+  }
+  Object.assign(state,{preview:null,overdue:null,stale:false,status:true});
+  await ready();
+  await changeTo(single,'single');
+  assert.match(el('barStamp').textContent,/12\/31 待复权/);
+  await run("select('s:QA001',false)");
+  el('eventsOpen').click();
+  assert.match(el('actionBody').innerHTML,/2026-12-31 · 仅收盘 5\.04/);
+  run("query.value='QA';renderResults();$('dropdown').hidden=false");
+  run('const oldCoverage=window.closingCoverage,oldChart=chart.item,entry=cache.get(selected)');
+  for(const fault of ['duplicate','shape','identity']){
+    run("fault='"+fault+"'");
+    await changeTo(next,'next');
+    assert.equal(run('catalogRevision'),'single');
+    assert.equal(run('window.asof'),first.day);
+    assert.equal(run('window.closingCoverage===oldCoverage&&cache.get(selected)===entry&&chart.item===oldChart&&byId.get(selected)===oldChart'),true);
+    assert.equal(run("byId.get('s:QA000').pendingAdjustments[0][0]"),first.day);
+  }
+  run("fault=''");
+  await changeTo(next,'next');
+  assert.equal(run('window.asof'),next.day);
+  assert.match(el('actionBody').innerHTML,/2027-01-04 · 仅收盘 5\.31/);
+  assert.doesNotMatch(el('actionBody').innerHTML,/最近成交|5\.04|待复权/);
+  assert.match(el('instruments').innerHTML,/277\.20.*\+10\.00%/);
+  run("full=true;fault='negative'");
+  state.version=6;
+  await changeTo(null,'full');
+  assert.equal(run('catalogRevision'),'full');
+  assert.equal(run('window.closingCoverage'),null);
+  assert.equal(run('byId.size'),3);
+  assert.equal(run("byId.get('s:QA000').pendingAdjustments"),undefined);
+  assert.equal(run('chart.item===byId.get(selected)&&chart.rows.length===4'),true);
+  assert.match(el('quote').innerHTML,/15\.00.*成交量/);
+  assert.match(el('quote').title,/报价基准有误/);
+  assert.doesNotMatch(el('quote').innerHTML,/%/);
+  for(const part of ['instruments','results']){
+    assert.match(el(part).innerHTML,/QA000.*15\.00.*\+25\.00%.*QA001.*15\.00.*—/);
+    assert.doesNotMatch(el(part).innerHTML,/仅收盘|待复权|5\.31|\+10\.00%/);
+  }
+  run("fault=''");
+  await changeTo(null,'repaired');
+  assert.match(el('quote').innerHTML,/\+25\.00%/);
+  assert.doesNotMatch(el('actionBody').innerHTML,/仅收盘|报价基准有误|待复权/);
+  assert.deepEqual(errors,[]);
+});
+
+test('a missing pair or a malformed quote never borrows the previous catalog change',async()=>{
+  for(const [pair,note] of [[null,'缺少比较基准'],[{},'报价基准有误'],[['2026-11-27',97,10,10,''],'报价基准有误'],
+    [['2026-11-25',10,9,9,''],'报价基准有误'],
+    [['2026-11-27',null,null,null,''],'报价基准有误'],
+    [['2027-01-01',12,10,10,''],'报价基准有误']]){
+    const {ready,run,state,el,errors}=previewFixture(),p=state.preview,id='s:QA000';
+    p.moves={[id]:['IDQA000',12,12,14,2,16.667,1]};
+    run(`const prior=fetch,pair=${JSON.stringify(pair)};
+      fetch=async url=>{
+        const response=await prior(url);
+        if(url!=='/api/quotes')return response;
+        const body=await response.json();
+        if(pair===null)delete body.quotes['s:QA000'];
+        else body.quotes['s:QA000']=pair;
+        return {...response,json:()=>body};
+      }`);
+    await ready();
+    assert.equal(run('window.closingCoverage.moves'),0);
+    assert.equal(run('chart.rows.length'),3);
+    assert.equal(run('chart.item.close'),14);
+    assert.equal(run('chart.item.pct'),null);
+    assert.equal(run('chart.item.confirmed.close'),12);
+    assert.equal(run('chart.item.confirmed.pct'),null);
+    assert.equal(run("byId.get('s:QA001').pct"),20);
+    assert.ok(el('quote').title.includes(note));
+    assert.doesNotMatch(el('quote').innerHTML,/%|待复权|97\.00/);
+    run('chart.describe({active:2,enabled:[],hasVol:true,split:300,x:60,H:460,W:320,cursor:true,fmt:String})');
+    assert.doesNotMatch(el('hover').innerHTML,/16\.67%|20\.00%/);
+    el('basis').value='source';await el('basis').onchange();
+    assert.match(el('quote').innerHTML,/12\.00.*成交量/);
+    assert.doesNotMatch(el('quote').innerHTML,/%|待复权/);
+    assert.deepEqual(errors,[]);
+  }
+});
+
+test('a catalog close cannot replace a missing traded pair until the matching source bars are checked',async()=>{
+  const {ready,run,state,el,errors}=publishedFixture();
+  run(`const verified=fetch;
+    fetch=async url=>{
+      const response=await verified(url);
+      if(url!=='/api/quotes')return response;
+      const body=await response.json();delete body.quotes['s:QA001'];
+      return {...response,json:()=>body};
+    }`);
+  await ready();
+  assert.equal(run("byId.get('s:QA001').close"),null);
+  run("query.value='QA001';renderResults();$('dropdown').hidden=false");
+  assert.match(el('results').innerHTML,/缺少比较基准/);
+  assert.doesNotMatch(el('results').innerHTML,/未核|待核|待复权|有误|12\.00|20\.00%/);
+  state.bars={rows:[['2026-11-25',10,10,10,10,100,'mock',false],['2026-11-27',12,12,12,12,0,'mock',true]]};
+  await run("select('s:QA001',false,true)");
+  assert.equal(run('chart.item.quoteDay'),'2026-11-25');
+  assert.equal(run('chart.item.close'),10);
+  assert.equal(run('chart.item.pct'),null);
+  assert.match(el('results').innerHTML,/2026-11-25.*10\.00/);
+  assert.doesNotMatch(el('quote').innerHTML,/12\.00|20\.00%/);
+  assert.deepEqual(errors,[]);
+  Object.assign(state,{revision:'new',bars:{securityId:'former'}});
+  await run('marketSync.check()');
+  assert.equal(run('chart.item'),null);
+  assert.equal(run("byId.get('s:QA001').close"),null);
+  assert.equal(run("byId.get('s:QA000').pct"),20);
+  assert.match(errors[0],/日线与证券/);
+  state.bars={};
+  await run('marketSync.check()');
+  assert.equal(run('chart.item.close'),12);
+  assert.equal(run('chart.item.pct'),null);
 });
 
 test('a failed next-day preview retains the last loaded date, counts, gaps and timestamps until recovery',async()=>{

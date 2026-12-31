@@ -714,11 +714,15 @@
     const prior=pair?.[0]&&t.securityId&&typeof chart!=='undefined'&&
       chart.item?.id===selected&&chart.item.securityId===t.securityId&&chart.hasPriorCloseOnly?.(pair[0]);
     const later=t&&(window.quoteView?.laterGap??window.quoteView?.laterPrior)?.(t,window.asof);
-    const label=later&&window.quoteView?.missingDay?.(t,later)?'末次日线 ':'最近成交 ';
-    const comparison=pair&&pair[0]?'<p>'+(prior?
+    const p=t&&typeof isolatedClose==='function'&&isolatedClose(t);
+    const detail=p&&typeof isolatedNote==='function'&&isolatedNote(p);
+    const single=p?'<p>'+esc(p.day)+' · 仅收盘 '+price(p.close)+' · 暂不比较涨跌'+
+      (detail?'<br>'+esc(detail):'')+'</p>':'';
+    const label=later&&window.quoteView?.missingDay?.(t,later)?'末次日线 ':p?'末次成交 ':'最近成交 ';
+    const comparison=pair&&pair[0]?'<p>'+(p?'正式行情':'')+(prior?
       '源行情记录 '+esc(pair[0])+'<br>CTA 仅有前收，不能当作当日成交价':
       label+esc(pair[0])+' · 收盘 '+price(pair[1])+
-      '<br>源行情前收 '+price(pair[2])+' · 复权比较基准 '+price(pair[3],4))+
+      (p?'':'<br>源行情前收 '+price(pair[2])+' · 复权比较基准 '+price(pair[3],4)))+
       (t.quoteNote&&(!prior||t.identityIssue)?'<br>'+esc(t.quoteNote):'')+'</p>':'';
     const missing=later?'<p>'+esc(window.quoteView?.gapText?.(t,later)??later+' CTA 仅有前收，缺少该日 K 线')+'</p>':'';
     $('actionTitle').textContent=selected.slice(2)+' · 除权与核验';
@@ -733,7 +737,7 @@
       ' · 原行情报零成交量，已用同日未复权日线订正。收盘价与 Nasdaq 在允许精度内一致，成交股数相同。开盘、最高和最低价来自日线源。部分成交只计入成交量，未必改变高低价。</p>':'';
     const action=window.quoteView?.adjustmentNote?.(t);
     const pending=action?'<p class="screenWarnings">'+esc(action)+'</p>':'';
-    $('actionBody').innerHTML=issue+pending+comparison+missing+repaired+'<p>公司行动截至 '+esc(ledger?.through||'尚未就绪')+
+    $('actionBody').innerHTML=issue+pending+single+comparison+missing+repaired+'<p>公司行动截至 '+esc(ledger?.through||'尚未就绪')+
       '。前复权保留最新收盘价，后复权以首根可核实的成交日源价为基准。源行情可能已经调整过拆股。'+
       '股息按当前股数单位折算，现金分红不改成交量。指数不参与复权。</p>'+
       (notes.length?'<div class="screenWarnings">'+notes.map(([d,n])=>esc(d+' · '+n)).join('<br>')+'</div>':'')+

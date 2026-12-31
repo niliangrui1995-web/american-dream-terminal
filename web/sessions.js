@@ -92,6 +92,14 @@ window.marketSessions=(()=>{
   function previewDay(t,day){
     return t.previewRow?.[0]===day||!!t.previewRows?.some(row=>row[0]===day);
   }
+  // A verified close can corroborate the next session's feed without
+  // becoming a new bar, an archived minute, or an input to valuation.
+  function isolatedPrice(t,day){
+    const p=t.isolatedClose;
+    if(!p||!usable(t)||t.previewRow||p.securityId!==t.securityId||p.day!==day||
+       !(day>t.last)||day<(t.issueStart||'')||day<(t.first||'')||held(t,day))return null;
+    return positive(p.close)?p.close:null;
+  }
   function bases(t,s,series,feed,received,daily,ledger){
     // Keep timestamped trades, never append a carried close or use it as a
     // reference, even when a second feed repeats the same number.
@@ -103,6 +111,11 @@ window.marketSessions=(()=>{
       series.regularTime<=Math.min(s.close+1800,received)&&positive(series.regular)?series.regular:null;
     if(positive(published)&&official&&!agree(published,official))throw Error('两份收盘价不符');
     const close=cleanPrice(published)??cleanPrice(official);
+    if(t.isolatedClose?.day===s.day){
+      const price=isolatedPrice(t,s.day);
+      const conflict=!!(price&&close&&!agree(price,close));
+      return {close:conflict?null:close,previous:null,conflict,confirmedPrevious:false};
+    }
     // A feed can repeat the unadjusted prior close and an old ledger can
     // overstate coverage. Only the preview's same-day close is a safe reference.
     // An approved split can arrive without a candle. quoteView already
@@ -123,6 +136,12 @@ window.marketSessions=(()=>{
     else if(priorBell)feedPrev=money(series.regular);
     else if(feed==='yahoo'&&Number.isSafeInteger(stamp)&&stamp>=s.open&&stamp<=Math.min(received,s.close+1800))
       feedPrev=money(series.previous);
+    if(t.isolatedClose?.day===s.previous){
+      const value=isolatedPrice(t,s.previous);
+      const compared=positive(value)&&positive(feedPrev);
+      const ok=compared&&(feedPrev===value||Math.fround(value)===feedPrev);
+      return {close,previous:ok?value:null,conflict:compared&&!ok,confirmedPrevious:ok};
+    }
     const previous=cleanPrice(at(s.previous)??(last===s.day&&!t.quoteNote?(t.pair?t.pair[2]:t.prev):null));
     const compared=positive(previous)&&positive(feedPrev);
     const conflict=compared&&!agree(previous,feedPrev);
@@ -215,7 +234,7 @@ window.marketSessions=(()=>{
   // previous close is on the same basis as the last published daily quote.
   function regularPrice(t,s,data){
     const p=data?.summaries.regular?.last;
-    if(!p||p.phase!=='regular'||s.day<=t.quoteDay||s.previous!==t.quoteDay||held(t,s.previous,s.day)||
+    if(!p||t.isolatedClose||p.phase!=='regular'||s.day<=t.quoteDay||s.previous!==t.quoteDay||held(t,s.previous,s.day)||
       data.s!==s||!data.base.confirmedPrevious||data.base.conflict||!positive(data.base.previous)||!positive(t.close)||
       !agree(data.base.previous,t.close)||!positive(p.value)||!Number.isSafeInteger(p.ts)||
       p.ts<s.open||p.ts>s.close||p.ts===s.close&&!p.official)return null;
@@ -232,5 +251,5 @@ window.marketSessions=(()=>{
     }
     return lo===points.length||lo>0&&minute-points[lo-1].m<points[lo].m-minute?lo-1:lo;
   }
-  return {usable,calendar,latest,activity,previewDay,decode,confirmPreMarket,regularPrice,nearest,phases,labels,clock,agree};
+  return {usable,calendar,latest,activity,previewDay,isolatedPrice,decode,confirmPreMarket,regularPrice,nearest,phases,labels,clock,agree};
 })();

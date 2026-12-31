@@ -1,10 +1,11 @@
-"""Check exact exchange closes behind the cent-rounded preview bars."""
+"""Check two independent daily market files behind rounded preview closes."""
 from collections import Counter
 from decimal import Decimal, ROUND_HALF_UP
 import sqlite3
 
 import duckdb
 
+import close_review
 from daily_sources import market_file
 import daily_store as store
 from listing_continuity import SLBT
@@ -17,32 +18,76 @@ def _unique(book, keys):
     return {key for key in keys if counts[key[2:].replace("$", ".")] == 1}
 
 
-def _supported(local, exact, source):
+def _supported(local, exact, source, *, subdollars=False):
     value = Decimal(str(exact))
-    if value <= 0 or value != value.quantize(Decimal("0.000001")):
+    if not value.is_finite() or value <= 0 or value != value.quantize(Decimal("0.000001")):
         return False
     if local == exact:
         return True
+    # Keep the older, share-confirmed path reproducible. The additional
+    # price check uses three decimal places for sub-dollar Tencent quotes.
+    quantum = Decimal("0.001") if subdollars and value < 1 else Decimal("0.01")
     return (source in ("tencent_close", "tencent") and
-            Decimal(str(local)) == value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            Decimal(str(local)) == value.quantize(quantum, rounding=ROUND_HALF_UP))
 
 
-def _eligible(key, row, raw, previous, current, quote):
+def _eligible(key, row, raw, previous, current, quote, *, price_only=False):
     if not raw or not previous or not current:
         return False
     prior_price, prior_volume, prior_source = raw
     if (prior_price != row[3] or (prior_price, row[7]) == (previous.close, current.close)
-            or not _supported(prior_price, previous.close, prior_source)
-            or not _supported(row[7], current.close, row[9])):
+            or not _supported(prior_price, previous.close, prior_source, subdollars=price_only)
+            or not _supported(row[7], current.close, row[9], subdollars=price_only)):
         return False
-    # A zero or fractional share count cannot corroborate a traded close.
-    # Keep both the existing Nasdaq/local share test and an independent
-    # Nasdaq/market-file comparison, in the same direction, on the latest day.
+    # Each source must describe a trade. On the latest day Nasdaq must
+    # independently corroborate the market file's share count in both paths.
     if any(type(v) not in (float, int) or not (0 < v < 2**53) or int(v) != v
-           for v in (prior_volume, previous.volume, current.volume)):
+           for v in (prior_volume, previous.volume, current.volume, row[8])):
         return False
-    return (abs(previous.volume - prior_volume) <= 1
+    return ((price_only or abs(previous.volume - prior_volume) <= 1)
             and current.volume <= int(quote["volume"]) <= current.volume + 1)
+
+
+def _prior_price(key, row, raw, exact, review, prints):
+    # The feed may have acknowledged the unrounded price even when its
+    # original daily bar was saved to fewer decimals. Only a dated same-issue
+    # receipt for the actual observation is allowed to settle that check.
+    sid = row[0]
+    close, volume, source = raw
+    sources = ("tencent", "tencent_close", "marketparquet", "market_history")
+    if source not in sources or row[9] not in sources:
+        return False
+    if not any(preview_trail._agrees(prints, exact.day, key, sid, price, volume, price_only=True)
+               for price in (close, exact.close)):
+        return False
+    receipts = review.get("screenReceipts", {})
+    if key not in receipts:
+        return True
+    proof = receipts[key]
+    if not isinstance(proof, dict) or not proof.get("securityId"):
+        return False
+    if proof["securityId"] != sid or preview_trail.settled(proof, close, volume):
+        return True
+    if preview_trail.settled(proof, exact.close, exact.volume):
+        return True
+    dispute = review.get("nasdaqDisputes", {}).get(key)
+    return (review.get("conflictIds", {}).get(key) == sid
+            and isinstance(dispute, list) and len(dispute) == 2 and dispute[0] in (close, exact.close)
+            and type(dispute[1]) is int and dispute[1] > 0
+            and preview_trail.settled(proof, *dispute)
+            and proof.get("quote") == close_review.evidence_digest(dispute))
+
+
+def _tape_agrees(review, bar, sid):
+    """A retained CTA sale can refute a close even after a missing bar arrives."""
+    tape = review.get("cta", {})
+    if tape.get("day") != bar.day:
+        return True
+    sale = tape.get("regular", {}).get(bar.ticker)
+    if not sale or sale.get("securityId") != sid:
+        return True
+    size = Decimal(str(sale["volume"]))
+    return size.is_finite() and size > 0 and Decimal(str(sale["close"])) == Decimal(str(bar.close))
 
 
 def _anchors(db, snapshot, base, frozen):
@@ -68,7 +113,7 @@ def _anchors(db, snapshot, base, frozen):
     return {k: row for k, row in rows.items() if latest.get(k) == row}
 
 
-def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen):
+def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen, price_only=False):
     """Return exact prices for independent final validation. Never edit a bar."""
     if review.get("step") not in (3, 4) or review.get("market") != "ready" or not keys:
         return {}
@@ -77,25 +122,41 @@ def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen):
         paths = [folder / (d + ".parquet") for d in (base, day)]
         if not all(path.is_file() for path in paths):
             return {}
+        candidates = _unique(snapshot.issues, keys)
+        if not candidates:
+            return {}
+        previous = {b.ticker: b for b in market_file(paths[0], base, candidates)}
         with store.connect(snapshot.dbfile) as db:
             # The single-day path needs the same dated objections as a trail,
             # including those received after the preceding session's review.
-            prior, _, denied = preview_trail._edition(db, snapshot, root, base, review.get("checked", 0), base=True)
+            prior, checked, denied = preview_trail._edition(db, snapshot, root, base, review.get("checked", 0),
+                                                          base=True, price_only=price_only,
+                                                          market=previous if price_only else None)
+            if price_only:
+                prints = preview_trail._quotes(db, snapshot, root, base, denied)
             raw = _anchors(db, snapshot, base, frozen)
-        selected = _unique(snapshot.issues, _unique(prior, (keys - denied) & raw.keys()))
+        selected = _unique(prior, (previous.keys() - denied) & raw.keys())
         if not selected:
             return {}
-        previous, current = ({b.ticker: b for b in market_file(path, d, selected)}
-                             for path, d in zip(paths, (base, day), strict=True))
+        current = {b.ticker: b for b in market_file(paths[1], day, selected)}
         result = {}
         for key in sorted(selected):
             try:
                 if (key == SLBT.ticker and day == SLBT.effective or key not in prior
                         or ids.blocked(prior, key, base) or prior[key].sid != rows[key][0]
                         or not _eligible(key, rows[key], raw.get(key), previous.get(key),
-                                         current.get(key), quotes[key])):
+                                         current.get(key), quotes[key], price_only=price_only)):
                     continue
-                result[key] = previous[key].close, current[key].close
+                prices = previous[key].close, current[key].close
+                if price_only:
+                    sid = rows[key][0]
+                    if (not _prior_price(key, rows[key], raw[key], previous[key], checked, prints)
+                            or not _tape_agrees(checked, previous[key], sid)
+                            or not _tape_agrees(review, current[key], sid)):
+                        continue
+                    result[key] = (*prices, current[key].volume, raw[key][2])
+                else:
+                    result[key] = prices
             except (ValueError, ArithmeticError, KeyError, IndexError, AttributeError, TypeError):
                 continue
         return result

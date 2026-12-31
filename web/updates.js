@@ -135,22 +135,37 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('syncHint').textContent='检查与发布时间按当地时间显示，交易日按美东时间显示。';
     $('checkNow').lastElementChild.textContent='刷新网页行情';
   }
+  // Opening the frozen bars can invalidate a previously reported source.
+  let previewStatus;
+  function coverage(u){
+    const c=window.closingCoverage;
+    return c?.day===u.preview.day&&c?.revision&&c.revision===u.cloud?.revision?c:null;
+  }
+  function recount(){
+    if(!previewStatus)return;
+    const {preview,day,error}=previewStatus;
+    const {moves,sourceMoves,priceMoves=0,isolatedCloses}=coverage(previewStatus)||{};
+    const count=Number.isSafeInteger(moves)&&moves>0&&moves<=preview.stocks?
+      qty(moves)+' 只股票已核对 Nasdaq 涨跌。':'';
+    const raw=Number.isSafeInteger(sourceMoves)&&sourceMoves>0&&moves+sourceMoves<=preview.stocks?
+      qty(sourceMoves)+' 只按相邻两日源价计算涨跌。':'';
+    const prices=Number.isSafeInteger(priceMoves)&&priceMoves>0&&moves+sourceMoves+priceMoves<=preview.stocks?
+      qty(priceMoves)+' 只按两日市场原价核对 Nasdaq 涨跌，成交量沿用源日线。':'';
+    const single=Number.isSafeInteger(isolatedCloses)&&isolatedCloses>0?
+      '另有 '+qty(isolatedCloses)+' 只标为「仅收盘」，不计算涨跌，也不补画日 K。':'';
+    const note=count+prices+raw+single+'股票日 K 预览使用源行情。复权及更长周期截至 '+day;
+    $('syncNote').textContent=[error,note].filter(Boolean).join(' · ');
+  }
   function renderUpdate(u){
     const preview=u.preview;
+    previewStatus=preview?u:null;
     if(preview){
       // The official catalog is deliberately unchanged. Never reuse its counts,
       // gaps, verdicts or timestamps for the next day's raw close.
-      const loaded=window.closingCoverage;
-      const same=loaded?.day===preview.day&&!!loaded?.revision&&loaded.revision===u.cloud?.revision;
-      const stats=same?loaded.stats:null,review=stats?.review;
-      const count=same&&Number.isSafeInteger(loaded.moves)&&loaded.moves>0&&loaded.moves<=preview.stocks?
-        qty(loaded.moves)+' 只股票已核对 Nasdaq 涨跌。':'';
-      const raw=same&&Number.isSafeInteger(loaded.sourceMoves)&&loaded.sourceMoves>0&&
-        loaded.moves+loaded.sourceMoves<=preview.stocks?qty(loaded.sourceMoves)+' 只按相邻两日源价计算涨跌。':'';
+      const stats=coverage(u)?.stats,review=stats?.review;
       u={...u,...preview,review:{priorCloseOnly:symbols(review?.priorCloseOnly),conflicts:symbols(review?.conflicts)},
         backlog:0,missingSymbols:symbols(stats?.missingSymbols),gapReasons:stats?.gapReasons,
-        emptySymbols:symbols(stats?.emptySymbols),haltedSymbols:symbols(stats?.haltedSymbols),
-        message:count+raw+'股票日 K 预览使用源行情。复权及更长周期截至 '+u.day};
+        emptySymbols:symbols(stats?.emptySymbols),haltedSymbols:symbols(stats?.haltedSymbols)};
     }
     const busy=u.running||u.queued, state=busy?'loading':preview?'preview':u.phase;
     $('updates').dataset.phase=state;
@@ -166,7 +181,8 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
       $('updates').title=u.day+' 美东收盘 · '+(brief==='已终核'?'日线已核验 · 正式名单':brief)+' · 查看更新详情';
     }
     $('updates').dataset.verdict=brief;
-    $('syncNote').textContent=[u.error,u.message,u.backlog?'另有 '+u.backlog+' 个交易日待复查':''].filter(Boolean).join(' · ');
+    if(preview)recount();
+    else $('syncNote').textContent=[u.error,u.message,u.backlog?'另有 '+u.backlog+' 个交易日待复查':''].filter(Boolean).join(' · ');
     $('syncStocks').textContent=preview?qty(u.stocks)+' 可预览':qty(u.stocks)+' / '+qty(u.stockTotal);
     $('syncIndices').textContent=preview?qty(u.indices)+' 可预览':qty(u.indices)+' / '+qty(u.indexTotal);
     renderStages(u);
@@ -208,6 +224,7 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     return check({afterWrite:true});
   };
   function offline(){
+    previewStatus=null;
     $('updates').dataset.phase='error';$('updateState').textContent='服务离线';
     $('updates').dataset.verdict='离线';$('updates').title='未连上行情服务，显示上次行情';
     $('updated').textContent=($('updated').dateTime||'').slice(5)+' · 离线';
@@ -215,5 +232,5 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('checkNow').disabled=false;$('checkNow').lastElementChild.textContent='重新连接';
     userChecking=false;
   }
-  return {render:renderUpdate,offline};
+  return {render:renderUpdate,offline,recount};
 }

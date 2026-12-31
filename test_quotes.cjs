@@ -52,6 +52,72 @@ test('逐股预览校验净额、原列百分点与同一证券，单只错误�
   assert.equal(rounded.read(['issue-A',2000,2000,2000.01,.01,.00101,1]).pct,null);
 });
 
+test('单独核实的收盘只附在同一只股票，不改历史报价或跨缺口比较',()=>{
+  const {stock,packet}=closePreview(),key=stock.id,{day}=packet,sid=stock.securityId;
+  const last='2026-12-16',old={...stock,last,quoteDay:last,pair:[last,stock.close,22,22,''],
+    priorCloseDays:[packet.baseDay],pct:14};
+  const entry=[sid,day,5.04,'tencent_close'];
+  const read=(row=entry,extra={},t=old)=>view.closingItem(t,{...packet,rows:{},isolatedCloses:{[key]:row},...extra});
+  const shown=read(entry,{coverage:{review:{conflicts:[key]}}});
+  assert.deepEqual({...shown.isolatedClose},{day,close:5.04,source:'tencent_close',securityId:sid});
+  const {isolatedClose,...history}=shown;
+  assert.deepEqual(history,old);
+  assert.equal(old.isolatedClose,undefined);
+  const notice=read(entry,{pendingAdjustments:{[key]:[sid,[[day,'split']]]}});
+  assert.equal(notice.isolatedClose.close,5.04);
+  assert.match(view.adjustmentNote(notice),/拆合股待复权/);
+  for(const bad of [null,entry.slice(1),[...entry,1],['other',day,5.04,'tencent'],
+    [sid,last,5.04,'tencent'],[sid,day,5.04,'unknown'],
+    ...[null,'5.04',0,-1,NaN,Infinity,2**53,true].map(v=>[sid,day,v,'tencent'])])
+    assert.equal(read(bad),old);
+  for(const patch of [{identityIssue:'变更'},{securityId:'other'},{issueStart:day},
+    {priorCloseDays:[day]},{missingTradeDays:[day]}])
+    assert.equal(read(entry,{},{...old,...patch}).isolatedClose,undefined);
+  for(const coverage of [{missingSymbols:[key]},{emptySymbols:[key]},{haltedSymbols:[key]},
+    {review:{priorCloseOnly:[key]}},{review:{zeroPending:[key]}},{gapReasons:{zero:[key]}}])
+    assert.equal(read(entry,{coverage}),old);
+  for(const field of ['rows','moves','sourceMoves','preciseMoves','priceMoves'])
+    assert.equal(read(entry,{[field]:{[key]:null}}),old);
+  const full=read(entry,{rows:packet.rows},stock);
+  assert.equal(full.previewRow[4],24.85);assert.equal(full.isolatedClose,undefined);
+});
+
+test('双源确认的收盘价和缺日线可以并存，只有正量差异才标出量分歧',()=>{
+  const {stock,packet}=closePreview(),{id,securityId}=stock;
+  const entry=[securityId,packet.day,23.83,'paired_close'];
+  const coverage={missingSymbols:[id],emptySymbols:[],haltedSymbols:[],review:{priorCloseOnly:[],conflicts:[]},
+    gapReasons:{positive:[id]}};
+  const read=(extra={},record=entry)=>view.closingItem(stock,{...packet,rows:{},isolatedCloses:{[id]:record},
+    coverage:{...coverage,...extra}});
+  const shown=read();
+  assert.deepEqual({...shown.isolatedClose},{day:packet.day,close:23.83,source:'paired_close',securityId,volumeDispute:false});
+  assert.equal(shown.last,stock.last);assert.equal(shown.close,stock.close);assert.equal(shown.pair,stock.pair);
+  assert.equal(shown.previewMove,undefined);assert.equal(shown.previewRow,undefined);
+  assert.equal(read({gapReasons:{conflict:[id]}}).isolatedClose.volumeDispute,true);
+  for(const extra of [{missingSymbols:[]},{emptySymbols:[id]},{haltedSymbols:[id]},
+    {review:{priorCloseOnly:[id],conflicts:[]}},{review:{priorCloseOnly:[],conflicts:[id]}},
+    {review:null},{gapReasons:null},{gapReasons:{positive:[id],conflict:[id]}},
+    {gapReasons:{positive:[id],zero:[id]}},{gapReasons:{positive:id}},{gapReasons:{rejected:[id]}}])
+    assert.equal(read(extra),stock);
+  for(const record of [[securityId,packet.day,23.83,'tencent_close'],['wrong',packet.day,23.83,'paired_close'],
+    [securityId,packet.baseDay,23.83,'paired_close'],[securityId,packet.day,0,'paired_close']])
+    assert.equal(read({},record),stock);
+});
+
+test('多日包仅接收末日独立收盘，旧日及指数不补线',()=>{
+  const {stock,index,other,packet,hours}=trailFixture();
+  for(const step of [...packet.trail,packet])delete step.rows[other.id];
+  const row=[other.securityId,packet.day,18,'marketparquet'];
+  packet.isolatedCloses={[other.id]:row,[index.id]:[null,packet.day,18,'tencent']};
+  const read=view.closingSeries(packet,hours);
+  assert.equal(read(other).isolatedClose.close,18);
+  assert.equal(read(other).previewRows,undefined);
+  assert.equal(read(stock).pct,10);
+  assert.equal(read(index).isolatedClose,undefined);
+  row[1]=packet.trail.at(-1).day;
+  assert.equal(read(other),other);
+});
+
 test('仅同一股、确已生效且尚未纳入正式账本的事项显示待复权',()=>{
   const {stock,packet}=closePreview(),key=stock.id,{securityId:sid}=stock,day=packet.day;
   const read=entry=>view.closingItem(stock,{...packet,pendingAdjustments:{[key]:entry}});
@@ -168,6 +234,59 @@ test('精确比较必须独立通过校验，不能容差近似、覆盖普通�
   view.compare(onlyPrior,[[stock.last,10,10,10,10,100,'marketparquet'],onlyPrior.previewRow],'source');
   assert.equal(onlyPrior.pct,null);
   assert.equal(onlyPrior.previewMove,null);
+});
+
+test('两日价格核对按每个原价单独确定小数位，保留旧精确涨跌口径和源价量',()=>{
+  for(const [base,prior,close,exact,ok] of [
+    [.396,.3955,.397,.3965,true],[.396,.3955,.396,.3955,true],
+    [.396,.3955,.395,.395499,true],[1,.9995,1.01,1.005,true],
+    [.395,.3955,.397,.3965,false],[.396,.3955,.395,.3955,false],
+    [.4,.3955,.397,.3965,false],[.396,.3955,1,1.005,false],
+    [.396,.3955001,.397,.3965,false],[.396,.396,.397,.397,false]
+  ]){
+    const {stock,packet,precise}=closePreview({prior:base,close}),key=stock.id;
+    const diff=exact-prior,pct=Number((diff/prior*100).toFixed(3));
+    const move=[stock.securityId,base,prior,exact,diff,pct,1,stock.last,'tencent'];
+    packet.priceMoves={[key]:move};
+    const t=view.closingItem(stock,packet);
+    assert.equal(t.pct,ok?pct:null,move.join(','));
+    assert.equal(t.previewRow[4],close);
+    assert.equal(t.previewRow[5],25);
+    if(!ok)continue;
+    assert.equal(t.previewMove.priceOnly,true);
+    assert.equal(t.previewMove.exactClose,exact);
+    assert.equal(t.previewMove.feed,'Nasdaq');
+    assert.equal(t.pair[2],null);assert.equal(t.pair[3],null);
+    const raw=[stock.last,base,base,base,base,80,'tencent'];
+    view.compare(t,[raw,t.previewRow],'source');
+    assert.equal(t.pct,pct);
+    view.compare(t,[[...raw.slice(0,6),'market_history'],t.previewRow],'source');
+    assert.equal(t.pct,null);
+    delete packet.priceMoves;
+    if(base===.396)assert.equal(precise(move.slice(0,7)).pct,null);
+  }
+});
+
+test('两日核价拒绝混用数据、来源冲突、错误精度和跨合股日涨跌',()=>{
+  const {stock,packet}=closePreview({prior:.396,close:.397}),id=stock.id;
+  const move=[stock.securityId,.396,.3955,.397,.0015,.379,1,stock.last,'tencent'];
+  const read=(row=move,extra={})=>view.closingItem(stock,{...packet,priceMoves:{[id]:row},...extra});
+  packet.rows[id][9]='marketparquet';
+  assert.equal(read().pct,.379);
+  for(const [i,value] of [[0,'old'],[1,.395],[2,.396],[3,.3971],[4,.0016],[5,.38],
+    [6,20],[7,'2026-12-28'],[8,'unknown'],[8,'market_history'],[8,'cta_nyse']]){
+    const bad=[...move];bad[i]=value;
+    assert.equal(read(bad).pct,null);
+  }
+  for(const bad of [null,move.slice(0,7),[...move,1]])assert.equal(read(bad).pct,null);
+  for(const field of ['moves','preciseMoves','sourceMoves','isolatedCloses'])
+    assert.equal(read(move,{[field]:{[id]:null}}).pct,null);
+  const raw=[stock.securityId,stock.last,.396,packet.day,.397];
+  assert.equal(read(null,{sourceMoves:{[id]:raw}}).pct,null);
+  const pendingAdjustments={[id]:[stock.securityId,[[packet.day,'split']]]};
+  assert.equal(read(move,{pendingAdjustments}).pct,null);
+  const split=closePreview({id:'s:SLBT',prior:.396,close:.397});
+  assert.equal(view.closingItem(split.stock,{...split.packet,priceMoves:{'s:SLBT':move}}).pct,null);
 });
 
 test('仅 SLBT 指定的连续交易日可用合股后比较价，原始 K 线和正式基准不变',()=>{
@@ -303,6 +422,21 @@ test('多日精确涨跌只取最后相邻两日，已知的上日价差也必�
   packet.trail[1].rows[other.id][9]='marketparquet';
   assert.equal(read().pct,null);
   assert.equal(view.closingSeries(packet,hours)(stock).pct,10);
+});
+
+test('两日价格核对只读取多日预览末对的日期、来源和价格',()=>{
+  const {other,packet,hours}=trailFixture(),id=other.id,last=packet.trail.at(-1);
+  const row=['issue-B',11,11.001,12.1011,1.1001,10,1,last.day,'tencent'];
+  const read=()=>view.closingSeries(packet,hours)(other);
+  last.priceMoves={[id]:row};
+  assert.equal(read().pct,null);
+  packet.priceMoves=last.priceMoves;
+  assert.equal(read().pct,10);
+  row[7]=packet.baseDay;assert.equal(read().pct,null);
+  row[7]=last.day;row[8]='tencent_close';assert.equal(read().pct,null);
+  row[8]='tencent';
+  packet.sourceMoves={[id]:['issue-B',last.day,11,packet.day,12.1]};
+  assert.equal(read().pct,null);
 });
 
 test('任一交易日缺行、错误标识、价量或前日锚只撤销该证券全部预览',()=>{

@@ -142,7 +142,8 @@ def history_release(day):
 class SessionPlan:
     """Delivery receipts for one session. Never use 'latest day' as a global success marker."""
 
-    def __init__(self, owner, db, day, close, now, previous, *, checkpoint=False, finalizing=False):
+    def __init__(self, owner, db, day, close, now, previous, *, checkpoint=False, finalizing=False,
+                 resume_stocks=False):
         self.db = db
         self.owner = owner
         self.day, self.close, self.now = day, close, now
@@ -154,6 +155,7 @@ class SessionPlan:
         self.added = 0
         self.checkpoint = checkpoint
         self.finalizing = finalizing
+        self.resume_stocks = resume_stocks
         self.references = []
         self.universe = owner.universe
         self.missing = owner.gaps(db, day)
@@ -283,7 +285,7 @@ class SessionPlan:
                     and self.owner.first_seen.get(k, "") <= self.day}
         # A successful file can predate a reviewed identity or a newly listed
         # symbol. Reuse the full mapping, even during a quote retry cooldown.
-        request_file = audit or (targets == eligible and self.attempt == 1)
+        request_file = audit or (targets == eligible and (self.attempt == 1 or self.resume_stocks))
         if eligible and (request_file or cached):
             try:
                 self.references = close_review.references(
@@ -539,7 +541,7 @@ class SessionPlan:
                     self.save(rows)
                     self.index_result(key, "备用指数")
 
-    def finish(self):
+    def finish(self, *, deferred=None):
         # Store the final outcome per index only after all providers ran.
         # The marker is diagnostic. The normal session retry controls timing.
         checked = self.index_checks.keys() & self.missing
@@ -556,6 +558,11 @@ class SessionPlan:
             self.db, self.day, self.owner.identities, root=self.owner.data_root / "screening")
         no_trade = len((empty | halted) & self.missing)
         count = len(self.missing) - no_trade
+        if deferred:
+            # Completing the stock half of a blocked pass is not a new index
+            # attempt. Preserve the other half's errors and retry deadline.
+            self.attempt = deferred["attempts"]
+            self.issues.update(INDEX_FEEDS.intersection(deferred["message"].split("、")))
         message = "、".join(sorted(self.issues)) if count else ""
         retry = None
         if self.missing:
@@ -567,7 +574,11 @@ class SessionPlan:
             # prints arrive. The next close restores the historical backoff.
             if any(self.priority_gap(k) for k in self.missing):
                 retry = self.stamp + min(1800, delay)
+            if deferred and deferred["retry"]:
+                retry = min(retry or deferred["retry"], deferred["retry"])
         with self.db:
+            if self.resume_stocks:
+                self.db.execute("DELETE FROM metadata WHERE name='directory_pending' AND value=?", (self.day,))
             self.db.execute(
                 "INSERT OR REPLACE INTO runs VALUES(?,?,?,?,?,?)",
                 (self.day, self.attempt, self.stamp, retry, message, self.added),
@@ -723,7 +734,8 @@ class DailyUpdater:
         self.identity_day, self.identities = identities.directory(self.path)
         self.identity_missing = self.full_directory and self.identity_day < day
         self._apply_directory()
-        if metadata(db, "directory_day") >= day and not self.identity_missing:
+        completed = metadata(db, "directory_day")
+        if completed >= day and not self.identity_missing:
             return
         if not checkpoint and int(metadata(db, "directory_retry", "0")) > stamp:
             self.directory_error = True
@@ -766,7 +778,18 @@ class DailyUpdater:
                     db.execute("UPDATE runs SET retry=? WHERE day=?", (stamp, day))
                 LOG.info("交易所目录新增 %d 个代码", len(new))
             self._apply_directory()
-            remember(db, "directory_day", day)
+            # The session timer can already be hours into index retries while
+            # no stock could be requested. Commit the handoff with the directory
+            # receipt so a restart still runs the first eligible stock pass.
+            receipts = [("directory_day", day)]
+            if self.full_directory and completed < day and db.execute("""
+                SELECT 1 FROM runs r WHERE r.day=?
+                  AND NOT EXISTS(SELECT 1 FROM bars WHERE day=r.day AND ticker LIKE 's:%')
+                  AND NOT EXISTS(SELECT 1 FROM checked WHERE day=r.day AND ticker LIKE 's:%')
+            """, (day,)).fetchone():
+                receipts.append(("directory_pending", day))
+            with db:
+                db.executemany("INSERT OR REPLACE INTO metadata VALUES(?,?)", receipts)
         except ISSUES:
             self.directory_error = True
             self.identity_missing = self.full_directory
@@ -929,10 +952,14 @@ class DailyUpdater:
                         not review.get("market") or
                         (review["market"] == "waiting" and (advance or stamp >= review["retry"])))
                     self.new_listings(db, client, latest, stamp, checkpoint=advance)
+                    resume_stocks = (self.full_directory and self.identity_day == latest
+                                     and not self.directory_error and not self.identity_missing
+                                     and metadata(db, "directory_pending") == latest)
                     self.show(stockTotal=len(self.universe["s"]))
                     runs = {r["day"]: r for r in db.execute("SELECT * FROM runs")}
                     plans = []
                     current_plan = None
+                    deferred = None
                     oldest = recovery_start(stamp)
                     for day, close in reversed(schedule.items()):
                         previous = runs.get(day)
@@ -943,12 +970,15 @@ class DailyUpdater:
                             if not (force and (day == latest or retry)) and (
                                 not retry or retry > now.timestamp()
                             ):
-                                if day == latest and step == 2 and now >= close + timedelta(hours=6):
-                                    # Keep the regular session's cooldown intact. Only
-                                    # revisit partial quotes with a bound closing trade.
-                                    late = SessionPlan(self, db, day, close, now, previous)
-                                    late.stock_history(client, latest, late_only=True)
-                                continue
+                                if day == latest and resume_stocks:
+                                    deferred = previous
+                                else:
+                                    if day == latest and step == 2 and now >= close + timedelta(hours=6):
+                                        # Keep the regular session's cooldown intact. Only
+                                        # revisit partial quotes with a bound closing trade.
+                                        late = SessionPlan(self, db, day, close, now, previous)
+                                        late.stock_history(client, latest, late_only=True)
+                                    continue
                         if (not force and previous and day < oldest and day != latest
                                 and previous["attempts"] >= 8 and previous["message"]
                                 and set(previous["message"].split("、")) <= INDIVIDUAL_FEEDS):
@@ -961,16 +991,19 @@ class DailyUpdater:
                                     db.execute("UPDATE runs SET retry=NULL WHERE day=?", (day,))
                                 continue
                         p = SessionPlan(self, db, day, close, now, previous, checkpoint=checkpoint,
-                                        finalizing=day == latest and step == 4)
+                                        finalizing=day == latest and step == 4,
+                                        resume_stocks=day == latest and resume_stocks)
                         if day == latest:
                             current_plan = p
                         if p.missing or check_file:
                             plans.append(p)
-                        elif not previous or previous["retry"]:
+                        elif not previous or previous["retry"] or p.resume_stocks:
                             p.finish()
                     # A full vendor table can still contain carried-forward prices.
                     # Retry the dated check even if no symbol needs a new row.
                     if current_plan and step >= 3:
+                        if resume_stocks and review.get("market") == "waiting":
+                            audit = True
                         cta_review.check(current_plan, client, review, step)
                     if step == 4:
                         attempt = market_recovery.due(self, db, client, latest, review, stamp)
@@ -980,14 +1013,17 @@ class DailyUpdater:
                             probe = current_plan or SessionPlan(
                                 self, db, latest, schedule[latest], now, runs.get(latest), finalizing=True)
                             market_recovery.supplement(probe, client, review, attempt)
+                    index_plans = []
                     for p in plans:
                         self.show(phase="loading", message=f"{p.day} · 检查股票和指数")
                         p.stocks(client, latest, audit=audit and p.day == latest,
                                  next_check=times[step] if step < len(times) else None)
-                        p.indices(client)
+                        if not deferred or p is not current_plan:
+                            index_plans.append(p)
+                            p.indices(client)
                     if plans:
                         self.show(message="正在核对指数发布情况")
-                        index_files(plans, client, db, latest)
+                        index_files(index_plans, client, db, latest)
                         self.refresh(True)
                     for p in plans:
                         self.show(message=f"{p.day} · 核对缺失的个股日线")
@@ -1005,7 +1041,7 @@ class DailyUpdater:
                         self.review_day(db, latest, step, review, stamp, audit, current_plan, client,
                                         live=True)
                         if current_plan in plans:
-                            current_plan.finish()
+                            current_plan.finish(deferred=deferred)
                     self.report(db, latest, next_close, now, client.attempts, times, review,
                                 schedule=schedule, daily_retry=daily_retry)
             if self.after_close and times:

@@ -438,12 +438,23 @@ def _preview_quotes(root, snapshot, day):
     return volume_review.confirmed_quotes(snapshot, day, quotes)
 
 
-def _prior_comparisons(payload):
-    """Strip only the additive, display-only evidence introduced after preciseMoves."""
+def _without_price_checks(payload):
+    """Reconstruct the generation that already published per-stock moves and actions."""
     packet = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    packet.pop("isolatedCloses", None)
+    packet.pop("priceMoves", None)
+    return packet
+
+
+def _without_source_moves(packet):
     packet.pop("pendingAdjustments", None)
     packet.pop("sourceMoves", None)
     return packet
+
+
+def _prior_comparisons(payload):
+    """Strip only the additive, display-only evidence introduced after preciseMoves."""
+    return _without_source_moves(_without_price_checks(payload))
 
 
 def _previous_packet(payload, when_issued):
@@ -468,16 +479,20 @@ def _same_original_moves(snapshot, root, preview, active, payload, status):
     """
     if preview["stocks"] != active.get("stocks"):
         return False
-    packet = _prior_comparisons(payload)
+    packet = _without_price_checks(payload)
 
     def matches():
         original = blocks.frame({"bars": blocks.pack(encode(packet))})
         return dict(preview, digest=blocks.digest(original)) == active
 
-    # A chain can be enriched without changing any original row, move,
-    # diagnostic or timestamp. Earlier migrations predate multi-day previews.
+    # Try each complete historic layout. Never strip just one of the two
+    # fields shipped together or replace an existing isolated closing price.
     if matches():
         return True
+    if "pendingAdjustments" in packet or "sourceMoves" in packet:
+        _without_source_moves(packet)
+        if matches():
+            return True
     if preview.get("trail"):
         return False
     packet.pop("preciseMoves", None)
