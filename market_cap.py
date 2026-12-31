@@ -22,7 +22,7 @@ import requests
 
 import close_review
 import daily_store as store
-from daily_sources import ET, slbt_class_conflict
+from daily_sources import ET, slbt_class_conflict, unique_fields
 from market_sessions import calendar, session_close
 import screen_data
 import security_master
@@ -130,8 +130,8 @@ def _asof(value):
     return (stamp.astimezone(ET) if stamp.tzinfo else stamp).date().isoformat()
 
 
-def _feed(payload, day):
-    result = json.loads(payload)
+def _feed(payload, day, *, exact=False):
+    result = json.loads(payload, object_pairs_hook=unique_fields, parse_float=Decimal) if exact else json.loads(payload)
     if result["status"]["rCode"] != 200:
         raise ValueError("Nasdaq 市值批次状态异常")
     data = result["data"]
@@ -182,7 +182,9 @@ def _latest(moment):
 def _fetch_window(moment, day):
     """Do not mistake an intraday screener for the preceding session's close."""
     local = moment.astimezone(ET)
-    _, latest, next_ready = calendar(local.date().isoformat(), moment)
+    # Reuse the same cached exchange calendar while validating many historical
+    # receipts. calendar() includes the previous December around New Year.
+    _, latest, next_ready = calendar(f"{local.year:04d}-01-01", moment)
     in_session = (next_ready.astimezone(ET).date() == local.date() and local.time() >= time(9, 30))
     return latest == day and not in_session
 
@@ -511,8 +513,8 @@ def _save_source(snapshot, batch, validated):
     screen_data.save_json(path, batch)
 
 
-def _listed_closes(payload, day, directory):
-    _, rows = _feed(payload, day)
+def _listed_closes(payload, day, directory, *, exact=False):
+    _, rows = _feed(payload, day, exact=exact)
     prices = {}
     for symbol, row in rows.items():
         key = "s:" + symbol
@@ -521,7 +523,15 @@ def _listed_closes(payload, day, directory):
                 or not _same_listing(name, row["name"])
                 or not str(row["lastsale"]).strip().startswith("$")):
             continue
+        if exact:
+            # Late amendments need positive evidence for every share-class
+            # qualifier. A currency-denominated field cannot be a share count.
+            if (CLASS.findall(name.casefold()) != CLASS.findall(row["name"].casefold())
+                    or not re.fullmatch(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.0+)?", str(row["volume"]).strip())):
+                continue
         price, volume = _amount(row["lastsale"]), _amount(row["volume"])
+        if exact and price and Decimal(str(float(price))) != price:
+            continue
         if price and volume and int(volume) == volume:
             prices[key] = (float(price), int(volume))
     return prices
@@ -626,12 +636,14 @@ def _pending_batch(folder, day, identity, revision):
         return None
 
 
-def pending_objections(folder, day, directory, identity, revision):
+def pending_objections(folder, day, directory, identity, revision, *, since=None):
     """Veto only. The proposed revision must not help qualify a batch that disagrees with it."""
     pending = _pending_batch(folder, day, identity, revision + 1)
     if not pending:
         return {}
-    _, payload = pending
+    batch, payload = pending
+    if since is not None and datetime.fromisoformat(batch["captured"]).timestamp() < since:
+        return {}
     return _listed_closes(payload, day, directory)
 
 

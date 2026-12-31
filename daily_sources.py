@@ -2,6 +2,7 @@
 
 import csv
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from email.utils import format_datetime, parsedate_to_datetime
 import json
 import logging
@@ -271,26 +272,51 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=N
     return [b for b in bars if b.ticker not in rejected], empty.difference(rejected, (b.ticker for b in bars))
 
 
-def parse_kline(data, key, code, day, *, issue=None):
+def _listing_quote(listing, key, code, day, issue):
     index = key.startswith("i:")
-    listing = data["data"].get("us" + code)
     if not isinstance(listing, dict) or not isinstance(listing.get("qt"), dict):
-        return []
+        return None
     qt = listing["qt"].get("us" + code)
     if not isinstance(qt, list) or len(qt) < 3 or qt[2] != ("." + code if index else code):
-        return []
+        return None
     if not index:
         symbol, _, suffix = code.rpartition(".")
         if (symbol != qq_code(key) or suffix not in SUFFIX.values()
                 or len(qt) < 57 or qt[35] != "USD" or qt[56] != "GP"):
-            return []
+            return None
         # qt may describe a newer close. Use its listing metadata only.
         if issue is not None:
             names = qt[1], qt[46]
             if (not all(isinstance(s, str) and quote_matches(issue, day, key, symbol, suffix, s)
                         for s in names)
                     or not any(s.strip() and not re.search(r"[\u3400-\u9fff]", s) for s in names)):
-                return []
+                return None
+    return qt
+
+
+def exact_value(value, expected):
+    """Do not let floating-point conversion erase a fractional share or price difference."""
+    text = str(value)
+    return bool(len(text) <= 36 and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text)
+                and Decimal(text) == Decimal(str(expected)))
+
+
+def parse_kline(data, key, code, day, *, issue=None, current=None, raw=False):
+    listing = data["data"].get("us" + code)
+    qt = _listing_quote(listing, key, code, day, issue)
+    if current is not None:
+        # Only the live recheck requires a same-session qt. The raw
+        # endpoint can repeat the closing price in an otherwise empty
+        # open/high/low triple. A real range would contradict a flat row.
+        if (not qt or not issue or qt[30] != current["time"]
+                or qt[6] != qt[36] or str(current["volume"]) != qt[6]
+                or not exact_value(qt[3], current["price"])
+                or not all(re.fullmatch(r"0(?:\.0+)?", qt[i]) for i in (33, 34))
+                or not (re.fullmatch(r"0(?:\.0+)?", qt[5]) or raw and qt[5] == qt[3])):
+            raise ValueError("日线附带报价与补报收盘凭据不一致")
+    if not qt:
+        return []
+    index = key.startswith("i:")
     # day is the original series even when another, adjusted series is present.
     # Never substitute qfqday/hfqday, a neighbouring day or a duplicate row.
     series = listing.get("day")
@@ -300,6 +326,9 @@ def parse_kline(data, key, code, day, *, issue=None):
     if len(rows) != 1 or len(rows[0]) < 6 or any(isinstance(v, bool) for v in rows[0][1:6]):
         return []
     d, o, c, h, l, v = rows[0][:6]
+    if current is not None and (not exact_value(v, current["volume"])
+                                or not all(exact_value(p, current["price"]) for p in (o, c, h, l))):
+        raise ValueError("未复权日线与补报收盘价量不一致")
     bar = make_bar(key, d, o, h, l, c, None if index else v, "tencent")
     if not bar or (not index and (not bar.volume or not bar.volume.is_integer())):
         return []
@@ -372,16 +401,15 @@ def mh_code(ticker):
     return symbol.replace("$", ".PR")
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("重复字段")
+    return fields
+
+
 def parse_mh(data, key, day, *, strict=False):
     """A one-day query can return an empty session or a single original daily bar."""
-    from decimal import Decimal, InvalidOperation
-
-    def unique_fields(pairs):
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ValueError("重复字段")
-        return fields
-
     try:
         lines = [line for line in data.splitlines() if line.strip()]
         if not lines:
@@ -443,6 +471,7 @@ class Feeds:
         self.blocked = set()
         self.closing_batches = []
         self.rejected_quotes = set()
+        self.refused_lines = {}
         self.unanswered_quotes = set()
         self.rejected_daily = set()
 
@@ -566,13 +595,22 @@ class Feeds:
                               archived=archived, unanswered=self.unanswered_quotes)
         # Never replace the archived counterexample with the rejected line.
         # Keep the rest of the batch and the per-key veto for this pass.
-        refused = {("v_us" + code).encode() for code, key in mapping.items() if key in self.rejected_quotes}
+        refused = {("v_us" + code).encode(): key for code, key in mapping.items() if key in self.rejected_quotes}
         if refused:
-            data = b"\n".join(line for line in data.splitlines() if line.partition(b'="')[0] not in refused)
+            accepted = []
+            for line in data.splitlines():
+                key = refused.get(line.partition(b'="')[0])
+                if key:
+                    # Keep vetoes separate from the batches passed to the
+                    # screener. A later cross-check must see every conflict.
+                    self.refused_lines.setdefault(key, []).append(line)
+                else:
+                    accepted.append(line)
+            data = b"\n".join(accepted)
         self.closing_batches.append(data)
         return result
 
-    def kline(self, key, day, exchange=None, *, raw=False, issue=None):
+    def kline(self, key, day, exchange=None, *, raw=False, issue=None, current=None):
         self.rejected_daily.clear()
         code = CNYES.get(key[2:]) if key.startswith("i:") else qq_code(key)
         if not code or "+" in code or code.endswith(".U"):
@@ -591,8 +629,20 @@ class Feeds:
         url = (f"https://web.ifzq.gtimg.cn/appstock/app/{route}?"
                f"param=us{quote(code)},day,{day},{end},{count},{mode}")
         data, _ = self.get("腾讯日线", url)
+        if current is not None and not data:
+            raise Unavailable("日线补报核对缺少当日应答")
         if not data:
             return []
+        if current is not None:
+            reply = json.loads(data, object_pairs_hook=unique_fields, parse_float=Decimal)
+            if (not isinstance(reply, dict) or type(reply.get("code")) is not int or reply["code"] != 0
+                    or not isinstance(reply.get("data"), dict)):
+                raise Unavailable("日线补报核对应答不完整")
+            bars = parse_kline(reply, key, code, day, issue=issue, current=current, raw=raw)
+            listing = reply["data"]["us" + code]
+            if not bars and listing.get("day", []) != []:
+                raise ValueError("补报核对发现不可用的原始日线")
+            return bars
         reply = json.loads(data)
         if not isinstance(reply, dict) or not isinstance(reply.get("data"), dict):
             return []

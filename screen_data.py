@@ -194,13 +194,17 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
     saved = read_json(path, {})
     records = {s: r for s, r in saved.items() if r.get("asof") == day}
     def merge(incoming):
-        # Fallback quotes can finish out of order. An older print for the same
-        # security must never overwrite a newer closing observation.
+        # Do not rewrite the first bound trade with an equal-time correction.
+        # A positive print can still replace an earlier zero at that timestamp.
         for symbol, entry in bind(incoming).items():
             prior = records.get(symbol, {})
-            if (prior.get("securityId") == entry.get("securityId") and
-                    prior.get("time", "") > entry.get("time", "")):
-                continue
+            if prior.get("securityId") == entry.get("securityId"):
+                stamp = prior.get("time")
+                if isinstance(stamp, str) and stamp > entry["time"]:
+                    continue
+                if (stamp == entry["time"] and entry.get("securityId") and valid_print(prior, day)
+                        and not (prior["volume"] == 0 < entry["volume"])):
+                    continue
             records[symbol] = entry
     # A cached value can predate a collision at the vendor. Never reuse it
     # after the exchange starts listing a second possible owner of that code.

@@ -8,6 +8,7 @@ import close_review
 import closing_proof
 import daily_store as store
 from daily_sources import SUFFIX, Unavailable, parse_quotes, qq_code
+import late_print
 import market_cap
 from market_sessions import session_close
 from quote_identity import valid_print
@@ -207,11 +208,17 @@ def _save(owner, db, before, proofs):
 
 def confirmed_quotes(snapshot, day, quotes):
     """Rebind only the exact early observation. An unrelated price or print still vetoes."""
-    revision = getattr(snapshot, "volume_revision", 0)
-    if not revision or not quotes:
+    path = getattr(snapshot, "dbfile", None)
+    if not path or not path.is_file() or not getattr(snapshot, "version", 0):
         return quotes
-    result = quotes.copy()
-    with store.connect(snapshot.dbfile) as db:
+    revision = getattr(snapshot, "volume_revision", 0)
+    with store.connect(path) as db:
+        # A delayed first bar is bound to its append sequence, even if the
+        # separate volume-only correction counter has never advanced.
+        quotes = late_print.project(db, snapshot, day, quotes)
+        if not revision or not quotes:
+            return quotes
+        result = quotes.copy()
         table = store.observed_bars(db, snapshot.issues, revision)
         for key, sid, price, initial, final, proof in db.execute(f"""
                 SELECT v.ticker,v.sid,v.price,v.original,v.confirmed,v.proof

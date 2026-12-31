@@ -15,6 +15,7 @@ from corporate_actions import ledger_files
 import close_review
 from close_review import retained_print
 import daily_store as store
+import late_print
 import market_cap
 from market_sessions import sessions
 import point_in_time as history
@@ -194,15 +195,21 @@ def _prior_quotes(root, day):
 def _evidence_signature(snapshot, root, day):
     quotes = [(p.stem, store.file_hash(p)) for p in _prior_quotes(root, day)]
     receipts = None
-    if snapshot.dbfile.is_file() and getattr(snapshot, "directory_day", "") == day:
+    corrections = []
+    if snapshot.dbfile.is_file():
         with store.connect(snapshot.dbfile) as db:
-            receipts = (session_evidence.empty_receipts(db, day),
-                        sorted(session_evidence.confirmed(db, day, snapshot.issues)))
+            corrections = late_print.signature(db, snapshot, day)
+            if getattr(snapshot, "directory_day", "") == day:
+                receipts = (session_evidence.empty_receipts(db, day),
+                            sorted(session_evidence.confirmed(db, day, snapshot.issues)))
     acknowledgements = {}
     reviews = list(_dated_reviews(snapshot, day, acknowledgements))
     late = [(p.stem, _late_digest(p, store.file_hash(p)), close_review.evidence_digest(acknowledgements.get(p.stem, {})))
             for p in _prior_late(root, day)]
-    return history.checksum([reviews, quotes, receipts, late])
+    inputs = [reviews, quotes, receipts, late]
+    if corrections:
+        inputs.append(close_review.evidence_digest(corrections))
+    return history.checksum(inputs)
 
 
 def disputed_inputs(snapshot, root, pool, dates, x, t, cuts, *, prior_days=None):
@@ -344,7 +351,7 @@ def screen_identity(snapshot, root=HOME, source=INPUT):
         "screener", "screen_inputs", "daily_store", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
         "tencent_caps", "daily_sources",
         "security_master", "listing_continuity", "price_basis", "point_in_time", "close_review", "volume_review", "closing_proof",
-        "verify_screen", "universe",
+        "late_print", "verify_screen", "universe",
         "market_sessions", "session_evidence", "cta_review", "cta_summary", "screen_publication", "screen_review",
         "zero_review", "strategy_modes",
         "quote_identity", "verify_rules")]

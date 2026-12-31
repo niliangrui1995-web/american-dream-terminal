@@ -22,6 +22,7 @@ import security_master as ids
 
 LOG = logging.getLogger("daily")
 NS = "{http://www.nasdaqtrader.com/}"
+RAW_LIMIT = 32
 
 # Dated T12 label pairs in the Nasdaq Trader halt RSS and nasdaqtraded.txt.
 # These labels omit or change an issuer/class term. Never reuse the exception
@@ -423,9 +424,11 @@ def reconcile(plan, client, *, raw_only=False):
     receipt = close_review.read(db, day).get("cta", {}) if eligible & due else {}
     approved = {k for k in eligible & due if prints[k]["price"] == references[k][0]
                 and cta_review.matches_carried(receipt, day, k, book[k], *references[k])}
-    for key in sorted((eligible & plan.want("raw")) | approved)[:32]:
+    attempts = 0
+    for key in sorted((eligible & plan.want("raw")) | approved)[:RAW_LIMIT]:
         if "腾讯日线" in client.blocked:
             break
+        attempts += 1
         try:
             options = {"issue": book[key]} if isinstance(client, Feeds) else {}
             rows = client.kline(key, day, book[key].exchange_code, raw=True, **options)
@@ -457,3 +460,4 @@ def reconcile(plan, client, *, raw_only=False):
             plan._append(rows, check_hold)
         else:
             plan.save(rows)
+    return attempts

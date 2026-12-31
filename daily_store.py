@@ -372,11 +372,11 @@ def append(db, target, candidates, missing, *, book=None, before_commit=None):
             ],
         )
         count = result.rowcount
-        db.executemany("DELETE FROM checked WHERE day=? AND ticker=?", [(target, key) for key in clean])
         if before_commit is not None:
-            # Persist the evidence in this transaction, before any observer
-            # can see a bar or the deletion of the gap receipts.
+            # Re-read the latest objections while holding the write lock.
+            # The evidence, bar and retirement of gap receipts commit together.
             before_commit(db, count)
+        db.executemany("DELETE FROM checked WHERE day=? AND ticker=?", [(target, key) for key in clean])
     missing.difference_update(clean)
     return count
 

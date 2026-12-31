@@ -14,6 +14,7 @@ import duckdb
 
 import close_review
 import cta_review
+import late_print
 import market_cap
 from daily_sources import CBOE, CNYES, KAGGLE, ET, Feeds, Paused, Unavailable, fetch_ciks, mh_code, qq_code
 import daily_store as store
@@ -1175,7 +1176,9 @@ class DailyUpdater:
                     plan.missing.intersection_update(self.gaps(db, day))
                     if step >= 3 and refs and plan.missing:
                         before = plan.added
-                        session_evidence.reconcile(plan, client)
+                        attempts = session_evidence.reconcile(plan, client) or 0
+                        if (audit or final) and plan.missing:
+                            late_print.reconcile(plan, client, refs, session_evidence.RAW_LIMIT - attempts)
                         added = plan.added - before
                 repaired = zero_review.reconcile(self, db, day, review, client, stamp)
                 if repaired or added:
