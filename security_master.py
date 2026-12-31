@@ -114,13 +114,23 @@ def verified_ads(key, issue, day):
 
 
 def parse_sec(blob):
-    data = json.loads(blob)
-    if data.get("fields") != ["cik", "name", "ticker", "exchange"]:
+    try:
+        data = json.loads(blob)
+    except RecursionError:
+        raise ValueError("SEC 发行人目录层级异常") from None
+    if (not isinstance(data, dict) or data.get("fields") != ["cik", "name", "ticker", "exchange"]
+            or not isinstance(data.get("data"), list)):
         raise ValueError("SEC 发行人目录格式变化")
     matches = {}
-    for cik, _, symbol, exchange in data["data"]:
-        if not symbol or not exchange or not isinstance(cik, int) or cik <= 0:
+    for row in data["data"]:
+        if not isinstance(row, list) or len(row) != 4:
+            raise ValueError("SEC 发行人目录缺少字段")
+        cik, _, symbol, exchange = row
+        if not symbol or not exchange:
             continue
+        if (not isinstance(symbol, str) or not isinstance(exchange, str)
+                or type(cik) is not int or not 0 < cik < 10**10):
+            raise ValueError("SEC 发行人目录字段异常")
         matches.setdefault((symbol, exchange), set()).add(cik)
     return {k: next(iter(v)) for k, v in matches.items() if len(v) == 1}
 
@@ -367,15 +377,33 @@ def resolve(dbfile, ticker, *, expected_id, expected_name, effective, new_issue,
             return result
 
 
+def _listing_rows(lines):
+    # A truncated row must not turn a listed security into an apparent
+    # deletion. Reject this edition, keeping the last dated book intact.
+    required = {"Symbol", "Security Name", "Listing Exchange", "ETF", "Test Issue"}
+    try:
+        rows = csv.DictReader(lines, delimiter="|", strict=True)
+        columns = rows.fieldnames or []
+        if not required.issubset(columns) or any(columns.count(k) != 1 for k in required):
+            raise ValueError("交易所目录表头不符")
+        for row in rows:
+            if (None in row or any(not (row[k] or "").strip() for k in required)
+                    or row["Test Issue"] not in ("Y", "N") or row["ETF"] not in ("Y", "N")):
+                raise ValueError("交易所目录行字段不完整")
+            yield row
+    except csv.Error:
+        raise ValueError("交易所目录行格式异常") from None
+
+
 def parse_listings(data):
     from universe import security_class
 
     lines = data.decode("utf-8-sig").splitlines()
-    if not lines or not lines[-1].startswith("File Creation Time:"):
+    if not lines or not lines[-1].startswith("File Creation Time: "):
         raise ValueError("缺少目录发布日期")
     dt = datetime.strptime(lines[-1].split("|")[0].split(": ", 1)[1], "%m%d%Y%H:%M")
     result = {}
-    for r in csv.DictReader(lines[:-1], delimiter="|"):
+    for r in _listing_rows(lines[:-1]):
         symbol = r["Symbol"]
         name = r["Security Name"].strip()
         if r["Test Issue"] != "N" or r["ETF"] != "N":

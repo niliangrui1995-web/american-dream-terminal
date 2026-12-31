@@ -1,9 +1,11 @@
 """Corporate-action files are published at instants, not at UTC date boundaries."""
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -83,6 +85,47 @@ class EventClock(unittest.TestCase):
         self.assertEqual((info["through"], info["finalCheck"]), (WED, WED))
         info = self.sync(TUE, CLOSE, target=self.root / "earlier")
         self.assertEqual((info["through"], info["finalCheck"]), (WED, TUE))
+
+    def test_future_publication_cannot_poison_the_pair_or_block_the_next_refresh(self):
+        with patch("screen_data.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 30, 21, tzinfo=timezone.utc)
+            prior = self.sync(TUE, NIGHT)
+            original = self.path.read_bytes()
+            future = "2026-12-30T16:00:00.000001-05:00"
+            for split, cash in ((future, CLOSE), (CLOSE, future), ("2100-01-01", "2100-01-01")):
+                with self.subTest(split=split, cash=cash):
+                    with self.assertRaises(Unavailable):
+                        self.sync(WED, split, cash)
+                    self.assertEqual(self.path.read_bytes(), original)
+                    self.assertEqual(sync_events(self.root, WED, None), prior)
+            # The local calendar date may be later, while the UTC instant is
+            # exactly the time of receipt. A catch-up may request an older day.
+            received = "2026-12-31T05:00:00+08:00"
+            current = self.sync(WED, received, CLOSE)
+            self.assertEqual(current["files"], dict.fromkeys(EVENT_FILES, CLOSE))
+            self.assertEqual((current["through"], current["finalCheck"]), (WED, WED))
+            late = self.sync(TUE, CLOSE, received)
+            self.assertEqual((late["through"], late["finalCheck"]), (WED, TUE))
+
+    def test_unrepresentable_publication_never_stages_either_file(self):
+        for stamp in ("0001-01-01T00:00:00+08:00", "9999-12-31T23:59:59-05:00", "0001-01-01"):
+            with self.subTest(stamp=stamp):
+                fresh = self.root / "fresh"
+                with self.assertRaises((ValueError, Unavailable)):
+                    self.sync(WED, CLOSE, stamp, target=fresh)
+                self.assertFalse((fresh / "sources").exists())
+
+    def test_empty_or_ambiguous_manifest_cannot_confirm_a_missing_file(self):
+        files = {"US/" + k + ".parquet": CLOSE for k in EVENT_FILES}
+        spec = dict(files=files, hashes=dict.fromkeys(files))
+        for raw in (json.dumps(spec).encode(), b'{"files":{},"files":{}}', b"[" * 2000 + b"]" * 2000):
+            with self.subTest(length=len(raw)):
+                root = self.root / "fresh"
+                receive = Mock(return_value=(raw, {}))
+                with self.assertRaises(ValueError):
+                    sync_events(root, WED, SimpleNamespace(get=receive), final=True)
+                receive.assert_called_once()
+                self.assertFalse((root / "sources").exists())
 
     def test_ambiguous_timestamp_or_one_file_regressing_preserves_the_previous_pair(self):
         initial = self.sync(TUE, NIGHT)

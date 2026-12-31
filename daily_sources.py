@@ -218,10 +218,23 @@ def quote_matches(issue, day, key, code, suffix, label, *, english=""):
             and (not english.strip() or _issuer_name(english) in (local, remote)))
 
 
-def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=None, unanswered=None):
+def reports_positive_size(fields):
+    """Either share field can contradict a zero. Neither can prove a complete print alone."""
+    for i in (6, 36):
+        try:
+            value = float(fields[i])
+        except (IndexError, ValueError, OverflowError):
+            continue
+        if isfinite(value) and value > 0:
+            return True
+    return False
+
+
+def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=None, unanswered=None,
+                 veto_zero=None):
     """Use only the regular close fields and its ET timestamp, never after-hours prices."""
     day = close.astimezone(ET).date().isoformat()
-    bars, empty, observed = [], set(), {}
+    bars, empty, observed, positive = [], set(), {}, set()
     rejected = set() if rejected is None else rejected
     if unanswered is not None:
         unanswered.update(mapping.values())
@@ -247,19 +260,23 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=N
             continue
         if unanswered is not None:
             unanswered.discard(key)
-        if len(fields) < 37 or fields[35] != "USD":
+        if stamp < close or (len(fields) > 35 and fields[35] != "USD"):
             continue
         name, _, exchange = fields[2].rpartition(".")
         try:
-            volume = float(fields[6])
-            if stamp < close or volume != float(fields[36]):
-                continue
             if (name != code or exchange not in ("N", "OQ", "AM", "A", "P", "Z", "F", "OB", "B", "O")
                     or (len(fields) > 56 and fields[56] != "GP")
                     or (issues is not None and not quote_matches(
                         issues.get(key), day, key, code, exchange, fields[1],
                         english=fields[46] if len(fields) > 46 else ""))):
                 rejected.add(key)
+                continue
+            if reports_positive_size(fields):
+                positive.add(key)
+            if len(fields) < 37:
+                continue
+            volume = float(fields[6])
+            if volume != float(fields[36]):
                 continue
             # A partial line still supplies a close and quantity. Compare
             # these before deciding whether the line has usable OHLC.
@@ -268,7 +285,8 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=N
             if prior:
                 printed = stamp.replace(tzinfo=None).isoformat(" ")
                 previous = (prior["price"] if prior["volume"] else None, prior["volume"])
-                if printed < prior["time"] or (printed == prior["time"] and pair != previous):
+                if ((prior["volume"] > 0 and volume == 0) or printed < prior["time"]
+                        or (printed == prior["time"] and pair != previous)):
                     rejected.add(key)
                     continue
             if observed.setdefault(key, pair) != pair:
@@ -282,6 +300,16 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=N
         b = make_bar(key, day, fields[5], fields[33], fields[34], fields[3], fields[6], "tencent_close")
         if b:
             bars.append(b)
+    # An unreadable price cannot erase positive quantity from this same
+    # session. Preserve the conflict without constructing a replacement bar.
+    rejected.update(positive & empty)
+    if veto_zero is not None:
+        # Carry only an objection to absence across requests. An older
+        # partial quantity is never a price or a comparable trade volume.
+        rejected.update(veto_zero & empty)
+        veto_zero.update(positive)
+    if archived:
+        rejected.update(k for k in positive - observed.keys() if k in archived and archived[k]["volume"] == 0)
     return [b for b in bars if b.ticker not in rejected], empty.difference(rejected, (b.ticker for b in bars))
 
 
@@ -365,14 +393,31 @@ def _reported_trade(series, day):
 
 
 def parse_cnyes(data, key, day):
-    raw = data["data"]
-    rows = []
-    if raw.get("s") != "ok":
+    raw = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(raw, dict) or data.get("statusCode", 200) != 200:
+        raise Unavailable("指数源未返回有效数据")
+    if raw.get("s") == "no_data":
+        if any(raw.get(k) for k in "tohlc"):
+            raise Unavailable("指数源查空标记与日线字段矛盾")
         return []
+    if raw.get("s") != "ok" or not all(isinstance(raw.get(k), list) for k in "tohlc"):
+        raise Unavailable("指数日线字段不完整")
+    rows = []
     for stamp, o, h, l, c in zip(*(raw[k] for k in "tohlc"), strict=True):
-        d = datetime.fromtimestamp(stamp, UTC).date().isoformat()
-        if d == day and (b := make_bar(key, d, o, h, l, c, None, "cnyes")):
-            rows.append(b)
+        if type(stamp) not in (int, float):
+            raise Unavailable("指数日线时间格式异常")
+        try:
+            d = datetime.fromtimestamp(stamp, UTC).date().isoformat()
+        except (ValueError, OverflowError, OSError):
+            # Large epoch values can raise OSError on Windows. Only the
+            # remote timestamp is optional, never an on-disk write.
+            raise Unavailable("指数日线时间越界") from None
+        if d != day:
+            continue
+        bar = make_bar(key, d, o, h, l, c, None, "cnyes")
+        if not bar or any(isinstance(v, bool) for v in (o, h, l, c)):
+            raise Unavailable("指数日线价格无效")
+        rows.append(bar)
     return rows
 
 
@@ -392,15 +437,18 @@ def parse_cboe(lines, key, days, *, partial=False):
 
 def parse_index_tail(data, key, days):
     rows = []
-    for row in csv.reader(data.decode("utf-8-sig").splitlines()):
-        if (
-            len(row) != 7
-            or row[0][:10] not in days
-            or not re.fullmatch(r"\d{4}-\d\d-\d\dT00:00:00(?:\+0000|Z|\+00:00)", row[0])
-        ):
-            continue
-        if b := make_bar(key, row[0][:10], *row[1:5], None, "benjaminpo"):
-            rows.append(b)
+    try:
+        for row in csv.reader(data.decode("utf-8-sig").splitlines()):
+            if (
+                len(row) != 7
+                or row[0][:10] not in days
+                or not re.fullmatch(r"\d{4}-\d\d-\d\dT00:00:00(?:\+0000|Z|\+00:00)", row[0])
+            ):
+                continue
+            if b := make_bar(key, row[0][:10], *row[1:5], None, "benjaminpo"):
+                rows.append(b)
+    except csv.Error:
+        raise Unavailable("指数文件记录格式异常") from None
     return rows
 
 
@@ -501,7 +549,10 @@ class Feeds:
         # failed requests or broken envelopes, never per-stock validation.
         if venue is None:
             # Index and bounded raw/correction lookups have their own limits.
-            yield self.get(name, url)[0]
+            try:
+                yield self.get(name, url)[0]
+            except (RecursionError, InvalidOperation):
+                raise Unavailable(name + "应答格式异常") from None
             return
         if self.batch_deferred(name, venue):
             raise BatchDeferred(name)
@@ -619,7 +670,7 @@ class Feeds:
         body, _ = self.get("Nasdaq 停牌", url, delay=61, expect_rss=True)
         return body
 
-    def quotes(self, issues, close, *, archived=None):
+    def quotes(self, issues, close, *, archived=None, veto_zero=None):
         self.unanswered_quotes.clear()
         mapping = {code: key for key in issues if (code := qq_code(key))}
         if len(mapping) != sum(bool(qq_code(key)) for key in issues):
@@ -633,7 +684,7 @@ class Feeds:
             if not data.lstrip().startswith((b"v_us", b"v_pv_none_match")):
                 raise Unavailable("收盘字段格式不符")
         result = parse_quotes(data, close, mapping, issues=issues, rejected=self.rejected_quotes,
-                              archived=archived, unanswered=self.unanswered_quotes)
+                              archived=archived, unanswered=self.unanswered_quotes, veto_zero=veto_zero)
         # Never replace the archived counterexample with the rejected line.
         # Keep the rest of the batch and the per-key veto for this pass.
         refused = {("v_us" + code).encode(): key for code, key in mapping.items() if key in self.rejected_quotes}
@@ -677,12 +728,16 @@ class Feeds:
                 if key.startswith("s:") and not raw:
                     raise Unavailable("个股日线请求缺少应答")
                 return []
-            reply = (json.loads(data, object_pairs_hook=unique_fields, parse_float=Decimal)
-                     if current is not None else json.loads(data))
+            if current is not None:
+                reply = json.loads(data, object_pairs_hook=unique_fields, parse_float=Decimal)
+            else:
+                reply = json.loads(data, object_pairs_hook=unique_fields if key.startswith("i:") else None)
             if (not isinstance(reply, dict) or not isinstance(reply.get("data"), dict)
                     or type(reply.get("code")) is not int or reply["code"] != 0):
                 if current is not None:
                     raise Unavailable("日线补报核对应答不完整")
+                if key.startswith("i:"):
+                    raise Unavailable("备用指数请求失败或响应结构异常")
                 if key.startswith("s:") and not raw:
                     raise Unavailable("个股日线请求失败或响应结构异常")
                 return []
@@ -694,8 +749,14 @@ class Feeds:
             return bars
         listing = reply["data"].get("us" + code)
         if not isinstance(listing, dict):
+            if key.startswith("i:") and "us" + code in reply["data"]:
+                raise Unavailable("备用指数数据格式异常")
             return []
         bars = parse_kline(reply, key, code, day, issue=issue)
+        if not bars and key.startswith("i:"):
+            series = listing.get("day", [])
+            if not isinstance(series, list) or any(not isinstance(r, list) or not r or r[0] == day for r in series):
+                raise Unavailable("备用指数日线未通过核验")
         if not bars and key.startswith("s:") and _reported_trade(listing.get("day"), day):
             self.rejected_daily.add((key, day))
         return bars
@@ -708,7 +769,13 @@ class Feeds:
             f"&symbol=GI:{code}&from={start + 86399}&to={start}"
         )
         data, _ = self.get("钜亨", url)
-        return parse_cnyes(json.loads(data), key, day) if data else []
+        if not data:
+            return []
+        try:
+            reply = json.loads(data, object_pairs_hook=unique_fields)
+        except RecursionError:
+            raise Unavailable("指数响应层级异常") from None
+        return parse_cnyes(reply, key, day)
 
     def kaggle(self, key, days, latest):
         """Read just the end of this index CSV, never a dataset ZIP."""

@@ -27,6 +27,7 @@ def _reason(key, day, issue, record, local):
     # close_conflict may mean that a vendor code or name was rejected. It
     # cannot by itself prove a price or volume disagreement between feeds.
     other = session_evidence.retained_trade(key, day, issue, record.pop("history_close", None))
+    partial = session_evidence.same_issue_quantity(key, day, issue, record.pop("quote_positive", None))
     if other and record.get("quote") == "empty":
         return "conflict"
     if other and local:
@@ -38,6 +39,8 @@ def _reason(key, day, issue, record, local):
         return "positive"
     if "failed" in record.values() or "blocked" in record.values():
         return "unavailable"
+    if partial:
+        return "invalid"
     if record.get("quote") == "empty" or local and local["volume"] == 0:
         return "zero"
     if key.startswith("s:"):
@@ -61,8 +64,10 @@ def classify(db, day, book, root, missing, held, prior, disputed, *, legacy=Fals
     receipts = defaultdict(dict)
     for key, source, result in db.execute("""
             SELECT ticker,source,result FROM checked WHERE day=?
-              AND source IN ('quote','daily','quote_problem','daily_problem','history_close')""", (day,)):
-        if key in missing and not (legacy and source == "history_close"):
+              AND source IN ('quote','daily','quote_problem','daily_problem','history_close',
+                             'index_problem','quote_positive')
+            """, (day,)):
+        if key in missing and not (legacy and source in ("history_close", "index_problem", "quote_positive")):
             receipts[key][source] = result
     if prints is None:
         prints = dated_receipts(root, day, book, missing)

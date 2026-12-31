@@ -25,7 +25,8 @@ test('the standalone terminal restricts resources before loading its first asset
   }
 });
 
-function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBoot,createMinuteView}={}){
+function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBoot,createMinuteView,
+  liveQuotes,day='2026-11-27',first='2026-11-25'}={}){
   const parts = new Map(), documentListeners = {}, windowListeners={};
   class Node {
     constructor(id) {
@@ -66,7 +67,6 @@ function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBo
   const errors=[], log=[], state={version:1, status:true, count:n, failBars:false, forReview:false, generation:1};
   el('html').hidden=false;
   if(published)el('html')['data-published']=true;
-  const day='2026-11-27', first='2026-11-25';
   const name=i=>'QA'+String(i).padStart(3,'0');
   const all=Array.from({length:n},(_,i)=>name(i));
   const issue=symbol=>state.issues?.[symbol]??'ID'+symbol;
@@ -120,7 +120,7 @@ function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBo
     }
   }
   const matchMedia=()=>({addEventListener(){},matches:false});
-  const env=vm.createContext({document:doc,window:{matchMedia,dreamProfile,createMinuteView,navigator:{locks},addEventListener:(name,cb)=>(windowListeners[name]??=[]).push(cb),
+  const env=vm.createContext({document:doc,window:{matchMedia,dreamProfile,createMinuteView,liveQuotes,navigator:{locks},addEventListener:(name,cb)=>(windowListeners[name]??=[]).push(cb),
     dispatchEvent:ev=>windowListeners[ev.type]?.forEach(cb=>cb(ev)),
     companySearch:{load:()=>({}),labels:t=>[t.name]}}, matchMedia,CustomEvent:class{constructor(type,init){this.type=type;this.detail=init?.detail}},
     icon:()=>'',logo:()=>'',setupWatchlist:()=>()=>{}, ResizeObserver:class{observe(){}},
@@ -909,7 +909,7 @@ test('a stock missing from the preview keeps its dated historical card but never
     run("query.value='QA001';renderResults()");
     assert.match(el('results').innerHTML,/2026-11-27.*末次.*12\.00.*末次/);
     assert.doesNotMatch(el('results').innerHTML,/20\.00%/);
-    assert.equal(run("priorQuote({id:'i:TEST',category:'index',last:'2026-11-27',close:12,pct:20})"),null);
+    assert.equal(run("priorQuote({id:'i:TEST',category:'index',last:window.asof,close:12,pct:20})"),null);
     await run("select('s:QA001',false)");
     assert.doesNotMatch(el('quote').innerHTML,/20\.00%|\+2\.00/);
     assert.match(el('quote').innerHTML,/暂无预览/);
@@ -988,19 +988,20 @@ test('SLBT daily preview names the split basis, with no scaling of stored candle
   assert.deepEqual(errors,[]);
 });
 
-function trailFixture(){
+function trailFixture({liveQuotes,days=['2026-11-25','2026-11-27','2026-11-30','2026-12-01']}={}){
+  const [first,baseDay,middle,day]=days;
   const minutes={reset(){},list(){},watch(){},header(){},loading(){},leave(){},paint(){},
     install(t,bars,ledger){Object.assign(this,{t,bars,ledger})}};
-  const app=previewFixture({createMinuteView:()=>minutes});
-  const stock=(id,count,prior,c)=>[id,'2026-11-25',count,prior,c,c,c,c,id?190:null,id?'tencent_close':'cboe'];
-  app.state.preview={...app.state.preview,day:'2026-12-01',indices:1,
-    trail:[{day:'2026-11-30',rows:{'s:QA000':stock('IDQA000',2,12,252),'i:SPX':stock(null,2,12,8)}}],
+  const app=previewFixture({createMinuteView:()=>minutes,liveQuotes,first,day:baseDay});
+  const stock=(id,count,prior,c)=>[id,first,count,prior,c,c,c,c,id?190:null,id?'tencent_close':'cboe'];
+  app.state.preview={...app.state.preview,baseDay,day,indices:1,
+    trail:[{day:middle,rows:{'s:QA000':stock('IDQA000',2,12,252),'i:SPX':stock(null,2,12,8)}}],
     rows:{'s:QA000':stock('IDQA000',3,252,277.2),'s:QA001':stock('IDQA001',3,252,277.2),'i:SPX':stock(null,3,8,10)},
     moves:{'s:QA000':['IDQA000',252,252,277.2,25.2,10,1],'s:QA001':['IDQA001',252,252,277.2,25.2,10,1]}};
   app.run(readFileSync(join(__dirname,'web','sessions.js'),'utf8'));
   app.run(`const originalFetch=fetch;
-    let hours=['2026-11-25','2026-11-27','2026-11-30','2026-12-01'].map((d,i)=>
-      [d,Date.parse(d+'T14:30:00Z')/1000,Date.parse(d+(i===1?'T18:00:00Z':'T21:00:00Z'))/1000]);
+    let hours=${JSON.stringify(days)}.map(d=>
+      [d,Date.parse(d+'T14:30:00Z')/1000,Date.parse(d+(d==='2026-11-27'?'T18:00:00Z':'T21:00:00Z'))/1000]);
     fetch=async url=>{
       const response=await originalFetch(url);
       return {...response,json:async()=>{
@@ -1008,7 +1009,7 @@ function trailFixture(){
         if(url==='/api/instruments'){
           body.marketHours=hours;
           body.items.push({id:'i:SPX',symbol:'SPX',name:'Index',category:'index',
-            first:'2026-11-25',last:'2026-11-27',close:12,prev:10,count:2});
+            first:'${first}',last:'${baseDay}',close:12,prev:10,count:2});
         }else if(url.startsWith('/api/bars?')&&body.id==='i:SPX'){
           for(const row of body.rows)row[5]=null;
         }
@@ -1078,6 +1079,182 @@ test('multi-session index tape includes every close exactly once and caps its sp
   assert.equal(run('chart.rows.at(-1)[4]'),10);
   await cycle('day');
   assert.equal(run('chart.rows.length'),4);
+  assert.deepEqual(errors,[]);
+});
+
+const yearEnd=['2026-12-29','2026-12-30','2026-12-31','2027-01-04'];
+
+test('missing index sessions show a dated last close without an old return, while good rows and late fills still work',async()=>{
+  for(const single of [true,false]){
+    const {ready,el,run,hover,state,errors}=trailFixture({days:yearEnd});
+    const packet=state.preview,id='i:SPX';
+    if(single){
+      Object.assign(packet,packet.trail[0]);
+      delete packet.trail;
+      packet.rows['s:QA000'].fill(13.2,4,8);
+      packet.moves={'s:QA000':['IDQA000',12,12,13.2,1.2,10,1]};
+    }
+    const complete=structuredClone(packet);
+    delete packet.rows[id];
+    if(!single)delete packet.trail[0].rows[id];
+    packet.indices=0;
+    await ready();
+    assert.equal(run('window.asof'),packet.day);
+    assert.match(el('quote').innerHTML,/Nasdaq<\/small>\+10\.00%/);
+    assert.equal(run('window.closingCoverage.moves'),1);
+    assert.match(el('tape').innerHTML,/2026-12-30.*末次.*12\.00.*12\/30/);
+    assert.doesNotMatch(el('tape').innerHTML,/%/);
+    run("query.value='SPX';renderResults();tab='index';drawList()");
+    for(const part of ['instruments','results']){
+      assert.match(el(part).innerHTML,/2026-12-30.*末次/);
+      assert.doesNotMatch(el(part).innerHTML,/%/);
+    }
+    run("watch=historyOrder=['i:SPX','s:QA000'];sortBy='pct'");
+    for(const tab of ['watch','history'])for(const direction of [1,-1]){
+      run("tab='"+tab+"';direction="+direction+";drawList()");
+      assert.equal(run("visibleIds.join()"),'s:QA000,i:SPX');
+      assert.doesNotMatch(el('instruments').innerHTML,/20\.00%/);
+    }
+    await run("select('i:SPX',false)");
+    assert.equal(el('barStamp').textContent,(single?'':'2026/')+'12/30 末次');
+    assert.match(el('quote').innerHTML,/暂无预览/);
+    assert.doesNotMatch(el('quote').innerHTML,/%/);
+    hover(1);
+    assert.match(el('hover').innerHTML,/\+20\.00%/);
+    state.preview=complete;state.revision='fill';
+    await run('marketSync.check()');
+    assert.equal(el('barStamp').dateTime,complete.day);
+    for(const part of ['quote','tape'])assert.match(el(part).innerHTML,single?/-33\.33%/:/\+25\.00%/);
+    assert.equal(run("byId.get('s:QA000').pct"),10);
+    assert.deepEqual(errors,[]);
+  }
+});
+
+test('only a matched outstanding daily gap masks the last stock return until reclassification or a late bar',async()=>{
+  for(const app of [fixture(2),publishedFixture()]){
+    const {ready,el,run,state,errors}=app;
+    run(`const original=fetch;
+      let filled=false,verdict={identityRevision:'issuer',missingSymbols:['s:QA000','s:QA001']};
+      fetch=async url=>{
+        const response=await original(url);
+        return {...response,json:async()=>{
+          const body=await response.json(),first='2026-11-24',last='2026-11-25';
+          if(url==='/api/update/status')Object.assign(body,verdict);
+          if(!filled){
+            if(url==='/api/instruments')Object.assign(body.items[0],{first,last});
+            if(url==='/api/quotes')body.quotes['s:QA000'][0]=last;
+            if(body.id==='s:QA000'){
+              if(body.rows){body.rows[0][0]=first;body.rows[1][0]=last}
+              else body.first=first;
+            }
+          }
+          return body;
+        }};
+      }`);
+    await ready();
+    run("query.value='QA000';$('dropdown').hidden=false;renderResults();watch=historyOrder=['s:QA000','s:QA001'];sortBy='pct'");
+    assert.equal(el('barStamp').textContent,'11/25 末次');
+    assert.match(el('quote').title,/2026-11-27 日线待补/);
+    for(const id of ['quote','results'])assert.doesNotMatch(el(id).innerHTML,/20\.00%/);
+    assert.equal(run('chart.item.pct'),20);
+    run('chart.describe({active:1,enabled:[],hasVol:true,split:300,x:60,H:460,W:320,cursor:true,fmt:String})');
+    assert.match(el('hover').innerHTML,/\+20\.00%/);
+    for(const tab of ['watch','history'])for(const direction of [-1,1]){
+      run("tab='"+tab+"';direction="+direction+";drawList()");
+      assert.equal(run("visibleIds.join()"),'s:QA001,s:QA000');
+      assert.match(el('instruments').innerHTML,/QA001.*\+20\.00%.*QA000.*2026-11-25.*末次/);
+    }
+    // A status-only recheck can remove an outstanding gap without adding a bar.
+    for(const reason of ['emptySymbols','haltedSymbols']){
+      await run("verdict."+reason+"=['s:QA000'];marketSync.check()");
+      for(const id of ['quote','results'])assert.match(el(id).innerHTML,/\+20\.00%/);
+      assert.equal(run("visibleIds.join()"),'s:QA000,s:QA001');
+      await run("delete verdict."+reason+";marketSync.check()");
+      for(const id of ['quote','results'])assert.doesNotMatch(el(id).innerHTML,/%/);
+    }
+    await run('verdict.missingSymbols=[];marketSync.check()');
+    assert.match(el('quote').innerHTML,/\+20\.00%/);
+    await run("verdict.day='2026-11-30';verdict.missingSymbols=['s:QA000'];marketSync.check()");
+    assert.match(el('quote').innerHTML,/\+20\.00%/);
+    await run("delete verdict.day;verdict.identityRevision='another';marketSync.check()");
+    assert.match(el('quote').innerHTML,/\+20\.00%/);
+    await run("verdict.identityRevision='issuer';marketSync.check()");
+    assert.doesNotMatch(el('quote').innerHTML,/%/);
+    state.version++;
+    if(state.revision)state.revision='still-late';
+    await run('marketSync.check()');
+    assert.doesNotMatch(el('quote').innerHTML,/%/);
+    state.version++;
+    if(state.revision)state.revision='late-bar';
+    await run('filled=true;verdict.missingSymbols=[];marketSync.check()');
+    assert.equal(el('barStamp').textContent,'11/27 日K');
+    assert.match(el('quote').innerHTML,/\+20\.00%/);
+    assert.equal(run("priorQuote(byId.get('s:QA000'))"),null);
+    assert.deepEqual(errors,[]);
+  }
+});
+
+test('a confirmed but lagging index keeps its history and only regains a current return after a matched update',async()=>{
+  const {ready,el,run,hover,state,errors}=trailFixture({days:yearEnd});
+  Object.assign(state,{preview:null,overdue:null,stale:false,status:true});
+  run(`let delayed=true;
+    const completeFetch=fetch;
+    fetch=async url=>{
+      const response=await completeFetch(url);
+      return {...response,json:async()=>{
+        const body=await response.json();
+        if(delayed&&url==='/api/instruments')
+          Object.assign(body.items.find(t=>t.id==='i:SPX'),{first:'2026-12-28',last:'2026-12-29'});
+        if(delayed&&body.id==='i:SPX'&&body.rows){
+          body.rows[0][0]='2026-12-28';body.rows[1][0]='2026-12-29';
+        }
+        return body;
+      }};
+    }`);
+  await ready();await run("select('i:SPX',false)");
+  assert.equal(el('barStamp').textContent,'12/29 末次');
+  for(const id of ['quote','tape'])assert.doesNotMatch(el(id).innerHTML,/%|预览/);
+  hover(1);
+  assert.match(el('hover').innerHTML,/\+20\.00%/);
+  state.revision='ready';
+  await run('delayed=false;marketSync.check()');
+  assert.equal(el('barStamp').textContent,'12/30 日K');
+  for(const id of ['quote','tape'])assert.match(el(id).innerHTML,/\+20\.00%/);
+  assert.deepEqual(errors,[]);
+});
+
+test('a live index tick takes priority and the tape falls back to its dated last close after disconnect',async()=>{
+  let tick;
+  const live={quote:t=>t.id==='i:SPX'?tick:null,active:()=>true,pick(){},reset(){}};
+  const {ready,el,run,state,minutes,errors}=trailFixture({liveQuotes:{create:()=>live}});
+  Object.assign(minutes,{liveHeader:()=>true,current:()=>true});
+  delete state.preview.rows['i:SPX'];
+  state.preview.indices=0;
+  await ready();await run("select('i:SPX',false)");
+  const value={},pct={},button={dataset:{id:'i:SPX'},querySelector:key=>key==='b'?pct:value};
+  el('tape').querySelectorAll=()=>[button];
+  const refresh=()=>run('streamTape();drawQuote(chart.item)');
+  for(const reading of [null,{id:'i:SPX',label:'实时',title:'live',stamp:'11:00',live:true,
+    day:'2026-12-02',price:15,pct:null,ref:null},null]){
+    tick=reading;
+    refresh();
+    assert.equal(button.dataset.feed,tick?'实时':'末次');
+    assert.equal(value.textContent,tick?'15.00':'12.00');
+    assert.equal(pct.textContent,tick?'—':'11/27');
+    assert.doesNotMatch(el('quote').innerHTML,/20\.00%/);
+    assert.match(el('quote').innerHTML,tick?/实时 11:00.*前收待核/:/暂无预览/);
+  }
+  Object.assign(state,{preview:null,revision:'current-day',overdue:null,stale:false,status:true});
+  await run('marketSync.check()');
+  tick={id:'i:SPX',label:'快照',title:'snapshot',stamp:'11:01',day:'2026-11-30',price:15,pct:25,ref:12};
+  refresh();
+  assert.equal(button.dataset.feed,'快照');
+  assert.equal(pct.textContent,'+25.00%');
+  assert.match(el('quote').innerHTML,/快照 11:01.*\+25\.00%/);
+  tick=null;refresh();
+  assert.equal(button.dataset.feed,'收盘');
+  assert.equal(pct.textContent,'+20.00%');
+  assert.match(el('quote').innerHTML,/\+20\.00%/);
   assert.deepEqual(errors,[]);
 });
 

@@ -35,6 +35,7 @@ DAILY_BACKOFF = 6 * 3600
 RECHECK = ("absent", "mismatch", "invalid", "close_conflict")
 ISSUES = (Unavailable, KeyError, ValueError, TypeError, IndexError, OverflowError, duckdb.Error)
 INDIVIDUAL_FEEDS = {"收盘报价", "个股日线"}
+INDEX_FEEDS = {"指数日线", "备用指数", "Cboe", "Kaggle"}
 
 
 def recovery_start(stamp):
@@ -98,28 +99,33 @@ def recheck_absences(snapshot, status, root):
     else:
         prints = gap_reasons.dated_receipts(root, day, snapshot.issues, open_keys)
     traded = {k for k, row in prints.items() if row["volume"] > 0}
+    partial = set()
     if groups is not None and (open_keys or traded or empty or halted):
         # The archive may now corroborate, contradict or supersede a retained
         # Nasdaq close. Use the same reasons online and on a cold restart.
         try:
             with store.connect(snapshot.dbfile) as db:
                 traded.update(session_evidence.retained_trades(db, day, snapshot.issues, empty | halted))
-                reasons = gap_reasons.from_status(db, dict(status, missingSymbols=open_keys | traded),
+                if empty or halted:
+                    partial = session_evidence.quantity_objections(db, day, snapshot.issues, empty | halted)
+                reasons = gap_reasons.from_status(db, dict(status, missingSymbols=open_keys | traded | partial),
                                                    snapshot.issues, root, prints=prints)
         except sqlite3.Error:
             LOG.warning("%s 缺项原因复核暂不可用，保留原有分组", day)
             reasons = gap_reasons.refresh(groups, open_keys | traded, traded)
+            if partial - traded:
+                reasons = dict(reasons, invalid=sorted(set(reasons.get("invalid", ())) | (partial - traded)))
         status = dict(status, gapReasons=reasons)
-    traded &= empty | halted
-    if not traded:
+    disputed = (traded | partial) & (empty | halted)
+    if not disputed:
         return status
     # Reopen only disputed absences. There is still no bar. Do not change the
     # run timestamp, retry budget, coverage, or any other updater diagnostics.
-    missing = sorted(set(status["missingSymbols"]) | traded)
-    empty -= traded
+    missing = sorted(set(status["missingSymbols"]) | disputed)
+    empty -= disputed
     message = _gap_message(day, missing, empty, status.get("identityHolds"),
                            (status.get("review") or {}).get("zeroPending"))
-    return dict(status, emptySymbols=sorted(empty), empty=len(empty), haltedSymbols=sorted(halted - traded),
+    return dict(status, emptySymbols=sorted(empty), empty=len(empty), haltedSymbols=sorted(halted - disputed),
                 missingSymbols=missing, missing=len(missing), message=message,
                 phase="partial" if status["phase"] == "current" else status["phase"])
 
@@ -143,6 +149,7 @@ class SessionPlan:
         self.stamp = int(now.timestamp())
         self.attempt = (previous["attempts"] if previous else 0) + 1
         self.issues = set()
+        self.index_checks = {}
         self.added = 0
         self.checkpoint = checkpoint
         self.finalizing = finalizing
@@ -315,11 +322,32 @@ class SessionPlan:
                          (not self.owner.full_directory or
                           (not identities.blocked(book, key, self.day)
                            and book.get(key) == self.owner.identities.get(key)))}
+                if isinstance(client, Feeds):
+                    held = {k for k, issue in batch.items() if issue and issue.sid
+                            and self.checked.get((k, "quote_positive"), ("",))[0] == issue.sid}
+                    options["veto_zero"] = held.copy()
                 rows, empty = client.quotes(batch, self.close, **options) if batch else ([], set())
                 if stamp != identities.stamp(self.owner.path):
                     raise ValueError("收盘复核期间证券身份已变化")
                 self.feed_problem(batch, "quote")
                 self.save(rows)
+                if isinstance(client, Feeds):
+                    # Persist only a dated SID, never an unverified price or
+                    # quantity. A real bar clears it with all gap receipts.
+                    fresh = (options["veto_zero"] - held - self.disputed_empty) & self.missing
+                    if fresh:
+                        with self.db:
+                            self.db.executemany("INSERT OR REPLACE INTO checked VALUES(?,?,'quote_positive',?,0)",
+                                                [(self.day, k, batch[k].sid) for k in fresh])
+                            # If interrupted before recording the next retry,
+                            # the prior zero must no longer certify absence.
+                            self.db.executemany("DELETE FROM checked WHERE day=? AND ticker=? "
+                                                "AND source='quote' AND result='empty'",
+                                                [(self.day, k) for k in fresh])
+                        for k in fresh:
+                            self.checked[k, "quote_positive"] = batch[k].sid, 0
+                            if self.checked.get((k, "quote"), ("",))[0] == "empty":
+                                del self.checked[k, "quote"]
                 self.record(empty, "quote", "empty", 6 * 3600 if self.age < 10 * 3600 else 30 * 86400)
                 unresolved = (set(keys) & self.missing) - empty
                 retry = 3600 if self.age < 8 * 3600 else 12 * 3600
@@ -475,22 +503,46 @@ class SessionPlan:
                 self.record(pending_rows, "late_daily", "failed", DAILY_BACKOFF)
                 self.failed("个股日线", ValueError("历史日线复核期间收盘凭据已变化"))
 
+    def index_result(self, key, provider, error=None):
+        # Track only calls actually made. An alternative may still fill
+        # this exact key, even if another independent index remains absent.
+        failures = self.index_checks.setdefault(key, set())
+        if error is not None:
+            failures.add(provider)
+            LOG.warning("%s %s %s %s", self.day, provider, key, type(error).__name__)
+
     def indices(self, client):
         for key in sorted(self.want("index", "i")):
             symbol = key[2:]
             if symbol not in CNYES:
                 continue
             try:
-                self.save(client.cnyes(key, self.day))
+                rows = client.cnyes(key, self.day)
             except ISSUES as exc:
-                self.failed("指数日线", exc)
+                self.index_result(key, "指数日线", exc)
+            else:
+                self.save(rows)
+                self.index_result(key, "指数日线")
             if key in self.missing and symbol in ("SPX", "IXIC", "DJI", "NBI", "NDX"):
                 try:
-                    self.save(client.kline(key, self.day))
+                    rows = client.kline(key, self.day)
                 except ISSUES as exc:
-                    self.failed("备用指数", exc)
+                    self.index_result(key, "备用指数", exc)
+                else:
+                    self.save(rows)
+                    self.index_result(key, "备用指数")
 
     def finish(self):
+        # Store the final outcome per index only after all providers ran.
+        # The marker is diagnostic. The normal session retry controls timing.
+        checked = self.index_checks.keys() & self.missing
+        failed = {key for key in checked if self.index_checks[key]}
+        for key in failed:
+            self.issues.update(self.index_checks[key])
+        if failed:
+            self.feed_problem(failed, "index", "failed")
+        if checked - failed:
+            self.feed_problem(checked - failed, "index", "absent")
         # CTA and zero-volume reviews can invalidate a no-trade receipt
         # between plan construction and this pass's summary.
         empty, halted = session_evidence.no_trade(
@@ -534,22 +586,26 @@ def index_files(plans, client, db, latest):
                 rows, tag = client.cboe(
                     key, {d: p.close for d, p in todo.items()}, latest, metadata(db, tag_name)
                 )
-                for day, p in todo.items():
-                    p.save([b for b in rows if b.day == day])
-                if tag:
-                    remember(db, tag_name, tag)
             except ISSUES as exc:
                 for p in todo.values():
-                    p.failed("Cboe", exc)
+                    p.index_result(key, "Cboe", exc)
+            else:
+                for day, p in todo.items():
+                    p.save([b for b in rows if b.day == day])
+                    p.index_result(key, "Cboe")
+                if tag:
+                    remember(db, tag_name, tag)
         todo = {d: p for d, p in todo.items() if key in p.missing}
         if todo and symbol in KAGGLE:
             try:
                 rows = client.kaggle(key, set(todo), latest)
-                for day, p in todo.items():
-                    p.save([b for b in rows if b.day == day])
             except ISSUES as exc:
                 for p in todo.values():
-                    p.failed("Kaggle", exc)
+                    p.index_result(key, "Kaggle", exc)
+            else:
+                for day, p in todo.items():
+                    p.save([b for b in rows if b.day == day])
+                    p.index_result(key, "Kaggle")
 
 
 class DailyUpdater:
@@ -1376,10 +1432,15 @@ class DailyUpdater:
         stock_count = len(self.universe["s"] - missing - inactive - disputed)
         stock_total = len(self.universe["s"] - inactive)
         notice = ""
-        if (issues and set(issues[0].split("、")) <= INDIVIDUAL_FEEDS and stock_count
-                and open_keys <= self.universe["s"] and scattered_gaps(len(open_keys), stock_total)):
-            notice = " · 部分个股请求待重试"
-            issues.clear()
+        if issues and stock_count and open_keys:
+            providers = set(issues[0].split("、"))
+            stock_gaps = open_keys & self.universe["s"]
+            index_gaps = open_keys & self.universe["i"]
+            if (providers <= (INDIVIDUAL_FEEDS | INDEX_FEEDS) and (stock_gaps | index_gaps) == open_keys
+                    and (not stock_gaps or scattered_gaps(len(stock_gaps), stock_total))
+                    and (not index_gaps or scattered_gaps(len(index_gaps), len(self.universe["i"])))):
+                notice = " · 部分行情请求待重试" if index_gaps else " · 部分个股请求待重试"
+                issues.clear()
         if self.directory_error:
             issues.append("代码目录")
             directory_retry = int(metadata(db, "directory_retry", "0"))

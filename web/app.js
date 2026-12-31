@@ -76,8 +76,31 @@ function priorCloseOnly(t,day=t?.quoteDay||t?.last){
     review.version===catalogVersion&&(review.revision||'')===catalogRevision&&
     (!review.identityRevision||review.identityRevision===identityRevision));
 }
+// An index can lag either a full publication or a raw preview. Never infer
+// a missed exchange session from the browser clock.
+function lateIndex(t){return isIndex(t)&&t.last<window.asof}
+// A stock can have a legitimate gap (halt or no trade). Bind only confirmed
+// outstanding gaps to the current catalog objects, never to a reused ticker.
+let missingStocks=new Set();
+function updateMissingStocks(u){
+  if(!u||u.running||u.preview||previewDay||u.day!==window.asof||u.version!==catalogVersion||
+     !identityRevision||u.identityRevision!==identityRevision||(u.cloud?.revision||'')!==catalogRevision||
+     (u.priorRevision||'')!==priorRevision||(u.volumeRevision!=null&&u.volumeRevision!==volumeRevision)||
+     !Array.isArray(u.missingSymbols))return false;
+  const excluded=new Set([u.emptySymbols,u.haltedSymbols].filter(Array.isArray).flat());
+  const next=new Set();
+  for(const id of u.missingSymbols){
+    const t=byId.get(id);
+    if(t?.securityId&&!t.identityIssue&&id.startsWith('s:')&&t.last<u.day&&!excluded.has(id))next.add(t);
+  }
+  if(next.size===missingStocks.size&&[...next].every(t=>missingStocks.has(t)))return false;
+  missingStocks=next;
+  return true;
+}
 // Mask only the daily readout. The source bar and its volume remain available for inspection.
 function priorQuote(t){
+  if(lateIndex(t))return {close:t.close,pct:null,note:'末次',name:t.last+' 末次 · '+t.short,
+    title:t.name+' · '+t.last+' 末次收盘 · '+window.asof+' 暂无指数日线'};
   const day=t.quoteDay||t.last,later=(view.laterGap??view.laterPrior)?.(t,window.asof);
   const note=later?' · '+(view.gapText?.(t,later)??later+' CTA 仅有前收，缺少该日 K 线'):'';
   if(later&&t.pair&&!t.quoteDay)return {close:null,pct:null,note:view.missingDay?.(t,later)?'缺日线':'仅有前收',title:t.name+note};
@@ -85,10 +108,10 @@ function priorQuote(t){
   if(later)return {close:t.close,pct:null,note:'末次',title:t.name+' · '+view.title(t,quoteMode())+note};
   if(t.close>0&&t.pct==null&&t.quoteNote&&(t.quoteNote.includes('CTA')||t.missingTradeDays?.length))
     return {close:t.close,pct:null,note:'涨跌待核',title:t.name+' · '+view.title(t,quoteMode())};
-  // Keep the dated historical chart intact. Its last return is not a
-  // candidate for this preview's percentage column or either sort direction.
-  if(previewDay&&t.id.startsWith('s:')&&!t.previewRow&&day<previewDay&&t.close>0&&!t.identityIssue)
-    return {close:t.close,pct:null,note:'末次',title:t.name+' · '+day+' 末次成交 · '+previewDay+' 暂无收盘预览'};
+  // Leave the historical return on the chart, outside today's sorting.
+  if((missingStocks.has(t)||previewDay&&day<previewDay)&&t.id.startsWith('s:')&&!t.previewRow&&t.close>0&&!t.identityIssue)
+    return {close:t.close,pct:null,note:'末次',title:t.name+' · '+day+' 末次成交 · '+window.asof+
+      (previewDay?' 暂无收盘预览':' 日线待补')};
   return null;
 }
 function capValue(item,day=item?.last,securityId){
@@ -181,13 +204,20 @@ function spark(values,id,cls){
   const coords=values.map((v,i)=>[i*100/Math.max(1,values.length-1),29-25*(v-min)/(max-min||1)].map(n=>n.toFixed(1)).join(',')).join(' ');
   return '<svg class="'+cls+'" viewBox="0 0 100 34" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="g'+id+'" x1="0" y1="0" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".25"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs><polygon points="0,34 '+coords+' 100,34" fill="url(#g'+id+')" /><polyline points="'+coords+'" vector-effect="non-scaling-stroke" stroke-linejoin="round" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
 }
+function tapeQuote(t,q){
+  const last=!q&&lateIndex(t),pct=q?q.pct:last?null:t.pct;
+  return {label:q?.label||(last?'末次':live?.active()?'收盘':''),amount:price(q?q.price:t.close),
+    text:last?t.last.slice(5).replace('-','/'):percent(pct),cl:trend(pct),
+    title:t.symbol+' · '+(q?q.title:t.last+(last?' 末次收盘':t.previewRow?' 收盘预览':' 收盘')+' · 近21日走势')};
+}
 function tape(data){
   const titles=['标普 500','纳斯达克','道琼斯','纳指 100','恐慌 VIX'];
   $('tape').innerHTML=TICKERS.map((id,i)=>{
     const t=byId.get(id);if(!t)return '';
-    const cl=trend(t.pct);
+    const {label,amount,text,cl,title}=tapeQuote(t);
+    const feed=label?' data-feed="'+label+'"':'';
     const values=t.previewRow&&data[id]?[...data[id],...(t.previewRows||[t.previewRow]).map(r=>r[4])].slice(-21):data[id];
-    return '<button class="ticker" aria-current="'+(id===selected)+'" data-id="'+id+'" title="'+t.symbol+' · '+t.last+(t.previewRow?' 收盘预览':'')+' · 近21日走势"><div><span>'+titles[i]+'</span><strong>'+price(t.close)+'</strong><b class="'+cl+'">'+percent(t.pct)+'</b></div>'+spark(values,t.symbol,cl)+'</button>';
+    return '<button class="ticker" aria-current="'+(id===selected)+'" data-id="'+id+'" title="'+escapeHTML(title)+'"'+feed+'><div><span>'+titles[i]+'</span><strong>'+amount+'</strong><b class="'+cl+'">'+escapeHTML(text)+'</b></div>'+spark(values,t.symbol,cl)+'</button>';
   }).join('');
   streamTape();
 }
@@ -374,16 +404,15 @@ function streamPanel(t){
 function streamTape(){
   if(!live)return;
   for(const b of $('tape').querySelectorAll('.ticker')){
-    const t=byId.get(b.dataset.id),q=live.quote(t);
+    const t=byId.get(b.dataset.id);
     if(!t)continue;
-    const label=q?.label||(live.active()?'收盘':'');
+    const {label,amount,text,cl,title}=tapeQuote(t,live.quote(t));
     if(!label&&!b.dataset.feed)continue;
     if(label)b.dataset.feed=label;else delete b.dataset.feed;
     const value=b.querySelector('strong'),pct=b.querySelector('b');
-    const change=q?q.pct:t.pct,amount=price(q?q.price:t.close),formatted=percent(change);
     if(value.textContent!==amount)value.textContent=amount;
-    if(pct.textContent!==formatted){pct.textContent=formatted;pct.className=trend(change)}
-    b.title=q?t.symbol+' · '+q.title:t.symbol+' · '+t.last+(t.previewRow?' 收盘预览':' 收盘')+' · 近21日走势';
+    if(pct.textContent!==text){pct.textContent=text;pct.className=cl}
+    b.title=title;
   }
 }
 function streamList(){
@@ -464,13 +493,13 @@ function drawQuote(t){
   const verified=t===chart.item&&chart.dailyMove?.(i);
   // Mask only the current card, not a historical hover or a deliberate
   // switch to verified history for a stock that has a preview.
-  const missingPreview=chart.cycle==='day'&&!isIndex(t)&&r[0]<previewDay&&!byId.get(t.id)?.previewRow;
-  const warning=[missingPreview?previewDay+' 暂无收盘预览，显示末次日线':'',
+  const missingDaily=chart.cycle==='day'&&(lateIndex(t)||missingStocks.has(t)||r[0]<previewDay&&!byId.get(t.id)?.previewRow);
+  const warning=[missingDaily?window.asof+(previewDay?' 暂无收盘预览':isIndex(t)?' 暂无指数日线':' 日线待补')+'，显示末次日线':'',
     prior||chart.laterPrior?.(i)?chart.dailyNote(i):verified?view.title(t,quoteMode()):''].filter(Boolean).join(' · ');
-  const pc=unverified||prior||missingPreview?null:chart.previousClose(i),diff=verified?.pct??change(c,pc),cl=trend(diff);
+  const pc=unverified||prior||missingDaily?null:chart.previousClose(i),diff=verified?.pct??change(c,pc),cl=trend(diff);
   const field=value=>dailyPrior||onlyClose(r)?'—':price(value);
   const move=prior?(dailyPrior?'有成交量<br>CTA 仅有前收':chart.cycle==='day'?'前收待核<br>暂不比较':cycle.unit+'线<br>价格待核'):
-    missingPreview?'暂无预览<br>涨跌 —':
+    missingDaily?(previewDay?'暂无预览':'缺当日日线')+'<br>涨跌 —':
     (verified?.net??priceDiff(c,pc))+'<br><small class="quoteUnit">'+(verified?'Nasdaq':cycle.unit)+'</small>'+percent(diff);
   const prefix=chart.cycle==='day'?'':cycle.unit;
   const metric=(label,value,color='',tip='')=>'<div class="metric" title="'+tip+'"><small>'+label+'</small><b class="'+color+'">'+value+'</b></div>';
@@ -672,7 +701,7 @@ function renderResults(reset=true){
   $('results').innerHTML=found.map((t,i)=>{
     const quote=priorQuote(t),row=quote||t;
     return '<div role="option" id="result'+i+'" class="result '+(i===focusRow?'focused':'')+'" data-k="'+i+'" data-id="'+t.id+'" aria-selected="'+(i===focusRow)+'">'+companyMark(t)+
-    '<div class="labels"><strong class="ellipsis">'+escapeHTML(t.symbol)+'<span>'+escapeHTML(view.subtitle(t,window.asof))+'</span></strong><small class="ellipsis">'+escapeHTML(t.name)+'</small></div>'+
+    '<div class="labels"><strong class="ellipsis">'+escapeHTML(t.symbol)+'<span>'+escapeHTML(quote?.name||view.subtitle(t,window.asof))+'</span></strong><small class="ellipsis">'+escapeHTML(t.name)+'</small></div>'+
     '<span class="type">'+(cats[t.category]||'证券')+'</span><span class="resultQuote" title="'+escapeHTML(quote?.title||view.title(t,quoteMode()))+'">'+
     price(row.close)+'<small class="'+trend(row.pct)+'">'+(quote?.note||percent(row.pct))+'</small></span>'+starButton(t.id)+'</div>';
   }).join('')||'<div class="blank">没有匹配的标的<br>可试试代码、英文名、中文名或拼音首字母</div>';
@@ -1025,7 +1054,7 @@ async function refreshCatalog(initial=false,options,update){
     minutes?.reset(payload.marketHours,catalogVersion,catalogRevision);
     window.dispatchEvent(new CustomEvent('market-changing'));
     const prior=byId.get(selected),priorStock=prior&&!isIndex(prior);
-    byId.clear();cache.clear();
+    byId.clear();cache.clear();missingStocks.clear();
     screenLists.clear();
     if(previewDay!==(preview?.day||''))hidePreview='';
     previewDay=preview?.day||'';
@@ -1042,6 +1071,7 @@ async function refreshCatalog(initial=false,options,update){
       if(display.previewMove)moves++;
       byId.set(t.id,display);
     }
+    updateMissingStocks(update);
     window.closingCoverage=preview?{day:preview.day,stats:preview.coverage,moves,revision:catalogRevision}:null;
     endScreenSequence();
     if(account){
@@ -1163,6 +1193,11 @@ async function applyMarketUpdate(u,live,options){
       (u.basisRevision&&u.basisRevision!==basisRevision)||
       (u.identityRevision&&u.identityRevision!==identityRevision));
   if(!changed||!u.cloud)updatePanel.render(u);
+  if(!changed&&updateMissingStocks(u)){
+    drawList();
+    if(!$('dropdown').hidden)renderResults(false);
+    if(chart.item?.id===selected&&!$('photo').disabled)drawQuote(chart.item);
+  }
   if(changed){
     // Retire stale results immediately, even if the catalog download fails.
     if(u.cloud&&u.overdue&&u.screening?.stale){

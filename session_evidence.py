@@ -240,6 +240,18 @@ def retained_trades(db, day, book, keys):
         if key in keys and retained_trade(key, day, book.get(key), raw)}
 
 
+def same_issue_quantity(key, day, issue, sid):
+    return bool(sid and issue and not issue.status and issue.sid == sid
+                and issue.ticker == key and issue.start <= day)
+
+
+def quantity_objections(db, day, book, keys):
+    """A partial positive quote can veto absence, never supply a trade or its value."""
+    return {key for key, sid in db.execute(
+        "SELECT ticker,result FROM checked WHERE day=? AND source='quote_positive'", (day,))
+        if key in keys and same_issue_quantity(key, day, book.get(key), sid)}
+
+
 def no_trade(db, day, book, review=None, *, root=None):
     """Keep the original receipts for audit and retry, but never certify a disputed absence."""
     if review is None:
@@ -252,6 +264,7 @@ def no_trade(db, day, book, review=None, *, root=None):
     halted = confirmed(db, day, book)
     if (empty or halted) and book:
         disputed.update(retained_trades(db, day, book, empty | halted))
+        disputed.update(quantity_objections(db, day, book, empty | halted))
         # A matching trade may arrive in the independent screen after the
         # updater finished. Keep the receipt but never certify that absence.
         if root is None:
@@ -436,6 +449,7 @@ def reconcile(plan, client, *, raw_only=False):
     if not raw_only:
         positive = {k for k, r in prints.items() if r["volume"] > 0} | references.keys()
         _check_batches(client, day, book, mapping, prints, positive)
+        positive.update(quantity_objections(db, day, book, missing))
         state = _check_feed(plan, client, missing, targets - carried, positive | plan.prior_only)
     if identity != ids.stamp(owner.path):
         raise ValueError("交易暂停复核期间证券身份已变化")

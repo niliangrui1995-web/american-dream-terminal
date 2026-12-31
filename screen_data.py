@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 import threading
 import time
 
-from daily_sources import ET, Unavailable, qq_code, quote_matches
+from daily_sources import ET, Unavailable, qq_code, quote_matches, reports_positive_size, unique_fields
 from market_paths import ROOT
 from market_sessions import session_close, sessions
 import security_master as identities
@@ -110,11 +110,11 @@ def valid_print(record, day):
 def parse_closing_quotes(body, day, wanted, *, with_listing=False, with_english=False, conflicts=None):
     """Keep just the closing trade and volume used for independent bar checks."""
     close = market_close(day)
-    conflicted = set()
+    conflicted, positive, zeros = set(), set(), set()
     result = {}
     for line in body.decode("gb18030", errors="replace").splitlines():
         x = line.split("~")
-        if len(x) < 57 or x[35] != "USD" or x[56] != "GP":
+        if len(x) < 31 or (len(x) > 35 and x[35] != "USD") or (len(x) > 56 and x[56] != "GP"):
             continue
         label = x[0].partition('="')[0]
         code, _, suffix = x[2].rpartition(".")
@@ -124,6 +124,10 @@ def parse_closing_quotes(body, day, wanted, *, with_listing=False, with_english=
         try:
             stamp = datetime.strptime(x[30], "%Y-%m-%d %H:%M:%S")
             if stamp.date().isoformat() != day or x[30] != stamp.isoformat(" ") or x[30] < close:
+                continue
+            if reports_positive_size(x):
+                positive.add((code, suffix))
+            if len(x) < 57:
                 continue
             price, volume = float(x[3]), int(x[6])
             if not isfinite(price) or price <= 0 or volume < 0 or volume != int(x[36]):
@@ -136,9 +140,12 @@ def parse_closing_quotes(body, day, wanted, *, with_listing=False, with_english=
         if with_english:
             row["english"] = x[46]
         symbol = wanted[code]
+        if not volume:
+            zeros.add((code, suffix))
         if symbol in result and result[symbol] != row:
             conflicted.add(symbol)
         result[symbol] = row
+    conflicted.update(wanted[code] for code, _ in positive & zeros)
     if conflicts is not None:
         conflicts.update(conflicted)
     return {s: v for s, v in result.items() if s not in conflicted}
@@ -195,16 +202,18 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
     records = {s: r for s, r in saved.items() if r.get("asof") == day}
     def merge(incoming):
         # Do not rewrite the first bound trade with an equal-time correction.
-        # A positive print can still replace an earlier zero at that timestamp.
+        # A positive print can supersede a zero, never the reverse.
         for symbol, entry in bind(incoming).items():
             prior = records.get(symbol, {})
             if prior.get("securityId") == entry.get("securityId"):
                 stamp = prior.get("time")
                 if isinstance(stamp, str) and stamp > entry["time"]:
                     continue
-                if (stamp == entry["time"] and entry.get("securityId") and valid_print(prior, day)
-                        and not (prior["volume"] == 0 < entry["volume"])):
-                    continue
+                if entry.get("securityId") and valid_print(prior, day):
+                    if prior["volume"] > 0 and entry["volume"] == 0:
+                        continue
+                    if stamp == entry["time"] and not (prior["volume"] == 0 < entry["volume"]):
+                        continue
             records[symbol] = entry
     # A cached value can predate a collision at the vendor. Never reuse it
     # after the exchange starts listing a second possible owner of that code.
@@ -294,6 +303,28 @@ def cash_version_day(info):
     return stamp if len(stamp) == 10 else _event_time(stamp).astimezone(ET).date().isoformat()
 
 
+def _event_release(manifest, previous, received):
+    """Check both publication times before fetching or staging either file."""
+    if not isinstance(manifest, dict) or not all(isinstance(manifest.get(k), dict) for k in ("hashes", "files")):
+        raise ValueError("公司行动清单结构不完整")
+    stamps, hashes = {}, {}
+    for key in EVENT_FILES:
+        rel = "US/" + key + ".parquet"
+        checksum = manifest["hashes"].get(rel)
+        if not isinstance(checksum, str) or not re.fullmatch("[a-f0-9]{64}", checksum):
+            raise ValueError("公司行动文件缺少有效摘要")
+        stamp = manifest["files"].get(rel)
+        instant = _event_time(stamp)
+        if instant > received:
+            raise Unavailable("公司行动发布时间晚于清单接收时刻")
+        old = previous.get(key)
+        if old and instant < _event_time(old):
+            raise Unavailable("公司行动数据源版本回退")
+        stamps[key] = stamp if len(stamp) == 10 else instant.isoformat().replace("+00:00", "Z")
+        hashes[key] = checksum
+    return dict(through=_event_coverage(stamps, hashes), files=stamps, hashes=hashes)
+
+
 def sync_events(root, day, feeds, *, final=False):
     """Only replace complete files verified against the supplier manifest."""
     source = root / "sources"
@@ -306,19 +337,17 @@ def sync_events(root, day, feeds, *, final=False):
     if (info.get("through", "") >= day and len(hashes_now) == len(EVENT_FILES)
             and hashes_now == info.get("hashes") and (not final or info.get("finalCheck") == day)):
         return info
-    manifest = json.loads(feeds.get("公司行动清单", FEED + "spec.json")[0])
-    stamps, hashes, changes = {}, {}, {}
-    for key in EVENT_FILES:
-        rel = "US/" + key + ".parquet"
-        path = source / (key + ".parquet")
-        checksum = manifest["hashes"][rel]
-        stamp = manifest["files"][rel]
-        instant = _event_time(stamp)
-        old = info.get("files", {}).get(key)
-        if old and instant < _event_time(old):
-            raise Unavailable("公司行动数据源版本回退")
-        stamps[key] = stamp if len(stamp) == 10 else instant.isoformat().replace("+00:00", "Z")
-        hashes[key] = checksum
+    raw, _ = feeds.get("公司行动清单", FEED + "spec.json")
+    received = datetime.now(timezone.utc)
+    try:
+        verified = _event_release(json.loads(raw, object_pairs_hook=unique_fields), info.get("files", {}), received)
+    except RecursionError as exc:
+        raise ValueError("公司行动清单层级异常") from exc
+    except OverflowError as exc:
+        raise ValueError("公司行动发布时间超出可核验范围") from exc
+    changes = {}
+    for key, path in existing.items():
+        checksum = verified["hashes"][key]
         if hashes_now.get(key) == checksum:
             continue
         # A verified first file survives a failed second transfer. The running
@@ -327,15 +356,13 @@ def sync_events(root, day, feeds, *, final=False):
         blob = cached.read_bytes() if cached.is_file() else b""
         reuse = hashlib.sha256(blob).hexdigest() == checksum
         if not reuse:
-            blob, _ = feeds.get("公司行动", FEED + "data/" + rel, limit=16000000)
+            blob, _ = feeds.get("公司行动", FEED + "data/US/" + path.name, limit=16000000)
         if not (blob.startswith(b"PAR1") and blob.endswith(b"PAR1")) or hashlib.sha256(blob).hexdigest() != checksum:
             raise Unavailable("公司行动文件校验失败")
         if not reuse:
             atomic(cached, blob)
         changes[path] = blob
-    through = _event_coverage(stamps, hashes)
-    verified = dict(through=through, files=stamps, hashes=hashes)
-    if final and through >= day:
+    if final and verified["through"] >= day:
         verified["finalCheck"] = day
     if verified == info and not changes:
         return info
