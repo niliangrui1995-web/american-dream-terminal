@@ -169,6 +169,10 @@ window.quoteView = (() => {
       if(groups.length!==1||!['positive','conflict'].includes(groups[0])||!Array.isArray(g[groups[0]]))return null;
       return {day,close,source,securityId,volumeDispute:groups[0]==='conflict'};
     }
+    // The close was checked separately. A general bar conflict does not
+    // identify which of open, high, low or volume differed.
+    if(Array.isArray(r?.conflicts)&&r.conflicts.includes(t.id))
+      return {day,close,source,securityId,barDispute:true};
     return {day,close,source,securityId};
   }
   function annotate(t, shown, packet, sessions) {

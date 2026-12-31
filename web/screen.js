@@ -726,7 +726,9 @@
       (t.quoteNote&&(!prior||t.identityIssue)?'<br>'+esc(t.quoteNote):'')+'</p>':'';
     const missing=later?'<p>'+esc(window.quoteView?.gapText?.(t,later)??later+' CTA 仅有前收，缺少该日 K 线')+'</p>':'';
     $('actionTitle').textContent=selected.slice(2)+' · 除权与核验';
-    const notes=ledger?.issues||[];
+    const issues=ledger?.issues||[],blocked=ledger?.blocked??issues;
+    const notes=issues.filter(([day,text])=>!blocked.some(([d,n])=>d===day&&n===text));
+    const records=rows=>rows.map(([d,n])=>esc(d+' · '+n)).join('<br>');
     const steps=[...(ledger?.events||[])].reverse();
     const lines=steps.map(([,p,,kind,d,amount])=>{
       const desc=kind==='cash'?'每股折合 '+Number(amount.toPrecision(8))+' 美元':
@@ -740,9 +742,10 @@
     $('actionBody').innerHTML=issue+pending+single+comparison+missing+repaired+'<p>公司行动截至 '+esc(ledger?.through||'尚未就绪')+
       '。前复权保留最新收盘价，后复权以首根可核实的成交日源价为基准。源行情可能已经调整过拆股。'+
       '股息按当前股数单位折算，现金分红不改成交量。指数不参与复权。</p>'+
-      (notes.length?'<div class="screenWarnings">'+notes.map(([d,n])=>esc(d+' · '+n)).join('<br>')+'</div>':'')+
+      (blocked.length?'<div class="screenWarnings">'+records(blocked)+'</div>':'')+
+      (notes.length?'<p>备注 · '+records(notes)+'</p>':'')+
       (lines.length?'<table><thead><tr><th>生效日</th><th>公司行动</th><th>此前价格</th></tr></thead><tbody>'+lines.join('')+
-        '</tbody></table>':pending?'':'<div class="blank">当前可用区间内没有可展示的记录</div>');
+        '</tbody></table>':pending||blocked.length||notes.length?'':'<div class="blank">当前可用区间内没有可展示的记录</div>');
   }
   $('eventsOpen').onclick=()=>{renderActions();actionDialog.showModal()};
   function refreshActions(){

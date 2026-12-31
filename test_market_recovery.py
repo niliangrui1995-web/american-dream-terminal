@@ -75,11 +75,48 @@ class LateFile(unittest.TestCase):
         self.assertEqual(self.feed.get.call_count, 2)
         self.assertEqual(close_review.read(self.f.db, NEXT), self.step)
 
+    def test_failed_retry_does_not_erase_price_evidence_from_the_first_probe(self):
+        # One extra share prevents a new candle. The dated price edition is
+        # still usable by an independent comparison with an existing candle.
+        f = self.f
+        f.write_nasdaq(12346)
+        self.feed.get.side_effect = [(self.more, {}), Unavailable("busy")]
+        self.assertFalse(self.attempt())
+
+        def saved():
+            return json.loads(f.db.execute("SELECT value FROM metadata WHERE name=?",
+                                           ("market_expansion:" + NEXT,)).fetchone()[0])
+
+        first = saved()
+        self.assertEqual(hashlib.sha256(self.more).hexdigest(), first["expanded"])
+        self.assertNotIn("accepted", first)
+        f.now += timedelta(hours=1)
+        self.assertFalse(self.attempt())
+        self.assertEqual(saved(), first)
+        f.now += timedelta(hours=2)
+        self.assertFalse(self.attempt())
+        self.assertEqual(self.feed.get.call_count, 2)
+        self.assertEqual(store.read_rows(f.key, path=f.path), [])
+
     def test_next_eligible_run_can_add_after_unchanged_file(self):
         self.feed.get.side_effect = [(self.original, {}), (self.more, {})]
         self.assertFalse(self.attempt())
         self.f.now += timedelta(hours=1)
         self.assertEqual(self.attempt(), 1)
+
+    def test_legacy_first_attempt_and_newer_retry_share_one_budget(self):
+        f = self.f
+        first = dict(at=int(f.now.timestamp()), attempt=1)
+        with f.db:
+            recovery._write(f.db, NEXT, first)
+        self.assertFalse(self.attempt())
+        self.feed.get.assert_not_called()
+        f.now += timedelta(hours=1)
+        self.feed.get.side_effect = Unavailable("offline")
+        self.assertFalse(self.attempt())
+        f.now += timedelta(hours=2)
+        self.assertFalse(self.attempt())
+        self.feed.get.assert_called_once()
 
     def test_evidence_disagreement_is_not_forgotten(self):
         f = self.f

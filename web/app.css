@@ -418,6 +418,9 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
 #updates:hover,#updates.active{background:#ffffff0a;color:#e6edff}
 #updates time{padding:0;border:0}
 #updates i{width:16px;height:16px}
+#updates[data-new-site]{position:relative}
+#updates[data-new-site]::after{content:"";position:absolute;right:0;top:2px;width:6px;height:6px;border-radius:50%;background:var(--accent);pointer-events:none}
+#siteUpdate{font-size:12px;color:var(--label);line-height:1.6;padding:7px 10px;border-left:2px solid var(--accent);margin:10px 0;background:color-mix(in srgb,var(--accent) 7%,transparent)}
 #updates[data-phase=error] em{background:#ffb65a}
 #updates[data-verdict="已过期"] i,#updates[data-verdict="收盘预览"] i{color:var(--warm)}
 #updates[data-phase=loading] em{background:var(--accent)}

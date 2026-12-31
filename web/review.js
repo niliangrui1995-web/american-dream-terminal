@@ -104,7 +104,7 @@ function createReview(){
              day>=(row.continuityFrom||'')&&day<batch.day&&Number.isSafeInteger(at)&&at>0&&at<=batch.generated&&
              Number.isInteger(path)&&path>=1&&path<=4&&
              [r50,r120,r250].every(n=>n===null||Number.isInteger(n)&&n>=0&&n<=1000)){
-            points.set(day,[path,r50,r120,r250,at]);
+            points.set(day,[path,r50,r120,r250,at,'archive']);
           }
         }
       }
@@ -112,7 +112,10 @@ function createReview(){
          batch.history?.membershipVerified&&batch.audit?.signature===batch.signature&&
          batch.audit?.day===batch.day&&!chart.conflictWarning){
         const scores=[50,120,250].map(n=>row['rps'+n]==null?null:Math.round(row['rps'+n]*10));
-        points.set(batch.day,[reviewPath(row),...scores,batch.generated]);
+        const {generated,verifiedAt}=batch;
+        const verified=Number.isSafeInteger(generated)&&generated>0&&Number.isSafeInteger(verifiedAt)&&
+          verifiedAt>=generated&&Number.isFinite(new Date(verifiedAt*1000).getTime());
+        points.set(batch.day,[reviewPath(row),...scores,verified?verifiedAt:generated,verified?'verified':'generated']);
       }
     }
     host.textContent=!batch?'等待选股核验':points.size?'同策略已归档 '+qty(points.size)+' 个入选日，初选不标记':

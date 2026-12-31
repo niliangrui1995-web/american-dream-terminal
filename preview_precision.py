@@ -1,14 +1,16 @@
 """Check two independent daily market files behind rounded preview closes."""
 from collections import Counter
 from decimal import Decimal, ROUND_HALF_UP
+import json
 import sqlite3
 
 import duckdb
 
 import close_review
-from daily_sources import market_file
+from daily_sources import market_file, recorded_additions, unique_fields
 import daily_store as store
 from listing_continuity import SLBT
+from market_sessions import DELAY, session_close
 import preview_trail
 import security_master as ids
 
@@ -18,17 +20,46 @@ def _unique(book, keys):
     return {key for key in keys if counts[key[2:].replace("$", ".")] == 1}
 
 
-def _supported(local, exact, source, *, subdollars=False):
-    value = Decimal(str(exact))
-    if not value.is_finite() or value <= 0 or value != value.quantize(Decimal("0.000001")):
+def _supported(local, exact, source, *, subdollars=False, original_pricing=False):
+    if any(type(n) not in (int, float, Decimal) for n in (local, exact)):
         return False
-    if local == exact:
+    observed, value = Decimal(str(local)), Decimal(str(exact))
+    if (not observed.is_finite() or observed <= 0 or not value.is_finite() or value <= 0
+            or value != value.quantize(Decimal("0.000001"))):
+        return False
+    # Database prices are floats, the screener returns Decimals. Compare the
+    # quoted decimals, never their binary representation. The old comparison
+    # is needed only to reproduce an already published offline digest.
+    same = local == exact if original_pricing else observed == value
+    if same:
         return True
     # Keep the older, share-confirmed path reproducible. The additional
     # price check uses three decimal places for sub-dollar Tencent quotes.
     quantum = Decimal("0.001") if subdollars and value < 1 else Decimal("0.01")
-    return (source in ("tencent_close", "tencent") and
-            Decimal(str(local)) == value.quantize(quantum, rounding=ROUND_HALF_UP))
+    return source in ("tencent_close", "tencent") and observed == value.quantize(quantum, rounding=ROUND_HALF_UP)
+
+
+def _add_missing(db, folder, day, keys, market, cutoff):
+    missing = keys - market.keys()
+    if not missing or type(cutoff) is not int:
+        return
+    try:
+        saved = db.execute("SELECT value FROM metadata WHERE name=?", ("market_expansion:" + day,)).fetchone()
+        if not saved:
+            return
+        record = json.loads(saved[0], object_pairs_hook=unique_fields)
+        at = record["at"]
+        if (type(at) is not int or not (session_close(day) + DELAY).timestamp() <= at <= cutoff
+                or type(record["attempt"]) is not int or record["attempt"] not in (1, 2)):
+            return
+        # Only supply an independent price observation. It must still pass
+        # the same issue, volume, tape, receipt and Nasdaq tests as an original.
+        additions = recorded_additions(folder, day, missing, record)
+        market.update((b.ticker, b) for b in additions)
+    except (ValueError, ArithmeticError, OSError, KeyError, AttributeError, TypeError, RecursionError,
+            sqlite3.Error, duckdb.Error):
+        # An unusable supplement has no bearing on the original comparison set.
+        return
 
 
 def _eligible(key, row, raw, previous, current, quote, *, price_only=False):
@@ -113,7 +144,8 @@ def _anchors(db, snapshot, base, frozen):
     return {k: row for k, row in rows.items() if latest.get(k) == row}
 
 
-def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen, price_only=False):
+def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen, price_only=False,
+            supplements=False):
     """Return exact prices for independent final validation. Never edit a bar."""
     if review.get("step") not in (3, 4) or review.get("market") != "ready" or not keys:
         return {}
@@ -127,6 +159,8 @@ def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen, pr
             return {}
         previous = {b.ticker: b for b in market_file(paths[0], base, candidates)}
         with store.connect(snapshot.dbfile) as db:
+            if price_only and supplements:
+                _add_missing(db, folder, base, candidates, previous, review.get("checked"))
             # The single-day path needs the same dated objections as a trail,
             # including those received after the preceding session's review.
             prior, checked, denied = preview_trail._edition(db, snapshot, root, base, review.get("checked", 0),
@@ -135,10 +169,12 @@ def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen, pr
             if price_only:
                 prints = preview_trail._quotes(db, snapshot, root, base, denied)
             raw = _anchors(db, snapshot, base, frozen)
-        selected = _unique(prior, (previous.keys() - denied) & raw.keys())
-        if not selected:
-            return {}
-        current = {b.ticker: b for b in market_file(paths[1], day, selected)}
+            selected = _unique(prior, (previous.keys() - denied) & raw.keys())
+            if not selected:
+                return {}
+            current = {b.ticker: b for b in market_file(paths[1], day, selected)}
+            if price_only and supplements and review["step"] == 4:
+                _add_missing(db, folder, day, selected, current, review.get("checked"))
         result = {}
         for key in sorted(selected):
             try:

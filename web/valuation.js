@@ -23,8 +23,7 @@ window.valuationView=(()=>{
   // Raw prices and per-share earnings must refer to the same share unit.
   // Restatements can update one comparative quarter without updating its
   // neighbours. Never apply a chart's dividend/adjustment multiplier to EPS.
-  function onCurrentBasis(r,reports,splits,coveredFrom){
-    if(!numeric(r.eps)||Math.abs(r.eps)>=1e7||r.last<coveredFrom)return null;
+  function onCurrentBasis(r,reports,splits){
     const actions=splits.filter(([date])=>date>r.last);
     if(!actions.length)return r.eps;
     if(!Number.isFinite(r.notice)||actions.some(([date])=>r.notice===date))return null;
@@ -147,7 +146,20 @@ window.valuationView=(()=>{
     const adr=typeof t.depositary==='boolean'?t.depositary:
       /\bAmerican\s+deposit[oa]ry\b|\bA\.?D\.?[RS]s?\b(?!-)/i.test(t.name||'');
     const source=brk?'东方财富 · 伯克希尔等值股财报':'东方财富 · 美股财报';
-    const splitIssue=missing('拆股前后的每股收益口径待核实');
+    function earnings(records){
+      const reasons=new Set();
+      const values=records.map(r=>{
+        if(r.last<coveredFrom)reasons.add('可核实的每股收益资料未覆盖所需报告期');
+        else if(!numeric(r.eps)||Math.abs(r.eps)>=1e7)reasons.add('每股收益超出可核实范围');
+        else{
+          const eps=onCurrentBasis(r,reports,splits);
+          if(eps!=null)return eps;
+          reasons.add('拆股前后的每股收益口径待核实');
+        }
+        return null;
+      });
+      return {values,issue:reasons.size?missing([...reasons].join('。')):null};
+    }
     function reported(eps,period,r,extra){
       if(r.ccy!=='USD'||adr){
         return eps<0?{loss:true,period,source,reason:'报告期亏损。报告币种或存托股换算未核实'}:
@@ -157,8 +169,8 @@ window.valuationView=(()=>{
     }
     let fixed=missing('最新年报未提供可核实的稀释每股收益');
     if(annual&&cutoff-annual.last<=480&&last-annual.last<=300&&numeric(annual.eps)){
-      const eps=onCurrentBasis(annual,reports,splits,coveredFrom);
-      fixed=eps==null?splitIssue:reported(eps,iso(annual.first)+' 至 '+iso(annual.last),annual,
+      const {values,issue}=earnings([annual]);
+      fixed=issue||reported(values[0],iso(annual.first)+' 至 '+iso(annual.last),annual,
         {fiscal:annual.year,split:annual.split});
     }
     let ttm=missing('最近四个连续财季的稀释每股收益不全');
@@ -177,8 +189,9 @@ window.valuationView=(()=>{
           ?{loss:true,period:iso(first)+' 至 '+iso(last),source,reason:'同期累计净利润为负。'+reason}
           :missing(reason);
       }else if(contiguous&&Math.abs(last-periods[3].first+1-365)<=18){
-        const series=periods.map(r=>onCurrentBasis(r,reports,splits,coveredFrom)).reverse();
-        ttm=series.some(v=>v==null)?splitIssue:reported(series.reduce((a,b)=>a+b,0),
+        const {values,issue}=earnings(periods);
+        const series=values.reverse();
+        ttm=issue||reported(series.reduce((a,b)=>a+b,0),
           iso(periods[3].first)+' 至 '+iso(last),current,{series,split:periods.some(r=>r.split)});
       }else if(current.label==='Q3'){
         // New listings may report an aggregate without standalone Q1/Q2.

@@ -61,9 +61,15 @@ const byId=new Map(),cache=new Map();
 const view=window.quoteView;
 let basisRevision='',identityRevision='',priorRevision='',capBatch=null;
 let previewDay='',hidePreview='';
-let conflictDay='',conflicts=new Set();
+let conflictDay='',conflicts=new Set(),conflictReview=null;
+function reviewForCatalog(u){
+  return !!u&&!u.preview&&!previewDay&&u.day===window.asof&&u.version===catalogVersion&&
+    (u.cloud?.revision||'')===catalogRevision&&(u.priorRevision||'')===priorRevision&&
+    (u.identityRevision||'')===identityRevision&&(u.volumeRevision==null||u.volumeRevision===volumeRevision);
+}
 function showConflict(){
-  const warning=conflictDay===chart.item?.last&&conflicts.has(chart.item?.id)?'日线价量冲突 · 待核查':'';
+  const warning=conflictDay===chart.item?.last&&conflicts.has(chart.item?.id)?
+    priorCloseOnly(chart.item,conflictDay)?'暂无当日综合价':'日线价量冲突 · 待核查':'';
   if(chart.conflictWarning!==warning){chart.conflictWarning=warning;chart.legendKey='';chart.paintSoon()}
 }
 function priorCloseOnly(t,day=t?.quoteDay||t?.last){
@@ -83,10 +89,7 @@ function lateIndex(t){return isIndex(t)&&t.last<window.asof}
 // outstanding gaps to the current catalog objects, never to a reused ticker.
 let missingStocks=new Set();
 function updateMissingStocks(u){
-  if(!u||u.running||u.preview||previewDay||u.day!==window.asof||u.version!==catalogVersion||
-     !identityRevision||u.identityRevision!==identityRevision||(u.cloud?.revision||'')!==catalogRevision||
-     (u.priorRevision||'')!==priorRevision||(u.volumeRevision!=null&&u.volumeRevision!==volumeRevision)||
-     !Array.isArray(u.missingSymbols))return false;
+  if(!identityRevision||!reviewForCatalog(u)||u.running||!Array.isArray(u.missingSymbols))return false;
   const excluded=new Set([u.emptySymbols,u.haltedSymbols].filter(Array.isArray).flat());
   const next=new Set();
   for(const id of u.missingSymbols){
@@ -102,7 +105,8 @@ function isolatedClose(t){
   return p&&p.day===previewDay&&p.securityId===t.securityId&&byId.get(t.id)===t?p:null;
 }
 function isolatedNote(p){
-  return p.source==='paired_close'?'双源收盘价一致，未合成日线'+(p.volumeDispute?' · 成交股数有分歧':''):'';
+  if(p.source==='paired_close')return '双源收盘价一致，未合成日线'+(p.volumeDispute?' · 成交股数有分歧':'');
+  return p.barDispute?'收盘价已单独核对，日线其他字段有分歧':'';
 }
 const quoteDate=day=>(day.slice(0,4)===window.asof?.slice(0,4)?day.slice(5):day).replaceAll('-','/');
 // Mask only the daily readout. The source bar and its volume remain available for inspection.
@@ -724,12 +728,13 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     $('previewBasis').hidden=!canPreview;
     $('basis').value=preview?'preview':mode;$('basis').disabled=!available;
     const pendingActions=t.pendingAdjustments?.length;
-    const hasNotes=ledger?.issues?.length;
-    $('eventsOpen').classList.toggle('warn',!!pendingActions||!!ledger?.blocked?.length);
+    // Older ledgers did not distinguish informational notes from blocks.
+    const blocked=!!(t.identityIssue||(ledger?.blocked??ledger?.issues)?.length);
+    $('eventsOpen').classList.toggle('warn',!!pendingActions||blocked);
     $('eventsOpen').setAttribute('aria-label',pendingActions?'除权记录，'+view.adjustmentNote(t):
-      hasNotes?'除权记录，含待核事项':'除权记录');
+      blocked?'除权记录，含待核事项':ledger?.issues?.length?'除权记录，含备注':'除权记录');
     chart.actionWarning=isIndex(t)?'':preview?'收盘预览 · 源行情':t.identityIssue||(!available?'复权数据未就绪':
-      rows.length&&rows.length<raw.length?'已隔离存疑区间 · 自 '+rows[0][0]+' 起':ledger.issues.length?'含待核记录':'');
+      rows.length&&rows.length<raw.length?'已隔离存疑区间 · 自 '+rows[0][0]+' 起':blocked?'含待核记录':'');
     if(remember){
       recent=lists.visit(id);
       // Browsing '最近' cannot move each visited item to the head of the active list.
@@ -1206,8 +1211,11 @@ async function refreshCatalog(initial=false,options,update){
     if(changedIds.length)notify('证券身份已变更或缺少绑定，原自选或记录已隔离 · '+changedIds.map(k=>k.slice(2)).join(' '));
     // Attaching this account may have imported a different legacy price mode.
     updateReturns(builtMode);
-    // A cloud status and its validated catalog must become visible together.
-    if(update?.cloud)updatePanel.render(update);
+    // Never carry a same-ticker objection across catalog generations.
+    if(!reviewForCatalog(conflictReview)){
+      conflictDay='';conflicts.clear();conflictReview=null;
+    }
+    if(update)updatePanel.render(update);
     // A separate catalog read has no evidence about the close verification.
     if(!payload.identityRevision||update?.day!==payload.asof||update?.version!==payload.version||
        (catalogRevision&&update?.cloud?.revision!==catalogRevision)){
@@ -1301,12 +1309,16 @@ async function signOut(discard=false){
 $('cloudLogout').onclick=()=>signOut();
 const updatePanel=createUpdatePanel({
   $,byId,escapeHTML,qty,notify,account,publishedTerminal,check:options=>marketSync.check(options),
-  onConflicts(day,keys){
+  onConflicts(day,keys,u){
+    if(!u||!u.preview&&!reviewForCatalog(u))return;
+    conflictReview=keys.length?u:null;
     conflictDay=day;conflicts=new Set(keys);showConflict();
     if(chart.item?.last===day&&conflicts.has(selected))valuations?.reset();
   }
 });
 async function applyMarketUpdate(u,live,options){
+  // A failed catalog read should not hide a confirmed page update.
+  updatePanel.checkSite?.(u.cloud);
   const changed=catalogVersion>=0&&(u.version!==catalogVersion||(catalogRevision&&u.cloud?.revision!==catalogRevision)||
       (u.priorRevision||'')!==priorRevision||
       (u.volumeRevision!=null&&u.volumeRevision!==volumeRevision)||
@@ -1350,7 +1362,8 @@ const marketSync=createMarketSync({
   load,published:publishedTerminal,visible:()=>!document.hidden&&!reloadNeeded,
   menuOpen:()=>!$('updateMenu').hidden,screenOpen:()=>$('screenDlg').open,
   apply:applyMarketUpdate,offline(){updatePanel.offline();stampQuote('离线')},
-  confirm:changed=>notify(chartPending?'目录已更新，图表读取失败，请重试':changed?'已加载新发布的行情':'已是最新发布的行情')
+  confirm:changed=>notify(chartPending?'目录已更新，图表读取失败，请重试':updatePanel.hasNewSite?.()?
+    '行情已刷新，网页有新版 · 见更新详情':changed?'已加载新发布的行情':'已是最新发布的行情')
 });
 window.addEventListener('cta-prior-close',()=>{
   if(catalogVersion<0)return;

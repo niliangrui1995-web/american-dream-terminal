@@ -132,7 +132,8 @@ def _dates(base, day, now, before):
     return days
 
 
-def build(snapshot, status, pending, before, now, *, moves=True, when_issued=True, book=None):
+def build(snapshot, status, pending, before, now, *, moves=True, when_issued=True, book=None,
+          original_pricing=False):
     """No skipping missing sessions or silently advancing the adjusted market."""
     base, day = before.get("asof"), pending.day
     previous = before.get("closing", {})
@@ -178,9 +179,12 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
                 if record:
                     rows[bar.ticker] = record
     trail = []
+    history = None
     if anchor != base:
         root = (getattr(snapshot, "data_dir", None) or DATA) / "screening"
-        rows, trail = preview_trail.reconstruct(snapshot, before, days, rows, root=root)
+        if moves and book is not None and not original_pricing:
+            history = preview_adjustments.History(snapshot, days, rows, book)
+        rows, trail = preview_trail.reconstruct(snapshot, before, days, rows, root=root, history=history)
         if ([entry["day"] for entry in trail] != days[1:-1]
                 or any(entry["rows"].keys() != rows.keys() for entry in trail)):
             raise ValueError("收盘预览缺少连续的历史日线")
@@ -212,7 +216,7 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
         if book is not None:
             if book.through != pending.through:
                 raise ValueError("收盘预览期间公司行动版本发生变化")
-            adjustments = preview_adjustments.pending(snapshot, before, days, rows, trail, book)
+            adjustments = preview_adjustments.pending(snapshot, before, days, rows, trail, book, history=history)
             if adjustments:
                 packet["pendingAdjustments"] = adjustments
             # A contradictory action plan may not qualify for a badge. Still
@@ -227,12 +231,14 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
             raw = preview_source.comparisons(snapshot, before, days, packet, review, book, batch, pending.quotes)
             if raw:
                 packet["sourceMoves"] = raw
-            prices = preview_nasdaq.price_moves(snapshot, before, days, packet, review, book, batch, pending.quotes)
+            prices = preview_nasdaq.price_moves(snapshot, before, days, packet, review, book, batch, pending.quotes,
+                                                supplements=not original_pricing)
             if prices:
                 packet["priceMoves"] = prices
             # Keep today's independent close out of all historical and return paths.
             isolated = preview_closes.collect(snapshot, days, today, rows, prior, qualified,
-                                               review, pending.quotes, batch, now, coverage=coverage)
+                                               review, pending.quotes, batch, now, coverage=coverage,
+                                               original_pricing=original_pricing)
             if isolated:
                 packet["isolatedCloses"] = isolated
     payload = blocks.frame({"bars": blocks.pack(encode(packet))})

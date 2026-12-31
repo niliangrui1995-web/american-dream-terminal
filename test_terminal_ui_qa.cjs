@@ -25,7 +25,7 @@ test('the standalone terminal restricts resources before loading its first asset
   }
 });
 
-function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBoot,createMinuteView,
+function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBoot,createMinuteView,loadedSite,
   liveQuotes,day='2026-11-27',first='2026-11-25'}={}){
   const parts = new Map(), documentListeners = {}, windowListeners={};
   class Node {
@@ -66,6 +66,7 @@ function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBo
     querySelector:q=>q==='dialog[open]'?null:el(q)};
   const errors=[], log=[], state={version:1, status:true, count:n, failBars:false, forReview:false, generation:1};
   el('html').hidden=false;
+  if(loadedSite)el('meta[name="dream-site"]').content=loadedSite;
   if(published)el('html')['data-published']=true;
   const name=i=>'QA'+String(i).padStart(3,'0');
   const all=Array.from({length:n},(_,i)=>name(i));
@@ -103,16 +104,17 @@ function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBo
           ...state.bars};
       case '/api/actions':
         if(state.failActions)throw Error('mock unavailable action plan');
-        return {...basis,id,securityId,first,count:2,issues:state.actionIssues||[],events:state.events||[]};
+        return {...basis,id,securityId,first,count:2,issues:state.actionIssues||[],events:state.events||[],
+          blocked:state.actionBlocked};
       case '/api/update/status':
         if(state.failStatus)throw Error('update service unavailable');
         return {version,day,screening,stocks:n,stockTotal:n,indices:0,indexTotal:0,running:false,queued:false,
           volumeRevision:state.volumeRevision,review:state.audit,stages:state.stages,
           preview:state.preview,overdue:state.overdue,error:state.overdue?'云端行情未按时发布':'',
-          cloud:published?{revision:state.revision,saved:123,signedIn:true}:null};
+          cloud:published?{revision:state.revision,site:state.site,source:state.source,saved:123,signedIn:true}:null};
       case '/api/screen/status':return screening;
       case '/api/screen':return {version,day,generated:state.moved?generated+1:generated,signature,rows:all.map(row),samples:{50:n,120:n,250:n},
-        step:state.step,preliminary:state.preliminary,review:state.review,waitingFor:state.waitingFor,
+        step:state.step,preliminary:state.preliminary,review:state.review,waitingFor:state.waitingFor,verifiedAt:state.verifiedAt,
         history:state.history??(state.review?{membershipVerified:!state.preliminary,priorDays:1}:undefined),audit:{day,signature},
         comparison:state.comparison,counts:{pass:n},covered:n,total:n,eventsThrough:day,meta:{title:'QA',rules:['MRGC','SXHCG',''].map(name=>({name,expr:'C>0'})),
           branches:{MRGC:[],SXHCG:[]},percent:[],minMarketCap:1e10,completeWindows:state.completeWindows,...state.capMeta}};
@@ -184,6 +186,92 @@ function publishedFixture(options){
   app.state.revision='current';
   return {...app,checks:()=>checks};
 }
+
+test('an open page distinguishes a new site from data-only publications without interrupting polling',async()=>{
+  const loadedSite='1'.repeat(64),newSite='2'.repeat(64);
+  const {ready,state,el,run,checks,log,errors}=publishedFixture({loadedSite});
+  state.site=loadedSite;
+  state.source='a'.repeat(40);
+  await ready();
+  const note=el('siteUpdate'),header=el('updates');
+  assert.equal(note.hidden,true);
+  state.revision='prices-only';state.source='b'.repeat(40);
+  await run('marketSync.check()');
+  assert.equal(run('catalogRevision'),state.revision);
+  assert.equal(note.hidden,true);
+  assert.equal(header.dataset.newSite,undefined);
+  assert.match(el('cloudSaved').title,/云端发布.*GitHub 版本 b{12}/);
+  const requests=log.filter(x=>x==='/api/instruments').length;
+  state.site=newSite;
+  await run('marketSync.check()');
+  assert.equal(note.hidden,false);
+  assert.match(note.textContent,/网页已更新.*整页刷新.*重新登录/);
+  assert.equal(header.dataset.newSite,'true');
+  assert.equal(header['aria-describedby'],'siteUpdate');
+  assert.equal(run('reloadNeeded'),false);
+  assert.equal(checks(),0);
+  await el('checkNow').onclick();
+  assert.equal(checks(),1);
+  assert.match(el('toast').textContent,/网页有新版/);
+  assert.equal(log.filter(x=>x==='/api/instruments').length,requests);
+  state.failStatus=true;
+  await run('marketSync.check()');
+  assert.equal(header.dataset.verdict,'离线');
+  assert.equal(note.hidden,false);
+  state.failStatus=false;
+  state.revision='next-prices';
+  await run('marketSync.check()');
+  assert.equal(run('catalogRevision'),state.revision);
+  assert.equal(note.hidden,false);
+  state.site=loadedSite;
+  await run('marketSync.check()');
+  assert.equal(note.hidden,true);
+  assert.equal(note.textContent,'');
+  assert.equal(header.dataset.newSite,undefined);
+  assert.equal(header['aria-describedby'],undefined);
+  assert.deepEqual(errors,[]);
+});
+
+test('no site mismatch is inferred from an old or malformed header, a source change or a local page',async()=>{
+  const a='a'.repeat(64),b='b'.repeat(64);
+  for(const [local,remote] of [[undefined,b],[a,undefined],[a,''],[a,b.slice(1)],[a,[b]],[a.toUpperCase(),b]]){
+    const {ready,state,el}=publishedFixture({loadedSite:local});
+    state.site=remote;state.source='c'.repeat(40);
+    await ready();
+    assert.equal(el('siteUpdate').hidden,true);
+    assert.equal(el('updates').dataset.newSite,undefined);
+  }
+  const {el,run}=fixture(1,null,false,{loadedSite:a});
+  run('updatePanel.checkSite({site:"'+b+'"})');
+  assert.equal(el('siteUpdate').hidden,true);
+});
+
+test('a new website respects unsaved settings and survives a failed catalog switch',async()=>{
+  const {ready,state,el,run,checks}=publishedFixture({loadedSite:'a'.repeat(64)});
+  state.site='a'.repeat(64);
+  await ready();
+  run("account.dirty=()=>true;account.status=()=>'pending'");
+  state.site='b'.repeat(64);
+  state.revision='mismatch';
+  state.preview={day:'2026-11-30',baseDay:'2026-11-26',version:2,rows:{}};
+  await run('marketSync.check()');
+  assert.equal(run('catalogRevision'),'current');
+  assert.equal(el('siteUpdate').hidden,false);
+  assert.match(el('siteUpdate').textContent,/保持本页打开.*同步/);
+  assert.doesNotMatch(el('siteUpdate').textContent,/整页刷新/);
+  run("account.dirty=()=>false;account.status=()=>'saving';window.dispatchEvent({type:'profile-status'})");
+  assert.match(el('siteUpdate').textContent,/保持本页打开/);
+  run("account.status=()=>'saved';account.problem=()=>'blocked';window.dispatchEvent({type:'profile-status'})");
+  assert.match(el('siteUpdate').textContent,/保持本页打开/);
+  run("account.status=()=>'defaults';account.problem=()=>'';window.dispatchEvent({type:'profile-status'})");
+  assert.match(el('siteUpdate').textContent,/整页刷新/);
+  assert.equal(checks(),0);
+  assert.equal(run('reloadNeeded'),false);
+  state.preview=null;
+  await run('marketSync.check()');
+  assert.equal(run('catalogRevision'),state.revision);
+  assert.equal(el('siteUpdate').hidden,false);
+});
 
 test('a mixed published page preserves edits and requests a manual reload before fetching anything',async()=>{
   for(const missing of ['unsyncedLogout','marketRead','suspendLogout','visibleRows','capBasis','adjustmentNote',null]){
@@ -1079,6 +1167,29 @@ test('a current close is independent of an empty historical chart',async()=>{
   assert.match(el('notice').textContent,/暂无可绘制的历史日线/);
 });
 
+test('the isolated close shows a conflict only while the current snapshot reports it for this stock',async()=>{
+  const {ready,run,el,state,errors}=previewFixture(),p=state.preview,id='s:QA000';
+  delete p.rows[id];
+  p.isolatedCloses={[id]:['IDQA000',p.day,5.04,'marketparquet']};
+  p.coverage={missingSymbols:[],emptySymbols:[],haltedSymbols:[],review:{priorCloseOnly:[],conflicts:[id]},gapReasons:{}};
+  await ready();
+  el('eventsOpen').click();
+  for(const conflict of [true,false]){
+    if(!conflict){
+      p.coverage.review.conflicts=['s:QA001'];
+      state.revision='other-bar';
+      await run('marketSync.check()');
+    }
+    for(const note of [el('quote').title,el('actionBody').innerHTML]){
+      assert.match(note,/仅收盘/);
+      assert.equal(note.includes('收盘价已单独核对，日线其他字段有分歧'),conflict);
+      assert.doesNotMatch(note,/待复权|成交股数有分歧/);
+    }
+    assert.match(el('quote').innerHTML,/5\.04.*涨跌 —/);
+  }
+  assert.deepEqual(errors,[]);
+});
+
 test('an open actions dialog separates a dual-source close from its historical comparison and follows withdrawals',async()=>{
   const {ready,run,el,state,errors}=previewFixture(),p=state.preview,id='s:QA000';
   delete p.rows[id];
@@ -1959,7 +2070,7 @@ test('daily reasons belong to one publication, never to the previous chart or a 
   const render=()=>run('updatePanel.render('+JSON.stringify(update)+')');
   render();
   assert.match(el('syncNote').textContent,/1 只股票已核对 Nasdaq 涨跌/);
-  assert.match(el('gapTitle').textContent,/4 个标的/);
+  assert.match(el('gapTitle').textContent,/暂无完整日线 · 4 个标的/);
   assert.match(el('syncHint').textContent,/缺项按计划复查/);
   assert.equal(el('gapGroups').hidden,false);
   const parts=el('gapGroups').children;
@@ -2046,14 +2157,21 @@ test('CTA volume with prior close is distinct from gaps, conflicts, halts and em
     run("document.hidden=true;byId.set('s:MISSING',{name:'New listing'});window.dispatchEvent(new CustomEvent('market-ready'));document.hidden=false");
     assert.equal(el('priorCloseRows').children[1].disabled,false);
     assert.equal(el('priorCloseRows').children[1].title,'New listing');
-    for(const [part,ids] of [['gap','s:MISSING'],['conflict','s:QA000'],['empty','s:EMPTY'],['halt','s:HALT']])
+    for(const [part,ids] of [['gap','s:MISSING'],['conflict',''],['empty','s:EMPTY'],['halt','s:HALT']])
       assert.equal(el(part+'Rows').dataset.ids,ids);
+    assert.equal(el('syncConflicts').hidden,true);
+    assert.equal(run("conflicts.has('s:QA000')"),true);
+    render({...update,review:{...update.review,conflicts:['s:QA000','s:QA001','s:QA001']}});
+    assert.equal(el('conflictRows').dataset.ids,'s:QA001');
+    assert.match(el('conflictTitle').textContent,/日线价量待核查 · 1 个标的/);
+    render(update);
     run('chart.describe({active:1,enabled:[],hasVol:true,split:300,x:140,H:450,W:320,cursor:false,fmt:String})');
     assert.match(el('flags').textContent,/CTA 仅有前收/);
     hover(1);
     assert.match(el('hover').innerHTML,/CTA 仅有前收，不能当作当日成交价/);
     assert.doesNotMatch(el('hover').innerHTML,/20\.00%/);
-    assert.match(el('flags').textContent,/价量冲突/);
+    assert.doesNotMatch(el('flags').textContent,/价量冲突/);
+    assert.match(run('chart.conflictWarning'),/暂无当日综合价/);
     assert.match(el('actionBody').innerHTML,/源行情记录.*CTA 仅有前收，不能当作当日成交价/);
     assert.doesNotMatch(el('actionBody').innerHTML,/最近成交/);
     hover(0);
@@ -2068,6 +2186,10 @@ test('CTA volume with prior close is distinct from gaps, conflicts, halts and em
     }
     assert.equal(el('syncPriorClose').hidden,true);
     assert.equal(el('priorCloseRows').dataset.ids,'');
+    render({...update,review:{conflicts:['s:QA000']}});
+    await run('document.hidden=true;refreshCatalog()');
+    assert.equal(run("conflicts.has('s:QA000')"),true);
+    assert.match(run('chart.conflictWarning'),/日线价量冲突/);
     render(update);
     f.state.issues={QA000:'replacement'};
     f.state.version++;
@@ -2078,9 +2200,18 @@ test('CTA volume with prior close is distinct from gaps, conflicts, halts and em
     await run("select('s:QA000',false)");
     el('eventsOpen').click();
     assert.doesNotMatch(el('actionBody').innerHTML,/CTA/);
+    assert.equal(run('conflicts.size'),0);
+    assert.equal(run('chart.conflictWarning'),'');
     const next={...update,version:f.state.version,cloud:update.cloud&&{revision:'next'}};
-    render({...next,identityRevision:'different'});
+    for(const override of [{identityRevision:'different'},{volumeRevision:999},{version:version-1},
+      {priorRevision:'different'},{cloud:{revision:'different'}},{day:'2026-10-15'}]){
+      render({...next,...override});
+      assert.equal(run('conflicts.size'),0);
+      assert.equal(run('chart.conflictWarning'),'');
+    }
     assert.doesNotMatch(run('chart.dailyNote(1)'),/CTA/);
+    render({...next,review:{conflicts:['s:QA000']}});
+    assert.match(run('chart.conflictWarning'),/日线价量冲突/);
     render(next);
     assert.match(run('chart.dailyNote(1)'),/CTA/);
     assert.match(el('actionBody').innerHTML,/CTA/);
@@ -2652,6 +2783,33 @@ test('corporate action warnings retain an accessible entry point beside the minu
     el('actionDlg').close();
   }
 });
+test('only explicitly blocked actions warn when the ledger also includes neutral notes',async()=>{
+  const {state,ready,el,run,errors}=fixture();
+  const note=['2026-11-25','已核对 <源价>'],block=['2026-11-25','股数变化待核实'];
+  state.actionIssues=[note];state.actionBlocked=[];
+  await ready();
+  const button=el('eventsOpen'),body=el('actionBody');
+  button.click();
+  assert.equal(button.classList.contains('warn'),false);
+  assert.equal(button['aria-label'],'除权记录，含备注');
+  assert.equal(run('chart.actionWarning'),'');
+  assert.match(body.innerHTML,/备注 · 2026-11-25 · 已核对 &lt;源价&gt;/);
+  assert.doesNotMatch(body.innerHTML,/screenWarnings|待核|<源价>|没有可展示/);
+  state.version++;state.actionIssues=[note,block];state.actionBlocked=[[...block]];
+  await run('marketSync.check()');
+  assert.equal(button.classList.contains('warn'),true);
+  assert.match(button['aria-label'],/含待核事项/);
+  assert.equal(run('chart.actionWarning'),'含待核记录');
+  assert.match(body.innerHTML,/<div class="screenWarnings">2026-11-25 · 股数变化待核实<\/div>/);
+  assert.equal(body.innerHTML.split('股数变化待核实').length,2);
+  assert.match(body.innerHTML,/<p>备注 · 2026-11-25 · 已核对 &lt;源价&gt;<\/p>/);
+  state.version++;state.actionIssues=[note];state.actionBlocked=[];state.forReview=true;
+  await run('marketSync.check()');
+  assert.equal(button.classList.contains('warn'),true);
+  assert.match(button['aria-label'],/待核/);
+  assert.equal(run('chart.actionWarning'),'待核实');
+  assert.deepEqual(errors,[]);
+});
 test('a missing cap batch cannot turn the last official list into apparent exits',async()=>{
   const {state,el,ready,settle,run}=fixture(4);addReview(state);
   const recover=state.changes;
@@ -2774,4 +2932,44 @@ test('signals require confirmed identities and a fresh batch, hide on demand, an
   assert.equal(el('screenChanges').hidden,true);
   assert.equal(el('screenReview').hidden,true);
   assert.equal(el('reviewToggle').hidden,true);
+});
+
+test('signal tooltips distinguish local and cloud archive availability from the current verification clock',async()=>{
+  for(const cloud of [false,true]){
+    const {state,run,el,ready,settle,errors}=cloud?publishedFixture():fixture(4);
+    addReview(state);
+    const available=Date.parse('2026-11-25T21:20:00Z')/1000;
+    const history=[['2026-11-25',1,920,994,912,available]];
+    if(cloud){
+      delete state.review.series;
+      run(`const daily=fetch;fetch=async url=>{
+        const response=await daily(url);
+        if(!url.startsWith('/api/actions?'))return response;
+        const ledger=await response.json();ledger.reviewSignals=${JSON.stringify(history)};
+        return {...response,json:()=>ledger};
+      }`);
+    }else state.review.series.IDQA000=history;
+    state.generation=Date.parse('2026-11-27T18:20:00Z')/1000;
+    state.verifiedAt=state.generation+3600;
+    await ready();await settle();
+    const hover=i=>{
+      run('chart.describe({active:'+i+',enabled:[],hasVol:true,split:300,x:140,H:450,W:360,cursor:true,fmt:String})');
+      return el('hover').innerHTML;
+    };
+    assert.match(hover(0),/强势股 · 终核.*档案时间 2026\/11\/25 16:20 美东/);
+    assert.doesNotMatch(hover(0),/核验于|生成于/);
+    assert.match(hover(1),/双强股 · 终核.*核验于 2026\/11\/27 14:20 美东/);
+    for(const invalid of [undefined,null,'1795807200',state.generation-1,state.generation+60.5,8640000000001]){
+      state.generation++;state.verifiedAt=invalid;
+      await run('marketSync.check()');
+      assert.match(hover(1),/双强股 · 终核.*生成于 2026\/11\/27 13:20 美东/);
+      assert.doesNotMatch(hover(1),/核验于|档案时间/);
+      assert.equal(run('chart.signals.get("2026-11-27")[4]'),state.generation);
+    }
+    state.verifiedAt=++state.generation;
+    await run('marketSync.check()');
+    assert.match(hover(1),/核验于 2026\/11\/27 13:20 美东/);
+    assert.match(hover(0),/档案时间/);
+    assert.deepEqual(errors,[]);
+  }
 });

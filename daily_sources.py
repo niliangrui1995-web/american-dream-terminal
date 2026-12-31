@@ -160,6 +160,30 @@ def _market_trade(values):
             and 0 < v < 2**53 and int(v) == v)
 
 
+def _market_additions(day, original, updated, mapping):
+    if any(updated.get(k) != values for k, values in original.items()):
+        raise ValueError("市场日文件补报删除或修改了原记录")
+    # A broken new row affects that security alone. Never replace a base row.
+    added = (updated.keys() - original.keys()) & mapping.keys()
+    return tuple(bar for k in sorted(added) if _market_trade(updated[k])
+                 and (bar := make_bar(mapping[k], day, *updated[k], "marketparquet")))
+
+
+def recorded_additions(folder, day, keys, record):
+    """Read the recorded append-only edition, never an arbitrary newer file."""
+    base, extra = record["base"], record["expanded"]
+    if base == extra or not all(isinstance(x, str) and re.fullmatch("[0-9a-f]{64}", x) for x in (base, extra)):
+        return ()
+    paths = (folder / (day + ".parquet"), folder / "expansions" / f"{day}.{extra}.parquet")
+    if tuple(map(_market_digest, paths)) != (base, extra):
+        return ()
+    when = date.fromisoformat(day)
+    original, updated = (_market_edition(path, when) for path in paths)
+    if not all(map(_market_trade, original.values())) or tuple(map(_market_digest, paths)) != (base, extra):
+        return ()
+    return _market_additions(day, original, updated, _market_codes(keys))
+
+
 def qq_code(ticker):
     symbol = ticker[2:]
     if symbol == "NE.A":  # NE.WS.A tranche warrants, not class A common shares
@@ -723,12 +747,7 @@ class Feeds:
             updated = _market_edition(draft, when)
             if _market_digest(draft) != digest or _market_digest(base) != initial:
                 raise ValueError("补报核验期间文件发生变化")
-            if any(updated.get(k) != values for k, values in original.items()):
-                raise ValueError("市场日文件补报删除或修改了原记录")
-            # Only bad *new* OHLCV can be isolated to a single symbol.
-            added = (updated.keys() - original.keys()) & mapping.keys()
-            additions = tuple(bar for k in sorted(added) if _market_trade(updated[k])
-                              and (bar := make_bar(mapping[k], day, *updated[k], "marketparquet")))
+            additions = _market_additions(day, original, updated, mapping)
             if additions:
                 saved = self.cache / "expansions" / f"{day}.{digest}.parquet"
                 saved.parent.mkdir(exist_ok=True)

@@ -8,6 +8,7 @@
   <meta name="theme-color" content="#101318">
   <title>美国梦 · 美股终端</title>
   <meta name="dream-profile" content="">
+  <meta name="dream-site" content="">
   <script src="profile.js"></script>
   <script src="clocks.js" data-zone=""></script>
   <style>
@@ -151,6 +152,7 @@
       </button>
       <section class="popup menu" id="updateMenu" aria-label="日线更新详情" hidden>
         <div class="syncHeading"><h3>日线自动更新</h3><span id="targetDay"></span></div>
+        <div id="siteUpdate" role="status" hidden></div>
         <div id="syncNote" role="status">正在核对交易日…</div>
         <div id="syncProgress" hidden>
           <ol id="syncStages" aria-label="收盘后检查计划，按当地时间显示"></ol>
@@ -163,13 +165,13 @@
         </div>
         <details id="syncGaps" hidden>
           <summary id="gapTitle"></summary>
-          <div class="syncHint">缺项会按计划复查。数据源未返回当日日线，不能据此判断没有成交。</div>
+          <div class="syncHint">缺项按计划复查。未取得完整日线，不能据此判断没有成交或数据源故障。</div>
           <div id="gapGroups" hidden></div>
           <div class="gapRows" id="gapRows"></div>
         </details>
         <details id="syncPriorClose" hidden>
           <summary id="priorCloseTitle"></summary>
-          <div class="syncHint">CTA 记录了成交量，但没有符合条件的当日综合价。前收不能当作当日成交价。这些代码也可能出现在待补日线或价量待核查中。</div>
+          <div class="syncHint">CTA 记录了成交量，但没有符合条件的当日综合价。前收不能当作当日成交价。这些代码在这里单列，缺日线的也列入「暂无完整日线」。</div>
           <div class="gapRows" id="priorCloseRows"></div>
         </details>
         <details id="syncEmpty" hidden><summary id="emptyTitle"></summary><div class="gapRows" id="emptyRows"></div></details>

@@ -863,6 +863,34 @@ function setupProfiles(t){
   return {app,login,client};
 }
 
+test("only an authenticated market document and its status share the active site digest",async t=>{
+  const {app,login}=setupProfiles(t);
+  const snapshot=JSON.parse(app.db.prepare("SELECT v FROM control WHERE k='snapshot'").get().v);
+  snapshot.info={asof:"2026-12-24",update:{},screen:{ready:true}};
+  const save=()=>{
+    app.db.prepare("UPDATE control SET v=? WHERE k='snapshot'").run(JSON.stringify(snapshot));
+    app.restart();
+  };
+  save();
+  const {cookie,html}=await login();
+  const site=html.match(/<meta name="dream-site" content="([a-f0-9]{64})">/)?.[1];
+  assert.equal(site,snapshot.active.site);
+  const status=async()=>await (await app.get("/api/update/status",{cookie})).json();
+  assert.equal((await status()).cloud.site,site);
+  assert.equal((await app.get("/api/update/status")).status,401);
+  assert.ok(!(await (await app.get("/")).text()).includes(site));
+  snapshot.revision="a-different-market";
+  snapshot.info.source="a".repeat(40);
+  save();
+  const market=await status();
+  assert.equal(market.cloud.revision,snapshot.revision);
+  assert.equal(market.cloud.site,site);
+  snapshot.active.site=sha("replacement of the site block");
+  save();
+  assert.equal((await status()).cloud.site,snapshot.active.site);
+  assert.notEqual(snapshot.active.site,site);
+});
+
 test("an unchanged profile takes one statement and never returns the stored document",async t=>{
   const {app,login}=setupProfiles(t);
   const owner=await login(), guest=await login(secondary);
@@ -1677,6 +1705,7 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal(data.securityId,"current-s:SPCX");
   const status=await (await read("/api/update/status")).json();
   assert.equal(status.cloud.signedIn,true);
+  assert.equal(status.cloud.site,active.site);
   assert.equal(status.cloud.revision,change.revision);
   const quote=await read("/api/quotes");
   assert.equal(quote.headers.get("X-Dream-Revision"),change.revision);

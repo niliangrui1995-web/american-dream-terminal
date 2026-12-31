@@ -59,7 +59,11 @@ test('单独核实的收盘只附在同一只股票，不改历史报价或跨�
   const entry=[sid,day,5.04,'tencent_close'];
   const read=(row=entry,extra={},t=old)=>view.closingItem(t,{...packet,rows:{},isolatedCloses:{[key]:row},...extra});
   const shown=read(entry,{coverage:{review:{conflicts:[key]}}});
-  assert.deepEqual({...shown.isolatedClose},{day,close:5.04,source:'tencent_close',securityId:sid});
+  assert.deepEqual({...shown.isolatedClose},{day,close:5.04,source:'tencent_close',securityId:sid,barDispute:true});
+  for(const conflicts of [[],['s:OTHER'],null,key]){
+    const info=read(entry,{coverage:{review:{conflicts}}}).isolatedClose;
+    assert.deepEqual({...info},{day,close:5.04,source:'tencent_close',securityId:sid});
+  }
   const {isolatedClose,...history}=shown;
   assert.deepEqual(history,old);
   assert.equal(old.isolatedClose,undefined);

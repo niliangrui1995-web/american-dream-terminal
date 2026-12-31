@@ -457,6 +457,28 @@ def _prior_comparisons(payload):
     return _without_source_moves(_without_price_checks(payload))
 
 
+def _only_display_additions(preview, payload, active, original):
+    """Require the entire previous packet and metadata, including its optional groups."""
+    summary, previous, _ = original
+    if (summary != active or not active.get("digest") or blocks.digest(previous) != active["digest"]
+            or blocks.digest(payload) != preview.get("digest")
+            or dict(preview, digest=active["digest"]) != active):
+        return False
+    before = json.loads(gzip.decompress(blocks.extract(previous, "bars")))
+    current = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    for name in ("priceMoves", "isolatedCloses", "pendingAdjustments"):
+        old, new = before.get(name, {}), current.get(name, {})
+        if not isinstance(old, dict) or not isinstance(new, dict) or old.keys() - new.keys():
+            return False
+        for key in new.keys() - old.keys():
+            del new[key]
+        if name not in before:
+            current.pop(name, None)
+    # Compare bytes, not just numeric equality. Existing prices, dates, field
+    # order, volume, identity and any non-display changes must remain intact.
+    return blocks.frame({"bars": blocks.pack(encode(current))}) == previous
+
+
 def _previous_packet(payload, when_issued):
     """Reproduce a preview from before the per-security price comparison."""
     packet = _prior_comparisons(payload)
@@ -537,12 +559,14 @@ def publish_preview(sender, snapshot, status, pending, source, now):
         if any(saved.get(k) != v for k, v in pending.quotes.items()):
             raise ValueError("本轮收盘凭据与存档不一致")
         pending = screener.ActionsPending(pending.day, pending.through, saved)
-    def build():
-        return close_preview.build(snapshot, status, pending, before, now, book=book if book.through else None)
+    def build(*, original_pricing=False):
+        return close_preview.build(snapshot, status, pending, before, now, book=book if book.through else None,
+                                   original_pricing=original_pricing)
 
     preview, payload, review = build()
     if (replay and preview != active
-            and not _same_original_moves(snapshot, root, preview, active, payload, status)):
+            and not _same_original_moves(snapshot, root, preview, active, payload, status)
+            and not _only_display_additions(preview, payload, active, build(original_pricing=True))):
         # Reconstruct the exact old bytes, including the release before the
         # two authenticated when-issued listings entered the preview.
         when_issued = preview["stocks"] == active.get("stocks")

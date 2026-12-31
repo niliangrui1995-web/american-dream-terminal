@@ -48,6 +48,74 @@ class ContinuousPreview(unittest.TestCase):
     def build(self):
         return close_preview.build(self.f.snap, self.status, self.pending, self.before, self.now)
 
+    def earlier_action(self):
+        f = self.f
+        f.screen.mkdir(exist_ok=True)
+        save_events(f.screen, cash=[("AAPL", trail.MIDDLE, .2), ("AAPL", trail.END, .3)], end=trail.MIDDLE)
+        book = once.Actions(f.screen)
+        self.pending.through = book.through
+        sid = f.book[trail.A].sid
+        review = close_review.read(f.db, trail.END)
+        close_review.save(f.db, trail.END, dict(review, conflicts={trail.A: "high"},
+                          conflictIds={trail.A: sid}, conflictFields={trail.A: ["h"]},
+                          sourceFields={trail.A: {"market": ["h"]}}))
+
+        def read(**options):
+            return packet(close_preview.build(f.snap, self.status, self.pending, self.before,
+                                              self.now, book=book, **options)[1])
+
+        return read, sid
+
+    def test_latest_range_dispute_keeps_only_independently_verified_earlier_action(self):
+        read, sid = self.earlier_action()
+        with patch.object(trail.ids, "directory", wraps=trail.ids.directory) as lookup:
+            previous = read(original_pricing=True)
+            reads = lookup.call_count
+            lookup.reset_mock()
+            data = read()
+            self.assertLessEqual(lookup.call_count, reads)
+        self.assertNotIn("pendingAdjustments", previous)
+        self.assertEqual(data, dict(previous, pendingAdjustments={trail.A: [sid, [[trail.MIDDLE, "cash"]]]}))
+        self.assertEqual(data["isolatedCloses"][trail.A], [sid, trail.END, 14, "tencent_close"])
+        for group in ("rows", "moves", "preciseMoves", "sourceMoves", "priceMoves"):
+            self.assertNotIn(trail.A, data.get(group, {}))
+        self.assertEqual(set(data["trail"][0]["rows"]), {trail.B, trail.I})
+        self.assertEqual(data["rows"], packet(self.build()[1])["rows"])
+
+    def test_verified_split_survives_a_missing_latest_candle_but_cannot_create_one(self):
+        f = self.f
+        f.screen.mkdir(exist_ok=True)
+        save_events(f.screen, splits=[("AAPL", trail.MIDDLE, "1:2")], end=trail.MIDDLE)
+        self.pending.through = trail.MIDDLE
+        with f.db as db:
+            db.execute("UPDATE bars SET open=24,high=25,low=23,close=24 WHERE day=? AND ticker=?",
+                       (trail.MIDDLE, trail.A))
+            db.execute("DELETE FROM bars WHERE day=? AND ticker=?", (trail.END, trail.A))
+        f.reload()
+        data = packet(close_preview.build(f.snap, self.status, self.pending, self.before,
+                                          self.now, book=once.Actions(f.screen))[1])
+        self.assertEqual(data.get("pendingAdjustments"),
+                         {trail.A: [f.book[trail.A].sid, [[trail.MIDDLE, "split"]]]})
+        self.assertNotIn(trail.A, data["trail"][0]["rows"])
+        for group in ("rows", "moves", "preciseMoves", "sourceMoves", "priceMoves", "isolatedCloses"):
+            self.assertNotIn(trail.A, data.get(group, {}))
+
+    def test_earlier_action_cannot_cross_a_disputed_or_wrong_listing(self):
+        read, sid = self.earlier_action()
+        for day in (trail.BASE, trail.MIDDLE):
+            review = close_review.read(self.f.db, day)
+            close_review.save(self.f.db, day, dict(review, conflicts={trail.A: "unresolved"},
+                                                   conflictIds={trail.A: sid}))
+            self.assertNotIn(trail.A, read().get("pendingAdjustments", {}))
+            close_review.save(self.f.db, day, review)
+        with patch.dict(self.f.snap.items[trail.A], securityId="reused"):
+            self.assertNotIn(trail.A, read().get("pendingAdjustments", {}))
+        with patch.dict(self.f.snap.items[trail.A], priorCloseDays=[trail.MIDDLE]):
+            self.assertNotIn(trail.A, read().get("pendingAdjustments", {}))
+        quote = dict(self.f.quote, securityId=sid, volume=1200)
+        save_json(self.f.archive, {"AAPL": quote})
+        self.assertNotIn(trail.A, read().get("pendingAdjustments", {}))
+
     def test_stage_four_to_stage_one_uses_the_immediate_predecessor_only(self):
         summary, data, _ = self.build()
         self.assertEqual((summary["step"], summary["stocks"], summary["indices"]), (1, 2, 1))

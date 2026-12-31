@@ -15,11 +15,65 @@ from universe import source_symbol
 _ERRORS = (ArithmeticError, AttributeError, IndexError, KeyError, OSError, TypeError, ValueError, sqlite3.Error)
 
 
-def _series(item, days, packets):
+def _candidates(keys, days, book):
+    if not book or not book.through:
+        return
+    for key in keys:
+        if not key.startswith("s:"):
+            continue
+        name = source_symbol(key[2:])
+        try:
+            if any(day in table.get(name, ()) for table in (book.splits, book.cash) for day in days):
+                yield key
+        except _ERRORS:
+            continue
+
+
+def _unique(directory, keys):
+    counts = Counter(source_symbol(k[2:]) for k in directory)
+    return {k: directory[k] for k in keys if k in directory and counts[source_symbol(k[2:])] == 1}
+
+
+class History:
+    """Carry only dated listing checks and independently verified earlier trades."""
+
+    def __init__(self, snapshot, days, rows, book):
+        self.editions, self.headers, self.packets = {}, {}, []
+        self.keys = set(_candidates(rows, days[1:], book))
+        notice = SLBT.effective in days[1:] and SLBT.ticker in snapshot.items
+        if notice:
+            self.keys.add(SLBT.ticker)
+        # A missing or disputed final session must not erase an earlier
+        # action. Never use today's bar to establish its price or volume.
+        absent = (k for k in snapshot.items if k not in rows)
+        for key in _candidates(absent, days[1:-1], book):
+            if notice and key == SLBT.ticker:
+                continue  # Keep the separately authenticated notice unchanged.
+            try:
+                item = snapshot.items[key]
+                if (item["last"] not in days[-2:] or type(item["count"]) is not int
+                        or not item.get("securityId") or not isinstance(item["first"], str)):
+                    continue
+                count = item["count"] - int(item["last"] == days[-1])
+                price = item["prev"] if item["last"] == days[-1] else item["close"]
+                if (count >= len(days) - 1 and type(price) in (int, float) and isfinite(price) and price > 0
+                        and any(d == days[-2] and c == price for d, c, _ in snapshot.trades[key])):
+                    self.headers[key] = item["securityId"], item["first"], count, price
+            except _ERRORS:
+                continue
+        self.keys.update(self.headers)
+
+    def observe(self, day, directory):
+        if self.keys:
+            self.editions[day] = _unique(directory, self.keys)
+
+
+def _series(item, days, packets, *, earlier=False):
     """The first prior is the checked positive-trade anchor, not an invented candle."""
     key = item["id"]
     opens, closes = [np.nan], [packets[0][key][3]]
-    if (item["last"] != days[-1] or type(closes[0]) not in (int, float)
+    newer = earlier and item["last"] > days[-1]
+    if ((not newer and item["last"] != days[-1]) or type(closes[0]) not in (int, float)
             or not isfinite(closes[0]) or closes[0] <= 0 or item["first"] > days[0]
             or any(days[0] <= d <= days[-1] for field in ("priorCloseDays", "missingTradeDays")
                    for d in item.get(field, ()))):
@@ -27,7 +81,7 @@ def _series(item, days, packets):
     for i, (day, packet) in enumerate(zip(days[1:], packets, strict=True)):
         sid, first, count, prior, o, h, low, c, volume, source = packet[key]
         if (sid != item["securityId"] or first != item["first"] or type(count) is not int or count < 1
-                or count + len(packets) - i != item["count"] or prior != closes[-1]
+                or count + len(packets) - i != item["count"] - int(newer) or prior != closes[-1]
                 or not all(type(x) in (int, float) for x in (prior, o, h, low, c))
                 or type(volume) is not int or not 0 < volume < 2**53
                 or source not in ("tencent_close", "tencent", "marketparquet", "market_history")
@@ -35,7 +89,8 @@ def _series(item, days, packets):
             return None
         opens.append(o)
         closes.append(c)
-    if closes[-2:] == [item["prev"], item["close"]]:
+    expected = [item["prev"]] if newer else [item["prev"], item["close"]]
+    if closes[-len(expected):] == expected:
         return np.asarray(opens), np.asarray(closes, dtype=float)
 
 
@@ -68,7 +123,7 @@ def _notice(snapshot, days, editions, prices, book):
     return True
 
 
-def _events(snapshot, key, days, packets, editions, book, notice):
+def _events(snapshot, key, days, packets, editions, book, notice, *, earlier=False):
     item, issue = snapshot.items[key], snapshot.issues[key]
     sid, symbol = item["securityId"], key[2:]
     if (not sid or item["id"] != key or item["symbol"] != symbol or item.get("identityIssue")
@@ -81,11 +136,13 @@ def _events(snapshot, key, days, packets, editions, book, notice):
                    for ed, day in zip(editions, days, strict=True))):
         return []
     prices = None
+    if earlier:
+        days = days[:-1]
     if key in packets[-1]:
-        prices = _series(item, days, packets)
+        prices = _series(item, days, packets, earlier=earlier)
         if prices is None:
             return []
-    elif not notice or any(key in earlier for earlier in packets[:-1]):
+    elif not notice or any(key in packet for packet in packets[:-1]):
         return []
 
     if notice:
@@ -112,24 +169,16 @@ def _events(snapshot, key, days, packets, editions, book, notice):
     return [list(event) for event in sorted(events)]
 
 
-def pending(snapshot, before, days, rows, trail, book=None):
+def pending(snapshot, before, days, rows, trail, book=None, *, history=None):
     """Return only dated, SID-bound actions beyond the frozen market's last bar."""
     if (len(days) < 2 or days[0] != before["asof"] or days[-1] != snapshot.asof
             or days[-1] != snapshot.directory_day or any(a >= b for a, b in zip(days, days[1:]))
             or [part["day"] for part in trail] != days[1:-1]):
         return {}
     packets = [part["rows"] for part in trail] + [rows]
-    candidates = set()
-    if book and book.through:
-        for key in rows:
-            if not key.startswith("s:"):
-                continue
-            name = source_symbol(key[2:])
-            try:
-                if any(day in table.get(name, ()) for table in (book.splits, book.cash) for day in days[1:]):
-                    candidates.add(key)
-            except _ERRORS:
-                continue
+    earlier = history.packets[-1] if history and history.packets else {}
+    candidates = (history.keys.intersection(rows) | earlier.keys() if history
+                  else set(_candidates(rows, days[1:], book)))
     notice = SLBT.effective in days[1:] and SLBT.ticker in snapshot.items
     if notice:
         candidates.add(SLBT.ticker)
@@ -138,20 +187,24 @@ def pending(snapshot, before, days, rows, trail, book=None):
     editions = []
     for day in days:
         if day == days[-1]:
-            directory = snapshot.issues
+            directory = _unique(snapshot.issues, candidates)
+        elif history:
+            directory = history.editions.get(day, {})
         else:
             dated, directory = ids.directory(snapshot.dbfile, day, exact=True)
             if dated != day:
                 return {}
-        counts = Counter(source_symbol(k[2:]) for k in directory)
-        candidates = {k for k in candidates if k in directory and counts[source_symbol(k[2:])] == 1}
+            directory = _unique(directory, candidates)
+        candidates.intersection_update(directory)
         if not candidates:
             return {}
         editions.append({k: directory[k] for k in candidates})
     result = {}
     for key in sorted(candidates):
         try:
-            events = _events(snapshot, key, days, packets, editions, book, notice and key == SLBT.ticker)
+            source = history.packets if key in earlier else packets
+            events = _events(snapshot, key, days, source, editions, book, notice and key == SLBT.ticker,
+                             earlier=key in earlier)
             if events:
                 result[key] = [snapshot.issues[key].sid, events]
         except _ERRORS:

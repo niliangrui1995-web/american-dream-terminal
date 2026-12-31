@@ -155,7 +155,7 @@ def _move(snapshot, day, base, key, row, review, quote, split, *, price_only=Fal
     return [sid, prior, float(comparison), close, float(delta), float(pct), factor]
 
 
-def price_moves(snapshot, before, days, packet, review, book, batch, prints):
+def price_moves(snapshot, before, days, packet, review, book, batch, prints, *, supplements=True):
     """Confirm the price comparison separately from the source bar's share count."""
     base, day = days[-2:]
     try:
@@ -173,7 +173,8 @@ def price_moves(snapshot, before, days, packet, review, book, batch, prints):
         path = close_review.late_path(root, day)
         entries = close_review.late_entries(close_review.read_late(path), day, receipts) if path.is_file() else {}
         exact = preview_precision.matched(snapshot, day, base, rows, review, quotes, keys, root=root,
-                                          frozen=before if len(days) == 2 else None, price_only=True)
+                                          frozen=before if len(days) == 2 else None, price_only=True,
+                                          supplements=supplements)
     except _ERRORS:
         return {}
     result = {}

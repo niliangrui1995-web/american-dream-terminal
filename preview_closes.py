@@ -59,7 +59,7 @@ def _agrees(bar, price, shares):
             and preview_precision._supported(bar.close, price, bar.source, subdollars=True))
 
 
-def _reviewed(bar, issue, review, conflicts, refs, entries, batch):
+def _reviewed(bar, issue, review, conflicts, refs, entries, batch, *, original_pricing=False):
     key, sid = bar.ticker, issue.sid
     if key in entries and preview_trail.price_objection(entries[key], sid, bar.close):
         return False
@@ -86,10 +86,11 @@ def _reviewed(bar, issue, review, conflicts, refs, entries, batch):
                 ref = refs.get(key)
                 if not ref or not _agrees(bar, ref.close, ref.volume):
                     return False
-    return _nasdaq(bar, issue, review.get("screenReceipts", {}).get(key), dispute, batch)
+    return _nasdaq(bar, issue, review.get("screenReceipts", {}).get(key), dispute, batch,
+                   original_pricing=original_pricing)
 
 
-def _nasdaq(bar, issue, receipt, dispute, batch):
+def _nasdaq(bar, issue, receipt, dispute, batch, *, original_pricing=False):
     """A receipt can settle an exact earlier observation, never overrule newer objections."""
     key, sid = bar.ticker, issue.sid
     since = 0
@@ -113,7 +114,8 @@ def _nasdaq(bar, issue, receipt, dispute, batch):
         sale = str(quote.get("lastsale", "")).strip()
         price = market_cap._amount(sale) if sale.startswith("$") else None
         shares = str(quote.get("volume", "")).strip()
-        if (price and not preview_precision._supported(bar.close, price, bar.source, subdollars=True)
+        if (price and not preview_precision._supported(bar.close, price, bar.source, subdollars=True,
+                                                       original_pricing=original_pricing)
                 or re.fullmatch(r"0+(?:\.0+)?", shares)):
             return False
         if not settled and quotes is batch.verified and price and receipt.get("securityId") == sid:
@@ -208,7 +210,8 @@ def _unopposed(key, sid, pair, batch, entries, review, ref):
     return bool(close_review.current_observations({key: pair}, batch.captured, entries, receipts, lambda _: sid))
 
 
-def collect(snapshot, days, today, rows, prior, qualified, review, quotes, batch, now, *, coverage=None):
+def collect(snapshot, days, today, rows, prior, qualified, review, quotes, batch, now, *, coverage=None,
+            original_pricing=False):
     """A single day's price is independent of the chart and the previous close."""
     day = days[-1]
     paired = _paired(snapshot, day, coverage, quotes, batch, now)
@@ -254,7 +257,8 @@ def collect(snapshot, days, today, rows, prior, qualified, review, quotes, batch
                 continue
             bar = today[key]
             if (_traded(snapshot, days, bar, qualified, quotes)
-                    and _reviewed(bar, snapshot.issues[key], review, conflicts, refs, entries, batch)):
+                    and _reviewed(bar, snapshot.issues[key], review, conflicts, refs, entries, batch,
+                                  original_pricing=original_pricing)):
                 result[key] = [snapshot.issues[key].sid, day, bar.close, bar.source]
         except _INVALID:
             continue

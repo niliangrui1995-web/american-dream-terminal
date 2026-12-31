@@ -157,6 +157,9 @@ function currentStatus(m) {
   const now=Math.floor(Date.now()/1000),{asof,update:stored}=m.info;
   const {deadlines=[],...fields}=stored;
   const cloud={saved:m.saved,revision:m.revision,source:m.info.source||""};
+  // A new market snapshot may reuse the exact same website. Only the site
+  // block tells an open tab whether its document belongs to another build.
+  if(m.active?.site)cloud.site=m.active.site;
   const screen={...m.info.screen,cloud,running:false,retryIn:null};
   const update={...fields,cloud,screening:screen,queued:false,running:false};
   // US regular close + 30 min is always on the same UTC calendar day.
@@ -543,6 +546,8 @@ class PublishedMarket {
     }
     else if (Object.hasOwn(paths,route)) bytes=this.#part("api",paths[route]);
     else bytes=this.#part("site",key);
+    if (bytes&&route==="/"&&key==="index.html")
+      return {bytes,revision:m.revision,site:m.active.site};
     if (bytes&&route==="/api/instruments"&&m.info.closing&&currentStatus(m).preview)
       return {bytes,revision:m.revision,preview:m.info.closing.day};
     return bytes?{bytes,revision:m.revision}:{code:404};
@@ -675,6 +680,8 @@ async function handle(request,env) {
     if(!entry.profile.legacy&&!html.includes(placeholder))return error(503);
     html=html.replace(placeholder,
       '<meta name="dream-profile" content="'+encodeURIComponent(JSON.stringify(entry.profile))+'">');
+    if (typeof reply.site==="string"&&hashPattern.test(reply.site))
+      html=html.replace('<meta name="dream-site" content="">','<meta name="dream-site" content="'+reply.site+'">');
     const zone=networkZone(request.cf?.timezone);
     if (zone) html=html.replace('src="clocks.js" data-zone=""','src="clocks.js" data-zone="'+zone+'"');
     if (entry.animate) html=html.replace("<html data-published ", '<html data-published data-arriving="true" ');

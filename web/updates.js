@@ -3,6 +3,38 @@
 // Rendering and user controls are independent of polling and catalog state.
 function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,publishedTerminal,check}){
   let userChecking=false,lastTimes,priorSignature='';
+  const loadedSite=publishedTerminal&&document.querySelector('meta[name="dream-site"]')?.content;
+  const validSite=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
+  let newSite=false;
+  function updateSiteNote(){
+    const note=$('siteUpdate');
+    if(!note||!newSite)return;
+    const pending=account?.dirty?.()||account?.problem?.()||['saving','pending'].includes(account?.status?.());
+    const text=pending?'网页已更新。请保持本页打开，先在自选列表底部确认修改已同步。':
+      '网页已更新。行情仍会自动刷新。要使用新版，请整页刷新并重新登录。';
+    if(note.textContent!==text)note.textContent=text;
+  }
+  // Never turn a change of client code into an overdue market, or navigate
+  // away from a user's edits. The original page digest stays fixed for this tab.
+  function checkSite(cloud){
+    const note=$('siteUpdate');
+    if(!note||!validSite(loadedSite))return;
+    const changed=validSite(cloud?.site)&&loadedSite!==cloud.site;
+    if(changed===newSite)return;
+    newSite=changed;
+    const button=$('updates');
+    if(changed){
+      updateSiteNote();
+      button.dataset.newSite='true';
+      button.setAttribute('aria-describedby','siteUpdate');
+    }else{
+      delete button.dataset.newSite;
+      button.removeAttribute('aria-describedby');
+      note.textContent='';
+    }
+    note.hidden=!changed;
+  }
+  if(validSite(loadedSite))window.addEventListener('profile-status',updateSiteNote);
   function localDateTime(epoch){
     if(!epoch||!Number.isFinite(new Date(epoch*1000).getTime()))return '—';
     if(window.dreamLocalDateTime)return window.dreamLocalDateTime(epoch*1000);
@@ -71,7 +103,7 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('gapRows').hidden=grouped;
     if(grouped){
       $('syncGaps').hidden=false;
-      $('gapTitle').textContent='待补日线 · '+qty(keys.length)+' 个标的，按原因查看';
+      $('gapTitle').textContent='暂无完整日线 · '+qty(keys.length)+' 个标的，按原因查看';
       if($('gapRows').dataset.ids){$('gapRows').dataset.ids='';$('gapRows').replaceChildren()}
     }else drawGaps('syncGaps','gapTitle','gapRows',keys,'暂无有效日线');
   }
@@ -118,13 +150,17 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('syncPicks').textContent=s.running?'选股中 · '+(s.note||'正在计算'):s.error||
       (fresh?(s.preliminary?['初选名单',...(s.waitingFor||[]).map(
         v=>v==='等待复权清单终核'?'公司行动清单终核中':v)].join(' · '):'正式名单已更新'):'等待当日选股数据');
-    drawGaps('syncConflicts','conflictTitle','conflictRows',audit.conflicts||[],'日线价量待核查');
+    // The server includes prior-only closes in the comparison veto. Display
+    // each of those in its dedicated group, without declaring a price error.
+    const held=symbols(audit.conflicts),prior=new Set($('syncPriorClose')?
+      symbols(audit.priorCloseOnly).filter(k=>k.startsWith('s:')):[]);
+    drawGaps('syncConflicts','conflictTitle','conflictRows',held.filter(k=>!prior.has(k)),'日线价量待核查');
     renderPriorClose(u,audit.priorCloseOnly);
-    onConflicts(u.day,u.preview?[]:audit.conflicts||[]);
+    onConflicts(u.day,u.preview?[]:held,u);
   }
   function showCloudSync(cloud){
     $('cloudPanel').hidden=false;
-    $('cloudSaved').title=cloud.source?'GitHub 版本 '+cloud.source.slice(0,12):'';
+    $('cloudSaved').title=cloud.source?'云端发布 · GitHub 版本 '+cloud.source.slice(0,12):'';
     $('cloudLogout').hidden=!cloud.signedIn;
     $('updateMenu').querySelector('h3').textContent='云端日线';
     $('updates').setAttribute('aria-label','查看云端日线更新');
@@ -157,6 +193,7 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('syncNote').textContent=[error,note].filter(Boolean).join(' · ');
   }
   function renderUpdate(u){
+    checkSite(u.cloud);
     const preview=u.preview;
     previewStatus=preview?u:null;
     if(preview){
@@ -232,5 +269,5 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('checkNow').disabled=false;$('checkNow').lastElementChild.textContent='重新连接';
     userChecking=false;
   }
-  return {render:renderUpdate,offline,recount};
+  return {render:renderUpdate,offline,recount,checkSite,hasNewSite:()=>newSite};
 }

@@ -250,6 +250,33 @@ class PreviewRebuild(unittest.TestCase):
                 self.publish()
         self.sender.block.assert_not_called()
 
+    def test_additions_reproduce_every_existing_field_and_both_digests(self):
+        def stage(packet):
+            data = once.blocks.frame({"bars": once.blocks.pack(once.encode(packet))})
+            return dict(day=wi.DAY, stocks=3, checked=123, digest=once.blocks.digest(data)), data, {}
+
+        data = dict(rows={"s:A": [11, 12]}, coverage={"missingSymbols": ["s:D"]},
+                    priceMoves={"s:A": [1]}, isolatedCloses={"s:B": [5.04]},
+                    pendingAdjustments={"s:B": ["id", [[wi.DAY, "cash"]]]})
+        old = stage(data)
+        amended = deepcopy(data)
+        for key in ("priceMoves", "isolatedCloses", "pendingAdjustments"):
+            amended[key]["s:NEW"+key] = [123]
+        current = stage(amended)
+        self.assertTrue(once._only_display_additions(*current[:2], old[0], old))
+        self.assertFalse(once._only_display_additions(*old[:2], current[0], current))
+        for field in data:
+            wrong = deepcopy(amended)
+            wrong[field][next(iter(data[field]))] = ["replaced"]
+            with self.subTest(field=field):
+                self.assertFalse(once._only_display_additions(*stage(wrong)[:2], old[0], old))
+        for change in (dict(checked=124), dict(stocks=5), dict(digest=old[0]["digest"])):
+            self.assertFalse(once._only_display_additions(dict(current[0], **change), current[1], old[0], old))
+        self.assertFalse(once._only_display_additions(*current[:2], old[0], (old[0], current[1], {})))
+        self.assertFalse(once._only_display_additions(*current[:2], old[0], stage(dict(data, rows={}))))
+        extra = stage(dict(amended, sourceMoves={"s:OTHER": [1]}))
+        self.assertFalse(once._only_display_additions(*extra[:2], old[0], old))
+
     def test_independent_evidence_lost_during_upload_aborts(self):
         def stage(slot, blob, mark):
             if slot == "closing":

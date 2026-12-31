@@ -1,5 +1,6 @@
 """Today's isolated price must not extend the frozen chart or its returns."""
 from dataclasses import replace
+from decimal import Decimal
 import hashlib
 import json
 import unittest
@@ -12,6 +13,7 @@ import close_review
 import cloud_once as once
 import daily_store as store
 from market_sessions import DELAY, session_close
+import preview_precision
 from screen_data import save_json
 import security_master as ids
 from test_market_cap import feed, quote
@@ -191,6 +193,45 @@ class IsolatedCloses(unittest.TestCase):
                                sha256=hashlib.sha256(raw).hexdigest(), payload=raw.decode()))
                 with self.subTest(pending=pending, name=name, price=price, amount=amount):
                     self.check(allow)
+
+    def test_same_decimal_print_is_not_a_price_objection_for_market_bars(self):
+        # A binary approximation of the database value need not equal Decimal.
+        for text in (".0102", ".01", ".004", "5.39", "24.08", "93.17", "10.450000"):
+            numeric = float(text)
+            for source in ("marketparquet", "market_history", "tencent_close"):
+                with self.subTest(text=text, source=source):
+                    self.assertTrue(preview_precision._supported(numeric, Decimal(text), source, subdollars=True))
+            self.assertFalse(preview_precision._supported(numeric, Decimal(text) + Decimal(".000001"),
+                                                          "marketparquet", subdollars=True))
+        for invalid in (0, -1, True, float("nan"), float("inf"), Decimal("NaN"), "1", None):
+            self.assertFalse(preview_precision._supported(invalid, invalid, "marketparquet"))
+        self.assertFalse(preview_precision._supported(.395, Decimal(".3955"), "tencent_close", subdollars=True))
+        self.assertTrue(preview_precision._supported(.396, Decimal(".3955"), "tencent_close", subdollars=True))
+
+    def test_non_rounded_same_price_survives_volume_dispute_and_rebuilds_old_digest(self):
+        with self.f.db as db:
+            db.execute("UPDATE bars SET source='marketparquet' WHERE day=? AND ticker=?", (DAY, K))
+        self.expected[-1] = "marketparquet"
+        self.f.reload()
+        path = self.f.path.parent / "market_caps" / "source.json"
+        def publish(price, amount):
+            raw = feed(quote("FISK", NAME, price, amount), asof=DAY)
+            save_json(path, dict(day=DAY, captured="2026-12-30T22:10:00+00:00", verified=True,
+                                 identityRevision=str(self.f.snap.issue_stamp), volumeRevision=0, transport="direct",
+                                 sha256=hashlib.sha256(raw).hexdigest(), payload=raw.decode()))
+        publish("$5.0400", "800")
+        self.check(True, conflicts={K: "review"}, conflictIds={K: self.sid}, conflictFields={K: ["v"]},
+                   sourceFields={K: {"nasdaq": ["v"]}}, nasdaqDisputes={K: [5.04, 800]})
+        original = self.build(original_pricing=True)
+        self.assertNotIn(K, packet(original[1]).get("isolatedCloses", {}))
+        summary, payload, review = self.build()
+        self.assertEqual(review["conflictFields"][K], ["v"])
+        self.assertTrue(once._only_display_additions(summary, payload, original[0], original))
+        self.assertFalse(once._only_display_additions(original[0], original[1], summary, self.build()))
+        for price, amount in (("$5.04", "0"), ("$5.040001", "800"), ("$5.039999", "800")):
+            with self.subTest(price=price, amount=amount):
+                publish(price, amount)
+                self.check(False)
 
     def test_volume_only_receipt_cannot_excuse_a_newer_close_or_borrow_an_older_batch(self):
         captured = utc("2026-12-30T22:10").timestamp()

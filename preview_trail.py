@@ -1,5 +1,6 @@
 """Rebuild only the unadjusted sessions between a frozen publication and today's preview."""
 from collections import Counter
+from itertools import chain
 from math import isfinite
 from types import SimpleNamespace
 
@@ -135,9 +136,11 @@ def _installed(snapshot, day):
     return records
 
 
-def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False):
+def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False, history=None):
     day, version = days[0], before["version"]
     book, review, veto = _edition(db, snapshot, root, day, cutoff, base=True, price_only=price_only)
+    if history:
+        history.observe(day, book)
     revision = before.get("volumeRevision", before.get("update", {}).get("volumeRevision", 0))
     current = getattr(snapshot, "volume_revision", 0)
     if type(revision) is not int or not 0 <= revision <= current:
@@ -164,20 +167,27 @@ def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False
         f"SELECT ticker,day,open,high,low,close,volume,source FROM {table} WHERE day=? AND seq<=?", (day, version))}
     base = None
     prices = {}
-    for key, row in rows.items():
+    earlier = history.headers if history else {}
+    for key in chain(rows, earlier):
         item = snapshot.items.get(key)
-        if not item or not isinstance(row, list) or len(row) != 10 or type(row[2]) is not int:
+        if (not item or key in veto or item.get("identityIssue") or item["first"] > day
+                or not store.valid_identity(key, day)):
             continue
         sid = item.get("securityId")
         stock = key.startswith("s:")
-        if (key in veto or item.get("identityIssue") or item["last"] != days[-1] or item["first"] > day
-                or row[:4] != [sid, item["first"], item["count"] - 1, item["prev"]]
-                or row[2] < len(days) - 1 or row[7] != item["close"] or not store.valid_identity(key, day)):
+        row = rows.get(key)
+        if key not in earlier:
+            if (not isinstance(row, list) or len(row) != 10 or type(row[2]) is not int or item["last"] != days[-1]
+                    or row[:4] != [sid, item["first"], item["count"] - 1, item["prev"]]
+                    or row[2] < len(days) - 1 or row[7] != item["close"]):
+                continue
+        elif key in cta_review.WI:
             continue
+        end = days[-2] if key in earlier else days[-1]
         if stock:
             if (not sid or key not in snapshot.issues or ids.blocked(book, key, day) or book[key].sid != sid
                     or ids.blocked(snapshot.issues, key, days[-1]) or snapshot.issues[key].sid != sid
-                    or any(day <= d <= days[-1] for f in ("priorCloseDays", "missingTradeDays")
+                    or any(day <= d <= end for f in ("priorCloseDays", "missingTradeDays")
                            for d in item.get(f, ()))):
                 continue
         elif not key.startswith("i:") or item.get("category") != "index" or sid:
@@ -195,7 +205,8 @@ def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False
             if stock and check and not settled(receipt, bar.close, bar.volume):
                 continue
             if key in cta_review.WI or bar.source == "cta_nyse":
-                if (not stock or bar.source != "cta_nyse" or row[-1] != "cta_nyse" or review.get("step") not in (3, 4)
+                if (not stock or bar.source != "cta_nyse" or not row or row[-1] != "cta_nyse"
+                        or review.get("step") not in (3, 4)
                         or not cta_review.confirmed_when_issued(review.get("cta"), day, key, book[key])):
                     continue
             prices[key] = bar.close
@@ -275,8 +286,10 @@ def _quotes(db, snapshot, root, day, veto):
         return quotes
 
 
-def _session(db, table, snapshot, root, day, version, rows, prior, remaining, cutoff):
+def _session(db, table, snapshot, root, day, version, rows, prior, remaining, cutoff, history):
     book, review, veto = _edition(db, snapshot, root, day, cutoff)
+    if history:
+        history.observe(day, book)
     quotes = _quotes(db, snapshot, root, day, veto)
     bars = [(r[0], store.DailyBar(*r[1:])) for r in db.execute(
         f"""SELECT seq,ticker,day,open,high,low,close,volume,source FROM {table}
@@ -287,7 +300,7 @@ def _session(db, table, snapshot, root, day, version, rows, prior, remaining, cu
     result = {}
     for seq, bar in bars:
         key, volume = bar.ticker, bar.volume
-        sid, first, count = rows[key][:3]
+        sid, first, count = (rows[key] if key in rows else history.headers[key])[:3]
         if not _valid(bar):
             continue
         if key.startswith("s:"):
@@ -311,7 +324,7 @@ def _session(db, table, snapshot, root, day, version, rows, prior, remaining, cu
     return result
 
 
-def reconstruct(snapshot, before, days, rows, *, root):
+def reconstruct(snapshot, before, days, rows, *, root, history=None):
     """Only return complete per-security chains. The caller checks the calendar and latest session."""
     if (len(days) < 3 or days[0] != before["asof"] or days[-1] != snapshot.asof
             or days[-1] != snapshot.directory_day or any(a >= b for a, b in zip(days, days[1:]))
@@ -323,15 +336,21 @@ def reconstruct(snapshot, before, days, rows, *, root):
         cutoff = close_review.read(db, days[-1]).get("checked")
         if type(cutoff) is not int:
             raise ValueError("预览缺少本轮核验时间")
-        prior = _anchors(db, snapshot, before, days, rows, root, cutoff)
+        prior = _anchors(db, snapshot, before, days, rows, root, cutoff, history=history)
         table = store.snapshot_bars(db, snapshot)
         for i, day in enumerate(days[1:-1], 1):
-            session = _session(db, table, snapshot, root, day, before["version"], rows, prior, len(days) - 1 - i, cutoff)
+            session = _session(db, table, snapshot, root, day, before["version"], rows, prior,
+                               len(days) - 1 - i, cutoff, history)
             trail.append(dict(day=day, rows=session))
             prior = {key: record[7] for key, record in session.items()}
     current = {key: row for key, row in rows.items() if key in prior and row[3] == prior[key]}
     if not any(k.startswith("s:") for k in current):
         raise ValueError("没有连续通过历史收盘核验的股票")
+    if history and history.headers:
+        # The earlier action evidence is private to the builder. Only complete
+        # chains through today are copied into the public trail below.
+        verified = {k for k, header in history.headers.items() if k in prior and prior[k] == header[3]}
+        history.packets = [{k: part["rows"][k] for k in verified} for part in trail]
     for packet in trail:
         packet["rows"] = {key: packet["rows"][key] for key in current}
     return current, trail

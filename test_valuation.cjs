@@ -137,6 +137,39 @@ test('earnings use a complete split history even on a three-bar chart',()=>{
   assert.equal(report(rows,stock,day,{...short,earningsSplits:[]})[1].eps,10);
   assert.equal(report(rows,{...stock,issueStart:'2026-07-05'},day,short)[1].eps,undefined);
 });
+test('limited earnings coverage alone does not imply a split',()=>{
+  const book={...ledger,earningsFrom:'2026-01-01',earningsSplits:[]};
+  for(const source of [book,{...ledger,first:book.earningsFrom},{...book,earningsSplits:[['2026-01-30',.5]]}]){
+    const [ttm,fy]=report(apple,stock,day,source);
+    assert.match(ttm.reason,/未覆盖/);
+    assert.doesNotMatch(ttm.reason,/拆股/);
+    assert.equal(text(ttm,stock.close),'—');
+    assert.equal(fy.eps,8.98);
+  }
+  for(const value of report(apple,stock,day,{...book,earningsFrom:'2026-10-01'})){
+    assert.match(value.reason,/未覆盖/);
+    assert.doesNotMatch(value.reason,/拆股/);
+    assert.equal(value.eps,undefined);
+  }
+  assert.deepEqual(report(apple,stock,day,{...book,earningsFrom:'2025-12-27'}),report(apple));
+});
+test('only covered periods with a real split can report unresolved split units',()=>{
+  const book={...ledger,earningsFrom:'2025-01-01',earningsSplits:[['2026-11-03',.5]]};
+  const [ttm,fy]=report(apple,stock,day,book);
+  assert.equal(ttm.eps,8.97/2);
+  assert.match(fy.reason,/拆股/);
+  assert.doesNotMatch(fy.reason,/未覆盖/);
+  assert.equal(fy.eps,undefined);
+  const mixed={...book,earningsFrom:'2026-01-01',earningsSplits:[['2026-05-01',.5]]};
+  const [quarters,annual]=report(apple,stock,day,mixed);
+  assert.match(quarters.reason,/未覆盖/);
+  assert.match(quarters.reason,/拆股/);
+  assert.equal(quarters.eps,undefined);
+  assert.equal(annual.eps,8.98);
+  const large=report([row('2026/FY','2025-09-28','2026-09-26',1e7)])[1];
+  assert.equal(large.eps,undefined);
+  assert.doesNotMatch(large.reason,/拆股/);
+});
 test('ambiguous or silently restated EPS cannot have a second split applied',()=>{
   const book={...ledger,first:'2026-12-22',earningsFrom:'2020-01-01',earningsSplits:[['2026-08-15',.5]]};
   const fy=(eps,income,actions=book.earningsSplits)=>report([

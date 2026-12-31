@@ -185,14 +185,18 @@ def due(owner, db, client, day, review, stamp):
             or review.get("step", 0) < 3 or review.get("market") != "ready"
             or not (client.cache / (day + ".parquet")).is_file()):
         return 0
-    row = db.execute("SELECT value FROM metadata WHERE name=?", ("market_expansion:" + day,)).fetchone()
-    if not row:
+    receipt = db.execute("SELECT value FROM metadata WHERE name=?", ("market_expansion:" + day,)).fetchone()
+    # Older archives used the receipt itself to remember the latest attempt.
+    attempt = db.execute("SELECT value FROM metadata WHERE name=?", ("market_expansion_attempt:" + day,)).fetchone()
+    if not (receipt or attempt):
         return 1
     try:
-        last = json.loads(row[0])
-        if last["attempt"] == 1 and not last.get("accepted") and stamp >= last["at"] + 3600:
+        saved = json.loads(receipt[0]) if receipt else {}
+        last = json.loads(attempt[0]) if attempt else saved
+        if (type(last["attempt"]) is int and last["attempt"] == 1 and not saved.get("accepted")
+                and type(last["at"]) is int and stamp >= last["at"] + 3600):
             return 2
-    except (ValueError, TypeError, KeyError, RecursionError):
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         LOG.warning("%s 市场日文件补查回执不可读，保留原核验", day)
     return 0
 
@@ -209,8 +213,11 @@ def supplement(plan, client, review, attempt):
     if not keys:
         return
     record = dict(at=plan.stamp, attempt=attempt)
+    # Spend the retry before doing I/O. A timeout or interrupted write cannot
+    # erase the last complete edition or give it a later verification time.
     with db:
-        _write(db, day, record)
+        db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)",
+                   ("market_expansion_attempt:" + day, json.dumps(record, sort_keys=True)))
     identity = ids.stamp(owner.path)
     try:
         base, expanded, rows = client.market_expansion(day, owner.universe["s"] | book.keys())
@@ -227,4 +234,4 @@ def supplement(plan, client, review, attempt):
                 _write(db, day, record)
         LOG.info("%s 市场日文件补查，新增候选 %d，核准 %d", day, len(targets), added)
     except _UNAVAILABLE as exc:
-        LOG.warning("%s 市场补充文件暂不可核实 (%s)，继续使用首版", day, type(exc).__name__)
+        LOG.warning("%s 市场补充文件暂不可核实 (%s)，保留已有凭据", day, type(exc).__name__)

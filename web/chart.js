@@ -813,10 +813,14 @@ class DailyChart{
         r[6]==='tencent_otc'?'场外交易记录':'';
       const dates=this.cycle==='day'?'':'<time>'+barDates(r)+'</time>';
       const signal=!this.index&&this.cycle==='day'&&this.signals?.get(r[0]);
-      const signalInfo=signal?'<div class="signalDetail" data-path="'+signal[0]+'">'+
+      const kind=signal?.[5],at=signal?.[4];
+      const label=kind==='verified'?'核验于':kind==='generated'?'生成于':kind==='archive'?'档案时间':'';
+      const stamp=label&&Number.isSafeInteger(at)&&at>0?new Date(at*1000):null;
+      const time=stamp&&Number.isFinite(stamp.getTime())?'<time>'+label+' '+signalDate.format(stamp)+' 美东</time>':'';
+      const signalInfo=Number.isInteger(signal?.[0])&&SIGNAL_NAMES[signal[0]]?'<div class="signalDetail" data-path="'+signal[0]+'">'+
         '<strong>'+SIGNAL_NAMES[signal[0]]+' · 终核</strong>'+
         [50,120,250].map((n,j)=>pair('RPS '+n,signal[j+1]==null?'—':price(signal[j+1]/10,1))).join('')+
-        '<time>核验于 '+signalDate.format(new Date(signal[4]*1000))+' 美东</time></div>':'';
+        time+'</div>':'';
       const exact=move?.preciseClose;
       tip.innerHTML='<header>'+cycleTitle(r,this.cycle)+(dates?' · '+r[9]+' 个交易日':'')+dates+'</header>'+
         ['开盘','最高','最低',exact?'源收盘':'收盘'].map((k,i)=>pair(k,i<3&&onlyClose(r)?'—':fmt(r[i+1]),prev==null||exact?'':trend(priceDelta(r[i+1],prev)))).join('')+

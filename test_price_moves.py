@@ -1,6 +1,8 @@
 """Authenticated price-only returns must leave every published source bar intact."""
 from copy import deepcopy
 from decimal import Decimal, ROUND_HALF_UP
+import hashlib
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -70,11 +72,11 @@ class PriceMoves(unittest.TestCase):
         row = close_review.read(self.f.db, day)
         close_review.save(self.f.db, day, dict(row, **changes))
 
-    def read(self, *, moves=True):
+    def read(self, *, moves=True, original_pricing=False):
         f = self.f
         status = dict(day=DAY, step=close_review.read(f.db, DAY)["step"], stages=[])
         _, blob, _ = close_preview.build(f.snap, status, self.pending, f.before, self.now,
-                                         moves=moves, book=self.book)
+                                         moves=moves, book=self.book, original_pricing=original_pricing)
         return packet(blob)
 
     def check(self, admitted):
@@ -136,6 +138,77 @@ class PriceMoves(unittest.TestCase):
                 self.check(False)
                 self.market(day, price, qty)
                 self.check(True)
+
+    def retain_append(self, day):
+        path = self.folder / (day + ".parquet")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        saved = self.folder / "expansions" / f"{day}.{digest}.parquet"
+        saved.parent.mkdir(exist_ok=True)
+        saved.write_bytes(path.read_bytes())
+        with duckdb.connect() as con:
+            con.execute("COPY (SELECT * FROM read_parquet(?) WHERE symbol='EXB') TO ? (FORMAT PARQUET)",
+                        [str(saved), str(path)])
+        record = dict(at=close_review.read(self.f.db, day)["checked"], attempt=1, expanded=digest,
+                      base=hashlib.sha256(path.read_bytes()).hexdigest(), candidates=0)
+        return path, saved, record
+
+    def save_append(self, day, record):
+        with self.f.db as db:
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", ("market_expansion:" + day,
+                       json.dumps(record) if isinstance(record, dict) else record))
+
+    def test_new_rows_in_verified_expansion_are_for_comparison_only(self):
+        self.pair()
+        self.review(DAY, step=4)
+        expected = self.check(True)
+        bases = {}
+        for day in (PRIOR, DAY):
+            base, saved, record = self.retain_append(day)
+            bases[base] = base.read_bytes()
+            bases[saved] = saved.read_bytes()
+            self.check(False)
+            self.save_append(day, record)
+            self.assertEqual(self.check(True), expected)
+            old = self.read(original_pricing=True)
+            self.assertNotIn(KEY, old.get("priceMoves", {}))
+            self.assertEqual(old["rows"], expected["rows"])
+            self.assertEqual(old["preciseMoves"], expected["preciseMoves"])
+            self.assertEqual(old["moves"], expected["moves"])
+        self.review(DAY, step=3)
+        self.check(False)
+        self.review(DAY, step=4)
+        for changes in (dict(lastsale="$0.2464"), dict(volume="2492"), dict(name="Wrong issuer")):
+            self.publish(**changes)
+            self.check(False)
+        self.publish()
+        self.assertEqual(self.check(True), expected)
+        for path, content in bases.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_damaged_or_future_supplement_does_not_poison_base_comparisons(self):
+        self.pair()
+        self.review(DAY, step=4)
+        before = self.check(True)
+        base, saved, record = self.retain_append(DAY)
+        for bad in ("not JSON", None, dict(record, at=record["at"]+1), dict(record, at=1),
+                    dict(record, attempt=True), dict(record, base="1"*64), dict(record, expanded="../invalid"),
+                    dict(record, expanded=record["base"])):
+            self.save_append(DAY, "null" if bad is None else bad)
+            with self.subTest(record=bad):
+                self.assertEqual(self.check(False)["preciseMoves"], before["preciseMoves"])
+        self.save_append(DAY, record)
+        self.check(True)
+        content = saved.read_bytes()
+        saved.write_bytes(b"broken")
+        self.check(False)
+        saved.write_bytes(content)
+        # Even a matching digest cannot authorize an expansion that changed
+        # another symbol already present in the first edition.
+        with duckdb.connect() as con:
+            con.execute("COPY (SELECT * REPLACE (volume+1 AS volume) FROM read_parquet(?) WHERE symbol='EXB')"
+                        " TO ? (FORMAT PARQUET)", [str(saved), str(base)])
+        self.save_append(DAY, dict(record, base=hashlib.sha256(base.read_bytes()).hexdigest()))
+        self.check(False)
 
     def test_verified_nasdaq_identity_price_change_and_volume_are_independent_requirements(self):
         self.pair()

@@ -409,7 +409,7 @@ test('the price guide above a preview requires a matching live reference day, cl
 test('only an exact daily session shows the verified path, scores and verification time',()=>{
   const {chart,paint,palette,rects}=plot();
   const hover=getElementById('hover'),day=chart.rows[83][0];
-  chart.signals=new Map([[day,[2,999,null,967,1798460000]]]);
+  chart.signals=new Map([[day,[2,999,null,967,1798460000,'verified']]]);
   palette['--signal2']='#987abc';
   chart.pointer={index:83,y:null};paint();
   assert.match(hover.innerHTML,/趋势股 · 终核.*RPS 50.*99.9.*RPS 120.*—.*RPS 250.*96.7.*核验于/);
@@ -421,6 +421,18 @@ test('only an exact daily session shows the verified path, scores and verificati
   assert.equal(rects.some(r=>r.color==='#987abc'),false);
   chart.install({id:'s:OTHER',securityId:'other'},chart.dailyRows);
   assert.equal(chart.signals,null);
+});
+
+test('old untyped signals and invalid timestamps keep their path and scores without inventing a time',()=>{
+  const chart=sample(40),hover=getElementById('hover'),day=chart.rows[19][0];
+  for(const tail of [[1798460000],[1798460000,'<img>'],[Number.MAX_SAFE_INTEGER,'archive'],
+      [8640000000001,'generated'],['1798460000','verified'],[0,'verified'],[-5,'archive'],[3.5,'generated']]){
+    chart.signals=new Map([[day,[3,999,null,967,...tail]]]);
+    chart.legendKey='';
+    chart.describe({active:19,enabled:[],hasVol:true,split:300,x:140,H:450,W:360,cursor:true,fmt:String});
+    assert.match(hover.innerHTML,/双强股 · 终核.*RPS 50.*99\.9.*RPS 250.*96\.7/);
+    assert.doesNotMatch(hover.innerHTML,/核验于|档案时间|生成于|<img>|Invalid Date/);
+  }
 });
 
 test('theme change repaints candles, both MA20 lines and cursor without losing the active bar',()=>{
