@@ -47,6 +47,7 @@ def _targets(owner, db, day, refs, *, ranges):
                 or not store.valid_identity(key, day) or identities.blocked(owner.identities, key, day)
                 or not ref or ref.source != "marketparquet" or not code or mapped[code] != 1
                 or not re.fullmatch(r"[A-Z0-9.-]+", code)
+                or not all(store.bar_number(row[field]) for field in (*closing_proof.PRICES, "volume"))
                 or not row["volume"] < ref.volume < 2**53
                 or int(row["volume"]) != row["volume"] or int(ref.volume) != ref.volume):
             continue

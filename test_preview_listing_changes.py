@@ -12,6 +12,7 @@ import close_review
 import cloud_once as once
 import daily_store as store
 from market_sessions import DELAY, session_close
+import preview_nasdaq
 import security_master as ids
 from test_listing_continuity import BASE, MON, TUE, WED, SLBT, SHARES, RECLASSIFIED, record
 from test_preview_rebuild import packet
@@ -116,6 +117,74 @@ class PreviewListingChanges(unittest.TestCase):
         for field in ("rows", "sourceMoves", "moves", "priceMoves", "preciseMoves", "pendingAdjustments"):
             self.assertFalse({LGCY, SLGL}.intersection(body.get(field, {})))
         self.assertFalse({LGCY, SLGL}.intersection(body["trail"][0]["rows"]))
+
+    def test_invalid_bar_numbers_are_not_coerced_or_inserted_with_healthy_peers(self):
+        self.prepare()
+        day = "2027-01-04"
+        good = store.DailyBar(trail.A, day, 1, 1., 1, 1., 100, "tencent_close")
+        for field in ("open", "high", "low", "close", "volume"):
+            for value in (None, True, False, "1", b"1", [], {}, float("inf"), float("nan"), 2**63, 10**500):
+                with self.subTest(field=field, value=value):
+                    self.assertFalse(replace(good, **{field: value}).valid())
+        self.assertTrue(replace(good, volume=0).valid())
+        index = replace(good, ticker=trail.I, source="cboe", volume=None)
+        self.assertTrue(index.valid())
+        self.assertFalse(replace(index, volume=0).valid())
+        bars = [replace(good, ticker=SLGL, volume="missing"), good, replace(good, ticker=LGCY, high=True),
+                replace(good, ticker=SLBT, volume=2**63), index]
+        missing = {bar.ticker for bar in bars}
+        self.assertEqual(store.append(self.f.db, day, bars, missing), 2)
+        self.assertEqual(missing, {SLGL, LGCY, SLBT})
+        saved = dict(self.f.db.execute("SELECT ticker,volume FROM bars WHERE day=?", (day,)))
+        self.assertEqual(saved, {trail.A: 100, trail.I: None})
+
+    def test_legacy_bad_current_bar_is_isolated_on_single_and_multiple_days(self):
+        for end in (WED, THU):
+            self.prepare(TUE, end)
+            clean = packet(self.build()[1])
+            for high, volume in (("missing", 500), (20., "missing"), (b"bad", 500)):
+                with self.subTest(day=end, high=high, volume=volume):
+                    with self.f.db as db:
+                        db.execute("UPDATE bars SET high=?,volume=? WHERE day=? AND ticker=?",
+                                   (high, volume, end, SLGL))
+                    self.f.reload()
+                    changed = packet(self.build()[1])
+                    for field in ("rows", "sourceMoves", "moves", "priceMoves", "preciseMoves", "isolatedCloses"):
+                        self.assertEqual(changed.get(field, {}),
+                                         {k: v for k, v in clean.get(field, {}).items() if k != SLGL})
+                    self.assertEqual(changed["pendingAdjustments"], clean["pendingAdjustments"])
+                    for step in changed.get("trail", ()):
+                        self.assertEqual(set(step["rows"]), set(changed["rows"]))
+                    raw = db.execute("SELECT high,volume FROM bars WHERE day=? AND ticker=?", (end, SLGL)).fetchone()
+                    self.assertEqual(tuple(raw), (high, volume))
+
+    def test_invalid_previous_trade_keeps_only_the_independent_current_close(self):
+        self.prepare(WED, THU)
+        quote = dict(name=solgel.NEW, lastsale="$12", netchange="1", pctchange="9.091%", volume="500")
+        batch = preview_nasdaq.Batch({SLGL: quote}, int(self.now.timestamp()), {}, None)
+        self.enterContext(patch.object(preview_nasdaq, "read_batch", return_value=batch))
+        self.assertIn(SLGL, packet(self.build()[1])["moves"])
+        for high, close, volume in ((12., 11., "missing"), ("missing", "missing", 500)):
+            with self.subTest(close=close, volume=volume):
+                with self.f.db as db:
+                    db.execute("UPDATE bars SET high=?,close=?,volume=? WHERE day=? AND ticker=?",
+                               (high, close, volume, WED, SLGL))
+                self.f.reload()
+                self.assertEqual([r[0] for r in self.f.snap.trades[SLGL]], [TUE, THU])
+                body = packet(self.build()[1])
+                for name in ("rows", "moves", "sourceMoves", "priceMoves", "preciseMoves"):
+                    self.assertNotIn(SLGL, body.get(name, {}))
+                self.assertEqual(body["isolatedCloses"][SLGL], [self.sids[SLGL], THU, 12., "tencent_close"])
+                self.assertIn(trail.A, body["sourceMoves"])
+
+    def test_invalid_bar_isolation_does_not_waive_database_or_version_guards(self):
+        self.prepare()
+        with patch.object(store, "snapshot_bars", side_effect=sqlite3.OperationalError("read error")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.build()
+        close_review.save(self.f.db, THU, dict(close_review.read(self.f.db, THU), seq=0))
+        with self.assertRaisesRegex(ValueError, "当日日线已变化"):
+            self.build()
 
     def test_removing_a_decision_only_withdraws_its_own_annotation(self):
         self.prepare()

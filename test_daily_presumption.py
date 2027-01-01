@@ -95,6 +95,30 @@ class DailyEvidence(unittest.TestCase):
         self.assertFalse(session_evidence.dated_prints(f.root / "screening", NEXT, f.job.identities, {f.key}))
         self.assertEqual(feed.get.call_count, 2)
 
+    def test_fresh_foreign_venue_can_reopen_a_legacy_unverified_close(self):
+        feed, rows = self.recover(quote(volume=5).replace(b"AAPL.OQ", b"AAPL.N"),
+                                  archive=False, previous="close_conflict")
+        self.assertEqual(rows, [(NEXT, 10, 12, 9, 11, 12345, "tencent")])
+        self.assertEqual(feed.get.call_count, 2)
+
+    def test_a_real_objection_survives_a_missing_day_and_an_unrelated_quote(self):
+        k = self.f.key
+        self.plan.record([k], "quote", "mismatch", 0, refusals={k: {"price_or_size"}})
+        feed, rows = self.recover(quote(volume=5).replace(b"AAPL.OQ", b"AAPL.N"),
+                                  archive=False, previous="absent")
+        self.assertFalse(rows)
+        self.assertEqual(feed.get.call_count, 1)
+        self.assertEqual(self.plan.checked[k, "daily"][0], "close_conflict")
+        self.assertIn("price_or_size", self.plan.checked[k, "quote_rejection"][0])
+
+    def test_a_legacy_conflict_and_partial_trade_need_more_than_a_wrong_market(self):
+        k = self.f.key
+        self.plan.record([k], "quote_positive", self.sid, 0)
+        feed, rows = self.recover(quote().replace(b"AAPL.OQ", b"AAPL.N"),
+                                  archive=False, previous="close_conflict")
+        self.assertFalse(rows)
+        self.assertEqual(feed.get.call_count, 1)
+
     def test_unrelated_venue_cannot_erase_a_paired_no_trade_receipt(self):
         f = self.f
         self.plan.record([f.key], "quote", "empty", 0)

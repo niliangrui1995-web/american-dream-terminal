@@ -13,7 +13,8 @@ from xml.etree import ElementTree
 import close_review
 import cta_review
 import daily_store as store
-from daily_sources import Feeds, Unavailable, market_suffix, parse_quotes, qq_code, quote_labels_match, quote_matches
+from daily_sources import (BatchDeferred, Feeds, Unavailable, market_suffix, parse_quotes, qq_code,
+                           quote_labels_match, quote_matches)
 from market_sessions import DELAY, ET as ET, calendar, session_close
 import market_cap
 from quote_identity import valid_print
@@ -284,6 +285,32 @@ def rejected_conflicts(raw, sid):
     except (TypeError, ValueError, RecursionError):
         pass
     return set()
+
+
+def quote_differences(raw, sid):
+    """Field-level evidence belongs only to its original security and day."""
+    try:
+        saved, fields = json.loads(raw)
+        allowed = {"archive_close", "archive_volume", "batch_close", "batch_volume", "unclassified"}
+        if sid and saved == sid and isinstance(fields, list) and set(fields) <= allowed:
+            return set(fields)
+    except (TypeError, ValueError, RecursionError):
+        pass
+    return set()
+
+
+def unresolved_quotes(db, day, book):
+    """Bind saved trade disagreements to the security observed on this day."""
+    conflicts = {key for key, raw in db.execute("""
+        SELECT ticker,result FROM checked WHERE day=? AND source='quote_rejection'""", (day,))
+        if key in book and book[key].sid and rejected_conflicts(raw, book[key].sid)}
+    # A daily candle may already have contradicted an in-flight positive
+    # print when a run stops before the screening archive is written.
+    mismatched = {key for key, in db.execute("""
+        SELECT ticker FROM checked WHERE day=? AND source='daily' AND result='mismatch'""", (day,))}
+    if mismatched:
+        conflicts.update(quantity_objections(db, day, book, mismatched))
+    return conflicts
 
 
 def independent_history(owner, db, day, keys):
@@ -623,13 +650,16 @@ def reconcile(plan, client, *, raw_only=False):
     for key in sorted((eligible & plan.want("raw")) | approved)[:RAW_LIMIT]:
         if "腾讯日线" in client.blocked:
             break
-        attempts += 1
         try:
             options = {"issue": book[key]} if isinstance(client, Feeds) else {}
             rows = client.kline(key, day, book[key].exchange_code, raw=True, **options)
+        except BatchDeferred:
+            break
         except (Unavailable, ValueError, KeyError, TypeError, IndexError, OverflowError):
+            attempts += 1
             plan.record([key], "raw", "failed", 3600)
             continue
+        attempts += 1
         ref = prints[key]
         if (not rows or len(rows) != 1 or rows[0].ticker != key or rows[0].day != day
                 or rows[0].source != "tencent" or not rows[0].valid()

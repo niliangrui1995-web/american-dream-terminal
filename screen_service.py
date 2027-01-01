@@ -152,13 +152,14 @@ class ScreenService:
             self.note = message
 
     def _work(self, snapshot, batches, force, unchanged=None):
+        retry_state = {}
         try:
             with store.writer_lock(self.root / "screen.sqlite3") as acquired:
                 if not acquired:
                     raise ValueError("另一进程正在计算，稍后重新选股")
                 result = execute(snapshot, root=self.root, progress=self.update, stop=self.stop,
                                  source=snapshot.files["s"][0] if hasattr(snapshot,"files") else INPUT,
-                                 batches=batches, retry=force, unchanged=unchanged)
+                                 batches=batches, retry=force, unchanged=unchanged, retry_state=retry_state)
             with self.lock:
                 if unchanged is not None and result is unchanged:
                     self.note = "没有新的已核验清单，沿用当前结果"
@@ -168,7 +169,7 @@ class ScreenService:
                 self.note = "计算完成"
                 if self.quote_day != result["day"]:
                     self.quote_day, self.quote_attempts = result["day"], 0
-                if force:
+                if force and retry_state.get("sent"):
                     self.quote_attempts += 1
                 delay = quote_delay(result, self.quote_attempts, time.time())
                 if result.get("pendingActions"):

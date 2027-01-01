@@ -131,11 +131,25 @@ def current_observations(prices, captured, entries, receipts, security_id):
     return accepted
 
 
-def prior_only(review, *, book=None, items=None):
-    """A positive tape volume and an earlier last sale are neither a halt nor a fresh price."""
+def _prior_date(proof, day):
+    """A broken per-symbol receipt cannot certify the date of the last sale."""
+    previous = proof.get("previous") if isinstance(proof, dict) else None
+    if not isinstance(previous, str) or not isinstance(day, str) or previous >= day:
+        return None
+    try:
+        return previous if date.fromisoformat(previous).isoformat() == previous else None
+    except ValueError:
+        return None
+
+
+def prior_only(review, *, book=None, items=None, confirmed=False):
+    """Withhold a questioned price, but label it as a prior sale only with a date."""
     result = set()
-    for key, proof in review.get("cta", {}).get("previous", {}).items():
-        sid = proof.get("securityId")
+    tape = review.get("cta", {})
+    for key, proof in tape.get("previous", {}).items():
+        sid = proof.get("securityId") if isinstance(proof, dict) else None
+        if confirmed and not _prior_date(proof, tape.get("day")):
+            continue
         if book is not None and (key not in book or book[key].status or sid and book[key].sid != sid):
             continue
         if items is not None and sid and items.get(key, {}).get("securityId") != sid:
@@ -166,7 +180,7 @@ def prior_dates(path, book, through):
             # A hold today must not clear an earlier hold on that same issue.
             for key, proof in receipt.get("previous", {}).items():
                 issue = book.get(key)
-                if (issue and issue.sid and issue.sid == proof.get("securityId")
+                if (issue and issue.sid and _prior_date(proof, day) and issue.sid == proof.get("securityId")
                         and issue.ticker == key and issue.start <= day):
                     days.setdefault(key, []).append(day)
     return days
@@ -266,7 +280,7 @@ def conflicts(review, *, items=None, book=None):
               if _relevant(key, ids.get(key), book, items)}
     for key in sorted(zero_pending(review, book=book, items=items)):
         result[key] = "零成交记录与同日成交证据不符，等待日线复核"
-    for key in prior_only(review, book=book, items=items):
+    for key in prior_only(review, book=book, items=items, confirmed=True):
         prior = review["cta"]["previous"][key]["previous"]
         warning = f"CTA 有成交量，综合收盘价沿用 {prior}，无当日综合高低价"
         result[key] = " / ".join(filter(None, (result.get(key), warning)))
@@ -401,8 +415,21 @@ def compare(owner, db, day, refs, *, secondary=None, prior=None, fresh_late=None
         if key in by_key or ref.day != day or not ref.valid():
             raise ValueError("全市场核验文件重复、日期或价格异常")
         by_key[key] = ref
-    for key in sorted(local.keys() & (by_key.keys() | secondary.keys() | prior.get("conflicts", {}).keys())):
-        if owner.blocked(key, day):
+    # A restore can retain the audit while omitting a candle. A hold may
+    # likewise prevent comparison for a single pass. Neither is a correction.
+    # Preserve the original attribution without signing a new observation.
+    prior_conflicts = prior.get("conflicts", {})
+    checks = (local.keys() & (by_key.keys() | secondary.keys())) | prior_conflicts.keys()
+    for key in sorted(checks):
+        if (key not in local or owner.blocked(key, day)
+                or not all(store.bar_number(v) for v in local[key][:5])):
+            if key in prior_conflicts and _relevant(key, prior.get("conflictIds", {}).get(key),
+                                                    owner.identities, None):
+                conflicts[key] = prior_conflicts[key]
+                for name, dest in (("conflictFields", fields), ("conflictIds", issues),
+                                   ("sourceFields", sources), ("nasdaqDisputes", disputes)):
+                    if key in prior.get(name, {}):
+                        dest[key] = prior[name][key]
             continue
         bar = local[key]
         security = owner.identities.get(key)

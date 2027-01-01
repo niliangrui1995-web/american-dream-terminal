@@ -230,7 +230,8 @@ def check(plan, client, review, step, *, dated_only=False, need_regular=False):
         # Early receipts were sufficient to withhold a price, but did not
         # store the market. Revalidate the identical file once at the final
         # checkpoint before accepting an independently supplied raw row.
-        legacy = any(k in plan.missing and not p.get("market") for k, p in done["previous"].items())
+        legacy = any(k in plan.missing and (not isinstance(p, dict) or not p.get("market"))
+                     for k, p in done["previous"].items())
         # A previous parser could discard a differing primary low before
         # checking the exchange page, leaving neither a decision nor a retry.
         unresolved = not dated_only and any(

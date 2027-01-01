@@ -163,15 +163,7 @@ def _prior_price(key, row, raw, exact, review, prints):
 
 
 def _tape_agrees(review, bar, sid):
-    """A retained CTA sale can refute a close even after a missing bar arrives."""
-    tape = review.get("cta", {})
-    if tape.get("day") != bar.day:
-        return True
-    sale = tape.get("regular", {}).get(bar.ticker)
-    if not sale or sale.get("securityId") != sid:
-        return True
-    size = Decimal(str(sale["volume"]))
-    return size.is_finite() and size > 0 and Decimal(str(sale["close"])) == Decimal(str(bar.close))
+    return preview_trail.tape_agrees(review, bar.day, bar.ticker, sid, bar.close)
 
 
 def _anchors(db, snapshot, base, frozen):

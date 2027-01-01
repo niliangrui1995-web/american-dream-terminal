@@ -49,7 +49,8 @@ def _when_issued(db, snapshot, prior, base, version, day, review):
 def _row(snapshot, bar, prior, base, quotes, when_issued):
     key, day = bar.ticker, bar.day
     item = snapshot.items.get(key)
-    if (not item or item["last"] != day or not item.get("prev") or item["count"] < 2
+    if (not item or item["last"] != day or not store.bar_number(item.get("prev"))
+            or not item["prev"] or item["count"] < 2
             or item["close"] != bar.close or item.get("identityIssue")
             or not store.valid_identity(key, base) or not bar.valid()):
         return None
@@ -185,7 +186,7 @@ def _listing_changes(snapshot, days, prior):
 
 
 def build(snapshot, status, pending, before, now, *, moves=True, when_issued=True, book=None,
-          original_pricing=False):
+          original_pricing=False, strict_anchor_volume=False):
     """No skipping missing sessions or silently advancing the adjusted market."""
     base, day = before.get("asof"), pending.day
     previous = before.get("closing", {})
@@ -209,6 +210,7 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
             or review.get("identity") != snapshot.issue_stamp):
         raise ValueError("预览缺少相邻交易日证券目录或当日核验记录")
     excluded = set(close_review.conflicts(review, items=snapshot.items)) | set(review.get("empty", ()))
+    excluded.update(close_review.prior_only(review, items=snapshot.items))
     rows = {}
     today = {}
     with store.connect(snapshot.dbfile) as db:
@@ -236,7 +238,10 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
         root = (getattr(snapshot, "data_dir", None) or DATA) / "screening"
         if moves and book is not None and not original_pricing:
             history = preview_adjustments.History(snapshot, days, rows, book)
-        rows, trail = preview_trail.reconstruct(snapshot, before, days, rows, root=root, history=history)
+        rows, trail = preview_trail.reconstruct(
+            snapshot, before, days, rows, root=root, history=history,
+            inactive=set(status.get("haltedSymbols", ())) | set(status.get("emptySymbols", ())),
+            strict_anchor_volume=strict_anchor_volume or original_pricing or not moves or book is None)
         if ([entry["day"] for entry in trail] != days[1:-1]
                 or any(entry["rows"].keys() != rows.keys() for entry in trail)):
             raise ValueError("收盘预览缺少连续的历史日线")

@@ -30,6 +30,7 @@ def _excluded(plan, book):
                | review.get("cta", {}).get("previous", {}).keys())
     items = {k: {"securityId": book[k].sid} for k in touched if k in book}
     return (plan.halted | plan.disputed_empty | plan.prior_only
+            | session_evidence.unresolved_quotes(db, day, book)
             | session_evidence.confirmed(db, day, book)
             | session_evidence.confirmed_empty(db, day, book)
             | close_review.conflicts(review, items=items).keys())
@@ -143,12 +144,22 @@ def save_primary(plan, refs, latest, *, cached=False):
         return plan.save(rows)
     if cached or day != latest:
         return _commit(plan, rows)
-    denied = _excluded(plan, plan.owner.identities)
+    owner = plan.owner
+    denied = _excluded(plan, owner.identities)
+    # A print can predate the first publication of a session file. Apply
+    # the same dated, SID-bound comparison as a replay of the cached file.
+    keys = {row.ticker for row in rows} - denied
+    if not keys:
+        return 0
+    archived = session_evidence.dated_prints(owner.data_root / "screening", day, owner.identities, keys)
+    names = {k: {"name": owner.identities[k].name} for k in keys - archived.keys()
+             if k in owner.identities and (k, "history_close") not in plan.checked}
+    nasdaq = market_cap.cached_closes(owner.path.parent / "market_caps", day, names) if names else {}
     pending, first = [], []
     for row in rows:
         if row.ticker in denied:
             continue
-        if (row.ticker, "history_close") in plan.checked:
+        if row.ticker in archived or row.ticker in nasdaq or (row.ticker, "history_close") in plan.checked:
             pending.append(row)
         else:
             first.append(row)

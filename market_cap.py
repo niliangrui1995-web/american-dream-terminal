@@ -120,6 +120,15 @@ def _amount(value):
     return number if 0 < number <= MAX_USD else None
 
 
+def _shares(value):
+    """Only a positive whole number can corroborate a share count."""
+    raw = str(value).strip()
+    if len(raw) > 36 or not re.fullmatch(r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.0+)?", raw):
+        return None
+    count = int(raw.partition(".")[0].replace(",", ""))
+    return count if 0 < count < 2**53 else None
+
+
 def _asof(value):
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
@@ -142,7 +151,7 @@ def _feed(payload, day, *, exact=False):
         raise ValueError("Nasdaq 市值列表为空或格式变化")
     rows = {}
     for row in data["rows"]:
-        code = row["symbol"]
+        code = row.get("symbol") if isinstance(row, dict) else None
         if not isinstance(code, str) or not re.fullmatch(r"[A-Z0-9]+(?:[./-][A-Z0-9]+)?", code):
             continue
         symbol = code.replace("/", ".")
@@ -249,7 +258,7 @@ def _validate(snapshot, day, payload, *, captured=None):
         quote = quotes.get(symbol)
         if not _eligible(item, day):
             skipped[key] = "inactive_or_ineligible"
-        elif (not bar or not all(v is not None and math.isfinite(v) and v > 0 for v in bar[:2])
+        elif (not bar or not all(store.bar_number(v) and v > 0 for v in bar[:2])
               or item["close"] != bar[0]):
             skipped[key] = "missing_or_invalid_session"
         elif quote is None:
@@ -257,20 +266,19 @@ def _validate(snapshot, day, payload, *, captured=None):
         elif not isinstance(quote["name"], str) or not _same_listing(item["name"], quote["name"]):
             skipped[key] = "identity"
         else:
-            price, volume = _amount(quote["lastsale"]), _amount(quote["volume"])
+            price, volume = _amount(quote["lastsale"]), _shares(quote["volume"])
             if (not str(quote["lastsale"]).strip().startswith("$") or not price
                     or abs(float(price) - bar[0]) > .0101):
                 skipped[key] = "price"
-            elif (not volume or volume != int(volume)
-                  or abs(int(volume) - bar[1]) > max(50, .03 * bar[1])):
+            elif not volume or abs(volume - bar[1]) > max(50, .03 * bar[1]):
                 skipped[key] = "volume"
             else:
                 counts["matched"] += 1
                 # The historical feed rounds share counts to hundreds. Only
                 # restore precision on that feed and within the rounding bin.
                 if (bar[2] == "ayush" and bar[1] % 100 == 0
-                        and 0 < abs(int(volume) - bar[1]) <= 50):
-                    volumes[key] = [item["securityId"], bar[0], int(bar[1]), int(volume)]
+                        and 0 < abs(volume - bar[1]) <= 50):
+                    volumes[key] = [item["securityId"], bar[0], int(bar[1]), volume]
                 cap = _amount(quote["marketCap"])
                 amount = int(cap.to_integral_value(rounding=ROUND_HALF_UP)) if cap else 0
                 if basis_review(item, day):
@@ -523,17 +531,14 @@ def _listed_closes(payload, day, directory, *, exact=False):
                 or not _same_listing(name, row["name"])
                 or not str(row["lastsale"]).strip().startswith("$")):
             continue
-        if exact:
-            # Late amendments need positive evidence for every share-class
-            # qualifier. A currency-denominated field cannot be a share count.
-            if (CLASS.findall(name.casefold()) != CLASS.findall(row["name"].casefold())
-                    or not re.fullmatch(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.0+)?", str(row["volume"]).strip())):
-                continue
-        price, volume = _amount(row["lastsale"]), _amount(row["volume"])
+        # Late amendments need positive evidence for every share-class qualifier.
+        if exact and CLASS.findall(name.casefold()) != CLASS.findall(row["name"].casefold()):
+            continue
+        price, volume = _amount(row["lastsale"]), _shares(row["volume"])
         if exact and price and Decimal(str(float(price))) != price:
             continue
-        if price and volume and int(volume) == volume:
-            prices[key] = (float(price), int(volume))
+        if price and volume:
+            prices[key] = (float(price), volume)
     return prices
 
 
@@ -980,10 +985,9 @@ def _rebuild_volumes(snapshot, day, data, record, bindings):
         if (not name or not isinstance(quote["name"], str) or not _same_listing(name, quote["name"])
                 or not str(quote["lastsale"]).strip().startswith("$")):
             continue
-        price, exact = _amount(quote["lastsale"]), _amount(quote["volume"])
-        if (price and abs(float(price) - bar[0]) <= .0101 and exact and int(exact) == exact
-                and 0 < abs(int(exact) - bar[1]) <= 50):
-            result[key] = [entry[0], bar[0], int(bar[1]), int(exact)]
+        price, exact = _amount(quote["lastsale"]), _shares(quote["volume"])
+        if price and abs(float(price) - bar[0]) <= .0101 and exact and 0 < abs(exact - bar[1]) <= 50:
+            result[key] = [entry[0], bar[0], int(bar[1]), exact]
     return result
 
 

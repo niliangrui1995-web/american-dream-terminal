@@ -133,6 +133,83 @@ class ListingTransfer(unittest.TestCase):
                         dict(name=BEFORE), dict(category="unit"), dict(market_transfer=None)):
             self.assertFalse(ids.same_market(self.old[TRANSFER], replace(current, **changes), WED), changes)
 
+    def test_later_issuer_conflict_cannot_be_released_as_a_rename_when_sec_was_missing(self):
+        self.prepare(legacy=False)
+        with self.connect() as db:
+            self.assertIsNone(db.execute("SELECT observed_cik FROM observations WHERE day=? AND ticker=?",
+                                         (DAY, TRANSFER)).fetchone()[0])
+        rows, refs = edition(NEXT)
+        refs["LGCY", "Nasdaq"] = 123
+        held = ids.observe(self.path, NEXT, rows, refs)[TRANSFER]
+        self.assertEqual(held.status, ids.CIK_CHANGE)
+        with self.assertRaisesRegex(ValueError, "发行人或股类冲突"):
+            ids.resolve(self.path, TRANSFER, expected_id=held.sid, expected_name=AFTER, effective=NEXT,
+                        new_issue=False, evidence="https://example.org/rename")
+        self.assertEqual((held.cik, held.exchange_code), (LGCY.cik, "Q"))
+        self.assertEqual(ids.directory(self.path, NEXT, exact=True)[1][TRANSFER], held)
+
+    def reissue(self):
+        self.prepare(legacy=False)
+        old = ids.directory(self.path, DAY, exact=True)[1][TRANSFER]
+        prior = ids.observe(self.path, NEXT, *edition(NEXT))[TRANSFER]
+        day = "2027-01-05"
+        rows, refs = edition(day)
+        # Even the exact same name and venue must not transfer a former SID's evidence.
+        refs["LGCY", "Nasdaq"] = 123
+        held = ids.observe(self.path, day, rows, refs)[TRANSFER]
+        self.assertEqual((held.sid, held.status), (old.sid, ids.CIK_CHANGE))
+        sid = ids.resolve(self.path, TRANSFER, expected_id=old.sid, expected_name=AFTER, effective=day,
+                          new_issue=True, evidence="https://example.org/replacement")
+        self.assertNotEqual(sid, old.sid)
+        return old, prior, day, sid
+
+    def test_reissue_and_restart_preserve_the_historical_market_only_for_the_old_sid(self):
+        old, prior, day, sid = self.reissue()
+        rows, refs = edition("2027-01-06")
+        refs["LGCY", "Nasdaq"] = 123
+        latest = ids.observe(self.path, "2027-01-06", rows, refs)
+        self.assertEqual(ids.directory(self.path)[1], latest)
+        new = latest[TRANSFER]
+        self.assertEqual((new.sid, new.cik, new.start, new.status), (sid, 123, day, ""))
+        self.assertIsNone(new.market_transfer)
+        self.assertTrue(ids.blocked(latest, TRANSFER, NEXT))
+        self.assertFalse(ids.same_market(self.old[TRANSFER], new, WED))
+        self.assertEqual(ids.reviewed_continuity(self.path, "2027-01-06"), {DAY: (STOCK,)})
+        for when, expected in ((DAY, old), (NEXT, prior)):
+            with self.subTest(when=when):
+                item = ids.directory(self.path, when, exact=True)[1][TRANSFER]
+                self.assertEqual(item, expected)
+                self.assertEqual(ids.listing_at(item, WED).exchange_code, "A")
+                self.assertTrue(ids.same_market(self.old[TRANSFER], item, WED))
+                self.assertTrue(quotes.quote_matches(item, WED, TRANSFER, "LGCY", "AM", BEFORE))
+                self.assertFalse(quotes.quote_matches(item, WED, TRANSFER, "LGCY", "OQ", AFTER))
+
+    def test_a_later_reissue_cannot_rescue_broken_or_overlapping_transfer_evidence(self):
+        _, _, day, sid = self.reissue()
+        for sql, args in (
+                ("DELETE FROM decisions WHERE ticker=? AND day=?", (TRANSFER, DAY)),
+                ("UPDATE decisions SET evidence='other' WHERE ticker=? AND day=?", (TRANSFER, DAY)),
+                ("UPDATE decisions SET new_id=? WHERE ticker=? AND day=?", (sid, TRANSFER, DAY)),
+                ("UPDATE observations SET observed_cik=123 WHERE ticker=? AND day=?", (TRANSFER, WED)),
+                ("UPDATE observations SET observed_exchange='N' WHERE ticker=? AND day=?", (TRANSFER, MON)),
+                ("UPDATE observations SET sid=? WHERE ticker=? AND day=?", (sid, TRANSFER, DAY)),
+                ("UPDATE firms SET start=? WHERE sid=?", (DAY, sid)),
+                ("UPDATE decisions SET effective=? WHERE ticker=? AND day=?", (DAY, TRANSFER, day))):
+            with self.subTest(sql=sql), self.connect() as db:
+                self.assertEqual(db.execute(sql, args).rowcount, 1)
+                item = ids._lookup(db, DAY, exact=True)[1][TRANSFER]
+                self.assertIsNone(item.market_transfer)
+                self.assertNotEqual(item.cik, LGCY.cik)
+
+    def test_unrecorded_future_edition_cannot_hide_a_conflicting_decision_from_current_checks(self):
+        self.prepare(legacy=False)
+        with self.connect() as db:
+            db.execute("""INSERT INTO decisions(day,ticker,previous_id,new_id,effective,evidence)
+                          SELECT ?,ticker,new_id,'different',?,evidence FROM decisions WHERE ticker=?""",
+                       (NEXT, NEXT, TRANSFER))
+            self.assertIsNone(ids._lookup(db, DAY, exact=True)[1][TRANSFER].market_transfer)
+            self.assertEqual(ids._continuity_days(db, DAY, release=False), {DAY: (STOCK,)})
+
     def test_issuer_reuse_needs_each_independent_contemporaneous_record(self):
         self.prepare()
         for key, day, field, value in (

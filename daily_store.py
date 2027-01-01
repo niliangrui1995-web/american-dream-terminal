@@ -120,6 +120,14 @@ CREATE TABLE IF NOT EXISTS listings(
 """
 
 
+def bar_number(value):
+    """A finite SQLite REAL or bindable INTEGER, without coercing bad data."""
+    # REAL affinity can retain text or blobs from an older writer. Booleans
+    # bind as 0/1, and oversized Python integers fail at executemany time.
+    return (type(value) is float and isfinite(value)
+            or type(value) is int and -(2**63) <= value < 2**63)
+
+
 @dataclass(frozen=True, slots=True)
 class DailyBar:
     ticker: str
@@ -132,9 +140,10 @@ class DailyBar:
     source: str
 
     def valid(self):
-        if not self.source or not self.ticker.startswith(("s:", "i:")):
+        if (not isinstance(self.source, str) or not self.source or not isinstance(self.ticker, str)
+                or not self.ticker.startswith(("s:", "i:"))):
             return False
-        if not all(isfinite(x) for x in (self.open, self.high, self.low, self.close)):
+        if not all(bar_number(x) for x in (self.open, self.high, self.low, self.close)):
             return False
         if not (self.low <= self.open <= self.high and self.low <= self.close <= self.high):
             return False
@@ -142,7 +151,7 @@ class DailyBar:
             return False
         if self.ticker.startswith("i:"):
             return self.volume is None
-        return self.volume is not None and isfinite(self.volume) and self.volume >= 0
+        return bar_number(self.volume) and self.volume >= 0
 
 
 @contextmanager
@@ -450,6 +459,7 @@ def traded_closes(path, version, book, *, keys=None):
         return result
     with connect(path) as db:
         db.execute("BEGIN")
+        db.create_function("bar_number", 1, bar_number, deterministic=True)
         if keys is None:
             keys = (r[0] for r in db.execute("SELECT DISTINCT ticker FROM bars WHERE seq<=?", (version,)))
         for key in keys:
@@ -457,8 +467,11 @@ def traded_closes(path, version, book, *, keys=None):
                 continue
             # UNIQUE(ticker,day) serves this backwards scan. Re-read the
             # whole two-print tail, not just rows appended after the last UI refresh.
+            # SQLite sorts text and blobs above numbers, so volume>0 alone
+            # would let a nonnumeric placeholder certify a prior trade.
             rows = db.execute("""SELECT day,close,open FROM bars
                   WHERE ticker=? AND day>=? AND seq<=? AND volume>0
+                    AND bar_number(volume) AND bar_number(close) AND bar_number(open)
                   ORDER BY day DESC LIMIT 2""", (key, identities.effective_start(key, book), version)).fetchall()
             if rows:
                 result[key] = [tuple(r) for r in reversed(rows)]

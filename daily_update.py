@@ -199,12 +199,26 @@ class SessionPlan:
                 (key.startswith("i:") or self.equity_candidate(key))
                 and (key in self.disputed_empty or self.checked.get((key, "quote"), ("",))[0] != "empty"))
 
-    def record(self, keys, source, result, seconds, *, refusals=None):
+    def quote_retry(self):
+        return 3600 if self.age < 8 * 3600 else 12 * 3600
+
+    def record(self, keys, source, result, seconds, *, refusals=None, differences=None):
         keys = set(keys) & self.missing
         if source == "quote":
             keys -= self.disputed_empty
-        receipts = [(self.day, k, source, result, self.stamp + (
-            min(seconds, 1800) if result in RECHECK and self.priority_gap(k) else seconds)) for k in keys]
+        receipts = []
+        for k in keys:
+            value, retry = result, seconds
+            if source == "quote" and result != "mismatch":
+                # An incomplete reply cannot resolve contradictory trades.
+                # Keep the dispute on the quote schedule, even after a zero.
+                prior = self.checked.get((k, "quote_rejection"))
+                issue = self.owner.identities.get(k)
+                if prior and issue and issue.sid and session_evidence.rejected_conflicts(prior[0], issue.sid):
+                    value, retry = "mismatch", min(seconds, self.quote_retry())
+            if value in RECHECK and self.priority_gap(k):
+                retry = min(retry, 1800)
+            receipts.append((self.day, k, source, value, self.stamp + retry))
         # No price or volume is retained from a rejected line. Preserve a
         # same-issue contradiction across a restart or a later wrong symbol.
         details = []
@@ -213,10 +227,18 @@ class SessionPlan:
             if not item or not item.sid or not refusals.get(k):
                 continue
             reasons = set(refusals[k])
-            previous = self.checked.get((k, "quote_rejection"))
-            if previous:
-                reasons.update(session_evidence.rejected_conflicts(previous[0], item.sid))
+            previous = self.checked.get((k, "quote_rejection"), ("",))[0]
+            prior = session_evidence.rejected_conflicts(previous, item.sid)
+            reasons.update(prior)
             details.append((day, k, "quote_rejection", json.dumps([item.sid, sorted(reasons)]), 0))
+            if "price_or_size" in refusals[k]:
+                # Retain earlier price objections across restarts. A legacy
+                # unsplit disagreement is not proof of a volume-only change.
+                fields = set((differences or {}).get(k) or {"unclassified"})
+                if "price_or_size" in prior:
+                    raw = self.checked.get((k, "quote_difference"), ("",))[0]
+                    fields.update(session_evidence.quote_differences(raw, item.sid) or {"unclassified"})
+                details.append((day, k, "quote_difference", json.dumps([item.sid, sorted(fields)]), 0))
         with self.db:
             self.db.executemany(
                 "INSERT OR REPLACE INTO checked VALUES(?,?,?,?,?)",
@@ -225,21 +247,24 @@ class SessionPlan:
             if details:
                 self.db.executemany("INSERT OR REPLACE INTO checked VALUES(?,?,?,?,?)", details)
             if source == "quote" and result != "mismatch":
-                stale = [(self.day, k) for k in keys if (k, "quote_rejection") in self.checked]
-                self.db.executemany("DELETE FROM checked WHERE day=? AND ticker=? AND source='quote_rejection'", stale)
+                stale = [(d, k) for d, k, _, value, _ in receipts
+                         if value != "mismatch" and (k, "quote_rejection") in self.checked]
+                self.db.executemany("DELETE FROM checked WHERE day=? AND ticker=? "
+                                    "AND source IN ('quote_rejection','quote_difference')", stale)
                 for _, k in stale:
                     del self.checked[k, "quote_rejection"]
+                    self.checked.pop((k, "quote_difference"), None)
             if source == "quote" and result == "empty":
                 # The companion uses the same key, expiry and transaction. A
                 # real bar clears both rows through the existing receipt cleanup.
                 self.db.executemany("INSERT OR REPLACE INTO checked VALUES(?,?,'quote_sid',?,?)",
                                     [(d, k, getattr(self.owner.identities.get(k), "sid", ""), at)
-                                     for d, k, _, _, at in receipts])
-        for _, k, _, reason, _ in details:
-            self.checked[k, "quote_rejection"] = reason, 0
-        for _, k, _, _, at in receipts:
-            self.checked[k, source] = result, at
-            if source == "quote" and result == "empty":
+                                     for d, k, _, value, at in receipts if value == "empty"])
+        for _, k, tag, reason, _ in details:
+            self.checked[k, tag] = reason, 0
+        for _, k, _, value, at in receipts:
+            self.checked[k, source] = value, at
+            if source == "quote" and value == "empty":
                 self.checked[k, "quote_sid"] = getattr(self.owner.identities.get(k), "sid", ""), at
 
     def save(self, rows, *, before_commit=None):
@@ -335,12 +360,26 @@ class SessionPlan:
         if isinstance(client, Feeds):
             options["archived"] = session_evidence.dated_prints(
                 self.owner.data_root / "screening", self.day, book, pending)
-        deferred = []
+        deferred, problems = [], []
+
+        def record_problem(start, keys, batch=None):
+            if not isinstance(client, Feeds):
+                return
+            info = client.request_info("腾讯收盘") if batch is None else client.request_info()
+            if info["kind"] == "ok":
+                info["kind"] = "validation"
+            # Counts are for the attempted slice, not the subsequently
+            # published gap list. Never log response text, URLs or prices.
+            problems.append(dict(info, offset=start, count=len(keys),
+                                 mapped=sum(bool(qq_code(k)) for k in (batch or ()))))
+
         for i in range(0, len(pending), 75):
             keys = pending[i : i + 75]
             if "腾讯收盘" in client.blocked:
+                record_problem(i, pending[i:])
                 deferred.extend(pending[i:])
                 break
+            batch = {}
             try:
                 batch = {key: book.get(key) for key in keys if codes[qq_code(key)] == 1 and
                          (not self.owner.full_directory or
@@ -374,7 +413,7 @@ class SessionPlan:
                                 del self.checked[k, "quote"]
                 self.record(empty, "quote", "empty", 6 * 3600 if self.age < 10 * 3600 else 30 * 86400)
                 unresolved = (set(keys) & self.missing) - empty
-                retry = 3600 if self.age < 8 * 3600 else 12 * 3600
+                retry = self.quote_retry()
                 rejected = (unresolved - batch.keys()) | (unresolved & getattr(client, "rejected_quotes", set()))
                 # No answer for this date can only defer an existing, paired
                 # receipt. Never bind an old unverified zero to today's issuer.
@@ -399,14 +438,23 @@ class SessionPlan:
                     # scheduled opportunity to receive a real correction.
                     delay = min(retry, next_check - self.stamp) if next_check else retry
                     self.record(retained, "quote", "empty", delay)
-                self.record(rejected, "quote", "mismatch", retry, refusals=getattr(client, "refusals", None))
+                self.record(rejected, "quote", "mismatch", retry, refusals=getattr(client, "refusals", None),
+                            differences=getattr(client, "quote_differences", None))
                 self.record(unresolved - rejected - retained, "quote", "absent", retry)
             except BatchDeferred:
+                record_problem(i, keys, batch)
                 deferred.extend(keys)
             except ISSUES as exc:
+                record_problem(i, keys, batch)
                 self.feed_problem(keys, "quote", "failed" if isinstance(exc, Unavailable) else "invalid")
                 self.failed("收盘报价", exc)
         self.defer(deferred, "quote")
+        if problems:
+            summary = dict(stamp=self.stamp, targets=len(pending), failures=problems)
+            remember(self.db, "quote_problems:" + self.day, json.dumps(summary, separators=(",", ":")))
+            LOG.info("%s 收盘报价 · 失败请求 %d · 延后标的 %d · 原因 %s", self.day,
+                     sum(p["sent"] for p in problems), len(deferred),
+                     sorted({(p["kind"], p["http"] or 0) for p in problems}))
 
     def late_candidates(self, latest):
         """Allow one earlier retry for partial closes as the provider rolls to historical bars."""
@@ -422,6 +470,26 @@ class SessionPlan:
                 and self.checked.get((k, "late_daily"), ("", 0))[1] <= self.stamp
                 and self.checked.get((k, "quote"), ("",))[0] in ("absent", "mismatch", "unbound")
                 and k not in self.halted and not self.owner.blocked(k, self.day)}
+
+    def _hold_daily(self, client, key, previous, refreshed):
+        """An unrelated venue cannot confirm a trade or clear a real objection."""
+        if key in refreshed:
+            # A new positive print already agreed with the same dated archive.
+            return False
+        issue = self.owner.identities.get(key)
+        raw = self.checked.get((key, "quote_rejection"), ("",))[0]
+        if issue and issue.sid and raw and session_evidence.rejected_conflicts(raw, issue.sid):
+            return True
+        if previous != "close_conflict":
+            return False
+        # Older versions used close_conflict even for the wrong exchange.
+        # Require fresh, fully parseable evidence that *every* refusal was
+        # for a different venue. The daily response must prove its own ID.
+        if (not isinstance(client, Feeds) or self.day != self.owner.identity_day
+                or not issue or not issue.sid or client.refusals.get(key) != {"market"}
+                or self.checked.get((key, "quote_positive"), (None,))[0] == issue.sid):
+            return True
+        return session_evidence.refused_prints(client, key, issue, self.day) != []
 
     def stock_history(self, client, latest, *, late_only=False, expected=None):
         # Older sessions require explicitly dated bars. No prior day may stand in for this day.
@@ -473,7 +541,7 @@ class SessionPlan:
             try:
                 previous = self.checked.get((key, "daily"), ("",))[0]
                 collision = qq_code(key) and codes[qq_code(key)] != 1
-                if collision or key in disputes or (previous == "close_conflict" and key not in refreshed):
+                if collision or key in disputes or self._hold_daily(client, key, previous, refreshed):
                     # A disagreement between closing prints can clear on a
                     # later pass. Never downgrade an actual daily mismatch.
                     result = "mismatch" if collision or previous == "mismatch" else "close_conflict"
@@ -1550,7 +1618,7 @@ class DailyUpdater:
         halted = (halted & missing) - empty
         open_keys = (missing - empty - halted) | disputed
         held = sorted(k for k in open_keys if self.blocked(k, latest))
-        prior = close_review.prior_only(review, book=self.identities)
+        prior = close_review.prior_only(review, book=self.identities, confirmed=True)
         reasons = gap_reasons.classify(db, latest, self.identities, self.data_root / "screening",
                                        open_keys, held, prior, conflicts)
         inactive = {k for k, rec in self.identities.items() if rec.status == identities.ABSENT

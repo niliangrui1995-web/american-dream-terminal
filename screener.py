@@ -587,7 +587,7 @@ def _event_update(root, day, feeds, review):
 
 
 def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batches=(),
-            progress=print, stop=None, unchanged=None):
+            progress=print, stop=None, unchanged=None, retry_state=None):
     root.mkdir(parents=True, exist_ok=True)
     history.ensure_current(root)
     screen_publication.recover(root)
@@ -628,7 +628,7 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
         # candle. They still need dated trade evidence for daily recovery.
         listings = stock_listings(snapshot, root, include_pending=True) if batches else pool
         quotes = sync_closing_quotes(root, day, listings, feeds, progress, batches,
-                                     recheck=recheck & pool.keys(), snapshot=snapshot)
+                                     recheck=recheck & pool.keys(), snapshot=snapshot, retry_state=retry_state)
         quotes = volume_review.confirmed_quotes(snapshot, day, quotes)
         actions = Actions(root)
         if actions.through < day:

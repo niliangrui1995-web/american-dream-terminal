@@ -5,7 +5,7 @@ import logging
 from math import isfinite
 
 import close_review
-from daily_sources import Feeds, Unavailable, qq_code
+from daily_sources import BatchDeferred, Feeds, Unavailable, qq_code
 import daily_store as store
 import market_cap
 import security_master as identities
@@ -122,12 +122,14 @@ def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None
         if not rows:
             if limit <= 0 or "腾讯日线" in client.blocked:
                 continue
-            limit -= 1
             try:
                 kwargs = {"issue": book[key]} if isinstance(client, Feeds) else {}
                 rows = client.kline(key, day, book[key].exchange_code, raw=True, **kwargs)
+            except BatchDeferred:
+                continue  # Cached market rows for other listings remain usable.
             except (Unavailable, KeyError, TypeError, ValueError, OverflowError, IndexError, AttributeError):
                 rows = []
+            limit -= 1
         entry["retry"] = stamp + (21600 if rows else 3600)
         if len(rows) != 1:
             continue

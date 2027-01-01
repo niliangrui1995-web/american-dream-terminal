@@ -152,7 +152,8 @@ def _paired(snapshot, day, coverage, quotes, batch, now):
         checks = {k: {} for k in local}
         with store.connect(snapshot.dbfile) as db:
             for key, source, value in db.execute("""SELECT ticker,source,result FROM checked WHERE day=?
-                    AND source IN ('history_close','daily','quote')""", (day,)):
+                    AND source IN ('history_close','history_exact','daily','quote',
+                                   'quote_rejection','quote_difference')""", (day,)):
                 if key in checks:
                     checks[key][source] = value
     except _INVALID:
@@ -178,6 +179,16 @@ def _paired(snapshot, day, coverage, quotes, batch, now):
             # No inferred OHLC or tolerance. The retained check must corroborate
             # this very quote. A generic conflict is safe only if traced to size.
             saved = record["history_close"]
+            objections = session_evidence.rejected_conflicts(record.get("quote_rejection"), issue.sid)
+            differences = session_evidence.quote_differences(record.get("quote_difference"), issue.sid)
+            if "zero_conflict" in objections:
+                continue
+            if "price_or_size" in objections or differences:
+                # A rejected print cannot establish a price. Only an expressly
+                # volume-only dispute with the exact same dated receipt is safe.
+                if (not differences or not differences <= {"archive_volume", "batch_volume"}
+                        or record.get("history_exact") != saved):
+                    continue
             observed = session_evidence.retained_trade(key, day, issue, saved)
             if (not observed or observed != [price, volume] or json.loads(saved)[1] > batch.captured
                     or volume >= 2**53 or Decimal(str(price)) != Decimal(row["lastsale"][1:])):

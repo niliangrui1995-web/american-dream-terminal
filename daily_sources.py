@@ -1,6 +1,6 @@
 """Daily-only price adapters. Dates are US exchange dates, never PC-local dates."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import csv
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -401,8 +401,25 @@ def reports_positive_size(fields):
     return False
 
 
+def regular_pair(fields, *, allow_blank_zero=False):
+    """Only comparable regular prints may create a price or size disagreement."""
+    try:
+        volume = float(fields[6])
+        if (not 0 <= volume < 2**53 or not volume.is_integer()
+                or not exact_value(fields[6], volume) or not exact_value(fields[36], volume)):
+            return None
+        if not volume and allow_blank_zero:
+            return None, 0
+        price = float(fields[3])
+        if not 0 < price < 2**53 or not exact_value(fields[3], price):
+            return None
+        return price, int(volume)
+    except (ValueError, OverflowError, IndexError):
+        return None
+
+
 def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=None, unanswered=None,
-                 veto_zero=None, refusals=None):
+                 veto_zero=None, refusals=None, differences=None):
     """Use only the regular close fields and its ET timestamp, never after-hours prices."""
     day = close.astimezone(ET).date().isoformat()
     bars, empty, observed, positive = [], set(), {}, set()
@@ -412,6 +429,15 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=N
         rejected.add(key)
         if refusals is not None:
             refusals.setdefault(key, set()).add(reason)
+
+    def disagree(key, where, previous, current):
+        if not previous[1] or not current[1]:
+            refuse(key, "zero_conflict")
+            return
+        refuse(key, "price_or_size")
+        if differences is not None:
+            fields = [f for i, f in enumerate(("close", "volume")) if previous[i] != current[i]]
+            differences.setdefault(key, set()).update(where + "_" + f for f in fields)
 
     if unanswered is not None:
         unanswered.update(mapping.values())
@@ -465,23 +491,25 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=N
                 positive.add(key)
             if len(fields) < 37:
                 continue
-            volume = float(fields[6])
-            if volume != float(fields[36]):
+            pair = regular_pair(fields, allow_blank_zero=True)
+            if pair is None:
                 continue
             # A partial line still supplies a close and quantity. Compare
             # these before deciding whether the line has usable OHLC.
-            pair = (float(fields[3]) if volume else None, volume)
+            volume = pair[1]
             prior = archived and archived.get(key)
             if prior:
                 printed = stamp.replace(tzinfo=None).isoformat(" ")
                 previous = (prior["price"] if prior["volume"] else None, prior["volume"])
                 if ((prior["volume"] > 0 and volume == 0) or printed < prior["time"]
                         or (printed == prior["time"] and pair != previous)):
-                    refuse(key, "zero_conflict" if prior["volume"] > 0 and volume == 0 else
-                           "older_print" if printed < prior["time"] else "price_or_size")
+                    if printed < prior["time"] and not (prior["volume"] > 0 and volume == 0):
+                        refuse(key, "older_print")
+                    else:
+                        disagree(key, "archive", previous, pair)
                     continue
             if observed.setdefault(key, pair) != pair:
-                refuse(key, "zero_conflict" if not volume or not observed[key][1] else "price_or_size")
+                disagree(key, "batch", observed[key], pair)
                 continue
             if volume == 0 and float(fields[5]) == float(fields[33]) == float(fields[34]) == 0:
                 empty.add(key)
@@ -716,6 +744,12 @@ def parse_mh(data, key, day, *, strict=False):
 class Feeds:
     """One bounded, throttled HTTP client. No credentials required or stored."""
 
+    # These three entry points use qt.gtimg.cn. The daily endpoint uses a
+    # different host. Only an explicit Retry-After is shared across clients.
+    _UPSTREAM = {"腾讯收盘": "quotes", "腾讯收盘复核": "quotes", "腾讯美股市值": "quotes",
+                 "腾讯日线": "daily"}
+    _MARKER = b"AmericanDream Retry-After v1\n"
+
     def __init__(self, stop, cache):
         self.stop = stop
         self.cache = Path(cache)
@@ -724,12 +758,16 @@ class Feeds:
         self.attempts = 0
         self.last_status = None
         self.retry_at = 0
+        self._kind, self._sent = "skipped", False
+        self._until = {}
+        self._retry_dir = self._retry_folder(self.cache)
         self.failures = {}
         self.bad_responses = {}
         self.blocked = set()
         self.closing_batches = []
         self.rejected_quotes = set()
         self.refusals = {}
+        self.quote_differences = {}
         self.refused_lines = {}
         self.unanswered_quotes = set()
         self.rejected_daily = set()
@@ -737,8 +775,78 @@ class Feeds:
     def close(self):
         self.client.close()
 
+    @staticmethod
+    def _retry_folder(cache):
+        # Only the three application cache layouts identify a shared data
+        # root. A standalone client (including cache=".") stays in memory.
+        if cache == Path("."):
+            return None
+        try:
+            cache = cache.resolve()
+        except (OSError, RuntimeError):
+            return None
+        if cache.name == "screening":
+            root = cache.parent
+        elif cache.name in ("incoming", "market_caps") and cache.parent.name == "updates":
+            root = cache.parent.parent
+        else:
+            return None
+        if root != Path(__file__).resolve().parent:
+            return root / "updates" / "feed-retry"
+
+    def _server_retry(self, name, until=0):
+        group = self._UPSTREAM.get(name)
+        if not group:
+            return 0
+        now = time.time()
+        active = self._until.get(group, 0)
+        if not now < until < 253402300800:  # Last representable UTC year is 9999.
+            until = 0
+        active = max(active, until)
+        folder = self._retry_dir
+        if folder is not None and (until or active <= now):
+            # A separate marker for each deadline lets concurrent
+            # writers extend the pause without overwriting a longer one.
+            try:
+                if until:
+                    folder.mkdir(parents=True, exist_ok=True)
+                    try:
+                        with (folder / f"{group}-{until}").open("xb") as marker:
+                            marker.write(self._MARKER)
+                    except FileExistsError:
+                        pass
+                for path in folder.glob(group + "-*"):
+                    stamp = path.name.partition("-")[2]
+                    if not re.fullmatch(r"[0-9]{1,12}", stamp):
+                        continue
+                    # Another reader can retire an expired marker mid-scan.
+                    with suppress(OSError):
+                        if (path.is_symlink() or not path.is_file() or path.stat().st_size != len(self._MARKER)
+                                or path.read_bytes() != self._MARKER):
+                            continue
+                        when = int(stamp)
+                        if now < when < 253402300800:
+                            active = max(active, when)
+                        elif when <= now:
+                            path.unlink(missing_ok=True)
+            except OSError:
+                if until:
+                    LOG.warning("腾讯接口冷却时间未能保存，本轮仍遵守等待时间")
+        self._until[group] = active if active > now else 0
+        return self._until[group]
+
+    def request_info(self, name=None):
+        """Safe request outcome, or the reason an endpoint was skipped."""
+        if name is not None:
+            retry = self._server_retry(name)
+            kind = "retry_after" if retry else "endpoint_limit" if name in self.blocked else "skipped"
+            return dict(kind=kind, sent=False, http=None, retryAt=retry)
+        status = self.last_status if type(self.last_status) is int and 100 <= self.last_status <= 599 else None
+        return dict(kind=self._kind, sent=self._sent, http=status, retryAt=self.retry_at)
+
     def batch_deferred(self, name, venue):
-        return name in self.blocked or self.bad_responses.get((name, venue), 0) >= BAD_RESPONSE_LIMIT
+        return (name in self.blocked or self.bad_responses.get((name, venue), 0) >= BAD_RESPONSE_LIMIT
+                or bool(self._server_retry(name)))
 
     @contextmanager
     def _batch_response(self, name, venue, url):
@@ -752,12 +860,19 @@ class Feeds:
                 raise Unavailable(name + "应答格式异常") from None
             return
         if self.batch_deferred(name, venue):
+            info = self.request_info(name)
+            self._sent, self.last_status, self.retry_at = False, None, info["retryAt"]
+            self._kind = "venue_limit" if info["kind"] == "skipped" else info["kind"]
             raise BatchDeferred(name)
         key = name, venue
         try:
             data, _ = self.get(name, url)
             yield data
+        except BatchDeferred:
+            raise
         except (Unavailable, ValueError, RecursionError) as exc:
+            if self._kind == "ok":
+                self._kind = "envelope"
             self.bad_responses[key] = self.bad_responses.get(key, 0) + 1
             if isinstance(exc, Unavailable):
                 raise
@@ -769,21 +884,37 @@ class Feeds:
         self, name, url, *, headers=None, delay=0.42, limit=1_048_576, modified=None, require_range=False,
         expect_rss=False,
     ):
-        self.last_status, self.retry_at = None, 0
+        self._kind, self._sent = "skipped", False
+        self.last_status, self.retry_at = None, self._server_retry(name)
+        if self.retry_at:
+            self._kind = "retry_after"
+            raise BatchDeferred(name)
         if name in self.blocked:
+            self._kind = "endpoint_limit"
+            if name in self._UPSTREAM:
+                raise BatchDeferred(name)
             raise Unavailable(name)
         wait = self.next_time.get(name, 0) - time.monotonic()
         if self.stop.wait(max(wait, 0)):
             raise Paused()
+        # A sibling client may have been rate-limited during normal pacing.
+        if wait > 0 and (until := self._server_retry(name)):
+            self._kind, self.retry_at = "retry_after", until
+            raise BatchDeferred(name)
         self.attempts += 1
+        self._kind, self._sent = "invalid", True
         try:
             with self.client.get(url, headers=headers, stream=True, timeout=(5, 14)) as res:
                 self.last_status = res.status_code
                 if res.status_code in (403, 429, 503):
-                    self.retry_at = _retry_at(res.headers.get("Retry-After"))
+                    value = res.headers.get("Retry-After")
+                    self.retry_at = _retry_at(value.strip() if isinstance(value, str) else None)
+                    if self.retry_at and name in self._UPSTREAM:
+                        self.retry_at = self._server_retry(name, self.retry_at)
                 if res.status_code in (403, 429):
                     self.blocked.add(name)
                 if res.status_code in (304, 404, 416):
+                    self._kind = "http"
                     return b"", res.headers
                 res.raise_for_status()
                 if require_range and res.status_code != 206:
@@ -798,6 +929,7 @@ class Feeds:
                     if self.stop.is_set():
                         raise Paused()
                     if len(data) + len(chunk) > limit:
+                        self._kind = "too_large"
                         raise Unavailable("超出单次下载上限")
                     data.extend(chunk)
                 if expect_rss:
@@ -806,10 +938,17 @@ class Feeds:
                     if not re.match(rb"(?:\xef\xbb\xbf)?\s*(?:<\?[^<>]*\?>\s*)*<rss(?=[\s>])", data):
                         raise Unavailable("停牌源未返回 RSS")
                 elif re.match(rb"(?:\xef\xbb\xbf)?\s*<", data):
+                    self._kind = "html"
                     raise Unavailable("数据源未返回行情")
                 self.failures[name] = 0
+                self._kind = "ok" if data else "empty"
                 return bytes(data), res.headers
         except requests.RequestException as exc:
+            self._kind = ("timeout" if isinstance(exc, requests.Timeout) else
+                          "connection" if isinstance(exc, requests.ConnectionError) else
+                          "http" if isinstance(exc, requests.HTTPError) else "transport")
+            if self.last_status is None and exc.response is not None:
+                self.last_status = exc.response.status_code
             self.failures[name] = self.failures.get(name, 0) + 1
             if self.failures[name] >= 3:
                 self.blocked.add(name)
@@ -910,9 +1049,12 @@ class Feeds:
         return body
 
     def quotes(self, issues, close, *, archived=None, veto_zero=None):
+        self.last_status, self.retry_at = None, 0
+        self._kind, self._sent = "skipped", False
         self.unanswered_quotes.clear()
         mapping = {code: key for key in issues if (code := qq_code(key))}
         if len(mapping) != sum(bool(qq_code(key)) for key in issues):
+            self._kind = "invalid"
             raise ValueError("不同证券映射到相同腾讯代码")
         if not mapping:
             return [], set()
@@ -924,7 +1066,7 @@ class Feeds:
                 raise Unavailable("收盘字段格式不符")
         result = parse_quotes(data, close, mapping, issues=issues, rejected=self.rejected_quotes,
                               archived=archived, unanswered=self.unanswered_quotes, veto_zero=veto_zero,
-                              refusals=self.refusals)
+                              refusals=self.refusals, differences=self.quote_differences)
         # Never replace the archived counterexample with the rejected line.
         # Keep the rest of the batch and the per-key veto for this pass.
         refused = {("v_us" + code).encode(): key for code, key in mapping.items() if key in self.rejected_quotes}

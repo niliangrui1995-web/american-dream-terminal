@@ -329,6 +329,23 @@ class MarketCapTests(unittest.TestCase):
         self.assertEqual(self.caps(), {"s:ABC": 45679, "s:SECOND": 200})
         self.request.assert_called_once()
 
+    def test_shares_have_the_same_units_in_live_cached_and_exact_checks(self):
+        self.item("SECOND", "Other Inc. - Common Stock")
+        self.bars([("ABC", DAY, 10.25, 2500), ("SECOND", DAY, 10.25, 2500)])
+        good = quote("SECOND", "Other Inc. Common Stock")
+        for shares in (2500, "2,500", "2500.00", "2,500.00", "$2,500", "$2500", "2,5", "2500.0001",
+                       "2.5e3", True, None, "0", -2500, 2**53):
+            with self.subTest(volume=shares):
+                raw = feed(None, {}, quote(volume=shares), good)
+                valid = shares in (2500, "2,500", "2500.00", "2,500.00")
+                result = market._validate(self.snap, DAY, raw)
+                self.assertEqual("s:ABC" in result["entries"], valid)
+                self.assertIn("s:SECOND", result["entries"])
+                for exact in (False, True):
+                    closes = market._listed_closes(raw, DAY, self.snap.items, exact=exact)
+                    self.assertEqual(closes["s:SECOND"], (10.25, 2500))
+                    self.assertEqual("s:ABC" in closes, valid)
+
     def test_missing_invalid_or_duplicated_local_session(self):
         for rows in ([("ABC", DAY, 10.25, 0)], [("ABC", DAY, 10.25, 2500)] * 2,
                      [("ABC", "2026-12-23", 10.25, 2500)], [("ABC", DAY, 11, 2500)]):

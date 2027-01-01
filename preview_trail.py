@@ -1,5 +1,6 @@
 """Rebuild only the unadjusted sessions between a frozen publication and today's preview."""
 from collections import Counter
+from decimal import Decimal
 from itertools import chain
 from math import isfinite
 from types import SimpleNamespace
@@ -15,19 +16,12 @@ from market_sessions import DELAY, session_close
 from screen_data import read_json, valid_print
 from screen_inputs import quality
 import security_master as ids
+import session_evidence
 import volume_review
 
 
 _STOCK = ("tencent_close", "tencent", "marketparquet", "market_history", "cta_nyse")
 _INDEX = ("cnyes", "cboe", "benjaminpo", "tencent")
-
-
-def _valid(bar):
-    # A legacy row can have a nonnumeric SQLite value despite column affinity.
-    try:
-        return bar.valid()
-    except (TypeError, ValueError, OverflowError):
-        return False
 
 
 def price_objection(record, sid, close):
@@ -54,7 +48,44 @@ def settled(receipt, close, volume):
                     for v in (int(volume), int(volume) + 1)))
 
 
-def _edition(db, snapshot, root, day, cutoff, *, base=False, price_only=False, market=None):
+def _volume_price(review, key, sid, cutoff):
+    """Return only the disputed observation's exact price, never its share count."""
+    if (not sid or key in cta_review.WI or review.get("conflictIds", {}).get(key) != sid
+            or review.get("conflictFields", {}).get(key) != ["v"]
+            or review.get("sourceFields", {}).get(key) not in ({"nasdaq": ["v"]},
+                                                              {"nasdaq": ["v"], "market": ["v"]})):
+        return None
+    dispute = review.get("nasdaqDisputes", {}).get(key)
+    if (not isinstance(dispute, list) or len(dispute) != 2
+            or not store.bar_number(dispute[0]) or dispute[0] <= 0
+            or type(dispute[1]) is not int or not 0 < dispute[1] < 2**53):
+        return None
+    receipts = review.get("screenReceipts", {})
+    if key in receipts:
+        proof = receipts[key]
+        stamp = proof.get("captured") if isinstance(proof, dict) else None
+        if (type(stamp) not in (int, float) or not 0 < stamp <= cutoff
+                or proof.get("securityId") != sid or proof.get("quote") != close_review.evidence_digest(dispute)):
+            return None
+    return dispute[0]
+
+
+def tape_agrees(review, day, key, sid, price):
+    """A dated CTA sale can refute a close even after a missing bar arrives."""
+    try:
+        tape = review.get("cta", {})
+        if tape.get("day") != day:
+            return True
+        sale = tape.get("regular", {}).get(key)
+        if sale is None or sale.get("securityId") != sid:
+            return True
+        size = Decimal(str(sale["volume"]))
+        return size.is_finite() and size > 0 and Decimal(str(sale["close"])) == Decimal(str(price))
+    except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _edition(db, snapshot, root, day, cutoff, *, base=False, price_only=False, market=None, frozen_prices=None):
     dated, book = ids.directory(snapshot.dbfile, day, exact=True)
     if dated != day or not book:
         raise ValueError(day + " 缺少当日证券目录")
@@ -74,8 +105,16 @@ def _edition(db, snapshot, root, day, cutoff, *, base=False, price_only=False, m
             raise ValueError(day + " 缺少可核对的历史收盘记录")
     # A malformed per-issue receipt cannot clear a hold or affect other keys.
     veto = set(close_review.conflicts(dict(review, cta={}), items=snapshot.items)) | set(review.get("empty", ()))
-    if price_only:
+    if price_only or frozen_prices is not None:
         for key in veto - set(review.get("empty", ())) - close_review.zero_pending(review, items=snapshot.items):
+            if frozen_prices is not None:
+                price = _volume_price(review, key, snapshot.items.get(key, {}).get("securityId"), cutoff)
+                if price is not None:
+                    # The frozen bar must independently reproduce this price.
+                    # Retain all separate holds, including late objections below.
+                    frozen_prices[key] = price
+                    veto.discard(key)
+                continue
             fields = review.get("conflictFields", {}).get(key)
             if isinstance(fields, list) and fields and all(f in ("o", "h", "l", "v") for f in fields):
                 dispute = review.get("nasdaqDisputes", {}).get(key)
@@ -136,9 +175,10 @@ def _installed(snapshot, day):
     return records
 
 
-def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False, history=None):
+def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False, history=None, frozen_prices=None):
     day, version = days[0], before["version"]
-    book, review, veto = _edition(db, snapshot, root, day, cutoff, base=True, price_only=price_only)
+    book, review, veto = _edition(db, snapshot, root, day, cutoff, base=True, price_only=price_only,
+                                  frozen_prices=frozen_prices)
     if history:
         history.observe(day, book)
     revision = before.get("volumeRevision", before.get("update", {}).get("volumeRevision", 0))
@@ -165,6 +205,9 @@ def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False
     table = store.snapshot_bars(db, frozen)
     saved = {r[0]: store.DailyBar(*r) for r in db.execute(
         f"SELECT ticker,day,open,high,low,close,volume,source FROM {table} WHERE day=? AND seq<=?", (day, version))}
+    disputed = ((frozen_prices or {}).keys() & rows.keys() & saved.keys()) - veto
+    market = {k for k in disputed if "market" in review["sourceFields"][k]}
+    references = _references(snapshot, day, book, market)
     base = None
     prices = {}
     earlier = history.headers if history else {}
@@ -195,12 +238,27 @@ def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False
         elif not key.startswith("i:") or item.get("category") != "index" or sid:
             continue
         bar = saved.get(key)
+        if frozen_prices and key in frozen_prices:
+            # Only the prior price links the first new candle to its frozen
+            # chart. Never use this exception to supply a candle or shares.
+            if (not stock or not row or not bar or not bar.valid() or bar.close != frozen_prices[key]
+                    or bar.source not in _STOCK or bar.source == "cta_nyse"
+                    or not 0 < bar.volume < 2**53 or int(bar.volume) != bar.volume
+                    or not _agrees(quotes, day, key, sid, bar.close, bar.volume, price_only=True)):
+                continue
+            if key in market:
+                ref = references.get(key)
+                if (not ref or bar.source not in ("tencent", "tencent_close") or ref.close != bar.close
+                        or not 0 < ref.volume < 2**53 or int(ref.volume) != ref.volume
+                        or close_review.differing_fields((bar.open, bar.high, bar.low, bar.close, bar.volume),
+                                                         ref) != ["v"]):
+                    continue
         original = snapshot.original.get(key, {})
         receipt = receipts.get(key)
         check = key in receipts and (not isinstance(receipt, dict) or not receipt.get("securityId")
                                      or receipt["securityId"] == sid)
         if bar:
-            if (not _valid(bar) or stock and not bar.volume or original.get("last", "") >= day):
+            if (not bar.valid() or stock and not bar.volume or original.get("last", "") >= day):
                 continue
             if stock and not _agrees(quotes, day, key, sid, bar.close, bar.volume, price_only=price_only):
                 continue
@@ -303,7 +361,7 @@ def _session(db, table, snapshot, root, day, version, rows, prior, remaining, cu
     for seq, bar in bars:
         key, volume = bar.ticker, bar.volume
         sid, first, count = (rows[key] if key in rows else history.headers[key])[:3]
-        if not _valid(bar):
+        if not bar.valid():
             continue
         if key.startswith("s:"):
             if (ids.blocked(book, key, day) or book[key].sid != sid or bar.source not in _STOCK
@@ -327,7 +385,22 @@ def _session(db, table, snapshot, root, day, version, rows, prior, remaining, cu
     return result
 
 
-def reconstruct(snapshot, before, days, rows, *, root, history=None):
+def _restored_holds(db, snapshot, days, frozen_prices, trail, current):
+    """Recheck independent stop-trading and price observations on every recovered date."""
+    issues = {k: snapshot.issues[k] for k in frozen_prices.keys() & current.keys()}
+    held = set()
+    if issues:
+        for day, rows in zip(days, [None, *(part["rows"] for part in trail), current], strict=True):
+            held.update(session_evidence.confirmed(db, day, issues, strict=True))
+            review = close_review.read(db, day)
+            for key, issue in issues.items():
+                price = frozen_prices[key] if rows is None else rows[key][7]
+                if not tape_agrees(review, day, key, issue.sid, price):
+                    held.add(key)
+    return held
+
+
+def reconstruct(snapshot, before, days, rows, *, root, history=None, strict_anchor_volume=False, inactive=()):
     """Only return complete per-security chains. The caller checks the calendar and latest session."""
     if (len(days) < 3 or days[0] != before["asof"] or days[-1] != snapshot.asof
             or days[-1] != snapshot.directory_day or any(a >= b for a, b in zip(days, days[1:]))
@@ -339,14 +412,19 @@ def reconstruct(snapshot, before, days, rows, *, root, history=None):
         cutoff = close_review.read(db, days[-1]).get("checked")
         if type(cutoff) is not int:
             raise ValueError("预览缺少本轮核验时间")
-        prior = _anchors(db, snapshot, before, days, rows, root, cutoff, history=history)
+        frozen_prices = {} if not strict_anchor_volume else None
+        prior = _anchors(db, snapshot, before, days, rows, root, cutoff, history=history, frozen_prices=frozen_prices)
         table = store.snapshot_bars(db, snapshot)
         for i, day in enumerate(days[1:-1], 1):
             session = _session(db, table, snapshot, root, day, before["version"], rows, prior,
                                len(days) - 1 - i, cutoff, history)
             trail.append(dict(day=day, rows=session))
             prior = {key: record[7] for key, record in session.items()}
-    current = {key: row for key, row in rows.items() if key in prior and row[3] == prior[key]}
+        current = {key: row for key, row in rows.items() if key in prior and row[3] == prior[key]}
+        if frozen_prices:
+            held = _restored_holds(db, snapshot, days, frozen_prices, trail, current)
+            for key in held | (frozen_prices.keys() & inactive):
+                current.pop(key, None)
     if not any(k.startswith("s:") for k in current):
         raise ValueError("没有连续通过历史收盘核验的股票")
     if history and history.headers:

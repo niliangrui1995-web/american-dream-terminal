@@ -112,10 +112,19 @@ def decisions(db, rule, latest, source, issue_id, *, pending_reason=""):
         return ()
     saved = db.execute("""SELECT day,ticker,previous_id,new_id,effective,evidence
                           FROM decisions WHERE ticker=? ORDER BY day""", (key,)).fetchall()
+    # Only a historical read may look past a later reuse of the ticker.
+    # A backdated decision or overlapping issue still invalidates the proof.
+    # Release and retry checks always inspect the entire decision history.
+    historical_transfer = (rule.destination and not pending_reason and db.execute(
+        "SELECT 1 FROM editions WHERE day>? LIMIT 1", (latest,)).fetchone())
+    if historical_transfer:
+        saved = [r for r in saved if r[0] <= latest or r[4] <= latest]
     if (pending_reason and saved) or (not pending_reason and not saved):
         return ()
     firms = db.execute("SELECT sid,name,category,exchange_code,cik,start FROM firms WHERE ticker=?",
                        (key,)).fetchall()
+    if historical_transfer:
+        firms = [r for r in firms if r[5] <= latest]
     if len(firms) != 1:
         return ()
     sid, name, category, venue, cik, start = firms[0]
@@ -188,11 +197,16 @@ def project(db, day, book, *, exchange_names, source, issue_id):
         # firms still preserves the original name and SEC identifier.
         if issue.status:
             prior = db.execute("""
-                SELECT observed_name,observed_category,observed_exchange,observed_cik
+                SELECT observed_name,observed_category,observed_exchange,observed_cik,day
                 FROM observations WHERE ticker=? AND sid=? AND day<? AND status=''
                 ORDER BY day DESC LIMIT 1""", (rule.ticker, issue.sid, day)).fetchone()
             if prior:
-                issue = replace(issue, name=prior[0], category=prior[1], exchange_code=prior[2], cik=prior[3])
+                name, category, exchange, cik, prior_day = prior
+                # The approved transfer can be the only source of the issuer
+                # ID on that date. Keep it when checking a later conflict.
+                if rule.destination and cik is None and decisions(db, rule, prior_day, source, issue_id):
+                    cik = rule.cik
+                issue = replace(issue, name=name, category=category, exchange_code=exchange, cik=cik)
         if (rule is SLBT and not exchange_names and not issue.status and issue.name == rule.after
                 and issue.cik == rule.cik and issue.exchange_code == rule.venue
                 and issue.category == "equity_candidate"):

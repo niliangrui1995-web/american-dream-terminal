@@ -7,7 +7,7 @@ import json
 import re
 import threading
 
-from daily_sources import ET, Feeds, SUFFIX, Unavailable, market_suffix, qq_code, quote_matches
+from daily_sources import BatchDeferred, ET, Feeds, SUFFIX, Unavailable, market_suffix, qq_code, quote_matches
 from market_sessions import session_close
 from screen_data import US_DEPOSITARY, read_json, save_json
 
@@ -185,16 +185,22 @@ def collect(path, day, mapping, batches, saved, now, verify, stop=None):
         count, retry_at = tried.get(sid, (0, 0))
         if key not in rows and count < 4 and moment >= retry_at:
             todo.append(code)
+    sent = False
     if todo:
         feeds = Feeds(stop or threading.Event(), path.parent)
         try:
             for start in range(0, len(todo), BATCH):
                 codes = todo[start:start + BATCH]
-                for code in codes:
-                    reserve(mapping[code][1])
                 try:
                     data, _ = feeds.get("腾讯美股市值", URL + ",".join("us" + c for c in codes), delay=.55)
+                except BatchDeferred:
+                    break
                 except Unavailable:
+                    data = None
+                sent = True
+                for code in codes:
+                    reserve(mapping[code][1])
+                if data is None:
                     if feeds.blocked:
                         break
                     continue
@@ -204,6 +210,6 @@ def collect(path, day, mapping, batches, saved, now, verify, stop=None):
                     disputed.discard(found[key][0])
         finally:
             feeds.close()
-    if todo or incoming:
+    if sent or incoming:
         save_json(attempt, dict(day=day, securities=tried, disputed=sorted(disputed)))
     return rows

@@ -325,6 +325,59 @@ class IsolatedCloses(unittest.TestCase):
         with patch.dict(self.status, gapReasons={"positive": [K]}):
             self.check(False)
 
+    def test_rejected_print_with_only_a_volume_difference_needs_the_exact_same_receipt(self):
+        self.missing_session(local=89, verified=95)
+        self.checked("quote", "mismatch")
+        self.checked("daily", "close_conflict")
+        self.checked("quote_rejection", json.dumps([self.sid, ["price_or_size"]]))
+        self.checked("quote_difference", json.dumps([self.sid, ["archive_volume"]]))
+        self.check(False)
+        for exact in (["older", self.capture, [5.04, 95]], [self.sid, self.capture - 1, [5.04, 95]],
+                      [self.sid, self.capture, [5.04, 89]]):
+            with self.subTest(exact=exact):
+                self.checked("history_exact", json.dumps(exact))
+                self.check(False)
+        raw = json.dumps([self.sid, self.capture, [5.04, 95]])
+        self.checked("history_exact", raw)
+        original = self.archive.read_bytes()
+        for fields in (["archive_volume"], ["batch_volume"], ["archive_volume", "batch_volume"]):
+            with self.subTest(fields=fields):
+                self.checked("quote_difference", json.dumps([self.sid, fields]))
+                result = self.check(True)
+                self.assertEqual(result["coverage"]["gapReasons"], {"conflict": [K]})
+                self.assertNotIn(K, result.get("priceMoves", {}))
+        self.assertEqual(self.archive.read_bytes(), original)
+        receipts = dict(self.f.db.execute("""SELECT source,result FROM checked WHERE day=? AND ticker=?
+            AND source IN ('history_close','history_exact')""", (DAY, K)))
+        self.assertEqual(receipts, {"history_close": raw, "history_exact": raw})
+        self.assertFalse(self.f.db.execute("SELECT 1 FROM bars WHERE day=? AND ticker=?", (DAY, K)).fetchone())
+
+    def test_no_price_for_an_unclassified_conflict_or_a_confirmed_price_or_zero_objection(self):
+        self.missing_session(local=89, verified=95)
+        self.checked("history_exact", json.dumps([self.sid, self.capture, [5.04, 95]]))
+        self.checked("quote_rejection", json.dumps([self.sid, ["price_or_size"]]))
+        self.check(False)  # An older refusal need not identify the disputed field.
+        for details in (None, ["retired", ["archive_volume"]], [self.sid, []],
+                        [self.sid, ["archive_volume", "unclassified"]], [self.sid, ["archive_close"]],
+                        [self.sid, ["batch_close", "archive_volume"]]):
+            with self.subTest(details=details):
+                self.checked("quote_difference", json.dumps(details))
+                self.assertIn(trail.A, self.check(False)["rows"])
+        self.checked("quote_rejection", json.dumps([self.sid, ["zero_conflict"]]))
+        self.checked("quote_difference", json.dumps([self.sid, ["archive_volume"]]))
+        self.check(False)
+
+    def test_ordinary_or_other_issue_refusals_do_not_invalidate_two_dated_prices(self):
+        self.missing_session()
+        self.checked("quote", "mismatch")
+        self.checked("quote_rejection", json.dumps([self.sid, ["market", "name_or_class"]]))
+        self.check(True)
+        self.checked("quote_rejection", json.dumps(["retired", ["price_or_size", "zero_conflict"]]))
+        self.checked("quote_difference", json.dumps(["retired", ["archive_close"]]))
+        self.check(True)
+        self.checked("quote_difference", json.dumps([self.sid, ["archive_close"]]))
+        self.check(False)
+
     def test_pair_rejects_disputed_price_unconfirmed_batch_and_duplicate_listing(self):
         self.missing_session()
         for update in (dict(approved=False), dict(duplicate=True), dict(lastsale="$5.041"),

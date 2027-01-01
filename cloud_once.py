@@ -238,6 +238,7 @@ def screen_once(snapshot, day, now, progress, *, batches=(), force=False, offlin
     attempts = progress.get("quoteAttempts", 0) if progress.get("day") == day else 0
     retry = not offline and not force and retry_due(previous, current, now, attempts)
     retry_quotes = retry and not previous.get("pendingActions")
+    retry_state = {}
     missing = previous and not current["preliminary"] and not archived(screen.root, previous)
     refresh = current["stale"] or not current["ready"] or force or retry or missing
     if refresh or not offline and screener.has_rejected_events(screen.root):
@@ -246,7 +247,8 @@ def screen_once(snapshot, day, now, progress, *, batches=(), force=False, offlin
                 raise RuntimeError("另一进程正在选股")
             screener.execute(snapshot, root=screen.root, source=snapshot.files["s"][0],
                              online=not offline, batches=tuple(batches),
-                             retry=retry_quotes, progress=LOG.info, unchanged=None if refresh else previous)
+                             retry=retry_quotes, progress=LOG.info, unchanged=None if refresh else previous,
+                             retry_state=retry_state)
             screen = ScreenService(screen.root)
             current = screen.state(snapshot, day)
     if (not current["ready"] or current["day"] != day or current["stale"]
@@ -254,7 +256,7 @@ def screen_once(snapshot, day, now, progress, *, batches=(), force=False, offlin
         raise ValueError("未读回本轮有效的选股快照")
     if not current["preliminary"] and not archived(screen.root, screen.result):
         raise ValueError("正式选股历史记录未通过读回核验")
-    progress.update(day=day, quoteAttempts=attempts + int(retry_quotes))
+    progress.update(day=day, quoteAttempts=attempts + int(retry_quotes and bool(retry_state.get("sent"))))
     pending = progress.setdefault("pendingReviews", {})
     if current["preliminary"] or current["step"] != 4:
         pending[day] = current["waitingFor"] or ["等待开盘前终核"]
@@ -484,6 +486,41 @@ def _only_display_additions(preview, payload, active, original):
     return blocks.frame({"bars": blocks.pack(encode(current))}) == previous
 
 
+def _only_restored_chains(preview, payload, active, original):
+    """Upgrade only isolated closes reproduced by the strict frozen-volume builder."""
+    summary, previous, _ = original
+    if (not preview.get("trail") or summary != active or blocks.digest(previous) != active.get("digest")
+            or blocks.digest(payload) != preview.get("digest")):
+        return False
+    before = json.loads(gzip.decompress(blocks.extract(previous, "bars")))
+    current = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    added = current["rows"].keys() - before["rows"].keys()
+    if (not added or not added <= before.get("isolatedCloses", {}).keys()
+            or dict(active, stocks=active["stocks"] + len(added), digest=preview["digest"]) != preview):
+        return False
+    # Compare the two packets after removing just these complete chains
+    # and the exact same dated prices they had already displayed.
+    for key in added:
+        row = current["rows"].pop(key)
+        if (not key.startswith("s:") or not row[0]
+                or encode(before["isolatedCloses"].pop(key)) != encode([row[0], current["day"], row[7], row[9]])):
+            return False
+        for part in reversed(current["trail"]):
+            prior = part["rows"].pop(key, None)
+            if not prior or prior[0] != row[0] or prior[7] != row[3]:
+                return False
+            row = prior
+    if not before["isolatedCloses"]:
+        del before["isolatedCloses"]
+    for name in ("moves", "preciseMoves", "sourceMoves", "priceMoves", "pendingAdjustments"):
+        if name in current:
+            for key in added - before.get(name, {}).keys():
+                current[name].pop(key, None)
+            if not current[name] and name not in before:
+                del current[name]
+    return encode(current) == encode(before)
+
+
 def _previous_packet(payload, when_issued):
     """Reproduce a preview from before the per-security price comparison."""
     packet = _prior_comparisons(payload)
@@ -573,13 +610,15 @@ def publish_preview(sender, snapshot, status, pending, source, now):
         if any(saved.get(k) != v for k, v in pending.quotes.items()):
             raise ValueError("本轮收盘凭据与存档不一致")
         pending = screener.ActionsPending(pending.day, pending.through, saved)
-    def build(*, original_pricing=False):
+    def build(*, original_pricing=False, strict_anchor_volume=False):
         return close_preview.build(snapshot, status, pending, before, now, book=book if book.through else None,
-                                   original_pricing=original_pricing)
+                                   original_pricing=original_pricing, strict_anchor_volume=strict_anchor_volume)
 
     preview, payload, review = build()
     if (replay and preview != active
             and not _same_original_moves(snapshot, root, preview, active, payload, status)
+            and not (preview.get("trail") and preview["stocks"] != active.get("stocks")
+                     and _only_restored_chains(preview, payload, active, build(strict_anchor_volume=True)))
             and not _only_display_additions(preview, payload, active, build(original_pricing=True))):
         # Reconstruct the exact old bytes, including the release before the
         # two authenticated when-issued listings entered the preview.

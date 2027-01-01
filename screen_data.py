@@ -12,7 +12,8 @@ from tempfile import NamedTemporaryFile
 import threading
 import time
 
-from daily_sources import ET, Unavailable, qq_code, quote_matches, reports_positive_size, unique_fields
+from daily_sources import (BatchDeferred, ET, Unavailable, qq_code, quote_matches, regular_pair,
+                           reports_positive_size, unique_fields)
 from event_source import EVENT_FILES, validate_pair
 from market_paths import ROOT
 from market_sessions import session_close, sessions
@@ -103,7 +104,7 @@ def valid_print(record, day):
                 and stamp.date().isoformat() == day and record["time"] == stamp.isoformat(" ")
                 and record["time"] >= market_close(day)
                 and type(record["price"]) in (int, float) and isfinite(record["price"])
-                and record["price"] > 0 and type(record["volume"]) is int and record["volume"] >= 0)
+                and 0 < record["price"] < 2**53 and type(record["volume"]) is int and 0 <= record["volume"] < 2**53)
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
 
@@ -130,9 +131,10 @@ def parse_closing_quotes(body, day, wanted, *, with_listing=False, with_english=
                 positive.add((code, suffix))
             if len(x) < 57:
                 continue
-            price, volume = float(x[3]), int(x[6])
-            if not isfinite(price) or price <= 0 or volume < 0 or volume != int(x[36]):
+            pair = regular_pair(x)
+            if pair is None:
                 continue
+            price, volume = pair
         except (ValueError, OverflowError):
             continue
         row = dict(asof=day, time=x[30], price=price, volume=volume, source="tencent_us")
@@ -152,7 +154,8 @@ def parse_closing_quotes(body, day, wanted, *, with_listing=False, with_english=
     return {s: v for s, v in result.items() if s not in conflicted}
 
 
-def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, recheck=(), snapshot=None):
+def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, recheck=(), snapshot=None,
+                        retry_state=None):
     """Reuse closing prints. Only request symbols with actual cross-source conflicts."""
     path = root / "closing_quotes" / (day + ".json")
     # Never resolve a vendor-code collision by whichever instrument came last.
@@ -234,7 +237,13 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
             url = "https://qt.gtimg.cn/q=" + ",".join("us" + s for s in request)
             try:
                 raw, _ = feeds.get("腾讯收盘复核", url, delay=0.55)
+            except BatchDeferred:
+                break
             except Unavailable:
+                raw = None
+            if retry_state is not None:
+                retry_state["sent"] = True
+            if raw is None:
                 if "腾讯收盘复核" in feeds.blocked:
                     break
                 continue
