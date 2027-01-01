@@ -285,6 +285,10 @@ SEC 发行人补充表异常时跳过该表。交易所主目录损坏时保留�
 
 只接收来源实际返回、四价相同的单条未复权日线。此项适用于 Nasdaq 上市证券和 CTA 已确认仅前收且通过下述整股核验的证券。后者继续隔离当日价格。新行与首报、晚报和核对依据在同一事务保存，读取时按日线序号和证券身份核对。换日后不使用新一天的实时报价解决上一日的冲突。
 
+**日文件已覆盖但首报股数偏小**　若原日线因早期收盘量较小未入库，第三阶段或终核可用原市场日文件、腾讯再次返回的收盘报价、腾讯未复权日线及其附带报价交叉核对。始终要求首报和晚报同证券、同日、同一时刻、同价，晚报的整股量严格增加，并与日文件及未复权源行精确相同。原日线的四价须与附带报价一致，并能按来源精度复现日文件的四价。独立报价若出现最高价低于开盘价，仅在两份有效日线都证实开盘即最高、且复查最高价仍覆盖收盘时，才允许采用原始未复权日线。不手工改价，不借用日文件多出的小数位。非 Nasdaq 上市还须核对 CTA 综合日结。
+
+原日目录不一致、停牌、仅前收、真实价差、重复报价和同一证券的有效异议会阻止该股补入。首报、补报凭据与原始日线按版本读取，程序中断不会把尚未保存的日线记为完成。复查在既有联网更新中进行，批量报价与各股查询共用当轮剩余次数。服务不可用时本阶段最多再试一次，至少相隔一小时，并遵守来源要求的更长等待时间。已明确的价量分歧留到下一阶段复核。
+
 有成交量不代表每笔成交都能更新综合最高、最低或最新价。例如部分零股成交只增加成交量。参见 [UTP 成交条件表](https://utpplan.com/DOC/UtpBinaryOutputSpec.pdf#page=48) 和 [CTA 成交条件表](https://www.ctaplan.com/publicdocs/ctaplan/CTS_Pillar_Output_Specification.pdf#page=82)。同一证券的相邻两根源日线均为有效正成交、后一根四价完全等于前收时，日线图会提示「源日线四价同前收，逐笔成交价可能不同」。提示只描述源记录，程序不以此推定停牌、无成交或逐笔成交价格。
 
 备用的 [Market History 日线](https://getmarkethistory.com/docs/guides/historical-stock-market-data/)通常在次日 UTC 12 时左右发布。发布前查空的证券到期可再查，预计发布后首小时仍查空的普通股候选还可在一小时后再查一次。预计已发布、重试到期的普通股候选优先于权证等其他缺项，组内按交易日从新到旧，同日先查未试过的，再按到期时间轮换。每轮至多一个请求，间隔至少 31 秒。
@@ -373,7 +377,7 @@ node --test test_chart.cjs test_names.cjs test_watchlist.cjs test_quotes.cjs tes
 | `quote_feed.py`、`valuation.py`、`web/valuation.js` | 按证券隔离的短期缓存、财报和预测、市盈率计算和界面 |
 | `market_paths.py`、`market_sessions.py`、`market_snapshot.py` | 数据路径、交易日历、合并后的证券目录和日线 |
 | `daily_update.py`、`zero_review.py`、`quote_identity.py` | 收盘调度、零量补核与历史收盘身份核对 |
-| `close_review.py`、`volume_review.py`、`closing_proof.py` | 分阶段进度、日文件复用、价量差异核验和收盘补报依据 |
+| `close_review.py`、`volume_review.py`、`closing_proof.py`、`late_print.py`、`market_late.py` | 分阶段进度、日文件复用、价量差异核验和收盘补报依据 |
 | `daily_sources.py` | 按日期和代码获取并校验行情 |
 | `daily_store.py` | 增量存储、锁与快照版本 |
 | `listing_history.py` | 证券起始日期与原始依据 |

@@ -573,6 +573,16 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=N
     return [b for b in bars if b.ticker not in rejected], empty.difference(rejected, (b.ticker for b in bars))
 
 
+def kline_url(code, day, *, raw, stock):
+    route, mode = ("kline/kline", "") if raw else ("usfqkline/get", "qfq")
+    end, count = day, 1
+    if raw and stock:
+        # A later publication or exclusive end date can hide the requested row.
+        end, count = (date.fromisoformat(day) + timedelta(days=1)).isoformat(), 2
+    return (f"https://web.ifzq.gtimg.cn/appstock/app/{route}?"
+            f"param=us{quote(code)},day,{day},{end},{count},{mode}")
+
+
 def _listing_quote(listing, key, code, day, issue):
     index = key.startswith("i:")
     if not isinstance(listing, dict) or not isinstance(listing.get("qt"), dict):
@@ -1136,14 +1146,7 @@ class Feeds:
                 return []
             code += "." + market_suffix(exchange, day)
         # A correction must not import an adjusted qfqday as the original trade.
-        route, mode = ("kline/kline", "") if raw else ("usfqkline/get", "qfq")
-        # Widen the raw query for delayed bars or an exclusive end date.
-        # Keep the regular window narrow to avoid receiving only earlier days.
-        end, count = day, 1
-        if raw and key.startswith("s:"):
-            end, count = (date.fromisoformat(day) + timedelta(days=1)).isoformat(), 2
-        url = (f"https://web.ifzq.gtimg.cn/appstock/app/{route}?"
-               f"param=us{quote(code)},day,{day},{end},{count},{mode}")
+        url = kline_url(code, day, raw=raw, stock=key.startswith("s:"))
         venue = exchange if key.startswith("s:") and not raw and current is None else None
         with self._batch_response("腾讯日线", venue, url) as data:
             if not data:

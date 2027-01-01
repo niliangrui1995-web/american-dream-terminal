@@ -7,6 +7,7 @@ import logging
 import re
 
 import close_review
+from closing_proof import tencent_price_matches
 import cta_review
 from daily_sources import Feeds, Unavailable, exact_value, qq_code, quote_labels_match
 import daily_store as store
@@ -36,7 +37,38 @@ def signature(db, snapshot, day):
     return [(name, raw) for _, name, raw in _receipts(db, snapshot, "0001-01-01", day)]
 
 
+def _validate_market(proof, db, day, seq):
+    """A full raw day and the quote packaged with it agree on the actual bar."""
+    key, sid = proof["ticker"], proof["securityId"]
+    early, late, market = proof["initial"], proof["confirmed"], proof["file"]
+    raw = proof["raw"]
+    row = db.execute("SELECT ticker,day,source,open,high,low,close,volume FROM bars WHERE seq=?",
+                     (seq,)).fetchone()
+    if not (type(proof["version"]) is int and proof["version"] == 2 and proof["day"] == day
+            and type(proof["seq"]) is int and proof["seq"] == seq and type(proof["checked"]) is int
+            and proof["checked"] >= session_close(day).timestamp()
+            and (proof["market"] in cta_review.MARKETS if proof["cta"] else proof["market"] == "Q")
+            and (not proof["cta"] or re.fullmatch(r"[0-9a-f]{64}", proof["cta"]))
+            and isinstance(sid, str) and sid and early["securityId"] == late["securityId"] == sid
+            and valid_print(early, day) and valid_print(late, day)
+            and dict(early, volume=late["volume"]) == late and 0 < early["volume"] < late["volume"]
+            and proof["differences"] in (["archive_volume"], ["archive_volume", "unclassified"])
+            and all(re.fullmatch("[a-f0-9]{64}", proof[field]) for field in
+                    ("fileSHA256", "rawSHA256", "quoteSHA256"))
+            and row and tuple(row[:3]) == (key, day, "tencent")
+            and all(isinstance(v, list) and len(v) == 5 and all(store.bar_number(x) for x in v)
+                    and store.DailyBar(key, day, *v, "tencent").valid() for v in (raw, market))
+            and list(row[3:]) == raw and raw[3] == late["price"] and raw[4] == market[4] == late["volume"]
+            and all(tencent_price_matches(x, y) for x, y in zip(raw[:4], market[:4]))
+            and store.bar_number(proof["quoteHigh"])
+            and (proof["quoteHigh"] == raw[1] or
+                 raw[2] <= raw[3] <= proof["quoteHigh"] < raw[0] == raw[1] and market[0] == market[1])):
+        raise ValueError("未复权日线与市场文件补报凭据不符")
+
+
 def _validate(proof, db, day, seq):
+    if proof.get("version") == 2:
+        return _validate_market(proof, db, day, seq)
     key, sid = proof["ticker"], proof["securityId"]
     initial, late, other = proof["initial"], proof["confirmed"], proof["nasdaq"]
     row = db.execute("SELECT * FROM bars WHERE seq=?", (seq,)).fetchone()
@@ -83,13 +115,26 @@ def project(db, snapshot, day, quotes):
         late = proof["confirmed"]
         if proof["cta"]:
             tape = close_review.read(db, day).get("cta", {})
-            if (tape.get("sha256") != proof["cta"]
-                    or not cta_review.matches_carried(tape, day, key, issue, late["price"], late["volume"])):
+            if proof["version"] == 2:
+                ref = store.DailyBar(key, day, *proof["file"], "marketparquet")
+                if tape.get("sha256") != proof["cta"] or not cta_review.market_match(tape, ref, issue):
+                    raise ValueError("补报日线已失去对应的 CTA 综合行情凭据")
+            elif (tape.get("sha256") != proof["cta"]
+                  or not cta_review.matches_carried(tape, day, key, issue, late["price"], late["volume"])):
                 raise ValueError("补报日线已失去对应的 CTA 前收凭据")
         if result is quotes:
             result = quotes.copy()
         result[key[2:]] = late
     return result
+
+
+def write(conn, proof):
+    day, key = proof["day"], proof["ticker"]
+    seq, = conn.execute("SELECT seq FROM bars WHERE day=? AND ticker=?", (day, key)).fetchone()
+    proof = dict(proof, seq=seq)
+    _validate(proof, conn, day, seq)
+    proof["digest"] = close_review.evidence_digest(proof)
+    conn.execute("INSERT INTO metadata VALUES(?,?)", (f"{PREFIX}{day}:{seq}", json.dumps(proof)))
 
 
 def _print(lines, issue, late):
@@ -270,11 +315,7 @@ def reconcile(plan, client, refs, limit):
             current = owner._history_close(conn, day, key, book[key].sid, None, None)
             if not current or tuple(current) != (proof["confirmed"]["price"], proof["confirmed"]["volume"]):
                 raise ValueError("补报复核期间收盘记录已变化")
-            seq, = conn.execute("SELECT seq FROM bars WHERE day=? AND ticker=?", (day, key)).fetchone()
-            proof = dict(proof, seq=seq)
-            _validate(proof, conn, day, seq)
-            proof["digest"] = close_review.evidence_digest(proof)
-            conn.execute("INSERT INTO metadata VALUES(?,?)", (f"{PREFIX}{day}:{seq}", json.dumps(proof)))
+            write(conn, proof)
 
     plan._append(rows.values(), commit)
     LOG.info("%s 同时刻补报复核新增 %d 条未复权日线，保留首报", day, len(rows))

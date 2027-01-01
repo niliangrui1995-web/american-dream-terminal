@@ -18,12 +18,13 @@ import cta_review
 import gap_reasons
 import late_print
 import market_cap
+import market_late
 import market_recovery
 from daily_sources import (CBOE, CNYES, KAGGLE, ET, BatchDeferred, Feeds, Paused, Unavailable,
                            fetch_ciks, mh_code, qq_code)
 import daily_store as store
 from listing_history import LISTINGS
-from market_sessions import DELAY, calendar, session_hours, sessions as sessions
+from market_sessions import DELAY, calendar, session_close, session_hours, sessions as sessions
 import security_master as identities
 import session_evidence
 import volume_review
@@ -1629,6 +1630,7 @@ class DailyUpdater:
                 # once, after refreshing the evidence and before sealing the
                 # stage, so the last check need not wait for another run.
                 added = 0
+                requests = client.attempts if isinstance(client, Feeds) else 0
                 if plan and plan.missing:
                     plan.missing.intersection_update(self.gaps(db, day))
                     if step >= 3 and refs and plan.missing:
@@ -1637,6 +1639,13 @@ class DailyUpdater:
                         if (audit or final) and plan.missing:
                             late_print.reconcile(plan, client, refs, session_evidence.RAW_LIMIT - attempts)
                         added = plan.added - before
+                if (refs and step >= 3 and isinstance(client, Feeds) and market_late.due(db, day, step, stamp)):
+                    # A new recovery path must not disturb a completed pass's
+                    # retry times. Share the existing raw-query limit.
+                    probe = plan or SessionPlan(self, db, day, session_close(day),
+                                                datetime.fromtimestamp(stamp, UTC), None)
+                    left = session_evidence.RAW_LIMIT - (client.attempts - requests)
+                    added += market_late.reconcile(probe, client, refs, step, left)
                 repaired = zero_review.reconcile(self, db, day, review, client, stamp)
                 if repaired or added:
                     if plan and repaired:

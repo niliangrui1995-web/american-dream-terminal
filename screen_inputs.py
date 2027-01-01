@@ -367,7 +367,7 @@ def screen_identity(snapshot, root=HOME, source=INPUT):
         "screener", "screen_inputs", "daily_store", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
         "tencent_caps", "daily_sources", "event_source",
         "security_master", "listing_continuity", "price_basis", "point_in_time", "close_review", "volume_review", "closing_proof",
-        "late_print", "verify_screen", "universe",
+        "late_print", "market_late", "verify_screen", "universe",
         "market_sessions", "session_evidence", "cta_review", "cta_summary", "screen_publication", "screen_review",
         "zero_review", "strategy_modes",
         "quote_identity", "verify_rules")]
