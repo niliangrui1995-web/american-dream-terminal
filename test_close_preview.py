@@ -29,7 +29,7 @@ class ClosePreviewTests(unittest.TestCase):
         self.quote = dict(asof=self.day, time=self.day+" 16:00:00", price=14, volume=2000,
                           source="tencent_us", securityId="stock")
         self.pending = screener.ActionsPending(self.day, self.base, {"ABC": self.quote})
-        self.issue = SimpleNamespace(sid="stock", start="2020-01-02", status="")
+        self.issue = SimpleNamespace(sid="stock", start="2020-01-02", status="", exchange_code="Q")
         self.prior = {"s:ABC": self.issue}
         self.enterContext(patch.object(preview.ids, "directory", return_value=(self.base, self.prior)))
         item = dict(first="2020-01-02", count=20, close=14, prev=12, last=self.day)
@@ -39,7 +39,7 @@ class ClosePreviewTests(unittest.TestCase):
             issue_stamp=21, issues={"s:ABC": self.issue},
             tails={"i:SPX": [(self.day, 14)]}, original={"i:SPX": dict(last=self.base)},
             trades={"s:ABC": [(self.base, 12, 11), (self.day, 14, 13)]},
-            items={"s:ABC": dict(item, securityId="stock"), "i:SPX": dict(item, category="index")})
+            items={"s:ABC": dict(item, securityId="stock", exchange="Nasdaq"), "i:SPX": dict(item, category="index")})
         self.snapshot.refreshed = lambda: self.snapshot
         with store.connect(self.db, write=True) as db:
             db.executemany("INSERT INTO bars VALUES(?,?,?,?,?,?,?,?,?)", [

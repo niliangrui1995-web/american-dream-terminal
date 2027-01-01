@@ -187,6 +187,8 @@ def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False
         if stock:
             if (not sid or key not in snapshot.issues or ids.blocked(book, key, day) or book[key].sid != sid
                     or ids.blocked(snapshot.issues, key, days[-1]) or snapshot.issues[key].sid != sid
+                    or not ids.same_market(book[key], snapshot.issues[key], day)
+                    or item.get("exchange") != ids.EXCHANGES[snapshot.issues[key].exchange_code]
                     or any(day <= d <= end for f in ("priorCloseDays", "missingTradeDays")
                            for d in item.get(f, ()))):
                 continue
@@ -305,6 +307,7 @@ def _session(db, table, snapshot, root, day, version, rows, prior, remaining, cu
             continue
         if key.startswith("s:"):
             if (ids.blocked(book, key, day) or book[key].sid != sid or bar.source not in _STOCK
+                    or not ids.same_market(book[key], snapshot.issues[key], day)
                     or not 0 < volume < 2**53 or int(volume) != volume):
                 continue
             volume = int(volume)

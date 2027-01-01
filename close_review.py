@@ -236,12 +236,14 @@ def missing_trade_dates(path, root, book, baseline, through, prior, *, version=N
                         or not store.valid_identity(key, day) or day in prior.get(key, ())):
                     continue
                 dated = master.execute("""
-                    SELECT 1 FROM observations o JOIN firms f USING(sid)
+                    SELECT o.ticker,o.sid,o.observed_name,o.observed_category,
+                           coalesce(o.observed_exchange,f.exchange_code),o.observed_cik,f.start,f.evidence
+                    FROM observations o JOIN firms f USING(sid) JOIN editions e ON e.day=o.day
                     WHERE o.day=? AND o.ticker=? AND o.sid=? AND o.status=''
                       AND f.ticker=o.ticker AND f.start<=o.day
-                      AND coalesce(o.observed_exchange,f.exchange_code)=?
+                      AND (o.observed_exchange IS NOT NULL OR f.exchange_code=?)
                     """, (day, key, sid, issue.exchange_code)).fetchone()
-                if dated:
+                if dated and ids.same_market(ids.Security(*dated), issue, day):
                     days.setdefault(key, []).append(day)
     return days
 

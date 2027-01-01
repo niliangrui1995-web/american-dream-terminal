@@ -18,11 +18,11 @@ from urllib.parse import quote
 import duckdb
 import requests
 
-from closing_proof import SUFFIX
+from closing_proof import SUFFIX, market_suffix
 from daily_store import DailyBar
-from listing_continuity import SLBT, SLGL
+from listing_continuity import IPXX, LGCY, SLBT, SLGL
 from market_sessions import ET, session_close
-from security_master import SEC, clean, issue_id, parse_listings, parse_sec
+from security_master import SEC, clean, issue_id, listing_at, parse_listings, parse_sec
 
 UTC = timezone.utc
 LOG = logging.getLogger("feeds")
@@ -232,17 +232,18 @@ _GENERIC_WORDS = frozenset("the inc corp corporation ltd limited co company grou
                            "shares holding holdings stock acquisition acquisitions".split())
 _SLBT_NAMES = (_issuer_name(SLBT.before), _issuer_name(SLBT.after))
 _SLGL_NAMES = (_issuer_name(SLGL.before), _issuer_name(SLGL.after))
+_UNQUALIFIED_SHARES = {*_SLGL_NAMES, _issuer_name(LGCY.before), _issuer_name(LGCY.after)}
 _OTHER_ISSUE = re.compile(r"\b(?:class|series|warrants?|rights?|units?|preferred|ad[rs]s?|depositary)\b")
 
 
 def listing_class_conflict(local, remote):
     name = _issuer_name(local)
-    # The Sol-Gel rename applies only to the unqualified ordinary shares.
-    if name in _SLGL_NAMES:
+    # A verified rename or venue transfer applies only to the actual class.
+    if name in _UNQUALIFIED_SHARES:
         return bool(_OTHER_ISSUE.search(_issuer_name(remote)))
     # Before the conversion the local name had no class marker. In particular,
     # an explicit Class B must not pass on the issuer name alone.
-    if name not in _SLBT_NAMES:
+    if name not in _SLBT_NAMES and name != _issuer_name(IPXX.after):
         return False
     # Preserve Class A-1 etc. as distinct designations after punctuation folding.
     label = re.sub(r"\bclass a\b(?! \d)", "", _issuer_name(remote))
@@ -291,18 +292,74 @@ def _english_conflict(issue, label, english):
     return not common and not local.replace(" ", "").startswith(remote.replace(" ", ""))
 
 
+_SHARE_END = re.compile(r" (?:class a )?(?:common stock|common shares|ordinary shares)$")
+_UNIT_END = re.compile(r" common units(?: representing limited (?:partner|liability company) interests)?$")
+_AMBIGUOUS = re.compile(r"\b(class|series|warrants?|wts?|rights?|units?|preferred|preference|pfd|"
+                        r"ad[rs]s?|depositary|certificates?|notes?|bonds?|debentures?)\b")
+
+
+def _legal_name(name):
+    value = re.sub(r"\bcorporation\b", "corp", _issuer_name(name))
+    return re.sub(r"\blimited\b", "ltd", value)
+
+
+def _issuer_pair(issue, label, english, *, txse=False):
+    """Verify a short display against the separately supplied whole issuer.
+
+    Require an unqualified, unique vendor code. Never accept a fragment of
+    the English field or remove a class marker from either vendor label.
+    """
+    if (not english.strip() or not label.strip() or issue.category not in ("equity_candidate", "other")
+            or not re.fullmatch(r"s:[A-Z0-9]+", issue.ticker)):
+        return False
+    local = _issuer_name(issue.name)
+    if txse and (issue.category != "equity_candidate" or _DESIGNATION.search(local)
+                 or not (local.endswith(" common stock") or _UNIT_END.search(local))):
+        return False
+    issuer = _SHARE_END.sub("", local)
+    if txse or issuer == local:
+        issuer = _UNIT_END.sub("", issuer)
+    if issuer == local and not (issue.category == "other" and local.endswith(" inc")):
+        return False
+    if not issuer or _AMBIGUOUS.search(issuer) or _legal_name(english) not in (_legal_name(issuer), _legal_name(local)):
+        return False
+    shown = _legal_name(label)
+    if txse and re.search(r"[\u3400-\u9fff]", label):
+        return not _AMBIGUOUS.search(shown)
+    if shown in (_legal_name(issuer), _legal_name(local)):
+        return len(shown) >= 3 or shown == issue.ticker[2:].casefold()
+    if not shown or shown in _GENERIC_WORDS or _AMBIGUOUS.search(shown):
+        return False
+    # Require a complete leading word (PayPal / PayPal Holdings, Inc.)
+    # or the issuer's exact initials and matching symbol (IBM).
+    full = _legal_name(issuer)
+    if (len(shown) >= 2 and full.startswith(shown + " ")
+            and re.fullmatch(r".+ (?:inc|corp|plc|ltd|sa|llc|lp)", full)):
+        return True
+    words = full.split()
+    return (len(words) >= 4 and words[-1] in ("corp", "inc", "ltd")
+            and shown == issue.ticker[2:].casefold() == "".join(w[0] for w in words[:-1]))
+
+
 def quote_matches(issue, day, key, code, suffix, label, *, english=""):
     """A vendor symbol alone cannot identify a dated US listing."""
+    issue = listing_at(issue, day)
     if (not issue or not issue.sid or issue.status or issue.start > day or issue.ticker != key
-            or not key.startswith("s:") or qq_code(key) != code or suffix != SUFFIX.get(issue.exchange_code)):
+            or not key.startswith("s:") or qq_code(key) != code or issue.exchange_code not in SUFFIX
+            or suffix != market_suffix(issue.exchange_code, day)):
         return False
+    if issue.exchange_code == "F" and suffix == "AM":
+        return _issuer_pair(issue, label, english, txse=True)
     if key == SLBT.ticker:
         label = _slbt_label(issue, day, label)
         english = _slbt_label(issue, day, english)
         if label is None or english is None:
             return False
-    elif key == SLGL.ticker and any(listing_class_conflict(issue.name, value) for value in (label, english)):
+    elif key in (IPXX.ticker, SLGL.ticker, LGCY.ticker) and any(
+            listing_class_conflict(issue.name, value) for value in (label, english)):
         return False
+    if _issuer_pair(issue, label, english):
+        return True
     if _english_conflict(issue, label, english):
         return False
     # Tencent may supply a localized display label, not an English legal name.
@@ -321,6 +378,17 @@ def quote_matches(issue, day, key, code, suffix, label, *, english=""):
             and (not english.strip() or _issuer_name(english) in (local, remote)))
 
 
+def quote_labels_match(issue, day, key, code, suffix, label, english):
+    """Daily and second-pass checks require both names, or a verified pair."""
+    if not isinstance(label, str) or not isinstance(english, str):
+        return False
+    if all(quote_matches(issue, day, key, code, suffix, s) for s in (label, english)):
+        return True
+    return (quote_matches(issue, day, key, code, suffix, label, english=english)
+            and _issuer_pair(listing_at(issue, day), label, english,
+                             txse=issue.exchange_code == "F" and suffix == "AM"))
+
+
 def reports_positive_size(fields):
     """Either share field can contradict a zero. Neither can prove a complete print alone."""
     for i in (6, 36):
@@ -334,11 +402,17 @@ def reports_positive_size(fields):
 
 
 def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=None, unanswered=None,
-                 veto_zero=None):
+                 veto_zero=None, refusals=None):
     """Use only the regular close fields and its ET timestamp, never after-hours prices."""
     day = close.astimezone(ET).date().isoformat()
     bars, empty, observed, positive = [], set(), {}, set()
     rejected = set() if rejected is None else rejected
+
+    def refuse(key, reason):
+        rejected.add(key)
+        if refusals is not None:
+            refusals.setdefault(key, set()).add(reason)
+
     if unanswered is not None:
         unanswered.update(mapping.values())
     for line in data.decode("gb18030", errors="replace").splitlines():
@@ -367,12 +441,25 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=N
             continue
         name, _, exchange = fields[2].rpartition(".")
         try:
-            if (name != code or exchange not in ("N", "OQ", "AM", "A", "P", "Z", "F", "OB", "B", "O")
-                    or (len(fields) > 56 and fields[56] != "GP")
-                    or (issues is not None and not quote_matches(
-                        issues.get(key), day, key, code, exchange, fields[1],
-                        english=fields[46] if len(fields) > 46 else ""))):
-                rejected.add(key)
+            if name != code:
+                refuse(key, "symbol")
+                continue
+            if exchange not in ("N", "OQ", "AM", "A", "P", "Z", "F", "OB", "B", "O"):
+                refuse(key, "market")
+                continue
+            if len(fields) > 56 and fields[56] != "GP":
+                refuse(key, "instrument")
+                continue
+            if issues is not None and not quote_matches(
+                    issues.get(key), day, key, code, exchange, fields[1],
+                    english=fields[46] if len(fields) > 46 else ""):
+                issue = listing_at(issues.get(key), day)
+                if not issue or not issue.sid or issue.status or issue.start > day or issue.ticker != key:
+                    refuse(key, "identity")
+                elif market_suffix(issue.exchange_code, day) != exchange:
+                    refuse(key, "market")
+                else:
+                    refuse(key, "name_or_class")
                 continue
             if reports_positive_size(fields):
                 positive.add(key)
@@ -390,10 +477,11 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=N
                 previous = (prior["price"] if prior["volume"] else None, prior["volume"])
                 if ((prior["volume"] > 0 and volume == 0) or printed < prior["time"]
                         or (printed == prior["time"] and pair != previous)):
-                    rejected.add(key)
+                    refuse(key, "zero_conflict" if prior["volume"] > 0 and volume == 0 else
+                           "older_print" if printed < prior["time"] else "price_or_size")
                     continue
             if observed.setdefault(key, pair) != pair:
-                rejected.add(key)
+                refuse(key, "zero_conflict" if not volume or not observed[key][1] else "price_or_size")
                 continue
             if volume == 0 and float(fields[5]) == float(fields[33]) == float(fields[34]) == 0:
                 empty.add(key)
@@ -405,14 +493,18 @@ def parse_quotes(data, close, mapping, *, issues=None, rejected=None, archived=N
             bars.append(b)
     # An unreadable price cannot erase positive quantity from this same
     # session. Preserve the conflict without constructing a replacement bar.
-    rejected.update(positive & empty)
+    for key in positive & empty:
+        refuse(key, "zero_conflict")
     if veto_zero is not None:
         # Carry only an objection to absence across requests. An older
         # partial quantity is never a price or a comparable trade volume.
-        rejected.update(veto_zero & empty)
+        for key in veto_zero & empty:
+            refuse(key, "zero_conflict")
         veto_zero.update(positive)
     if archived:
-        rejected.update(k for k in positive - observed.keys() if k in archived and archived[k]["volume"] == 0)
+        for key in positive - observed.keys():
+            if key in archived and archived[key]["volume"] == 0:
+                refuse(key, "zero_conflict")
     return [b for b in bars if b.ticker not in rejected], empty.difference(rejected, (b.ticker for b in bars))
 
 
@@ -431,8 +523,7 @@ def _listing_quote(listing, key, code, day, issue):
         # qt may describe a newer close. Use its listing metadata only.
         if issue is not None:
             names = qt[1], qt[46]
-            if (not all(isinstance(s, str) and quote_matches(issue, day, key, symbol, suffix, s)
-                        for s in names)
+            if (not quote_labels_match(issue, day, key, symbol, suffix, *names)
                     or not any(s.strip() and not re.search(r"[\u3400-\u9fff]", s) for s in names)):
                 return None
     return qt
@@ -638,6 +729,7 @@ class Feeds:
         self.blocked = set()
         self.closing_batches = []
         self.rejected_quotes = set()
+        self.refusals = {}
         self.refused_lines = {}
         self.unanswered_quotes = set()
         self.rejected_daily = set()
@@ -831,7 +923,8 @@ class Feeds:
             if not data.lstrip().startswith((b"v_us", b"v_pv_none_match")):
                 raise Unavailable("收盘字段格式不符")
         result = parse_quotes(data, close, mapping, issues=issues, rejected=self.rejected_quotes,
-                              archived=archived, unanswered=self.unanswered_quotes, veto_zero=veto_zero)
+                              archived=archived, unanswered=self.unanswered_quotes, veto_zero=veto_zero,
+                              refusals=self.refusals)
         # Never replace the archived counterexample with the rejected line.
         # Keep the rest of the batch and the per-key veto for this pass.
         refused = {("v_us" + code).encode(): key for code, key in mapping.items() if key in self.rejected_quotes}
@@ -857,7 +950,7 @@ class Feeds:
         if key.startswith("s:"):
             if exchange not in SUFFIX or (issue is not None and issue.exchange_code != exchange):
                 return []
-            code += "." + SUFFIX[exchange]
+            code += "." + market_suffix(exchange, day)
         # A correction must not import an adjusted qfqday as the original trade.
         route, mode = ("kline/kline", "") if raw else ("usfqkline/get", "qfq")
         # Widen the raw query for delayed bars or an exclusive end date.

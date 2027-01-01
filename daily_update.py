@@ -199,23 +199,44 @@ class SessionPlan:
                 (key.startswith("i:") or self.equity_candidate(key))
                 and (key in self.disputed_empty or self.checked.get((key, "quote"), ("",))[0] != "empty"))
 
-    def record(self, keys, source, result, seconds):
+    def record(self, keys, source, result, seconds, *, refusals=None):
         keys = set(keys) & self.missing
         if source == "quote":
             keys -= self.disputed_empty
         receipts = [(self.day, k, source, result, self.stamp + (
             min(seconds, 1800) if result in RECHECK and self.priority_gap(k) else seconds)) for k in keys]
+        # No price or volume is retained from a rejected line. Preserve a
+        # same-issue contradiction across a restart or a later wrong symbol.
+        details = []
+        for day, k, _, _, _ in receipts if refusals else ():
+            item = self.owner.identities.get(k)
+            if not item or not item.sid or not refusals.get(k):
+                continue
+            reasons = set(refusals[k])
+            previous = self.checked.get((k, "quote_rejection"))
+            if previous:
+                reasons.update(session_evidence.rejected_conflicts(previous[0], item.sid))
+            details.append((day, k, "quote_rejection", json.dumps([item.sid, sorted(reasons)]), 0))
         with self.db:
             self.db.executemany(
                 "INSERT OR REPLACE INTO checked VALUES(?,?,?,?,?)",
                 receipts,
             )
+            if details:
+                self.db.executemany("INSERT OR REPLACE INTO checked VALUES(?,?,?,?,?)", details)
+            if source == "quote" and result != "mismatch":
+                stale = [(self.day, k) for k in keys if (k, "quote_rejection") in self.checked]
+                self.db.executemany("DELETE FROM checked WHERE day=? AND ticker=? AND source='quote_rejection'", stale)
+                for _, k in stale:
+                    del self.checked[k, "quote_rejection"]
             if source == "quote" and result == "empty":
                 # The companion uses the same key, expiry and transaction. A
                 # real bar clears both rows through the existing receipt cleanup.
                 self.db.executemany("INSERT OR REPLACE INTO checked VALUES(?,?,'quote_sid',?,?)",
                                     [(d, k, getattr(self.owner.identities.get(k), "sid", ""), at)
                                      for d, k, _, _, at in receipts])
+        for _, k, _, reason, _ in details:
+            self.checked[k, "quote_rejection"] = reason, 0
         for _, k, _, _, at in receipts:
             self.checked[k, source] = result, at
             if source == "quote" and result == "empty":
@@ -378,7 +399,7 @@ class SessionPlan:
                     # scheduled opportunity to receive a real correction.
                     delay = min(retry, next_check - self.stamp) if next_check else retry
                     self.record(retained, "quote", "empty", delay)
-                self.record(rejected, "quote", "mismatch", retry)
+                self.record(rejected, "quote", "mismatch", retry, refusals=getattr(client, "refusals", None))
                 self.record(unresolved - rejected - retained, "quote", "absent", retry)
             except BatchDeferred:
                 deferred.extend(keys)
@@ -458,9 +479,12 @@ class SessionPlan:
                     result = "mismatch" if collision or previous == "mismatch" else "close_conflict"
                     self.record([key], "daily", result, DAILY_BACKOFF)
                     continue
-                issue = self.owner.identities.get(key)
+                # A transfer keeps the SID and changes the vendor suffix.
+                # past_checks verifies the original directory for this day.
+                issue = identities.listing_at(self.owner.identities.get(key), self.day)
+                venue = issue.exchange_code if issue else self.owner.directory[key]["exchange_code"]
                 kwargs = {"issue": issue} if issue and isinstance(client, Feeds) else {}
-                rows = client.kline(key, self.day, self.owner.directory[key]["exchange_code"], **kwargs)
+                rows = client.kline(key, self.day, venue, **kwargs)
                 if stamp != identities.stamp(self.owner.path):
                     self.failed("个股日线", ValueError("个股日线复核期间证券身份已变化"))
                     break
@@ -1065,12 +1089,21 @@ class DailyUpdater:
             pending = items.keys() - close_review.conflicts(close_review.read(db, day), items=items).keys()
             if not pending:
                 return {}
-            dated, book = identities.directory(self.path, day, exact=True)
+            dated, book = identities.directory(self.path, day)
             if dated != day:
-                if stopped:
+                if stopped or not dated:
                     return {}
-                # A skipped trading day may never have had a directory. Do
-                # not apply today's names to an older stock screener file.
+                # A skipped session can reuse its own receipt. Never infer a
+                # transfer from neighbouring editions, even after a restore
+                # has removed the evidence from the current master.
+                eligible = set()
+                for key in pending:
+                    old, current = book.get(key), self.identities[key]
+                    if (old and not old.status and old.sid == current.sid
+                            and old.exchange_code == current.exchange_code
+                            and identities.same_market(old, current, day)):
+                        eligible.add(key)
+                pending = eligible
                 closes = {k: self._history_close(db, day, k, items[k]["securityId"], None, None)
                           for k in pending}
             else:
@@ -1079,7 +1112,7 @@ class DailyUpdater:
                 for key in pending:
                     issue, current = book.get(key), self.identities[key]
                     if (issue and not issue.status and issue.start <= day and issue.sid == current.sid
-                            and issue.exchange_code == current.exchange_code
+                            and identities.same_market(issue, current, day)
                             and (not stopped or priority_stock(self, key, issue=issue))):
                         names[key] = {"name": issue.name}
                 if not names:
@@ -1136,7 +1169,7 @@ class DailyUpdater:
                 # A temporarily closed venue cannot consume the single
                 # historical request while another venue is still available.
                 if at <= stamp and isinstance(client, Feeds) and client.batch_deferred(
-                        "腾讯日线", self.directory[key]["exchange_code"]):
+                        "腾讯日线", identities.listing_at(self.identities[key], day).exchange_code):
                     at = stamp + 1800
                 slots.append((at, day, key, trade))
         if not slots:
@@ -1158,8 +1191,15 @@ class DailyUpdater:
         return retry
 
     @staticmethod
-    def _history_close(db, day, key, sid, quote, captured):
+    def _history_close(db, day, key, sid, quote, captured, *, exact=False):
         """Retain a dated Nasdaq countercheck while this bar is missing."""
+        def certify(raw):
+            # Only a strict share-class check may authorize recovery after
+            # a rejected quote. Any change to the stored receipt expires it.
+            db.execute("""INSERT INTO checked VALUES(?,?,'history_exact',?,0)
+                          ON CONFLICT(day,ticker,source) DO UPDATE SET result=excluded.result
+                          WHERE checked.result<>excluded.result""", (day, key, raw))
+
         row = db.execute("SELECT result FROM checked WHERE day=? AND ticker=? AND source='history_close'",
                          (day, key)).fetchone()
         if row:
@@ -1181,13 +1221,18 @@ class DailyUpdater:
                     return prior
                 if captured == when:
                     if not prior or prior == list(quote):
+                        if exact and prior:
+                            certify(row[0])
                         return prior
                     # Equal-time disagreement needs a strictly newer batch.
                     quote = []
         if captured is not None:
             # No retry timer. store.append deletes the receipt with the gap.
+            raw = json.dumps([sid, captured, quote])
             db.execute("INSERT OR REPLACE INTO checked VALUES(?,?,'history_close',?,0)",
-                       (day, key, json.dumps([sid, captured, quote])))
+                       (day, key, raw))
+            if exact and quote:
+                certify(raw)
         return quote
 
     def remember_history_closes(self, db, day, closes, captured):
@@ -1198,21 +1243,28 @@ class DailyUpdater:
         # close before the file rotates, without inventing an absence or
         # letting a later diagnostic supersede a real daily disagreement.
         candidates = db.execute("""
-            SELECT d.ticker FROM checked d
+            SELECT d.ticker,q.result FROM checked d
             LEFT JOIN checked q ON q.day=d.day AND q.ticker=d.ticker AND q.source='quote'
-            WHERE d.day=? AND coalesce(q.result,'absent')='absent'
-              AND ((d.source='daily' AND d.result='absent')
-                OR (d.source='daily_problem' AND d.result IN ('failed','blocked','invalid')
-                    AND NOT EXISTS (SELECT 1 FROM checked p WHERE p.day=d.day
-                                    AND p.ticker=d.ticker AND p.source='daily')))
+            WHERE d.day=? AND (
+                (q.result='mismatch' AND d.source='daily' AND d.result IN ('absent','close_conflict'))
+                OR (coalesce(q.result,'absent')='absent' AND (
+                    (d.source='daily' AND d.result='absent')
+                    OR (d.source='daily_problem' AND d.result IN ('failed','blocked','invalid')
+                        AND NOT EXISTS (SELECT 1 FROM checked p WHERE p.day=d.day
+                                        AND p.ticker=d.ticker AND p.source='daily')))))
         """, (day,)).fetchall()
+        rejected = {k for k, result in candidates if result == "mismatch" and k in closes
+                    and k in self.identities and not self.blocked(k, day)}
+        exact = market_recovery.exact_closes(self, day, rejected, captured=captured)
         with db:
-            for key, in candidates:
+            for key, result in candidates:
                 issue = self.identities.get(key)
                 if key in closes and issue and issue.sid and not self.blocked(key, day):
-                    self._history_close(db, day, key, issue.sid, closes[key], captured)
+                    if result == "mismatch" and exact.get(key) != closes[key]:
+                        continue
+                    self._history_close(db, day, key, issue.sid, closes[key], captured, exact=result == "mismatch")
 
-    def history_matches(self, db, client, key, day, rows):
+    def history_matches(self, db, client, key, day, rows, *, witness=None):
         """A fallback cannot supersede the issue or the closing prints of this session."""
         if len(rows) != 1 or self.blocked(key, day):
             return False
@@ -1225,12 +1277,27 @@ class DailyUpdater:
             dated, book = identities.directory(self.path, day, exact=True)
             current, issue = self.identities.get(key), book.get(key)
             if (dated != day or not current or not issue or issue.status or issue.start > day
-                    or issue.sid != current.sid or issue.exchange_code != current.exchange_code):
+                    or issue.sid != current.sid or not identities.same_market(issue, current, day)):
                 return False
         code = mh_code(key)
         if any(other != key and mh_code(other) == code for other in book.keys() | self.universe["s"]):
             return False
-        prints, disputes = session_evidence.recovery_prints(self, client, day, book, {key})
+        if witness:
+            if bar.source != "market_history" or (bar.close, bar.volume) != witness:
+                return False
+            tape = close_review.read(db, day).get("cta", {})
+            regular = tape.get("regular", {}).get(key)
+            if (regular and regular.get("securityId") == book[key].sid
+                    and not cta_review.market_match(tape, bar, book[key])):
+                return False
+            # A market file can arrive while the independent query is in
+            # flight. Keep a contradictory row out of the price series.
+            for ref in close_review.references(self, client, day, {key}, download=False):
+                if (ref.ticker == key and (bar.open, bar.high, bar.low, bar.close, bar.volume)
+                        != (ref.open, ref.high, ref.low, ref.close, ref.volume)):
+                    return False
+        prints, disputes = session_evidence.recovery_prints(self, client, day, book, {key},
+                                                            independent=bool(witness))
         if key in disputes:
             return False
         trade = prints.get(key)
@@ -1238,7 +1305,12 @@ class DailyUpdater:
             return False
         issue = book.get(key)
         name = issue.name if issue else self.directory[key].get("name")
-        quote = session_evidence.recovery_closes(self, db, day, book, {key: {"name": name}}).get(key)
+        quote = session_evidence.recovery_closes(self, db, day, book, {key: {"name": name}},
+                                                 strict=bool(witness)).get(key)
+        if witness:
+            return bool(quote and tuple(quote) == witness
+                        and (not trade or (trade["price"], trade["volume"]) == witness)
+                        and session_evidence.independent_history(self, db, day, {key}).get(key) == witness)
         return quote is None or bool(quote and quote[1] == bar.volume and abs(quote[0] - bar.close) <= .0101)
 
     def fill_one(self, db, client, schedule, now):
@@ -1246,10 +1318,10 @@ class DailyUpdater:
         stamp = int(now.timestamp())
         if int(metadata(db, "next_preview", "0")) > stamp:
             return
-        candidate = self.next_fallback(db, stamp, schedule)
-        if not candidate:
+        slot = self._history_slot(db, stamp, schedule)
+        if not slot or slot[0] > stamp:
             return
-        day, key = candidate
+        _, day, key, witness = slot
         self.show(message=f"补查 {key[2:]} · {day}")
         requested = stamp + int(time.monotonic() - self.pass_start)
         remember(db, "next_preview", requested + 32)
@@ -1258,7 +1330,8 @@ class DailyUpdater:
             rows = client.history(key, day)
             if not rows:
                 result = "absent"
-            elif (not self.history_matches(db, client, key, day, rows) or identity != identities.stamp(self.path)
+            elif (not self.history_matches(db, client, key, day, rows, witness=witness)
+                  or identity != identities.stamp(self.path)
                   or not store.append(db, day, rows, {key}, book=self.identities)):
                 result = "unconfirmed"
             else:
@@ -1286,7 +1359,7 @@ class DailyUpdater:
 
     def next_fallback(self, db, stamp, schedule):
         slot = self._history_slot(db, stamp, schedule)
-        return slot[1:] if slot and slot[0] <= stamp else None
+        return slot[1:3] if slot and slot[0] <= stamp else None
 
     def _history_slot(self, db, stamp, schedule):
         # Use exactly the same eligibility check for waking and fetching. A
@@ -1298,16 +1371,21 @@ class DailyUpdater:
             LEFT JOIN checked q ON q.day=c.day AND q.ticker=c.ticker AND q.source='quote'
             LEFT JOIN checked i ON i.day=c.day AND i.ticker=c.ticker AND i.source='quote_sid' AND i.retry=q.retry
             LEFT JOIN bars b ON b.day=c.day AND b.ticker=c.ticker
-            WHERE c.source='daily' AND c.result='absent' AND b.seq IS NULL
-              AND coalesce(q.result,'') NOT IN ('invalid','mismatch') AND c.day>=?
+            WHERE c.source='daily' AND b.seq IS NULL AND c.day>=?
+              AND ((c.result='absent' AND coalesce(q.result,'') NOT IN ('invalid','mismatch'))
+                   OR (q.result='mismatch' AND c.result IN ('absent','close_conflict')
+                       AND EXISTS (SELECT 1 FROM checked x WHERE x.day=c.day AND x.ticker=c.ticker
+                                   AND x.source='history_exact')))
         """,
             (recovery_start(stamp),),
         )
-        ranked = []
+        ranked, rejected = [], {}
         for day, key, due, result, quote, empty_sid in candidates:
             if day not in schedule or key not in self.universe["s"] or self.blocked(key, day):
                 continue
             issue = self.identities.get(key)
+            if quote == "mismatch":
+                rejected.setdefault(day, set()).add(key)
             if quote == "empty" and (not empty_sid or not issue or issue.sid == empty_sid):
                 # A disputed zero belongs to zero_review, unless the binding
                 # positively identifies a different, retired security.
@@ -1326,7 +1404,7 @@ class DailyUpdater:
             at = max(stamp, due or 0)
             ranked.append((at, not (priority and at >= ready), -ready,
                            due is not None, due or 0, not priority, key, day))
-        eligible = {}
+        eligible, witnesses = {}, {}
         for at, *_, key, day in sorted(ranked):
             if day not in eligible:
                 review = close_review.read(db, day)
@@ -1334,8 +1412,11 @@ class DailyUpdater:
                 disputed = close_review.conflicts(review).keys()
                 items = {k: {"securityId": self.identities[k].sid} for k in disputed if k in self.identities}
                 eligible[day] = self.gaps(db, day) - halted - close_review.conflicts(review, items=items).keys()
+                if day in rejected:
+                    witnesses[day] = session_evidence.independent_history(self, db, day, rejected[day])
+                    eligible[day] -= rejected[day] - witnesses[day].keys()
             if key in eligible[day]:
-                return at, day, key
+                return at, day, key, witnesses.get(day, {}).get(key)
         return None
 
     def secondary_closes(self, day, review):

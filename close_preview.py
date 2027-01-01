@@ -12,7 +12,7 @@ import cta_review
 import daily_store as store
 from daily_sources import market_file
 import gap_reasons
-from listing_continuity import SLBT
+from listing_continuity import CHANGES, SLBT
 from market_paths import DATA
 from market_sessions import calendar, DELAY
 from market_snapshot import encode
@@ -60,6 +60,8 @@ def _row(snapshot, bar, prior, base, quotes, when_issued):
                 or any(base <= d <= day for d in item.get("missingTradeDays", ()))
                 or prior[key].sid != sid or snapshot.issues[key].sid != sid
                 or ids.blocked(prior, key, base) or ids.blocked(snapshot.issues, key, day)
+                or not ids.same_market(prior[key], snapshot.issues[key], base)
+                or item.get("exchange") != ids.EXCHANGES[snapshot.issues[key].exchange_code]
                 or not 0 < volume < 2**53 or int(volume) != volume):
             return None
         if bar.source == "cta_nyse":
@@ -131,6 +133,55 @@ def _dates(base, day, now, before):
             or (len(deadlines) > len(required) and deadlines[len(required)][1] <= now.timestamp())):
         raise ValueError("收盘预览必须与正式行情后的交易日历逐日一致")
     return days
+
+
+def _listing_changes(snapshot, days, prior):
+    """Annotate a frozen catalog only after an effective, proven same-issue change."""
+    rules = {r.ticker: r for r in CHANGES if r.effective in days[1:] and r.before != r.after
+             and r.ticker in snapshot.issues and r.ticker in snapshot.items}
+    if not rules:
+        return {}
+    try:
+        approved = ids.reviewed_continuity(snapshot.dbfile, days[-1])
+        for key, rule in list(rules.items()):
+            try:
+                current, item = snapshot.issues[key], snapshot.items[key]
+                listed = (any(key in keys for keys in approved.values())
+                          and preview_closes._listed(snapshot, days, key)
+                          and item.get("issueStart") == current.start and current.cik == rule.cik)
+            except (AttributeError, LookupError, TypeError, ValueError):
+                listed = False
+            if not listed:
+                del rules[key]
+        for when in days:
+            if not rules:
+                return {}
+            if when == days[-1]:
+                book = snapshot.issues
+            elif when == days[-2]:
+                book = prior
+            else:
+                dated, book = ids.directory(snapshot.dbfile, when, exact=True)
+                if dated != when:
+                    return {}
+            for key, rule in list(rules.items()):
+                current, issue = snapshot.issues[key], book.get(key)
+                before = when < rule.effective
+                if (not issue or issue.status or issue.ticker != key or issue.sid != current.sid
+                        or issue.category != "equity_candidate" or not issue.start == current.start <= when
+                        or issue.name != (rule.before if before else rule.after)
+                        or issue.exchange_code != (rule.venue if before else rule.destination or rule.venue)
+                        or not ids.same_market(issue, current, when)
+                        or issue.cik != rule.cik and not (rule.destination and before and issue.cik is None)):
+                    del rules[key]
+        if ids.stamp(snapshot.dbfile) != snapshot.issue_stamp:
+            return {}
+        return {key: [snapshot.issues[key].sid, rule.effective, rule.before, ids.EXCHANGES[rule.venue],
+                      rule.after, ids.EXCHANGES[rule.destination or rule.venue]]
+                for key, rule in sorted(rules.items())}
+    except (AttributeError, LookupError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
+        logging.getLogger("daily").warning("预览证券名称核对不可用 (%s)", type(exc).__name__)
+        return {}
 
 
 def build(snapshot, status, pending, before, now, *, moves=True, when_issued=True, book=None,
@@ -248,6 +299,10 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
                 notes.pop(key, None)
             if notes:
                 packet["sessionNotes"] = notes
+        if not original_pricing:
+            changes = _listing_changes(snapshot, days, prior)
+            if changes:
+                packet["listingChanges"] = changes
     payload = blocks.frame({"bars": blocks.pack(encode(packet))})
     summary = dict(day=day, baseDay=base, baseSource=original, step=status["step"],
                    version=snapshot.version, stocks=stocks, indices=len(rows) - stocks,

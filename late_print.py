@@ -8,7 +8,7 @@ import re
 
 import close_review
 import cta_review
-from daily_sources import Feeds, Unavailable, exact_value, qq_code, quote_matches
+from daily_sources import Feeds, Unavailable, exact_value, qq_code, quote_labels_match
 import daily_store as store
 import market_cap
 from market_sessions import session_close
@@ -110,7 +110,7 @@ def _print(lines, issue, late):
             and exact_value(fields[3].decode("ascii", errors="replace"), late["price"])
             and fields[6] == fields[36] == str(late["volume"]).encode()
             and all(re.fullmatch(rb"0(?:\.0+)?", fields[n]) for n in (5, 33, 34))
-            and all(quote_matches(issue, day, key, code, suffix, name) for name in labels)
+            and quote_labels_match(issue, day, key, code, suffix, *labels)
             and any(name.strip() and not re.search(r"[\u3400-\u9fff]", name) for name in labels))
 
 

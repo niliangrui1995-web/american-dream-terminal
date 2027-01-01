@@ -14,6 +14,7 @@ class Change:
     effective: str
     evidence: str
     review_through: str = "2026-12-30"
+    destination: str = ""
 
 
 # The original fund (CUSIP 00302L207) retains the same ticker and shares.
@@ -53,8 +54,51 @@ SLGL = Change(
     "https://www.sec.gov/Archives/edgar/data/1684693/000117891326005937/exhibit_99-1.htm",
     review_through="2026-12-31",
 )
-CHANGES = (AWP, BEP, SLBT, SLGL)
+# Same common stock, CUSIP 52474R207. The exchange explicitly directs
+# distributors to retain prior history. The 8-K, item 3.01, binds the issuer
+# even when the auxiliary SEC list has no entry for this venue.
+# https://www.sec.gov/Archives/edgar/data/1836754/000149315226057455/form8-k.htm
+LGCY = Change(
+    "s:LGCY", "A", "Legacy Education Inc. Common Stock",
+    "Legacy Education Inc. - Common Stock",
+    1836754, 1836754, "2026-12-31", "2026-12-31",
+    "https://www.nasdaqtrader.com/TraderNews.aspx?id=DTN2026-31",
+    review_through="2026-12-31", destination="Q",
+)
+# A stale SEC ticker link pointed only the Class A at the previous issuer.
+# IPXX was already the new issuer in every available exchange edition.
+# The old issue has traded separately as USAR since 2025-03-14.
+# https://www.nasdaqtrader.com/TraderNews.aspx?id=ECA2025-127
+IPXX = Change(
+    "s:IPXX", "Q", "Inflection Point Mach X Bleichroeder Corp - Class A Ordinary Shares",
+    "Inflection Point Mach X Bleichroeder Corp - Class A Ordinary Shares",
+    1970622, 2128045, "2026-12-31", "2026-12-22",
+    "https://www.sec.gov/Archives/edgar/data/2128045/000121390026131940/ea0316181-8k_inflection.htm",
+    review_through="2026-12-31",
+)
+CHANGES = (AWP, BEP, SLBT, SLGL, LGCY, IPXX)
 FIRST = "2026-12-24"
+_LEGACY_DATES = {FIRST, "2026-12-28", "2026-12-29", "2026-12-30"}
+
+
+def _ipxx_siblings(db, issue_id):
+    """Require the independent old issuer and both instruments of the new one."""
+    for ticker, name, kind, cik in (
+            ("s:USAR", "USA Rare Earth, Inc. - Common Stock", "equity_candidate", IPXX.old_cik),
+            ("s:IPXXU", "Inflection Point Mach X Bleichroeder Corp - Units", "unit", IPXX.cik),
+            ("s:IPXXW", "Inflection Point Mach X Bleichroeder Corp - Warrant", "warrant", IPXX.cik)):
+        rows = db.execute("""
+            SELECT o.day,o.sid,f.start,o.observed_cik FROM observations o JOIN firms f ON f.sid=o.sid
+            WHERE o.ticker=? AND f.ticker=o.ticker AND o.day BETWEEN ? AND ? AND o.status=''
+              AND o.observed_exchange='Q' AND o.observed_name=? AND o.observed_category=?
+              AND f.name=o.observed_name AND f.exchange_code='Q' AND f.category=? AND f.cik=?
+        """, (ticker, FIRST, IPXX.observed, name, kind, kind, cik)).fetchall()
+        if ({r[0] for r in rows} != _LEGACY_DATES | {IPXX.observed} or len({r[1] for r in rows}) != 1
+                or any(start > FIRST or sid != issue_id(ticker, name, kind, "Q", start)
+                       or seen != (None if day < "2026-12-29" and cik == IPXX.cik else cik)
+                       for day, sid, start, seen in rows)):
+            return False
+    return True
 
 
 def decisions(db, rule, latest, source, issue_id, *, pending_reason=""):
@@ -75,7 +119,14 @@ def decisions(db, rule, latest, source, issue_id, *, pending_reason=""):
     if len(firms) != 1:
         return ()
     sid, name, category, venue, cik, start = firms[0]
-    if ((name, category, venue, cik) != (rule.before, "equity_candidate", rule.venue, rule.old_cik)
+
+    def issuer_matches(value, expected, day=""):
+        if rule is IPXX and day and day < "2026-12-29":
+            return value is None
+        return value == expected or (rule is LGCY and value is None)
+
+    if ((name, category, venue) != (rule.before, "equity_candidate", rule.venue)
+            or not issuer_matches(cik, rule.old_cik)
             or start >= rule.observed or sid != issue_id(key, name, category, venue, start)):
         return ()
     rows = db.execute("""
@@ -84,20 +135,25 @@ def decisions(db, rule, latest, source, issue_id, *, pending_reason=""):
         FROM editions e LEFT JOIN observations o ON o.day=e.day AND o.ticker=?
         WHERE e.day BETWEEN ? AND ? OR e.day=? ORDER BY e.day
     """, (key, FIRST, rule.review_through, latest))
-    prior, holds = False, []
+    prior, holds = set(), []
     for day, origin, observed_id, reason, seen, kind, market, issuer in rows:
-        if (origin, observed_id, kind, market) != (source, sid, category, venue) or day < start:
+        if (origin, observed_id, kind) != (source, sid, category) or day < start:
             return ()
         regular_hours = rule is SLGL and day == rule.observed and seen == rule.before
         if day < rule.observed or regular_hours:
-            if (reason, seen, issuer) != ("", rule.before, rule.old_cik):
+            if (reason, seen, market) != ("", rule.before, venue) or not issuer_matches(issuer, rule.old_cik, day):
                 return ()
-            prior = True
+            prior.add(day)
         else:
-            if (reason, seen, issuer) != (pending_reason, rule.after, rule.cik):
+            if ((reason, seen, market) != (pending_reason, rule.after, rule.destination or venue)
+                    or not issuer_matches(issuer, rule.cik)):
                 return ()
             if day <= rule.review_through:
                 holds.append((day, key, sid, sid, rule.effective, rule.evidence))
+    if rule in (LGCY, IPXX) and prior != _LEGACY_DATES:
+        return ()
+    if rule is IPXX and not _ipxx_siblings(db, issue_id):
+        return ()
     # A future instance of the same name must never match a historical notice.
     if not prior or not holds or holds[0][0] not in (rule.observed, rule.effective):
         return ()
@@ -108,11 +164,16 @@ def decisions(db, rule, latest, source, issue_id, *, pending_reason=""):
     return saved if saved == holds[:len(saved)] else ()
 
 
-def project(db, day, book, *, exchange_names):
+def project(db, day, book, *, exchange_names, source, issue_id):
     """Keep the observed labels in the database and expose the effective listing."""
     for rule in CHANGES:
         issue = book.get(rule.ticker)
         if not issue or day < rule.observed:
+            continue
+        if rule.destination and not issue.status:
+            # Read-time provenance, never an edit to the observed SEC value.
+            if decisions(db, rule, day, source, issue_id):
+                book[rule.ticker] = replace(issue, cik=rule.cik, market_transfer=rule)
             continue
         # A current directory can be used to check a late bar for the transition.
         if not issue.status and day >= rule.effective and (rule is not SLBT or exchange_names):

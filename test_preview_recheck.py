@@ -71,6 +71,11 @@ class PreviousPrice(unittest.TestCase):
         self.assertEqual(proof["checked"], at)
         self.assertEqual(close_review.inputs(self.review), close_review.inputs(proof))
         self.still_original()
+        # The old pricing generation predates the separate share-class
+        # annotation. All of its price fields must still replay exactly.
+        self.assertEqual(before.pop("listingChanges"), {"s:SLBT": [
+            before["rows"]["s:SLBT"][0], DAY, "SL Science Holding Limited - Ordinary Shares",
+            "Nasdaq", "SL Science Holding Limited - Class A Ordinary Shares", "Nasdaq"]})
         self.assertEqual(t.read(original_pricing=True), before)
 
     def test_current_day_supplement_may_supply_the_second_observation(self):

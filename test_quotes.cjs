@@ -52,6 +52,69 @@ test('逐股预览校验净额、原列百分点与同一证券，单只错误�
   assert.equal(rounded.read(['issue-A',2000,2000,2000.01,.01,.00101,1]).pct,null);
 });
 
+test('转板信息按原目录核实，旧版本、错误名称或身份冲突都不影响可靠涨跌',()=>{
+  const {stock,packet}=closePreview({id:'s:LGCY',baseDay:'2026-12-30',day:'2026-12-31'});
+  const {id,securityId:sid}=stock,day=packet.day;
+  const oldName='Legacy Education Inc. Common Stock',name='Legacy Education Inc. - Common Stock';
+  const record=[sid,day,oldName,'NYSE American',name,'Nasdaq'];
+  Object.assign(stock,{name:oldName,exchange:'NYSE American',category:'equity_candidate'});
+  Object.freeze(stock);
+  packet.moves={[id]:[sid,25.1,25.1,24.85,-.25,-.996,1]};
+  const read=(row=record,patch={},base=stock)=>view.closingItem(base,{...packet,listingChanges:{[id]:row},...patch});
+  const old=view.closingItem(stock,packet),next=read();
+  assert.deepEqual({...next.listingChange},{day,name,exchange:'Nasdaq'});
+  assert.equal(next.confirmed,stock);
+  assert.equal(next.confirmed.listingChange,undefined);
+  const {listingChange,...values}=next;
+  assert.deepEqual(values,{...old});
+  for(const bad of [null,{},record.slice(1),[...record,1],...[
+    [0,'other'],[1,packet.baseDay],[1,'2027-01-04'],[1,day+'T00:00Z'],[2,name],[3,'NYSE'],
+    [4,null],[4,''],[4,' Test '],[4,'Legacy\nName'],[4,'Untrusted\u202eName'],[4,'<b>Company</b>'],
+    [5,'Nasdaq Global'],[5,'NASDAQ'],[5,'Nasdaq" onfocus="true']
+  ].map(([i,x])=>record.with(i,x))]){
+    assert.deepEqual(read(bad),old);
+  }
+  for(const coverage of [{identityHolds:[id]},{gapReasons:{identity:[id]}},{identityHolds:id},
+      {day:packet.baseDay},{review:{day:packet.baseDay}},{gapReasons:[]}])
+    assert.deepEqual(read(record,{coverage}),old);
+  for(const patch of [{issueStart:day},{identityIssue:'待核实'},{category:'preferred'},{securityId:'other'}])
+    assert.equal(read(record,{}, {...stock,...patch}).listingChange,undefined);
+  const missing=read(record,{rows:{},moves:undefined});
+  assert.equal(missing.listingChange.exchange,'Nasdaq');
+  assert.equal(missing.close,stock.close);
+  assert.equal(missing.last,stock.last);
+  assert.equal(missing.previewRow,undefined);
+  const separate=read(record,{rows:{},moves:undefined,isolatedCloses:{[id]:[sid,day,20,'tencent']}});
+  assert.equal(separate.listingChange.exchange,'Nasdaq');
+  assert.equal(separate.isolatedClose.close,20);
+  assert.equal(separate.pair,stock.pair);
+  assert.equal(read(record,{rows:{},moves:undefined,sessionNotes:{[id]:['other','missing']}}),stock);
+  assert.equal(read([sid,'2026-02-30',...record.slice(2)],{rows:{},moves:undefined,
+    day:'2026-02-30',baseDay:'2026-02-27'},{...stock,last:'2026-02-27'}).listingChange,undefined);
+});
+
+test('多日更名按实际交易日生效，只更新本证券，与待复权相互独立',()=>{
+  const {stock,other,packet,hours}=trailFixture(),{id,securityId:sid}=stock;
+  Object.assign(stock,{name:'Original',exchange:'NYSE',category:'equity_candidate'});
+  const middle=packet.trail[1].day;
+  packet.pendingAdjustments={[id]:[sid,[[middle,'cash']]]};
+  const read=day=>view.closingSeries({...packet,listingChanges:{[id]:[sid,day,'Original','NYSE','Current','NYSE']}},hours);
+  for(const day of [packet.trail[0].day,middle,packet.day]){
+    const t=read(day)(stock);
+    assert.equal(t.listingChange.day,day);
+    assert.equal(t.previewMove.reference,11);
+    assert.equal(t.pct,10);
+    assert.match(view.adjustmentNote(t),/现金分配待复权/);
+    assert.equal(t.confirmed,stock);
+    assert.equal(read(day)(other).listingChange,undefined);
+  }
+  assert.equal(read('2026-12-25')(stock).listingChange,undefined);
+  delete packet.rows[id];delete packet.moves[id];
+  assert.equal(read(middle)(stock).listingChange.name,'Current');
+  packet.trail[0].rows[id][0]='reissued';
+  assert.equal(read(middle)(stock).listingChange,undefined);
+});
+
 test('单独核实的收盘只附在同一只股票，不改历史报价或跨缺口比较',()=>{
   const {stock,packet}=closePreview(),key=stock.id,{day}=packet,sid=stock.securityId;
   const last='2026-12-16',old={...stock,last,quoteDay:last,pair:[last,stock.close,22,22,''],

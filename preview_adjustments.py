@@ -132,7 +132,7 @@ def _events(snapshot, key, days, packets, editions, book, notice, *, earlier=Fal
             or item["exchange"] != ids.EXCHANGES[issue.exchange_code] or item.get("issuerCik") != issue.cik
             or not store.valid_identity(key, days[0])
             or any(ed[key].ticker != key or ed[key].sid != sid or ed[key].category != issue.category
-                   or ed[key].exchange_code != issue.exchange_code or ids.blocked(ed, key, day)
+                   or not ids.same_market(ed[key], issue, day) or ids.blocked(ed, key, day)
                    for ed, day in zip(editions, days, strict=True))):
         return []
     prices = None

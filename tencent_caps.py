@@ -7,7 +7,7 @@ import json
 import re
 import threading
 
-from daily_sources import ET, Feeds, SUFFIX, Unavailable, qq_code, quote_matches
+from daily_sources import ET, Feeds, SUFFIX, Unavailable, market_suffix, qq_code, quote_matches
 from market_sessions import session_close
 from screen_data import US_DEPOSITARY, read_json, save_json
 
@@ -59,7 +59,7 @@ def listings(snapshot, day, candidates):
                 and counts[code] == 1 and issue and issue.ticker == key and not issue.status
                 and issue.sid == item["securityId"] and issue.start <= day
                 and issue.exchange_code in SUFFIX and issue.name == item["name"]):
-            mapping[code] = (key, issue.sid, SUFFIX[issue.exchange_code], issue)
+            mapping[code] = (key, issue.sid, market_suffix(issue.exchange_code, day), issue)
     return mapping
 
 
@@ -139,7 +139,8 @@ def verified(rows, mapping, day, candidates, daily, same_listing, now):
     caps = {}
     for code, (key, sid, venue, issue) in mapping.items():
         row = rows.get(key)
-        if not row or not quote_matches(issue, day, key, code, venue, row[-1]):
+        if (not isinstance(row, list) or len(row) != len(COLUMNS) + 1 or not all(isinstance(s, str) for s in row)
+                or not quote_matches(issue, day, key, code, venue, row[-1], english=row[9])):
             continue
         item = candidates[key]
         value = _value(row, code, sid, venue, close, daily[key], item["name"], same_listing, now)

@@ -13,7 +13,7 @@ from xml.etree import ElementTree
 import close_review
 import cta_review
 import daily_store as store
-from daily_sources import Feeds, SUFFIX, Unavailable, parse_quotes, qq_code, quote_matches
+from daily_sources import Feeds, Unavailable, market_suffix, parse_quotes, qq_code, quote_labels_match, quote_matches
 from market_sessions import DELAY, ET as ET, calendar, session_close
 import market_cap
 from quote_identity import valid_print
@@ -146,6 +146,8 @@ def _state(db, day):
 
 
 def _matches(key, issue, proof, day):
+    # A current Nasdaq listing cannot certify a pre-transfer Nasdaq halt.
+    issue = ids.listing_at(issue, day)
     if (not isinstance(proof, dict)
             or not all(isinstance(proof.get(f), str) and proof[f] for f in ("name", "symbol", "day", "start"))
             or not issue or issue.status or issue.exchange_code != "Q" or issue.ticker != key
@@ -273,6 +275,80 @@ def quantity_objections(db, day, book, keys):
         if key in keys and same_issue_quantity(key, day, book.get(key), sid)}
 
 
+def rejected_conflicts(raw, sid):
+    """A real same-listing contradiction differs from an unmatched vendor name."""
+    try:
+        saved, reasons = json.loads(raw)
+        if saved == sid and isinstance(reasons, list):
+            return {"zero_conflict", "price_or_size"}.intersection(reasons)
+    except (TypeError, ValueError, RecursionError):
+        pass
+    return set()
+
+
+def independent_history(owner, db, day, keys):
+    """Revalidate exact, dated Nasdaq receipts for a separate history source."""
+    if not keys or day <= owner.baseline["s"] or owner.identity_missing or owner.directory_error:
+        return {}
+    try:
+        return _independent_history(owner, db, day, keys)
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
+        LOG.warning("%s 独立补查的收盘依据不可读，保留原缺项", day)
+        return {}
+
+
+def _independent_history(owner, db, day, keys):
+    pairs, captured = {}, {}
+    for key, raw, rejection in db.execute("""
+            SELECT x.ticker,h.result,r.result FROM checked x
+            JOIN checked h ON h.day=x.day AND h.ticker=x.ticker AND h.source='history_close' AND h.result=x.result
+            JOIN checked q ON q.day=x.day AND q.ticker=x.ticker AND q.source='quote'
+            JOIN checked d ON d.day=x.day AND d.ticker=x.ticker AND d.source='daily'
+            LEFT JOIN checked r ON r.day=x.day AND r.ticker=x.ticker AND r.source='quote_rejection'
+            WHERE x.day=? AND x.source='history_exact' AND q.result='mismatch'
+              AND d.result IN ('absent','close_conflict')""", (day,)):
+        if key not in keys or key in cta_review.WI:
+            continue
+        issue = owner.identities.get(key)
+        pair = retained_trade(key, day, issue, raw)
+        if pair and not rejected_conflicts(rejection, issue.sid):
+            pairs[key] = tuple(pair)
+            captured[key] = json.loads(raw)[1]
+    if not pairs:
+        return {}
+    dated, book = ids.directory(owner.path, day, exact=True)
+    if dated != day:
+        return {}
+    review = close_review.read(db, day)
+    denied = (close_review.conflicts(review, book=book).keys() | set(review.get("empty", ()))
+              | confirmed(db, day, book) | quantity_objections(db, day, book, pairs))
+    root = owner.data_root / "screening"
+    prints = dated_prints(root, day, book, pairs)
+    receipts = review.get("screenReceipts", {})
+    path = close_review.late_path(root, day)
+    entries = close_review.late_entries(close_review.read_late(path), day, receipts) if path.is_file() else {}
+    batches, objections = {}, {}
+    for key, when in captured.items():
+        if key in book:
+            batches.setdefault(when, {})[key] = {"name": book[key].name}
+    for when, directory in batches.items():
+        objections.update(market_cap.pending_objections(
+            owner.path.parent / "market_caps", day, directory,
+            ids.stamp(owner.path), store.volume_version(db), since=when))
+    available = {}
+    for key, pair in pairs.items():
+        old, current, trade = book.get(key), owner.identities[key], prints.get(key)
+        if (key in denied or not old or old.status or old.sid != current.sid or old.start > day
+                or not ids.same_market(old, current, day)
+                or objections.get(key, pair) != pair
+                or not close_review.current_observations({key: pair}, captured[key], entries, receipts,
+                                                         lambda _: old.sid)
+                or trade and (trade["price"], trade["volume"]) != pair):
+            continue
+        available[key] = pair
+    return available
+
+
 def no_trade(db, day, book, review=None, *, root=None):
     """Keep the original receipts for audit and retry, but never certify a disputed absence."""
     if review is None:
@@ -300,7 +376,7 @@ def no_trade(db, day, book, review=None, *, root=None):
 def refused_prints(client, key, issue, day):
     """Only an empty list proves every rejected line belongs to another venue."""
     code = qq_code(key)
-    venue = SUFFIX.get(issue.exchange_code)
+    venue = market_suffix(issue.exchange_code, day)
     lines = getattr(client, "refused_lines", {}).get(key)
     if not lines or not code or not venue or not issue.sid or issue.status or issue.start > day or issue.ticker != key:
         return None
@@ -336,9 +412,18 @@ def _uncontested_day(client, key, code, issue, day, prior, daily_ranges):
     return True
 
 
-def _check_batches(client, day, book, mapping, prints, positive, *, daily_ranges=None):
+def _check_batches(client, day, book, mapping, prints, positive, *, daily_ranges=None, independent=False):
     """Check this pass's closing prints in memory, before the screen archives them."""
     conflicts = set(client.rejected_quotes) if isinstance(client, Feeds) else set()
+    if independent:
+        for code, key in mapping.items():
+            if key not in conflicts:
+                continue
+            rejected = refused_prints(client, key, book[key], day)
+            if rejected is not None and not any(quote_matches(
+                    book[key], day, key, code, row["suffix"], row["name"], english=row["english"])
+                    for _, row in rejected):
+                conflicts.remove(key)
     if daily_ranges is not None and conflicts:
         # A separate, dated day response carries its own listing identity.
         # Keep stricter checks for raw, third-party and no-trade decisions.
@@ -352,8 +437,7 @@ def _check_batches(client, day, book, mapping, prints, positive, *, daily_ranges
         for key, value in fresh.items():
             issue = book[key]
             labels = value["name"], value["english"]
-            if not all(quote_matches(issue, day, key, qq_code(key), value["suffix"], label)
-                       for label in labels):
+            if not quote_labels_match(issue, day, key, qq_code(key), value["suffix"], *labels):
                 conflicts.add(key)
                 continue
             if value["volume"] > 0:
@@ -371,7 +455,7 @@ def _check_batches(client, day, book, mapping, prints, positive, *, daily_ranges
         prints.pop(key, None)
 
 
-def recovery_prints(owner, client, day, book, keys, *, refreshed=None, daily_ranges=None):
+def recovery_prints(owner, client, day, book, keys, *, refreshed=None, daily_ranges=None, independent=False):
     """Apply the in-flight close as well as previously archived evidence."""
     prints = dated_prints(owner.data_root / "screening", day, book, keys)
     if day != owner.identity_day or not book or not getattr(client, "closing_batches", ()):
@@ -380,7 +464,7 @@ def recovery_prints(owner, client, day, book, keys, *, refreshed=None, daily_ran
     mapping = {qq_code(k): k for k in keys if k in book and qq_code(k) and codes[qq_code(k)] == 1}
     positive = set()
     archived = set(prints)
-    _check_batches(client, day, book, mapping, prints, positive, daily_ranges=daily_ranges)
+    _check_batches(client, day, book, mapping, prints, positive, daily_ranges=daily_ranges, independent=independent)
     if refreshed is not None:
         # Only a positive new print agreeing with the dated, SID-bound archive
         # can resolve a previous conflict. _check_batches removes rejected rows.
@@ -501,8 +585,12 @@ def reconcile(plan, client, *, raw_only=False):
     dated, original = ids.directory(owner.path, day, exact=True)
     if dated != day or any(original.get(k) != book[k] for k in missing):
         raise ValueError("补查日线时的交易日证券目录不一致")
-    references = recovery_closes(owner, db, day, book, {k: {"name": book[k].name} for k in missing},
-                                 require_current=True)
+    # review_day binds rejected quotes to the independent batch. Processing
+    # a different ticker's raw fallback must not create a receipt for them.
+    names = {k: {"name": book[k].name} for k in missing
+             if not (plan.checked.get((k, "quote"), ("",))[0] == "mismatch"
+                     and plan.checked.get((k, "daily"), ("",))[0] in ("absent", "close_conflict"))}
+    references = recovery_closes(owner, db, day, book, names, require_current=True)
     prints = dated_prints(owner.data_root / "screening", day, book, missing)
     # A batch for unrelated symbols cannot substitute for the issue-bound
     # archive when the tape already established a price hold.

@@ -224,15 +224,15 @@ def collect(snapshot, days, today, rows, prior, qualified, review, quotes, batch
             return {}
         keys.difference_update(review.get("empty", ()), close_review.zero_pending(review, items=snapshot.items),
                                close_review.prior_only(review, items=snapshot.items))
-        # No intervening bar is needed, but the listing must be unchanged
-        # throughout the preview, including days missing from this chart.
+        # No intervening bar is needed. Check the same issue and its market
+        # on every date, including an approved transfer across a chart gap.
         for when in days[:-1]:
             dated, book = (when, prior) if when == days[-2] else ids.directory(snapshot.dbfile, when, exact=True)
             if dated != when:
                 return {}
             keys = {k for k in keys if k in book and k in snapshot.issues and not ids.blocked(book, k, when)
                     and book[k].ticker == k and book[k].sid == snapshot.issues[k].sid
-                    and book[k].exchange_code == snapshot.issues[k].exchange_code
+                    and ids.same_market(book[k], snapshot.issues[k], when)
                     and book[k].category == snapshot.issues[k].category}
             if not keys:
                 return {}

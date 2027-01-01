@@ -6,7 +6,7 @@ dated listing evidence can release a known identity change automatically.
 """
 from contextlib import closing
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 import hashlib
 import json
@@ -156,10 +156,77 @@ class Security:
     status: str = ""
     # Read-time metadata only. An alias never changes the directory or SID.
     quote_alias: str = ""
+    market_transfer: listing_continuity.Change | None = None
 
     def matches(self, row):
         return (clean(self.name) == clean(row["name"]) and self.category == row["category"]
                 and self.exchange_code == row["exchange_code"])
+
+
+def listing_at(issue, day):
+    """Project only an approved transfer back to its original quoting venue."""
+    change = getattr(issue, "market_transfer", None)
+    if (not change or day >= change.effective or issue.status or issue.ticker != change.ticker
+            or change.venue not in EXCHANGES or change.destination not in EXCHANGES
+            or change.venue == change.destination or not issue.start <= day
+            or issue.exchange_code != change.destination or issue.name != change.after
+            or issue.cik != change.cik or issue.category != "equity_candidate"
+            or issue.sid != issue_id(issue.ticker, change.before, issue.category, change.venue, issue.start)):
+        return issue
+    return replace(issue, name=change.before, exchange_code=change.venue, market_transfer=None)
+
+
+def same_market(earlier, current, day):
+    """A historical comparison needs the market on that date, not just today's symbol."""
+    if (getattr(earlier, "exchange_code", None) not in EXCHANGES
+            or getattr(current, "exchange_code", None) not in EXCHANGES):
+        return False
+    expected = listing_at(current, day)
+    if expected is current:
+        transfer = getattr(current, "market_transfer", None)
+        if transfer and (day < transfer.effective or current.exchange_code != transfer.destination):
+            return False
+        return earlier.exchange_code == current.exchange_code
+    return (not earlier.status and earlier.ticker == expected.ticker and earlier.sid == expected.sid
+            and earlier.name == expected.name and earlier.category == expected.category
+            and earlier.start == expected.start <= day and earlier.cik in (None, expected.cik)
+            and earlier.exchange_code == expected.exchange_code)
+
+
+def _manual_transfers(db, day, book):
+    """Honor an explicit same-issue review on its effective edition only.
+
+    A decision with a broken automatic proof must not fall back to this path.
+    Match the prior edition, the day of transfer and the requested edition.
+    """
+    for key, sid, effective, evidence, name, market, cik in db.execute("""
+            SELECT d.ticker,d.new_id,d.effective,d.evidence,f.name,f.exchange_code,f.cik
+            FROM decisions d JOIN firms f ON f.sid=d.new_id AND f.ticker=d.ticker
+            WHERE d.new_id=d.previous_id AND d.day=d.effective AND d.day<=?
+              AND NOT EXISTS (SELECT 1 FROM decisions x WHERE x.ticker=d.ticker
+                              AND x.day!=d.day AND x.day<=?)""", (day, day)):
+        issue = book.get(key)
+        if (not issue or issue.status or issue.market_transfer or issue.sid != sid
+                or issue.category != "equity_candidate" or issue.start >= effective
+                or market not in EXCHANGES or issue.exchange_code not in EXCHANGES
+                or issue.exchange_code == market or not cik or issue.cik != cik
+                or not re.fullmatch(r"https://[^\s]+", evidence)
+                or sid != issue_id(key, name, issue.category, market, issue.start)
+                or any(rule.ticker == key and rule.effective == effective
+                       for rule in listing_continuity.CHANGES)):
+            continue
+        observations = db.execute("""
+            SELECT o.day,o.observed_name,o.observed_exchange,o.observed_cik
+            FROM observations o JOIN editions e ON e.day=o.day
+            WHERE (o.day=(SELECT max(day) FROM editions WHERE day<?) OR o.day=?)
+              AND o.ticker=? AND o.sid=? AND o.status='' AND o.observed_category=?
+              AND e.source=? ORDER BY o.day""", (effective, effective, key, sid, issue.category, SOURCE)).fetchall()
+        if (len(observations) != 2 or observations[0][1:] != (name, market, cik)
+                or observations[1] != (effective, issue.name, issue.exchange_code, cik)):
+            continue
+        change = listing_continuity.Change(key, market, name, issue.name, cik, cik, effective,
+                                           effective, evidence, effective, issue.exchange_code)
+        book[key] = replace(issue, market_transfer=change)
 
 
 def make_issue(ticker, row, cik=None, *, start=None, evidence=SOURCE):
@@ -176,6 +243,12 @@ def make_issue(ticker, row, cik=None, *, start=None, evidence=SOURCE):
     return Security(ticker, sid, name, cat, venue, cik, start, evidence)
 
 
+def _has_decisions(db):
+    # Early read-only seed catalogs predate the decisions table. The normal
+    # observation writer adds it on the next edition, never during a read.
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").fetchone()
+
+
 def _lookup(db, asof=None, exact=False, *, exchange_names=False):
     op = "=" if exact else "<="
     day = db.execute("SELECT max(day) FROM editions WHERE day " + op + " ?",
@@ -190,7 +263,10 @@ def _lookup(db, asof=None, exact=False, *, exchange_names=False):
                                       f.start,f.evidence,o.status FROM observations o
                                JOIN firms f USING(sid) WHERE o.day=?""", (day,)):
             rows[r[0]] = Security(*r)
-        listing_continuity.project(db, day, rows, exchange_names=exchange_names)
+        if _has_decisions(db):
+            listing_continuity.project(db, day, rows, exchange_names=exchange_names,
+                                       source=SOURCE, issue_id=issue_id)
+            _manual_transfers(db, day, rows)
     return day or "", rows
 
 
@@ -204,7 +280,7 @@ def directory(dbfile, asof=None, *, exact=False):
 
 def _continuity_days(db, day, *, release):
     latest = db.execute("SELECT max(day) FROM editions").fetchone()[0]
-    if not latest or (release and latest > day):
+    if not latest or (release and latest > day) or not _has_decisions(db):
         return {}
     changed = {}
     for rule in listing_continuity.CHANGES:
@@ -249,7 +325,6 @@ def reviewed_continuity(dbfile, day):
 
 
 def _decide(ticker, row, old, day, cik, previous):
-    from dataclasses import replace
     if row is None:
         return replace(old, status=ABSENT)
     bound = first_trade(ticker[2:])

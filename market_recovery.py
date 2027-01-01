@@ -1,5 +1,6 @@
 """Recheck a dated market file without changing the original comparison set."""
 from collections import Counter
+from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import logging
@@ -71,16 +72,16 @@ def _evidence(plan, record):
         raise ValueError("无法核实市场补行凭据") from exc
 
 
-def _nasdaq(owner, day, keys):
+def exact_closes(owner, day, keys, *, captured=None):
     """A symbol-only market row needs a dated, exact share-class witness."""
     if not keys:
         return {}
     try:
-        payload = market_cap._stored_batch(owner.path.parent / "market_caps", day)
-        if not payload:
+        batch = market_cap._source_record(owner.path.parent / "market_caps", day)
+        if not batch or captured is not None and datetime.fromisoformat(batch[1]).timestamp() != captured:
             return {}
         directory = {k: {"name": owner.identities[k].name} for k in keys}
-        return market_cap._listed_closes(payload, day, directory, exact=True)
+        return market_cap._listed_closes(batch[0], day, directory, exact=True)
     except _UNAVAILABLE:
         return {}
 
@@ -104,7 +105,8 @@ def _admit(plan, candidates, *, extension=False):
         old, current = book.get(k), owner.identities.get(k)
         if (k in denied or k not in plan.missing or not old or not current or not old.sid
                 or ids.blocked(book, k, day) or owner.blocked(k, day)
-                or old.sid != current.sid or old.exchange_code != current.exchange_code
+                or old.sid != current.sid or not ids.same_market(old, current, day)
+                or (edition != day and old.exchange_code != current.exchange_code)
                 or aliases[k[2:].replace("$", ".")] != 1 or k in cta_review.WI
                 or row.day != day or row.source != "marketparquet" or not row.valid() or row.high > market_cap.MAX_USD
                 or not 0 < row.volume < 2**53 or int(row.volume) != row.volume):
@@ -115,7 +117,7 @@ def _admit(plan, candidates, *, extension=False):
     # This is also required on an ordinary cache hit. A retained contradiction
     # must not be deleted by appending an unchecked row after a rollover.
     checks = owner.past_checks(db, day, rows)
-    exact = _nasdaq(owner, day, rows) if extension else {}
+    exact = exact_closes(owner, day, rows) if extension else {}
     receipt = close_review.read(db, day).get("cta", {})
     accepted = {}
     for k, (trade, ref) in checks.items():
@@ -285,7 +287,7 @@ def supplement(plan, client, review, attempt):
             and not owner.blocked(k, day) and plan.equity_candidate(k)}
     keys.difference_update(_excluded(plan, book))
     tape = {k for k in keys if cta_review.symbol(k, book[k], day)}
-    keys = tape | _nasdaq(owner, day, keys - tape).keys()
+    keys = tape | exact_closes(owner, day, keys - tape).keys()
     if not keys:
         return
     record = dict(at=plan.stamp, attempt=attempt)

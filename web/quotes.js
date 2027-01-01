@@ -145,6 +145,35 @@ window.quoteView = (() => {
     }
     return events;
   }
+  // A venue transfer or name change can take effect while the main catalog
+  // is frozen. Never use this display annotation to bind a price or a filing.
+  const venues=new Set(['Nasdaq','NYSE','NYSE American','NYSE Arca','Cboe BZX','TXSE']);
+  const listingName=s=>typeof s==='string'&&s.length>0&&s.length<=512&&s===s.trim()&&
+    !/[<>\p{Cc}\p{Cf}\u2028\u2029]/u.test(s);
+  function listingFor(t,packet,sessions){
+    const changes=packet.listingChanges;
+    if(!changes||typeof changes!=='object'||Array.isArray(changes)||!Object.hasOwn(changes,t.id))return null;
+    const entry=changes[t.id];
+    if(!Array.isArray(entry)||entry.length!==6||t.category!=='equity_candidate')return null;
+    const [sid,day,oldName,oldExchange,name,exchange]=entry;
+    if(typeof sid!=='string'||sid!==t.securityId||sid.trim()!==sid||oldName!==t.name||oldExchange!==t.exchange||
+       !listingName(name)||!listingName(oldName)||!venues.has(exchange)||!venues.has(oldExchange)||
+       name===oldName&&exchange===oldExchange||t.first>packet.baseDay||
+       ![packet.baseDay,day,packet.day].every(d=>dated(t,d)&&new Date(d).toJSON()?.slice(0,10)===d)||
+       day<=packet.baseDay||day>packet.day||!sessions.includes(day))return null;
+    const c=packet.coverage;
+    if(!consistentIdentity(t.id,c,packet.day))return null;
+    for(const group of [packet.rows,packet.isolatedCloses,packet.sessionNotes,packet.pendingAdjustments,
+        packet.moves,packet.preciseMoves,packet.priceMoves,packet.sourceMoves,...(packet.trail??[]).map(p=>p.rows)]){
+      if(Object.hasOwn(group??{},t.id)&&(!Array.isArray(group[t.id])||group[t.id][0]!==sid))return null;
+    }
+    return {day,name,exchange};
+  }
+  function consistentIdentity(id,c,day){
+    return [c?.day,c?.review?.day].every(d=>d===undefined||d===day)&&
+      (c?.gapReasons===undefined||c.gapReasons&&typeof c.gapReasons==='object'&&!Array.isArray(c.gapReasons))&&
+      [c?.identityHolds,c?.gapReasons?.identity].every(ids=>ids===undefined||Array.isArray(ids)&&!ids.includes(id));
+  }
   // This price has no continuous path back to the frozen chart. Keep its
   // identity and date separate from the historical pair and daily candles.
   function isolatedFor(t,packet) {
@@ -183,9 +212,7 @@ window.quoteView = (() => {
        !dated(t,day)||day<=packet.baseDay||t.first>packet.baseDay||
        new Date(day).toJSON()?.slice(0,10)!==day)return null;
     const rejects=ids=>ids!==undefined&&(!Array.isArray(ids)||ids.includes(t.id));
-    if([c?.day,c?.review?.day].some(d=>d!==undefined&&d!==day)||
-       c?.gapReasons!==undefined&&(!c.gapReasons||typeof c.gapReasons!=='object'||Array.isArray(c.gapReasons))||
-       rejects(c?.identityHolds)||rejects(c?.gapReasons?.identity))return null;
+    if(!consistentIdentity(t.id,c,day))return null;
     const groups=[c?.review?.priorCloseOnly,c?.haltedSymbols,c?.emptySymbols,c?.missingSymbols];
     if(!groups.every(Array.isArray))return null;
     const [prior,halted,empty,missing]=groups.map(ids=>ids.includes(t.id));
@@ -196,8 +223,11 @@ window.quoteView = (() => {
     return entry[1]===kind?{day,kind,securityId:entry[0]}:null;
   }
   function annotate(t, shown, packet, sessions) {
-    if(!t.id.startsWith('s:')||!t.securityId||t.identityIssue||!dated(t,packet.baseDay)||
-       t.last>packet.baseDay||t===shown&&Object.hasOwn(packet.rows??{},t.id))return shown;
+    if(!t.id.startsWith('s:')||!t.securityId||t.identityIssue||!dated(t,packet.baseDay)||t.last>packet.baseDay)return shown;
+    const listingChange=listingFor(t,packet,sessions);
+    // A missing price anchor cannot certify an incomplete series. A separately
+    // matched listing can still identify the same issue in the watchlist.
+    if(t===shown&&Object.hasOwn(packet.rows??{},t.id))return listingChange?{...t,listingChange}:t;
     const events=pendingFor(t,packet,sessions);
     // Old packets have only the individually authenticated 1-for-20 comparison.
     if(packet.pendingAdjustments===undefined&&shown.previewMove?.factor===20)
@@ -205,9 +235,15 @@ window.quoteView = (() => {
     if(t===shown){
       const isolatedClose=isolatedFor(t,packet);
       const sessionNote=isolatedClose?null:sessionNoteFor(t,packet);
-      const item=isolatedClose?{...t,isolatedClose}:sessionNote?{...t,sessionNote}:t;
-      return events.length?{...item,pendingAdjustments:events}:item;
+      if(!isolatedClose&&!sessionNote&&!events.length&&!listingChange)return t;
+      const item={...t};
+      if(isolatedClose)item.isolatedClose=isolatedClose;
+      if(sessionNote)item.sessionNote=sessionNote;
+      if(events.length)item.pendingAdjustments=events;
+      if(listingChange)item.listingChange=listingChange;
+      return item;
     }
+    if(listingChange)shown.listingChange=listingChange;
     if(events.length)shown.pendingAdjustments=events;
     if(t.quoteGap||events.some(([d,k])=>d===packet.day&&k==='split')&&shown.previewMove?.factor!==20){
       clearMove(shown);

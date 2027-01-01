@@ -7,7 +7,7 @@ import re
 import close_review
 import closing_proof
 import daily_store as store
-from daily_sources import SUFFIX, Unavailable, parse_quotes, qq_code
+from daily_sources import Unavailable, parse_quotes, qq_code
 import late_print
 import market_cap
 from market_sessions import session_close
@@ -178,7 +178,7 @@ def reconcile(owner, db, day, refs, client, stamp, *, ranges=None):
             row, issue, ref = targets[qq_code(key)]
             result = prints.get(key)
             if (counts[key] != 1 or key in empty or not result
-                    or result["suffix"] != SUFFIX.get(issue.exchange_code)
+                    or result["suffix"] != closing_proof.market_suffix(issue.exchange_code, day)
                     or result["volume"] != bar.volume or bar.volume != ref.volume
                     or result["price"] != bar.close or bar.day != day):
                 continue

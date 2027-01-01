@@ -73,7 +73,7 @@ function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBo
   const issue=symbol=>state.issues?.[symbol]??'ID'+symbol;
   const stock=symbol=>({id:'s:'+symbol, symbol,name:symbol+' Common Stock',category:'equity_candidate',
       securityId:issue(symbol),first,last:day,close:12,count:2,
-      identityIssue:state.forReview?'待核实':'',repairedZeroDay:state.repairedDay});
+      identityIssue:state.forReview?'待核实':'',repairedZeroDay:state.repairedDay,...state.listings?.[symbol]});
   const row=(symbol,i)=>({symbol,last:day,first,bars:2,tradedBars:2,volume:100,close:12,rps120:100-i/10,
     securityId:state.wrongIssue?'retired':stock(symbol).securityId,issues:[],notes:[],marketCap:1e10+i*1e8,
     status:'pass',hits:i%2?['MRGC']:['MRGC','SXHCG'],values:[1,Number(!(i%2)),1],...state.changes?.[symbol]});
@@ -1391,6 +1391,110 @@ function trailFixture({liveQuotes,days=['2026-11-25','2026-11-27','2026-11-30','
   const hover=i=>app.run('chart.describe({active:'+i+',enabled:[],hasVol:true,split:300,x:120,H:460,W:360,cursor:true,fmt:String})');
   return {...app,cycle,hover,minutes};
 }
+
+function transferredListing({state,run}){
+  const id='s:QA000',p=state.preview,day=p.trail?.[0].day||p.day;
+  const oldName='History Co. Common Stock',name='Future & Many "Holdings" - Common Stock';
+  state.listings={QA000:{name:oldName,exchange:'NYSE American'}};
+  p.listingChanges={[id]:['IDQA000',day,oldName,'NYSE American',name,'Nasdaq']};
+  run("window.companySearch.load=()=>({'s:QA000':{name:'History Co. Common Stock',exchange:'NYSE American',category:'equity_candidate',labels:['历史公司','LSGS']}});account.list=k=>k==='watch'?['s:QA000']:[]");
+  return {id,p,day,oldName,name};
+}
+
+test('an effective listing change updates headers, list and search without rewriting historical identity',async()=>{
+  const app=trailFixture(),{ready,run,el,minutes,cycle,state,errors}=app;
+  const {id,p,day,oldName,name}=transferredListing(app);
+  await ready();
+  const t=run("byId.get('s:QA000')");
+  assert.equal(t.name,oldName);
+  assert.equal(t.exchange,'NYSE American');
+  assert.equal(t.confirmed.name,oldName);
+  assert.equal(t.confirmed.exchange,'NYSE American');
+  assert.equal(t.confirmed.short,'历史公司');
+  assert.equal(t.confirmed.listingChange,undefined);
+  assert.equal(t.short,'Future & Many "Holdings"');
+  assert.equal(t.listingChange.name,name);
+  assert.equal(t.listingChange.day,day);
+  assert.equal(t.pct,10);
+  assert.equal(t.previewMove.reference,252);
+  assert.equal(run('watch[0]'),id);
+  const title=/Future &amp; Many &quot;Holdings&quot; - Common Stock · Nasdaq · 2026-11-30 生效 · 原 History Co\. Common Stock · NYSE American/;
+  for(const panel of ['quote','instruments']){
+    assert.match(el(panel).innerHTML,title);
+    assert.match(el(panel).innerHTML,/\+10\.00%/);
+    assert.doesNotMatch(el(panel).innerHTML,/"Holdings"|待复权/);
+  }
+  for(const q of ['History Co','历史公司','LSGS','Future & Many']){
+    run("query.value="+JSON.stringify(q)+";renderResults();$('dropdown').hidden=false");
+    assert.match(el('results').innerHTML,title);
+    assert.match(el('results').innerHTML,/Future &amp; Many &quot;Holdings&quot; - Common Stock<\/small>/);
+  }
+  await cycle('week');
+  assert.match(el('quote').innerHTML,title);
+  await cycle('day');
+  assert.equal(run('chart.previousClose(3)'),252);
+  minutes.header=()=>'<span>分时</span>';
+  run('drawQuote(chart.item)');
+  assert.match(el('quote').innerHTML,title);
+  assert.match(el('quote').innerHTML,/分时/);
+  minutes.header=()=>null;
+  delete p.listingChanges;
+  state.revision='old-format';
+  await run('marketSync.check()');
+  assert.equal(run("byId.get('s:QA000').short"),'历史公司');
+  assert.match(el('quote').innerHTML,/历史公司 · NYSE American/);
+  assert.doesNotMatch(el('instruments').innerHTML,/Future/);
+  assert.doesNotMatch(el('results').innerHTML,/QA000/);
+  assert.deepEqual(errors,[]);
+});
+
+test('a transfer can identify a missing session without adding a candle or crossing a reused symbol',async()=>{
+  const app=previewFixture(),{ready,run,el,state,errors}=app;
+  const {id,p}=transferredListing(app);
+  delete p.rows[id];
+  p.isolatedCloses={[id]:['IDQA000',p.day,5.04,'market_history']};
+  await ready();
+  assert.match(el('quote').innerHTML,/Future .* · Nasdaq.*5\.04/);
+  assert.match(el('instruments').innerHTML,/Nasdaq.*5\.04/);
+  assert.equal(run('chart.rows.length'),2);
+  assert.equal(run('chart.item.last'),p.baseDay);
+  assert.equal(run('chart.item.close'),12);
+  state.issues={QA000:'reissued'};state.revision='another-issue';
+  await run('marketSync.check()');
+  assert.equal(run("byId.get('s:QA000').listingChange"),undefined);
+  assert.equal(run('isolatedSelection'),id);
+  assert.equal(el('quote').textContent,'');
+  assert.match(el('notice').innerHTML,/证券身份已变更/);
+  await run("select('s:QA000',false)");
+  assert.equal(run('chart.item.securityId'),'reissued');
+  assert.doesNotMatch(el('quote').innerHTML,/Future|Nasdaq|5\.04/);
+  assert.doesNotMatch(el('instruments').innerHTML,/Future|Nasdaq|5\.04/);
+  assert.deepEqual(errors,[]);
+});
+
+test('separate daily price recovery retains the current listing and the historical label',async()=>{
+  const app=previewFixture(),{ready,run,el,state,errors}=app;
+  const {id,p}=transferredListing(app);
+  state.quotePair=[];
+  run("location.hash='#s%3AQA001'");
+  await ready();
+  const before=run("byId.get('s:QA000')");
+  assert.equal(before.previewRow,undefined);
+  assert.equal(before.listingChange.exchange,'Nasdaq');
+  assert.equal(before.last,p.baseDay);
+  assert.match(el('instruments').innerHTML,/Future .* · Nasdaq/);
+  await run("select('s:QA000',false)");
+  const t=run('chart.item');
+  assert.equal(t.id,id);
+  assert.equal(t.last,p.day);
+  assert.equal(t.confirmed.last,p.baseDay);
+  assert.equal(t.confirmed.short,'历史公司');
+  assert.equal(t.confirmed.listingChange,undefined);
+  assert.equal(t.listingChange.exchange,'Nasdaq');
+  assert.equal(t.pct,null);
+  assert.match(el('quote').innerHTML,/Future .* · Nasdaq.*14\.00/);
+  assert.deepEqual(errors,[]);
+});
 
 test('a cross-year verdict keeps the dated historical quote outside today’s returns and disappears after a fill',async()=>{
   const {ready,state,run,el,errors,hover,cycle}=trailFixture({days:['2026-12-29','2026-12-30','2026-12-31','2027-01-04']});

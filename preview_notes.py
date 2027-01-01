@@ -40,7 +40,7 @@ def _matches(snapshot, key, kind, days, book, when):
         current, issue = snapshot.issues[key], book[key]
         if (ids.blocked(book, key, when) or issue.ticker != key or issue.sid != current.sid
                 or not isinstance(issue.name, str) or not issue.name.strip()
-                or issue.start != current.start or issue.exchange_code != current.exchange_code
+                or issue.start != current.start or not ids.same_market(issue, current, when)
                 or issue.category != current.category):
             return False
         if when == days[-1]:

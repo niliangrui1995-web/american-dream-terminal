@@ -48,7 +48,7 @@ def _targets(db, snapshot, anchor, day, review, folder, stamp):
             sid = item["securityId"]
             if (not quote or not sid or prior[key].sid != sid or ids.blocked(prior, key, anchor)
                     or ids.blocked(snapshot.issues, key, day) or prior[key].category != snapshot.issues[key].category
-                    or prior[key].exchange_code != snapshot.issues[key].exchange_code
+                    or not ids.same_market(prior[key], snapshot.issues[key], anchor)
                     or [d for d, _, _ in snapshot.trades[key]] != [anchor, day]
                     or any(anchor <= d <= day for field in ("priorCloseDays", "missingTradeDays")
                            for d in item.get(field, ()))):

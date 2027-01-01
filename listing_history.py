@@ -165,6 +165,25 @@ LISTINGS = {
         "Haymaker Acquisition Corp V (warrants)",
         "https://www.sec.gov/Archives/edgar/data/2111838/000119312526453840/d168770dex991.htm",
     ),
+    # Former IPXX/IPXXW became USAR/USARW in March 2025. The new issuer
+    # previously traded as BCCQ. Bound each instrument independently.
+    # https://www.nasdaqtrader.com/TraderNews.aspx?id=ECA2025-127
+    # https://www.sec.gov/Archives/edgar/data/2128045/000121390026131940/ea0316181-8k_inflection.htm
+    "IPXX": (
+        "2026-08-03",
+        "Inflection Point Mach X Bleichroeder Corp. (Class A, formerly BCCQ)",
+        "https://www.sec.gov/Archives/edgar/data/2128045/000121390026083983/ea029995701ex99-1.htm",
+    ),
+    "IPXXU": (
+        "2026-07-07",
+        "Inflection Point Mach X Bleichroeder Corp. (units, formerly BCCQU)",
+        "https://www.sec.gov/Archives/edgar/data/2128045/000121390026076443/ea029730601ex99-2.htm",
+    ),
+    "IPXXW": (
+        "2026-08-03",
+        "Inflection Point Mach X Bleichroeder Corp. (warrants, formerly BCCQW)",
+        "https://www.sec.gov/Archives/edgar/data/2128045/000121390026083983/ea029995701ex99-1.htm",
+    ),
     "ITG": (
         "2026-07-01",
         "ITG, Inc. (Class A)",
