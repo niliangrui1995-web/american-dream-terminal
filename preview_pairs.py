@@ -10,6 +10,7 @@ import daily_store as store
 import market_cap
 import preview_closes
 import preview_nasdaq
+import preview_precision
 import preview_source
 import preview_trail
 import security_master as ids
@@ -127,7 +128,36 @@ def _comparable(book, packet, issue, prior, latest, review, batch, market):
     return True
 
 
-def collect(snapshot, days, packet, today, prior, status, review, book, batch, now):
+def _supplement_prior(db, snapshot, day, prior, keys, refs, cutoff):
+    """Corroborate a saved Nasdaq price on a volume-only hold, never replace an original row."""
+    missing = keys - refs.keys()
+    if not missing:
+        return
+    checked = close_review.read(db, day)
+    candidates = missing & checked.get("nasdaqDisputes", {}).keys() & checked.get("conflicts", {}).keys()
+    if not candidates:
+        return
+    unique = preview_precision._unique(prior, candidates) & preview_precision._unique(snapshot.issues, candidates)
+    prices = {}
+    for key in unique:
+        try:
+            sid = prior[key].sid
+            if snapshot.issues[key].sid == sid:
+                exact = preview_trail._volume_price(checked, key, sid, cutoff)
+                if exact is not None:
+                    prices[key] = exact
+        except _INVALID:
+            continue
+    extra = {}
+    preview_precision._add_missing(db, snapshot.dbfile.parent / "incoming", day, set(prices), extra, cutoff)
+    for key, bar in extra.items():
+        # Apply the same rounding of consolidated shares as the precise
+        # comparison. Neither share count is copied into the daily series.
+        if bar.close == prices[key] and bar.volume <= checked["nasdaqDisputes"][key][1] <= bar.volume + 1:
+            refs[key] = bar
+
+
+def collect(snapshot, days, packet, today, prior, status, review, book, batch, now, *, supplements=True):
     """Return only display evidence for two real post-publication sessions."""
     if len(days) < 3 or not book or not book.through:
         return {}
@@ -151,6 +181,8 @@ def collect(snapshot, days, packet, today, prior, status, review, book, batch, n
         refs = preview_trail._references(snapshot, anchor, prior, keys)
         with store.connect(snapshot.dbfile) as db:
             db.execute("BEGIN")
+            if supplements:
+                _supplement_prior(db, snapshot, anchor, prior, keys, refs, review["checked"])
             dated, checked, veto = preview_trail._edition(
                 db, snapshot, root, anchor, review["checked"], price_only=True, market=refs,
                 directory=(anchor, prior))

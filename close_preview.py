@@ -187,7 +187,7 @@ def _listing_changes(snapshot, days, prior):
 
 
 def build(snapshot, status, pending, before, now, *, moves=True, when_issued=True, book=None,
-          original_pricing=False, strict_anchor_volume=False, remember_quotes=False):
+          original_pricing=False, strict_anchor_volume=False, remember_quotes=False, pair_supplements=True):
     """No skipping missing sessions or silently advancing the adjusted market."""
     base, day = before.get("asof"), pending.day
     previous = before.get("closing", {})
@@ -301,7 +301,8 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
             if isolated:
                 packet["isolatedCloses"] = isolated
                 if len(days) >= 3 and not original_pricing and not strict_anchor_volume:
-                    pairs = preview_pairs.collect(snapshot, days, packet, today, prior, status, review, book, batch, now)
+                    pairs = preview_pairs.collect(snapshot, days, packet, today, prior, status, review, book,
+                                                  batch, now, supplements=pair_supplements)
                     if pairs:
                         packet["isolatedMoves"] = pairs
         if coverage and not original_pricing:

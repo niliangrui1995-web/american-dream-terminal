@@ -6,7 +6,7 @@ from decimal import Decimal
 import hashlib
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import duckdb
 
@@ -16,6 +16,7 @@ import cloud_once as once
 import daily_store as store
 from market_sessions import DELAY, session_close
 import preview_nasdaq
+import preview_pairs
 from screen_data import save_json
 import security_master as ids
 from test_market_cap import feed, quote
@@ -103,6 +104,144 @@ class IndependentPairs(unittest.TestCase):
                       sourceFields={KEY: {"market": ["v"], "nasdaq": ["v"]}},
                       nasdaqDisputes={KEY: [price, volume]}, screenReceipts={KEY: proof})
         self.review(day, **dict(fields, **updates))
+
+    def supplement(self, price, volume, *, previous=None, amended=False):
+        folder = self.f.path.parent / "incoming"
+        (folder / "expansions").mkdir(parents=True, exist_ok=True)
+        path = folder / (PRIOR + ".parquet")
+        addition = folder / "addition.parquet"
+        with duckdb.connect() as db:
+            if not path.exists():
+                db.execute("""COPY (SELECT 'EXB' AS symbol, ?::DATE AS date, 'Stock' AS asset_type,
+                    8.0::DOUBLE AS open, 9.0::DOUBLE AS high, 7.0::DOUBLE AS low,
+                    8.0::DOUBLE AS close, 700::BIGINT AS volume) TO ? (FORMAT PARQUET)""", [PRIOR, str(path)])
+            db.execute("""COPY (SELECT * REPLACE (?::BIGINT AS volume) FROM read_parquet(?)
+                UNION ALL SELECT ?, ?::DATE, 'Stock', ?, ?, ?, ?, ?) TO ? (FORMAT PARQUET)""",
+                       [701 if amended else 700, str(path), KEY[2:], PRIOR, price, price, price, price, volume,
+                        str(addition)])
+        digest = hashlib.sha256(addition.read_bytes()).hexdigest()
+        (folder / "expansions" / f"{PRIOR}.{digest}.parquet").write_bytes(addition.read_bytes())
+        record = dict(at=self.saved[PRIOR]["checked"] + 1, attempt=1, expanded=digest,
+                      base=hashlib.sha256(path.read_bytes()).hexdigest(), observations=1)
+        if previous:
+            record.update(at=previous["at"]+3600, attempt=2, previous=previous)
+        self.store_supplement(record)
+        return record
+
+    def store_supplement(self, record):
+        with self.f.db as db:
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)",
+                       ("market_expansion:" + PRIOR, json.dumps(record)))
+
+    def test_dated_volume_only_supplement_preserves_both_actual_closes_and_the_previous_packet(self):
+        for price, exact, sale, shares in ((.083, .0828, .081, 800), (.256, .2558, .260, 801),
+                                           (3.83, 3.8291, 3.85, 801)):
+            with self.subTest(exact=exact):
+                self.prices(price, sale)
+                self.dispute(PRIOR, exact, shares, sourceFields={KEY: {"nasdaq": ["v"]}})
+                self.supplement(exact, 800)
+                previous = self.build(pair_supplements=False)
+                old = packet(previous[1])
+                self.assertEqual(set(old["isolatedMoves"]), {PEER})
+                current = self.build()
+                data = packet(current[1])
+                self.assertEqual(data["isolatedMoves"].pop(KEY),
+                                 [self.sid, PRIOR, price, "tencent_close", DAY, sale, "tencent_close"])
+                self.assertEqual(old, data)
+                self.assertTrue(once._only_display_additions(*current[:2], previous[0], previous))
+                self.assertEqual(current, self.build())
+                self.assertEqual(previous, self.build(pair_supplements=False))
+
+    def test_only_authentic_append_only_supplements_seen_by_the_current_review_are_eligible(self):
+        self.dispute(PRIOR, 11.003, 801)
+        self.check(False)
+        saved = self.supplement(11.003, 800)
+        self.check()
+        for bad in (dict(at=self.saved[DAY]["checked"]+1), dict(base="0"*64), dict(expanded="0"*64),
+                    dict(at=0), dict(at=True), dict(attempt=3)):
+            with self.subTest(bad=bad):
+                self.store_supplement(dict(saved, **bad))
+                self.check(False)
+        self.supplement(11.003, 800, amended=True)
+        self.check(False)
+        self.supplement(11.002, 800, previous=saved)
+        self.check(False)
+        self.supplement(11.003, 800, previous=saved)
+        self.check()
+
+    def test_supplement_cannot_clear_price_identity_tape_receipt_or_trade_objections(self):
+        self.dispute(PRIOR, 11.003, 801)
+        for exact, volume in ((11.002, 800), (11.003, 0), (11.003, 799), (11.003, 802)):
+            with self.subTest(exact=exact, volume=volume):
+                self.supplement(exact, volume)
+                self.check(False)
+        self.supplement(11.003, 800)
+        for changes in (dict(conflictFields={KEY: ["c", "v"]}), dict(zeroPending={KEY: dict(securityId=self.sid)}),
+                        dict(sourceFields={KEY: {"nasdaq": ["c"]}}),
+                        dict(screenReceipts={KEY: dict(securityId=self.sid, captured=self.saved[PRIOR]["checked"],
+                                                       quote="wrong")}),
+                        dict(cta=dict(day=PRIOR, regular={KEY: dict(securityId=self.sid, close=10., volume=500)}))):
+            with self.subTest(changes=changes):
+                self.dispute(PRIOR, 11.003, 801, **changes)
+                self.check(False)
+        self.dispute(PRIOR, 11.003, 801)
+        with patch.dict(self.f.snap.issues, {KEY: replace(self.f.snap.issues[KEY], sid="other")}):
+            self.check(False)
+        self.check()
+        self.prices(11., 11.)
+        self.check(False)
+        self.prices(12., 13.)
+        self.check(False)
+
+    def test_supplement_for_ambiguous_symbols_cannot_join_another_class(self):
+        snap = self.f.snap
+        record = self.saved[DAY]["checked"]
+        self.enterContext(patch(__name__+".KEY", "s:ZPAIR.A"))
+        self.dispute(PRIOR, 11.003, 801)
+        self.supplement(11.003, 800)
+        self.enterContext(patch.dict(snap.issues, {KEY: replace(snap.issues["s:ZPAIR"], ticker=KEY)}))
+        prior = dict(snap.issues)
+        keys = {KEY, PEER}
+
+        def supplement(refs):
+            preview_pairs._supplement_prior(self.f.db, snap, PRIOR, prior, keys, refs, record)
+            return refs
+
+        self.assertEqual(supplement({})[KEY].close, 11.003)
+        for directory in (snap.issues, prior):
+            with patch.dict(directory, {"s:ZPAIR$A": directory[PEER]}):
+                self.assertEqual(supplement({}), {})
+        original = {KEY: object()}
+        self.assertEqual(supplement(original.copy()), original)
+
+    def test_offline_addition_requires_unchanged_original_pairs_and_can_replay_its_own_digest(self):
+        self.dispute(PRIOR, 11.003, 801)
+        self.supplement(11.003, 800)
+        previous, data, _ = self.build(pair_supplements=False)
+        current, latest, _ = self.build()
+        self.assertNotEqual(data, latest)
+        self.enterContext(patch.object(once, "DATA", self.f.root))
+        self.enterContext(patch.object(once.screener, "strategies"))
+        self.enterContext(patch.object(once.blocks, "site_block", return_value=b"site"))
+        sender = Mock()
+        sender.publish.return_value = "transition"
+        sender.block.side_effect = lambda slot, body, stamp: once.blocks.digest(body)
+
+        def publish(old):
+            info = dict(self.before, count=4, closing=old)
+            sender.state.return_value = dict(revision="previous", info=info, inventory=[],
+                                             active=dict(api="a", site="old", closing=old["digest"]))
+            return once.publish_preview(sender, self.f.snap, self.status, None, "d"*40, self.now)
+
+        self.assertEqual(publish(previous)["closing"], current)
+        self.assertEqual(publish(current)["closing"], current)
+        for field, offset, value in (("isolatedMoves", 2, 10.9), ("isolatedCloses", 2, 12.1)):
+            changed = packet(data)
+            changed[field][PEER][offset] = value
+            body = once.blocks.frame({"bars": once.blocks.pack(once.encode(changed))})
+            with self.assertRaisesRegex(ValueError, "无法复现"):
+                publish(dict(previous, digest=once.blocks.digest(body)))
+        self.assertEqual(sender.publish.call_count, 2)
 
     def test_older_cta_gap_is_outside_the_pair_and_every_historical_byte_is_unchanged(self):
         frozen = deepcopy((self.before, self.f.snap.items, self.f.snap.trades))
