@@ -292,7 +292,11 @@ class DailyChart{
       (day===this.item.last||!!window.marketSessions?.previewDay?.(this.item,day));
   }
   dailyMove(i){
-    const t=this.item;
+    const t=this.item,m=t.officialMove,r=this.rows[i];
+    if(m&&this.cycle==='day'&&!this.index&&i===this.rows.length-1&&!t.previewRow&&
+       !t.identityIssue&&!t.quoteGap&&m.securityId===t.securityId&&m.day===window.asof&&
+       m.day===t.quoteDay&&m.day===r[0]&&m.close===r[4]&&r[5]>0&&m.source===r[6]&&
+       this.priorSpan(i)===m.base)return m;
     return this.cycle==='day'&&!this.index&&t.previewMove&&t.pct!=null&&
       i===this.rows.length-1&&t.previewRow?.[0]===this.rows[i][0]&&
       t.last===this.rows[i][0]&&!this.priorSpan(i)?t.previewMove:null;
@@ -766,9 +770,11 @@ class DailyChart{
     if(held&&this.cycle!=='day'&&periodKey(held,this.cycle)!==periodKey(r[0],this.cycle)){
       const reason=missing?window.quoteView.gapText(this.item,held):held+' CTA 仅有前收';
       notes.push(reason+'，上期收盘待核，暂不比较涨跌');
-    }else if(missing)
-      notes.push(window.quoteView.gapText(this.item,held)+(this.cycle==='day'?'，暂不比较涨跌':'，本期价量不完整'));
-    else if(held===r[0])notes.push(this.cycle==='day'?'CTA 仅有前收，不能当作当日成交价':'本期含 CTA 仅前收的源日线，价格待核');
+    }else if(missing){
+      const move=this.item.officialMove&&this.dailyMove(i);
+      notes.push(move?.official?move.note:
+        window.quoteView.gapText(this.item,held)+(this.cycle==='day'?'，暂不比较涨跌':'，本期价量不完整'));
+    }else if(held===r[0])notes.push(this.cycle==='day'?'CTA 仅有前收，不能当作当日成交价':'本期含 CTA 仅前收的源日线，价格待核');
     else if(held)notes.push(held+' CTA 仅有前收，'+(this.cycle==='day'?'暂不比较涨跌':'本期价格待核'));
     if(later&&later!==held)notes.push(window.quoteView?.gapText?.(this.item,later)??later+' CTA 仅有前收，缺少该日 K 线');
     if(!this.index&&this.cycle==='day'){
@@ -805,7 +811,7 @@ class DailyChart{
     const note=this.dailyNote(active);
     if(this.index&&this.rows.slice(this.start,this.start+this.n).some(onlyClose))msg.push('含仅收盘点位');
     if(!this.index&&this.conflictWarning)msg.push(this.conflictWarning);
-    if(move)msg.push('收盘预览 · '+move.label);
+    if(move)msg.push((move.official?'独立前收 · ':'收盘预览 · ')+move.label);
     else if(!this.index&&this.actionWarning)msg.push(this.actionWarning);
     const tip=$('hover');
     tip.hidden=!cursor||!this.prefs.tooltip;

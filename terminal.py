@@ -16,6 +16,7 @@ import webbrowser
 import company_logos
 import intraday
 import market_cap
+import official_moves
 from price_basis import QuoteBasis, version as basis_version
 from market_paths import DATA, FILES as FILES, ROOT as ROOT, SERVICE, WEB
 from market_snapshot import Snapshot, compressed, encode
@@ -125,7 +126,12 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/quotes":
             if query:
                 return self.problem(400, "报价不接受查询参数")
-            payload = encode(self.server.pricing.quotes(data))
+            quotes = self.server.pricing.quotes(data)
+            if self.server.updater:
+                update = self.server.updater.status()
+                if not update.get("running"):
+                    quotes = official_moves.display(data, self.server.pricing, update, quotes)
+            payload = encode(quotes)
             return self.respond(payload, compressed(payload))
         if route in ("/api/screen", "/api/screen/status"):
             if query:

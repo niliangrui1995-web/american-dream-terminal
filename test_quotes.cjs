@@ -1002,3 +1002,34 @@ test('不对存疑期间显示日涨跌或以占位记录为后复权基准',()=
   view.apply(t,pair,'forward');
   assert.throws(()=>view.compare(t,rows,'forward'),/复权基准/);
 });
+
+test('正式行情按交易日和证券身份核对独立前收，复权基准与缺失日线保持原状',()=>{
+  const base='2026-12-30',day='2026-12-31',code='s:X',sid='issue-A';
+  const metadata={version:8,identityRevision:'issue',priorRevision:'gaps'};
+  const catalog={...metadata,asof:day,marketHours:[base,day].map(d=>
+    [d,Date.parse(d+'T14:30:00Z')/1000,Date.parse(d+'T21:00:00Z')/1000])};
+  for(const [prior,close,result] of [[23.83,23.31,'-2.18%'],[11.09,11.09,'0.00%'],[.16,.165,'+3.13%']]){
+    const t={...item(),last:day,missingTradeDays:[base]};
+    const original=[day,close,null,null,'比较区间含缺失日线，涨跌待核'];
+    view.apply(t,original,'forward');
+    const values=[sid,base,prior,'paired_close',day,close,'tencent_close'];
+    const basis={...metadata,revision:'action',through:day,officialMoves:{[code]:values}};
+    const move=view.officialMove(t,basis,catalog);
+    assert.equal(vm.runInContext('percent',scope)(move.pct),result);
+    assert.equal(t.pct,null);
+    assert.equal(t.pair,original);
+    assert.equal(move.reference,prior);
+    assert.equal(move.official,true);
+    for(const changes of [{previewDay:day},{asof:base},{marketHours:[]},{version:9},{identityRevision:'old'},
+       {priorRevision:'old'},{marketHours:[...catalog.marketHours,...catalog.marketHours]}])
+      assert.equal(view.officialMove(t,basis,{...catalog,...changes}),null);
+    for(const changes of [{missingTradeDays:[]},{missingTradeDays:[base,day]},{priorCloseDays:[base]},
+      {securityId:'another'},{identityIssue:'held'},{pair:[day,close,prior,prior,'']},{pendingAdjustments:[[day,'cash']]}])
+      assert.equal(view.officialMove({...t,...changes},basis,catalog),null);
+    for(const [i,v] of [[0,null],[1,'2026-12-29'],[2,-1],[2,NaN],[2,'11.09'],[3,'tencent_close'],
+       [4,base],[5,12],[6,'adjusted'],[7,17]]){
+      const bad=values.slice();bad[i]=v;
+      assert.equal(view.officialMove(t,{...basis,officialMoves:{[code]:bad}},catalog),null);
+    }
+  }
+});

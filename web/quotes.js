@@ -135,6 +135,39 @@ window.quoteView = (() => {
       ' 美元 · '+day+' 收盘 '+movePrice.format(close)+' 美元 · '+net+' 美元（'+percent(pct)+'）';
     return {reference:prior,amount,pct,factor:1,label,value,net,note,feed:'源价'};
   }
+  // A missing prior candle leaves the normal pair empty. Check the
+  // independently corroborated sale only for this stock and session.
+  function officialMove(t,basis,catalog){
+    const pair=basis?.officialMoves?.[t.id];
+    if(!Array.isArray(pair)||pair.length!==7||!t.id.startsWith('s:')||t.identityIssue||t.quoteGap||
+       t.previewRow||t.isolatedClose||t.pendingAdjustments?.length||catalog.previewDay||
+       !t.securityId||!catalog.identityRevision||!basis.revision||!catalog.priorRevision||
+       catalog.priorRevision!==basis.priorRevision||catalog.identityRevision!==basis.identityRevision||
+       catalog.version!==basis.version||!Array.isArray(t.pair)||t.pair[2]!==null||t.pair[3]!==null||
+       t.pair[4]!=='比较区间含缺失日线，涨跌待核')return null;
+    const [sid,base,prior,kind,day,close,source]=pair;
+    if(sid!==t.securityId||kind!=='paired_close'||!marketSources.has(source)||
+       !dated(t,day)||day!==catalog.asof||day!==t.last||day!==t.quoteDay||day!==t.pair[0]||
+       !dated(t,basis.through)||basis.through<day||!dated(t,base)||base>=day||base<t.first||
+       missingDay(t,base,day)!==base||priorDay(t,base,day)||close!==t.close||t.pair[1]!==close||
+       ![prior,close].every(p=>Number.isFinite(p)&&p>0&&p<=Number.MAX_SAFE_INTEGER))return null;
+    try{
+      if(window.marketSessions.calendar(catalog.marketHours).find(s=>s.day===day)?.previous!==base)return null;
+    }catch{return null}
+    const move=sourceComparison(base,prior,day,close,tencent(source)||source==='market_history');
+    if(!move)return null;
+    move.note+=' · 前收由腾讯和 Nasdaq 分别核实，'+base+' 缺少日线';
+    return {...move,official:true,base,day,close,source,securityId:sid};
+  }
+  function matchesOfficial(t,rows,ledger){
+    const m=t.officialMove,last=rows.at(-1);
+    return !!m&&m.securityId===t.securityId&&m.day===last?.[0]&&m.close===last[4]&&last[5]>0&&
+      last[6]===m.source&&m.day===t.quoteDay&&m.close===t.close&&!t.identityIssue&&!t.quoteGap&&
+      ledger?.through>=m.day&&ledger.securityId===m.securityId&&
+      ledger.pair?.length===5&&t.pair.every((value,i)=>ledger.pair[i]===value)&&
+      !(ledger.blocked??ledger.issues??[]).some(([day])=>day>=m.base&&day<=m.day)&&
+      !(ledger.events??[]).some(e=>e[4]>=m.base&&e[4]<=m.day);
+  }
   function pendingFor(t,packet,sessions) {
     const entry=packet.pendingAdjustments?.[t.id];
     if(!Array.isArray(entry)||entry.length!==2||entry[0]!==t.securityId||
@@ -540,7 +573,7 @@ window.quoteView = (() => {
       return item && (!identities[id] || !item.securityId || identities[id] === item.securityId);
     });
   }
-  return {apply, title, subtitle, adjustmentNote, closingItem, closingSeries, verify, series, compare, priorDay, missingDay, comparisonDay, laterPrior, laterGap, gapText,
+  return {apply, title, subtitle, officialMove, matchesOfficial, adjustmentNote, closingItem, closingSeries, verify, series, compare, priorDay, missingDay, comparisonDay, laterPrior, laterGap, gapText,
     sameIssue, marketCap, priorLogoDay, verifiedVolume, capText, capTitle, capBasis,
     capRange, inCapRange, capInYi};
 })();

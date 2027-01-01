@@ -3456,3 +3456,125 @@ test('signal tooltips distinguish local and cloud archive availability from the 
     assert.deepEqual(errors,[]);
   }
 });
+
+function formalPairFixture(fault=''){
+  const app=publishedFixture({first:'2026-12-29',day:'2026-12-31'});
+  app.run(readFileSync(join(__dirname,'web','sessions.js'),'utf8'));
+  app.run(`const original=fetch,day='2026-12-31',previous='2026-12-30',id='s:QA000';
+    const ordinary=[day,12,null,null,'比较区间含缺失日线，涨跌待核'];
+    let revoked=false,fault=${JSON.stringify(fault)};
+    account.list=k=>k==='watch'?[id,'s:QA001']:[];
+    fetch=async url=>{
+      const response=await original(url);
+      return {...response,json:async()=>{
+        const x=await response.json();
+        const dates={missingTradeDays:[previous]};
+        x.priorRevision='held-edition';
+        if(url==='/api/instruments'){
+          Object.assign(x.items[0],dates);
+          x.marketHours=['2026-12-29',previous,day].map(d=>
+            [d,Date.parse(d+'T14:30:00Z')/1000,Date.parse(d+'T21:00:00Z')/1000]);
+        }
+        if(url==='/api/quotes'){
+          x.quotes[id]=ordinary;
+          if(!revoked)x.officialMoves={[id]:[fault==='sid'?'old':'IDQA000',fault==='date'?'2026-12-29':previous,
+            fault==='zero'?0:11,'paired_close',day,fault==='price'?12.01:12,'tencent_close']};
+        }
+        if(x.id===id){
+          if(x.rows)x.rows[1][6]=fault==='source'?'marketparquet':'tencent_close';
+          else Object.assign(x,dates,{pair:ordinary,blocked:fault==='action'?[[previous,'cash']]:[]});
+        }
+        return x;
+      }};
+    }`);
+  return app;
+}
+
+test('independent preceding sale survives a formal roll without adding a candle or changing the ledger',async()=>{
+  const {ready,run,el,errors,state}=formalPairFixture();
+  await ready();
+  run("query.value='QA000';$('dropdown').hidden=false;renderResults();tab='watch';sortBy='pct';direction=1;drawList()");
+  assert.equal(run('chart.item.officialMove?.reference'),11);
+  assert.equal(run('chart.previousClose(1)'),null);
+  assert.equal(run('chart.item.pair[2]'),null);
+  assert.equal(run('chart.item.pct'),null);
+  assert.equal(run('chart.rows.length'),2);
+  assert.equal(run('chart.rows[0][0]'),'2026-12-29');
+  assert.equal(el('barStamp').textContent,'12/31 日K');
+  for(const key of ['results','instruments','quote']){
+    assert.match(el(key).innerHTML,/\+9\.09%/);
+    assert.doesNotMatch(el(key).innerHTML,/涨跌待核|暂不比较涨跌|待复权/);
+  }
+  assert.match(el('quote').title,/2026-12-30 收盘 11.00.*Nasdaq.*缺少日线/);
+  run('chart.describe({active:1,enabled:[],hasVol:true,split:300,x:60,H:460,W:320,cursor:true,fmt:String})');
+  assert.match(el('hover').innerHTML,/上日比较价.*11.00.*\+9\.09%/);
+  assert.doesNotMatch(el('hover').innerHTML,/收盘预览|暂不比较涨跌/);
+  await el('eventsOpen').onclick();
+  assert.match(el('actionBody').innerHTML,/独立前收.*9\.09%/);
+  state.revision='disputed';
+  await run('revoked=true;marketSync.check()');
+  assert.equal(run('chart.item.officialMove'),undefined);
+  for(const key of ['results','instruments','quote','actionBody'])assert.doesNotMatch(el(key).innerHTML,/9\.09%/);
+  assert.match(el('quote').innerHTML,/前收待核/);
+  assert.deepEqual(errors,[]);
+});
+
+test('a formal move cannot replace a price, issuer, exchange session, source row or action decision',async()=>{
+  for(const fault of ['sid','date','price','zero','source','action']){
+    const {ready,run,el,errors}=formalPairFixture(fault);
+    await ready();
+    assert.equal(run('chart.item.officialMove'),undefined,fault);
+    assert.match(el('quote').innerHTML,/<strong>12\.00<\/strong>/,fault);
+    if(fault!=='action')assert.match(el('quote').innerHTML,/前收待核/,fault);
+    assert.doesNotMatch(el('quote').innerHTML,/9\.09%|20\.00%/,fault);
+    assert.doesNotMatch(el('instruments').innerHTML,/9\.09%/,fault);
+    assert.deepEqual(errors,[]);
+  }
+});
+
+test('a dated formal halt or no-trade receipt retires only the current return and respects status-only updates',async()=>{
+  for(const app of [fixture(2),publishedFixture()]){
+    const {ready,run,el,errors}=app;
+    run(`const original=fetch,id='s:QA000',previous='2026-11-25',first='2026-11-24';
+      let receipt={identityRevision:'issuer',missingSymbols:[],haltedSymbols:[id],emptySymbols:[]};
+      fetch=async url=>{
+        const response=await original(url);
+        return {...response,json:async()=>{
+          const x=await response.json();
+          if(url==='/api/update/status')Object.assign(x,receipt);
+          if(url==='/api/instruments')Object.assign(x.items[0],{first,last:previous});
+          if(url==='/api/quotes')x.quotes[id][0]=previous;
+          if(x.id===id){
+            if(x.rows){x.rows[0][0]=first;x.rows[1][0]=previous}
+            else x.first=first;
+          }
+          return x;
+        }};
+      }`);
+    await ready();
+    run("query.value='QA000';$('dropdown').hidden=false;renderResults();watch=historyOrder=['s:QA000','s:QA001'];tab='watch';sortBy='pct';direction=-1;drawList()");
+    await el('eventsOpen').onclick();
+    const check=label=>{
+      assert.equal(run("visibleIds.join()"),'s:QA001,s:QA000');
+      assert.match(el('instruments').innerHTML,/QA001.*\+20\.00%.*QA000.*历史价/);
+      for(const key of ['quote','instruments','results','actionBody'])assert.ok(el(key).innerHTML.includes(label),key);
+      assert.doesNotMatch(el('results').innerHTML,/20\.00%|待复权|日线待补/);
+      assert.doesNotMatch(el('quote').innerHTML,/20\.00%|待复权|日线待补/);
+      assert.equal(el('barStamp').textContent,'11/25 历史');
+      assert.equal(run('chart.item.pct'),20);
+      run('chart.describe({active:1,enabled:[],hasVol:true,split:300,x:60,H:460,W:320,cursor:true,fmt:String})');
+      assert.match(el('hover').innerHTML,/\+20\.00%/);
+    };
+    check('全天停牌');
+    await run('receipt.haltedSymbols=[];receipt.emptySymbols=[id];marketSync.check()');
+    check('无成交');
+    await run('receipt.emptySymbols=[];marketSync.check()');
+    for(const key of ['quote','instruments','results','actionBody'])assert.doesNotMatch(el(key).innerHTML,/全天停牌|无成交/);
+    for(const condition of ["identityRevision:'wrong'","day:'2026-11-30'","running:true",
+       "review:{zeroPending:[id]}","emptySymbols:[id]","identityHolds:[id]"]){
+      await run("receipt={identityRevision:'issuer',missingSymbols:[],haltedSymbols:[id],"+condition+"};marketSync.check()");
+      assert.doesNotMatch(el('results').innerHTML,/全天停牌|无成交/);
+    }
+    assert.deepEqual(errors,[]);
+  }
+});

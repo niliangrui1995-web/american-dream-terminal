@@ -87,17 +87,33 @@ function priorCloseOnly(t,day=t?.quoteDay||t?.last){
 function lateIndex(t){return isIndex(t)&&t.last<window.asof}
 // A stock can have a legitimate gap (halt or no trade). Bind only confirmed
 // outstanding gaps to the current catalog objects, never to a reused ticker.
-let missingStocks=new Set();
+let missingStocks=new Set(),noTradeSessions=new Map();
 function updateMissingStocks(u){
   if(!identityRevision||!reviewForCatalog(u)||u.running||!Array.isArray(u.missingSymbols))return false;
-  const excluded=new Set([u.emptySymbols,u.haltedSymbols].filter(Array.isArray).flat());
+  const halted=new Set(Array.isArray(u.haltedSymbols)?u.haltedSymbols:[]);
+  const empty=new Set(Array.isArray(u.emptySymbols)?u.emptySymbols:[]);
+  const excluded=new Set([...empty,...halted]);
   const next=new Set();
   for(const id of u.missingSymbols){
     const t=byId.get(id);
     // A disputed zero can be dated today even though the last trade was earlier.
     if(t?.securityId&&!t.identityIssue&&id.startsWith('s:')&&(t.quoteDay||t.last)<u.day&&!excluded.has(id))next.add(t);
   }
-  if(next.size===missingStocks.size&&[...next].every(t=>missingStocks.has(t)))return false;
+  // Keep the last traded return available on the dated chart. Today's
+  // watchlist and search must not rank a confirmed halt as a fresh move.
+  const noTrade=new Map();
+  const disputed=new Set([u.missingSymbols,u.identityHolds,u.review?.conflicts,u.review?.zeroPending,
+    u.review?.priorCloseOnly].filter(Array.isArray).flat());
+  for(const id of excluded){
+    const t=byId.get(id);
+    if(!t?.securityId||!t.id.startsWith('s:')||t.identityIssue||t.quoteGap||t.previewRow||
+       disputed.has(id)||halted.has(id)===empty.has(id)||view.comparisonDay?.(t,u.day)||
+       !(t.last<u.day||t.pair&&t.quoteDay&&t.quoteDay<u.day))continue;
+    noTrade.set(t,halted.has(id)?'halted':'empty');
+  }
+  if(next.size===missingStocks.size&&[...next].every(t=>missingStocks.has(t))&&
+     noTrade.size===noTradeSessions.size&&[...noTrade].every(([t,v])=>noTradeSessions.get(t)===v))return false;
+  noTradeSessions=noTrade;
   missingStocks=next;
   return true;
 }
@@ -132,7 +148,9 @@ function heldReturn(t){
 function dailySession(t){
   if(previewDay)return previewSession(t);
   const day=window.asof;
-  if(!t?.securityId||t.identityIssue||byId.get(t.id)!==t||!(t.last<day))return null;
+  if(!t?.securityId||t.identityIssue||byId.get(t.id)!==t)return null;
+  if(noTradeSessions.has(t)&&(t.quoteDay||t.last)<day)return sessionTag(day,noTradeSessions.get(t));
+  if(!(t.last<day))return null;
   // Today's dated receipt takes precedence over a warning on the last historical bar.
   if(view.priorDay?.(t,day))return {...sessionTag(day,'prior'),receiptDay:day};
   if(missingStocks.has(t)&&(priorCloseOnly(t)||heldReturn(t))){
@@ -168,6 +186,11 @@ function priorQuote(t){
   if(later&&t.pair&&!t.quoteDay)return {close:null,pct:null,note:view.missingDay?.(t,later)?'缺日线':'仅有前收',title:t.name+note+pending};
   if(priorCloseOnly(t))return {close:null,pct:null,note:'仅有前收',title:t.name+' · '+day+' · 有成交量，CTA 仅有前收'+note+pending};
   if(later)return {close:t.close,pct:null,note:'末次',title:t.name+' · '+view.title(t,quoteMode())+note};
+  const move=t.officialMove;
+  if(move&&!previewDay&&move.day===window.asof&&move.securityId===t.securityId&&day===move.day&&
+     !t.identityIssue&&!t.quoteGap&&!pending&&move.close===t.close&&byId.get(t.id)===t)
+    return {close:t.close,pct:move.pct,label:move.feed,name:quoteDate(day)+' 独立前收 · '+t.short,
+      title:t.name+' · 独立前收 · '+move.note};
   if(heldReturn(t))
     return {close:t.close,pct:null,note:'涨跌待核',title:t.name+' · '+view.title(t,quoteMode())};
   // Leave the historical return on the chart, outside today's sorting.
@@ -607,7 +630,7 @@ function drawQuote(t){
   const pc=unverified||prior||missingDaily||session?null:chart.previousClose(i),diff=verified?.pct??change(c,pc),cl=trend(diff);
   const field=value=>dailyPrior||onlyClose(r)?'—':price(value);
   const move=session?session.card:
-    prior?(dailyPrior?'有成交量<br>CTA 仅有前收':chart.cycle==='day'?'前收待核<br>暂不比较':cycle.unit+'线<br>价格待核'):
+    prior&&!verified?.official?(dailyPrior?'有成交量<br>CTA 仅有前收':chart.cycle==='day'?'前收待核<br>暂不比较':cycle.unit+'线<br>价格待核'):
     missingDaily?(previewDay?'暂无预览':'缺当日日线')+'<br>涨跌 —':
     (verified?.net??priceDiff(c,pc))+'<br><small class="quoteUnit">'+(verified?.feed??cycle.unit)+'</small>'+percent(diff);
   const prefix=chart.cycle==='day'?'':cycle.unit;
@@ -775,7 +798,11 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     if(req!==requestNo)return;
     const ledger=entry.ledger,available=ledger?.through>=base.last;
     t=recoverQuote(t,entry);
-    if(t.quoteGap&&!$('dropdown').hidden)renderResults(false);
+    if(t.officialMove&&!view.matchesOfficial?.(t,entry.reply.rows,ledger)){
+      delete t.officialMove;
+      drawList();
+      if(!$('dropdown').hidden)renderResults(false);
+    }else if(t.quoteGap&&!$('dropdown').hidden)renderResults(false);
     const canPreview=!!t.previewRow&&(isIndex(t)||chart.cycle==='day');
     const preview=canPreview&&(isIndex(t)||hidePreview!==id);
     const shown=preview?t:base;
@@ -1267,6 +1294,11 @@ async function refreshCatalog(initial=false,options,update){
          t.first!=null&&(!catalogDay(t.first)||t.first>t.last))throw Error('行情目录记录无效');
       t.pct=change(t.close,t.prev);
       if(basis&&!isIndex(t))catalogQuote(t,basis.quotes[t.id],builtMode);
+      delete t.officialMove;
+      if(!preview&&basis?.officialMoves?.[t.id]){
+        const move=view.officialMove?.(t,basis,payload);
+        if(move)t.officialMove=move;
+      }
       const display=project(t);
       if(preview?.rows[t.id]&&!isIndex(t)&&t.last===preview.baseDay&&t.quoteDay!==t.last)display.retryPreview=project;
       if(display.previewMove?.feed==='源价')sourceMoves++;
@@ -1289,7 +1321,7 @@ async function refreshCatalog(initial=false,options,update){
     minutes?.reset(payload.marketHours,catalogVersion,catalogRevision);
     window.dispatchEvent(new CustomEvent('market-changing'));
     const prior=byId.get(selected),priorStock=prior&&!isIndex(prior);
-    byId.clear();cache.clear();missingStocks.clear();
+    byId.clear();cache.clear();missingStocks.clear();noTradeSessions.clear();
     screenLists.clear();
     if(previewDay!==(preview?.day||''))hidePreview='';
     previewDay=preview?.day||'';
@@ -1428,6 +1460,7 @@ async function applyMarketUpdate(u,live,options){
     drawList();
     if(!$('dropdown').hidden)renderResults(false);
     if(chart.item?.id===selected&&!$('photo').disabled)drawQuote(chart.item);
+    window.dispatchEvent(new CustomEvent('daily-receipts'));
   }
   if(changed){
     // Retire stale results immediately, even if the catalog download fails.

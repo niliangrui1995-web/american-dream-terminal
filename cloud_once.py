@@ -31,6 +31,7 @@ from daily_update import DailyUpdater, calendar, checkpoints, recheck_absences
 import gap_reasons
 from intraday import schedule as market_hours
 import market_cap
+import official_moves
 from market_paths import DATA, ROOT
 from market_sessions import DELAY
 from market_snapshot import Snapshot, encode
@@ -159,6 +160,7 @@ def display(snapshot, pricing, update, screen):
             or quotes.get("priorRevision", "") != getattr(snapshot, "prior_revision", "")
             or caps["version"] != snapshot.version or pricing.error):
         raise ValueError("复权或市值数据版本不一致")
+    quotes = official_moves.display(snapshot, pricing, update, quotes)
     # Ship long series on demand with the issue's action ledger. Keep the
     # verified result on disk unchanged, including its full digest.
     public = report

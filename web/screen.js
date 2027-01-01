@@ -718,14 +718,17 @@
       chart.item?.id===selected&&chart.item.securityId===t.securityId&&chart.hasPriorCloseOnly?.(pair[0]);
     const later=t&&(window.quoteView?.laterGap??window.quoteView?.laterPrior)?.(t,window.asof);
     const p=t&&typeof isolatedClose==='function'&&isolatedClose(t);
-    const session=t&&typeof previewSession==='function'&&previewSession(t);
+    const session=t&&(typeof dailySession==='function'?dailySession(t):
+      typeof previewSession==='function'&&previewSession(t));
     const detail=p&&typeof isolatedNote==='function'&&isolatedNote(p);
     const single=p?'<p>'+esc(p.day)+(p.move?' · 独立收盘 ':' · 仅收盘 ')+price(p.close)+
       (p.move?'<br>'+esc(p.move.note):' · 暂不比较涨跌')+
       (detail?'<br>'+esc(detail):'')+'</p>':session?'<p>'+esc(session.title)+'</p>':'';
     const label=later&&window.quoteView?.missingDay?.(t,later)?'末次日线 ':p||session?'末次成交 ':'最近成交 ';
     // The preview has its own comparison evidence. Its official pair fields stay empty.
-    const comparison=t?.previewRow&&pair?.[0]&&!prior?
+    const comparison=t?.officialMove&&!prior&&!later&&!session&&!p&&t.officialMove.day===window.asof?
+      '<p>独立前收 · '+esc(t.officialMove.note)+'</p>':
+      t?.previewRow&&pair?.[0]&&!prior?
       '<p>收盘预览 '+esc(pair[0])+' · 源行情收盘 '+price(pair[1])+'<br>'+esc(t.previewMove?.note||'暂不比较涨跌')+'</p>':
       pair&&pair[0]?'<p>'+(p||session?(prior?'历史':'正式行情'):'')+(prior?
       '源行情记录 '+esc(pair[0])+'<br>CTA 仅有前收，不能当作当日成交价':
@@ -762,6 +765,7 @@
     else renderActions();
   }
   window.addEventListener('cta-prior-close',refreshActions);
+  window.addEventListener('daily-receipts',refreshActions);
   window.addEventListener('market-ready',refreshActions);
   for(const el of [dialog,actionDialog]){
     el.querySelector('[data-dismiss]').onclick=()=>el.close();
