@@ -156,8 +156,12 @@ def _agrees(quotes, day, key, sid, price, volume, *, price_only=False):
     quote = quotes[key[2:]]
     try:
         if price_only and key not in cta_review.WI and isinstance(quote, dict):
-            if quote.get("securityId") and quote["securityId"] != sid:
-                return True
+            if "securityId" in quote:
+                owner = quote["securityId"]
+                if not isinstance(owner, str) or not owner.strip() or owner != owner.strip():
+                    return False
+                if owner != sid:
+                    return True
             return valid_print(quote, day) and quote["volume"] > 0 and quote["price"] == price
         return (valid_print(quote, day) and quote.get("securityId") == sid
                 and not quality(quote, price, volume, day)

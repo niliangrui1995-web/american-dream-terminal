@@ -16,7 +16,7 @@ import market_cap
 from corporate_actions import Actions
 from price_basis import checked_plan
 from point_in_time import check_membership, sid_of, unrepresented
-from screen_data import HOME, read_json, save_json, stocks
+from screen_data import HOME, closing_reference, read_closing_archive, read_json, save_json, stocks
 from screen_publication import CSV_RUN, csv_header
 from screen_inputs import (ALL_FIELDS, ENDPOINT, FIELDS, INPUT, MIN_MARKET_CAP_USD, PERIODS, RANK_FIELDS,
                            adjusted_prices, calendar_index,
@@ -150,8 +150,9 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     rows = {r["symbol"]: r for r in report["rows"]}
     check(len(rows) == len(pool) == len(report["rows"]) and set(rows) == set(pool), "股票池不一致")
     check(Counter(r["status"] for r in rows.values()) == report["counts"], "状态计数不一致")
+    archive = read_closing_archive(root / "closing_quotes" / (day + ".json"))
     quotes = volume_review.confirmed_quotes(snapshot, day,
-                                           read_json(root / "closing_quotes" / (day + ".json"), {}))
+                                           {s: r for s, r in archive.items() if closing_reference(r, day)})
     book = Actions(root)
     x = market_rows(snapshot, pool, source)
     cuts = validate_rows(x, len(pool))

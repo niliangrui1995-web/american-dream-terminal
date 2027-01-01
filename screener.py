@@ -627,8 +627,10 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
         # Reuse the existing batch even for ADS and issues without a first
         # candle. They still need dated trade evidence for daily recovery.
         listings = stock_listings(snapshot, root, include_pending=True) if batches else pool
+        withheld = {}
         quotes = sync_closing_quotes(root, day, listings, feeds, progress, batches,
-                                     recheck=recheck & pool.keys(), snapshot=snapshot, retry_state=retry_state)
+                                     recheck=recheck & pool.keys(), snapshot=snapshot, retry_state=retry_state,
+                                     withheld=withheld)
         quotes = volume_review.confirmed_quotes(snapshot, day, quotes)
         actions = Actions(root)
         if actions.through < day:
@@ -638,7 +640,9 @@ def execute(snapshot, *, root=HOME, source=INPUT, online=True, retry=False, batc
             cached = (manifest is None and set(actions.info.get("files", ())) == set(EVENT_FILES)
                       and set(actions.info.get("hashes", ())) == set(EVENT_FILES))
             if online and actions.through and (cached or manifest and manifest == actions.info):
-                raise ActionsPending(day, actions.through, quotes)
+                # A damaged print may still veto its own preview. Preserve
+                # the same view that an offline replay sees in the archive.
+                raise ActionsPending(day, actions.through, withheld | quotes if withheld else quotes)
             raise ValueError("公司行动清单尚未覆盖 " + day + "，等待数据源发布")
     finally:
         if feeds:

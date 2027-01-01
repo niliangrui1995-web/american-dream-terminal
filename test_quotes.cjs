@@ -253,6 +253,38 @@ test('仅同一股、确已生效且尚未纳入正式账本的事项显示待�
   assert.equal(view.adjustmentNote(view.closingItem({...stock,id:'i:X'},noBar)),'');
 });
 
+test('同一证券身份反证不显示独立收盘或待复权，也不恢复合股日涨跌',()=>{
+  const {stock,packet}=closePreview({prior:10,close:11}),{id,securityId:sid}=stock,{day,baseDay}=packet;
+  const original=JSON.stringify(stock);
+  const read=(coverage,kind,extra={})=>view.closingItem(stock,{...packet,coverage,
+    pendingAdjustments:{[id]:[sid,[[day,kind]]]},...extra});
+  const single={rows:{},isolatedCloses:{[id]:[sid,day,11,'tencent_close']}};
+  const raw={sourceMoves:{[id]:[sid,baseDay,10,day,11]}};
+  const nasdaq={moves:{[id]:[sid,10,10,11,1,10,1]}};
+  for(const coverage of [{identityHolds:[id]},{gapReasons:{identity:[id]}},{day:baseDay},{review:{day:baseDay}}]){
+    assert.equal(read(coverage,'cash',single),stock);
+    const absent=read(coverage,'split',single);
+    assert.equal(absent.isolatedClose,undefined);
+    assert.equal(view.adjustmentNote(absent),'');
+    assert.equal(absent.pair,stock.pair);
+    for(const move of [nasdaq,raw]){
+      const shown=read(coverage,'split',move);
+      assert.equal(shown.confirmed,stock);
+      assert.equal(shown.close,11);
+      assert.equal(shown.pct,null);
+      assert.equal(shown.previewMove,null);
+      assert.doesNotMatch(view.title(shown,'source'),/待复权|源价涨跌|Nasdaq/);
+    }
+  }
+  for(const coverage of [undefined,{identityHolds:['s:OTHER']},{gapReasons:{identity:[],unavailable:[id]}},
+      {review:{conflicts:[id]}}]){
+    assert.equal(read(coverage,'cash',single).isolatedClose.close,11);
+    assert.match(view.adjustmentNote(read(coverage,'split')),/拆合股待复权/);
+    assert.equal(read(coverage,'cash',raw).pct,10);
+  }
+  assert.equal(JSON.stringify(stock),original);
+});
+
 test('源价涨跌只取两根实际相邻收盘，核实过的 Nasdaq 记录优先，反证不被替换',()=>{
   for(const [prior,close,expected] of [[10,11,10],[10,10,0],[10,9,-10],[.001,.0011,10]]){
     const {stock,packet}=closePreview({prior,close}),id=stock.id;
@@ -495,7 +527,7 @@ test('相邻两个独立收盘价只影响报价，不改变历史日线和累�
   assert.equal(read(actions(p.day,'split')).isolatedClose.move,undefined);
   assert.equal(read(actions(p.day,'cash')).isolatedClose.move.reference,11);
   assert.equal(read(actions(last,'split')).isolatedClose.move.reference,11);
-  assert.equal(read({coverage:{identityHolds:[id]}}).isolatedClose.move,undefined);
+  assert.equal(read({coverage:{identityHolds:[id]}}),t);
   assert.equal(read({coverage:{haltedSymbols:[id]}}).isolatedClose,undefined);
   assert.equal(read({coverage:{emptySymbols:[id]}}).isolatedClose,undefined);
   assert.equal(read({isolatedCloses:undefined}),t);

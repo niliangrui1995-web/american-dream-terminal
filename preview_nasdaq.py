@@ -15,6 +15,7 @@ from market_sessions import calendar
 import preview_precision
 import preview_source
 import preview_trail
+import screen_data
 import security_master as ids
 
 
@@ -41,10 +42,9 @@ def _quotes(payload, day):
     return quotes
 
 
-def _verified(snapshot, day, base):
-    folder = market_cap.cache_path(snapshot, day).parent
+def _verified(snapshot, day, base, folder):
     if not (folder / "source.json").is_file():
-        return {}, None
+        return None
     raw = (folder / "source.json").read_bytes()
     batch = json.loads(raw, object_pairs_hook=unique_fields)
     # Direct downloads omit the revisions. A pending batch promoted after
@@ -55,15 +55,15 @@ def _verified(snapshot, day, base):
     if (batch.get("verified") is not True or batch.get("transport", "direct") not in ("worker", "direct")
             or batch.get("identityRevision", identity) != identity
             or type(cutoff) is not int or not 0 <= cutoff <= revision):
-        return {}, None
+        return None
     record = market_cap._source_record(folder, day, raw=raw)
     if not record:
-        return {}, None
+        return None
     payload, stamp = record
     captured = datetime.fromisoformat(stamp)
     if captured > market_cap._now() or list(calendar(base, captured)[0]) != [base, day]:
-        return {}, None
-    return _quotes(payload, day), captured.timestamp()
+        return None
+    return batch, _quotes(payload, day), captured.timestamp()
 
 
 def _listing(snapshot, key, day, base, sid, name, *, price_only=False):
@@ -97,6 +97,10 @@ class Batch:
     captured: float | None
     pending: dict
     pending_at: float | None
+    retained: tuple = ()
+
+    def observations(self):
+        return ((self.verified, self.captured), (self.pending, self.pending_at), *self.retained)
 
     def eligible(self):
         # An unapproved response can veto a provider return but never supply one.
@@ -107,26 +111,67 @@ class Batch:
                 (row and self.pending[key] and all(row.get(f) == self.pending[key].get(f) for f in keys))}
 
 
-def read_batch(snapshot, day, base):
-    """One immutable reading for the provider returns and the local price checks."""
+def _observed(snapshot, day, base, *, pending, remember):
+    """A retained response may contradict a comparison, but never supply it."""
+    folder = market_cap.cache_path(snapshot, day).parent
+    saved = folder / "preview-evidence"
+    name = "pending-volume.json" if pending else "source.json"
+    for location in (folder, saved):
+        retained = location == saved
+        try:
+            if pending:
+                result = market_cap._pending_batch(location, day, snapshot.issue_stamp,
+                                                   getattr(snapshot, "volume_revision", 0) + 1)
+                if not result:
+                    continue
+                batch, raw = result
+                stamp = datetime.fromisoformat(batch["captured"])
+                if list(calendar(base, stamp)[0]) != [base, day]:
+                    continue
+                quotes, captured = _quotes(raw, day), stamp.timestamp()
+            else:
+                result = _verified(snapshot, day, base, location)
+                if not result:
+                    continue
+                batch, quotes, captured = result
+            if retained:
+                receipt = batch.pop("previewDigest", None)
+                if (batch.get("identityRevision") != str(snapshot.issue_stamp)
+                        or receipt != close_review.evidence_digest(batch)):
+                    continue
+        except _ERRORS:
+            continue
+        if remember and not retained:
+            # Keep one copy per role in the private rotating cache. A malformed
+            # response must not displace it or prevent publication of other rows.
+            try:
+                record = {field: batch[field] for field in
+                          ("day", "captured", "verified", "transport", "payload", "sha256", "volumeRevision")
+                          if field in batch}
+                record["identityRevision"] = str(snapshot.issue_stamp)
+                record["previewDigest"] = close_review.evidence_digest(record)
+                path = saved / name
+                encoded = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+                if not path.is_file() or path.read_bytes() != encoded:
+                    screen_data.atomic(path, encoded)
+            except _ERRORS as exc:
+                logging.getLogger("daily").warning("预览收盘凭据暂未留存 (%s)", type(exc).__name__)
+        return quotes, captured, retained
+    return {}, None, False
+
+
+def read_batch(snapshot, day, base, *, remember=False):
+    """Only live, authenticated bytes can grant a return or establish a print."""
     try:
-        quotes, captured = _verified(snapshot, day, base)
+        verified, stamp, retained = _observed(snapshot, day, base, pending=False, remember=remember)
+        pending, when, _ = _observed(snapshot, day, base, pending=True, remember=remember)
     except _ERRORS:
-        quotes, captured = {}, None
-    # Check pending evidence even if the main cache has rolled to a different
-    # date or did not contain this particular stock.
-    try:
-        folder = market_cap.cache_path(snapshot, day).parent
-        pending = market_cap._pending_batch(folder, day, snapshot.issue_stamp,
-                                            getattr(snapshot, "volume_revision", 0) + 1)
-        if pending:
-            stamp = datetime.fromisoformat(pending[0]["captured"])
-            if ((captured is None or stamp.timestamp() >= captured)
-                    and list(calendar(base, stamp)[0]) == [base, day]):
-                return Batch(quotes, captured, _quotes(pending[1], day), stamp.timestamp())
-    except _ERRORS:
-        pass
-    return Batch(quotes, captured, {}, None)
+        return Batch({}, None, {}, None)
+    if stamp is not None and when is not None and when < stamp:
+        pending, when = {}, None
+    if retained:
+        return Batch({}, None, pending, when, ((verified, stamp),))
+    return Batch(verified, stamp, pending, when)
 
 
 def checked_change(quote, close, volume):

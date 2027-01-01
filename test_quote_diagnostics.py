@@ -2,7 +2,7 @@
 
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import requests
 
@@ -12,9 +12,10 @@ import session_evidence
 from daily_update import metadata
 from market_sessions import session_close
 from test_close_sequence import quote
+import test_daily_recovery as recovery
 import test_feed_budget as budget
 import test_quote_labels as labels
-from test_updates import NEXT
+from test_updates import NEXT, make_bar
 
 
 class QuoteDiagnostics(unittest.TestCase):
@@ -66,6 +67,55 @@ class QuoteDiagnostics(unittest.TestCase):
         self.assertEqual([(p["http"], p["kind"]) for p in saved["failures"]],
                          [(200, "html"), (200, "envelope")])
         self.assertEqual(f.plan().checked["s:Q0150", "quote"][0], "absent")
+
+
+class DailyDiagnostics(unittest.TestCase):
+    def setUp(self):
+        self.f = f = recovery.RecoveryTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        self.sid = f.job.identities[f.key].sid
+        f.feed.kline = Mock(return_value=[make_bar(f.key, NEXT)])
+        f.plan().record([f.key], "quote", "absent", 0)
+
+    def compare(self, **changes):
+        f = self.f
+        f.write_close(**changes)
+        plan = f.plan(checkpoint=True)
+        plan.missing = {f.key}
+        plan.stock_history(f.feed, NEXT)
+        return f.plan().checked
+
+    def test_repeated_daily_differences_are_private_and_clear_with_a_real_bar(self):
+        key = self.f.key
+        first = self.compare(volume=32)
+        self.assertEqual(first[key, "daily"][0], "mismatch")
+        self.assertEqual(json.loads(first[key, "daily_difference"][0]), [self.sid, ["volume"]])
+        later = self.compare(price=10.5)
+        data = later[key, "daily_difference"][0]
+        self.assertEqual(json.loads(data), [self.sid, ["close", "volume"]])
+        self.assertEqual(session_evidence.daily_differences(data, "other"), set())
+        self.assertFalse(session_evidence.quote_differences(data, self.sid))
+        self.assertIn(key, self.f.job.gaps(self.f.db, NEXT))
+        self.assertNotIn((key, "daily_difference"), self.compare())
+        self.assertNotIn(key, self.f.job.gaps(self.f.db, NEXT))
+
+    def test_a_legacy_dispute_cannot_turn_into_a_volume_only_diagnosis(self):
+        f = self.f
+        f.plan().record([f.key], "daily", "mismatch", 0)
+        for raw in (None, ["retired", ["close"]], [self.sid, ["archive_close"]], [self.sid, [{}]]):
+            with self.subTest(raw=raw), f.db:
+                f.db.execute("UPDATE checked SET result=? WHERE source='daily_difference'", (json.dumps(raw),))
+                saved = self.compare(volume=100)
+                self.assertEqual(json.loads(saved[f.key, "daily_difference"][0]),
+                                 [self.sid, ["unclassified", "volume"]])
+
+    def test_ranges_and_incomplete_observations_have_distinct_fields(self):
+        bar = make_bar(self.f.key, NEXT)
+        compare = session_evidence.compare_daily
+        self.assertEqual(compare(bar, None, None), set())
+        self.assertEqual(compare(bar, None, (10, 13, 8)), {"high", "low"})
+        self.assertEqual(compare(bar, dict(price=10.5, volume=12345), (9, 12, 9)), {"open", "close"})
 
 
 class PrintDiagnostics(unittest.TestCase):

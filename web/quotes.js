@@ -47,7 +47,7 @@ window.quoteView = (() => {
   }
   function adjustmentNote(t, day) {
     const events=t?.pendingAdjustments;
-    if(!events?.length)return '';
+    if(!events?.length||t.actionVetoOnly)return '';
     return events.filter(([d])=>!day||day===d)
       .map(([d,kind])=>d+' '+(kind==='split'?'拆合股':'现金分配')+'待复权').join(' · ');
   }
@@ -251,6 +251,16 @@ window.quoteView = (() => {
     // Old packets have only the individually authenticated 1-for-20 comparison.
     if(packet.pendingAdjustments===undefined&&shown.previewMove?.factor===20)
       events.push([packet.day,'split']);
+    if(!consistentIdentity(t.id,packet.coverage,packet.day)){
+      // Unresolved identity cannot support a close or an action label.
+      // Retain only the split veto used by minute and live comparisons.
+      if(events.some(([d,k])=>d===packet.day&&k==='split')){
+        if(shown!==t)clearMove(shown);
+        return {...shown,pendingAdjustments:[[packet.day,'split']],actionVetoOnly:true};
+      }
+      if(shown===t)return t;
+      events.length=0;
+    }
     if(t===shown){
       const isolatedClose=isolatedFor(t,packet);
       const sessionNote=isolatedClose?null:sessionNoteFor(t,packet);

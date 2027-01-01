@@ -61,6 +61,30 @@ def read_json(path, default=None):
     return json.loads(path.read_bytes()) if path.is_file() else default
 
 
+def _closing_decimal(text):
+    # Leave a damaged number visible as text. It cannot pass the numeric
+    # checks or break the next strict JSON write of unrelated securities.
+    value = float(text)
+    return value if isfinite(value) else text
+
+
+def read_closing_archive(path):
+    """Keep raw entries for individual vetoes. An invalid file cannot be replaced."""
+    try:
+        saved = json.loads(path.read_bytes(), parse_float=_closing_decimal, parse_constant=str)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(saved, dict):
+        raise ValueError(path.stem + " 收盘凭据格式错误")
+    return saved
+
+
+def save_closing_archive(path, records):
+    # An escaped, unpaired surrogate in an unusable legacy row must stay
+    # escaped when an unrelated symbol updates. Store no non-finite numbers.
+    atomic(path, json.dumps(records, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode())
+
+
 def stock_listings(snapshot, root=HOME, *, include_pending=False):
     """Listings eligible for quote checks, including US depositary securities."""
     # A verified fund filing is bound to this particular security name.
@@ -98,6 +122,8 @@ def market_close(day):
 
 def valid_print(record, day):
     """Only an authenticated listing may bind this dated close to a security."""
+    if not isinstance(record, dict):
+        return False
     try:
         stamp = datetime.strptime(record["time"], "%Y-%m-%d %H:%M:%S")
         return (record["source"] == "tencent_us" and record["asof"] == day
@@ -107,6 +133,17 @@ def valid_print(record, day):
                 and 0 < record["price"] < 2**53 and type(record["volume"]) is int and 0 <= record["volume"] < 2**53)
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
+
+
+def closing_reference(record, day):
+    """Allow dated legacy comparisons without promoting them to timed trades."""
+    if not isinstance(record, dict) or record.get("asof") != day:
+        return False
+    if "source" in record or "time" in record:
+        return valid_print(record, day)
+    price, volume = record.get("price"), record.get("volume")
+    return (type(price) in (int, float) and 0 < price < 2**53
+            and type(volume) is int and 0 <= volume < 2**53)
 
 
 def parse_closing_quotes(body, day, wanted, *, with_listing=False, with_english=False, conflicts=None):
@@ -155,7 +192,7 @@ def parse_closing_quotes(body, day, wanted, *, with_listing=False, with_english=
 
 
 def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, recheck=(), snapshot=None,
-                        retry_state=None):
+                        retry_state=None, withheld=None):
     """Reuse closing prints. Only request symbols with actual cross-source conflicts."""
     path = root / "closing_quotes" / (day + ".json")
     # Never resolve a vendor-code collision by whichever instrument came last.
@@ -202,8 +239,12 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
             record.pop("english")
             bound[symbol] = dict(record, securityId=sid)
         return bound
-    saved = read_json(path, {})
-    records = {s: r for s, r in saved.items() if r.get("asof") == day}
+    saved = read_closing_archive(path)
+    records = {s: r for s, r in saved.items() if closing_reference(r, day)}
+    # An unusable entry cannot supply a trade. Retain it across unrelated
+    # rewrites until a newly validated print for this symbol replaces it.
+    retained = {s: r for s, r in saved.items() if s not in records}
+    initial = records.copy()
     def merge(incoming):
         # Do not rewrite the first bound trade with an equal-time correction.
         # A positive print can supersede a zero, never the reverse.
@@ -227,8 +268,8 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
     bind_names = isinstance(names, dict)
     for body in batches:
         merge(parse_closing_quotes(body, day, mapping, with_listing=bind_names, with_english=bind_names))
-    if batches and records != saved:
-        save_json(path, records)
+    if batches and records != initial:
+        save_closing_archive(path, retained | records)
     todo = sorted(k for k, s in mapping.items() if s in recheck)
     if feeds:
         for start in range(0, len(todo), 75):
@@ -253,7 +294,9 @@ def sync_closing_quotes(root, day, names, feeds, progress, batches=(), *, rechec
                 prior = records.copy()
                 merge(incoming)
                 if records != prior:
-                    save_json(path, records)
+                    save_closing_archive(path, retained | records)
+    if withheld is not None:
+        withheld.update((s, r) for s, r in retained.items() if s not in records)
     return records
 
 

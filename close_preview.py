@@ -187,7 +187,7 @@ def _listing_changes(snapshot, days, prior):
 
 
 def build(snapshot, status, pending, before, now, *, moves=True, when_issued=True, book=None,
-          original_pricing=False, strict_anchor_volume=False):
+          original_pricing=False, strict_anchor_volume=False, remember_quotes=False):
     """No skipping missing sessions or silently advancing the adjusted market."""
     base, day = before.get("asof"), pending.day
     previous = before.get("closing", {})
@@ -257,7 +257,7 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
         coverage = gap_reasons.coverage(status)
         if coverage:
             packet["coverage"] = coverage
-        batch = preview_nasdaq.read_batch(snapshot, day, anchor)
+        batch = preview_nasdaq.read_batch(snapshot, day, anchor, remember=remember_quotes)
         try:
             precise = {}
             # Only a single-day comparison uses the frozen publication itself.

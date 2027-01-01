@@ -20,7 +20,7 @@ import market_cap
 from market_sessions import sessions
 import point_in_time as history
 from price_basis import held_days
-from screen_data import HOME, market_close, read_json, save_json
+from screen_data import HOME, closing_reference, market_close, read_closing_archive, read_json, save_json
 import security_master as identities
 import session_evidence
 import volume_review
@@ -320,16 +320,18 @@ def disputed_inputs(snapshot, root, pool, dates, x, t, cuts, *, prior_days=None)
         when = path.stem
         if when not in positions:
             continue
-        quotes = volume_review.confirmed_quotes(snapshot, when, read_json(path))
+        quotes = volume_review.confirmed_quotes(snapshot, when, read_closing_archive(path))
         for symbol, record in quotes.items():
             item = pool.get(symbol)
-            if not item or record.get("securityId") != history.sid_of(item) or when < item.get("issueStart", ""):
+            if (not item or not isinstance(record, dict) or record.get("securityId") != history.sid_of(item)
+                    or when < item.get("issueStart", "")):
                 continue
             index = locate(symbol, when)
             if index is None:
                 continue
             c, v = x["c"][index], x["v"][index]
-            if record.get("price") != c or record.get("volume") != v:
+            if ((record.get("price") != float(c) or record.get("volume") != float(v))
+                    and closing_reference(record, when)):
                 flags[index] |= quote_conflicts(record, c, v, when)
     # A zero contradicted by any positive print might be an entire missing
     # trading day. Preserve its slot so REF cannot skip across the dispute.

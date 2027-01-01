@@ -63,16 +63,22 @@ class BatchDeferred(Unavailable):
     """No request was sent after consecutive unusable replies in this pass."""
 
 
+class MarketCacheError(ValueError):
+    """The retained market file failed validation before any request."""
+
+
 def _retry_at(value):
     """Keep only a numeric lower bound from an upstream Retry-After header."""
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value or len(value) > 128:
         return 0
     try:
         if value.isascii() and value.isdigit():
-            return int(time.time()) + int(value) + 1
-        stamp = parsedate_to_datetime(value)
-        return int(stamp.timestamp()) if stamp.tzinfo else 0
-    except (TypeError, ValueError, OverflowError, OSError):
+            until = int(time.time()) + int(value) + 1
+        else:
+            stamp = parsedate_to_datetime(value)
+            until = int(stamp.timestamp()) if stamp.tzinfo else 0
+        return until if 0 < until < 253402300800 else 0
+    except (TypeError, ValueError, OverflowError, OSError, IndexError):
         return 0
 
 
@@ -778,7 +784,7 @@ class Feeds:
     # These three entry points use qt.gtimg.cn. The daily endpoint uses a
     # different host. Only an explicit Retry-After is shared across clients.
     _UPSTREAM = {"腾讯收盘": "quotes", "腾讯收盘复核": "quotes", "腾讯美股市值": "quotes",
-                 "腾讯日线": "daily"}
+                 "腾讯日线": "daily", "MarketParquet": "market"}
     _MARKER = b"AmericanDream Retry-After v1\n"
 
     def __init__(self, stop, cache):
@@ -862,7 +868,7 @@ class Feeds:
                             path.unlink(missing_ok=True)
             except OSError:
                 if until:
-                    LOG.warning("腾讯接口冷却时间未能保存，本轮仍遵守等待时间")
+                    LOG.warning("行情接口冷却时间未能保存，本轮仍遵守等待时间")
         self._until[group] = active if active > now else 0
         return self._until[group]
 
@@ -941,7 +947,9 @@ class Feeds:
                     value = res.headers.get("Retry-After")
                     self.retry_at = _retry_at(value.strip() if isinstance(value, str) else None)
                     if self.retry_at and name in self._UPSTREAM:
-                        self.retry_at = self._server_retry(name, self.retry_at)
+                        # Preserve the diagnostic time even when the HTTP
+                        # date has passed. Only a future deadline blocks I/O.
+                        self.retry_at = max(self.retry_at, self._server_retry(name, self.retry_at))
                 if res.status_code in (403, 429):
                     self.blocked.add(name)
                 if res.status_code in (304, 404, 416):
@@ -1019,10 +1027,13 @@ class Feeds:
         when = date.fromisoformat(day)
         mapping = _market_codes(keys)
         base = self.cache / (day + ".parquet")
-        initial = _market_digest(base)
-        original = _market_edition(base, when)
-        if not all(_market_trade(row) for row in original.values()):
-            raise ValueError("原市场日文件价量异常")
+        try:
+            initial = _market_digest(base)
+            original = _market_edition(base, when)
+            if not all(_market_trade(row) for row in original.values()):
+                raise ValueError("原市场日文件价量异常")
+        except ValueError as exc:
+            raise MarketCacheError(str(exc)) from exc
         data, _ = self.get("MarketParquet", MARKET_URL.format(day), limit=MARKET_LIMIT, delay=1.15)
         if not data or len(data) > MARKET_LIMIT or data[:4] != b"PAR1" or data[-4:] != b"PAR1":
             raise Unavailable("市场日文件补报不完整")

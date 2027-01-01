@@ -93,7 +93,7 @@ def _opposed(batch, entries, receipts, key, name, row):
                             {key: (float(close), int(current["volume"]))}, batch.captured, {},
                             {key: receipt}, lambda _: sid)):
                     return True
-    for quotes, captured in ((batch.verified, batch.captured), (batch.pending, batch.pending_at)):
+    for quotes, captured in batch.observations():
         if key not in quotes or captured is None or captured < since:
             continue
         quote = quotes[key]

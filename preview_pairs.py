@@ -37,7 +37,7 @@ def _dated_quotes(review, issue, batch):
     key = issue.ticker
     receipt = review.get("screenReceipts", {}).get(key)
     since = receipt["captured"] if receipt and receipt.get("securityId") == issue.sid else 0
-    for quotes, captured in ((batch.verified, batch.captured), (batch.pending, batch.pending_at)):
+    for quotes, captured in batch.observations():
         if key in quotes and captured is not None and captured >= since:
             quote = quotes[key]
             if preview_source._same(issue.name, quote):

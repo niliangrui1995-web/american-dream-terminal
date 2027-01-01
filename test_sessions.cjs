@@ -745,8 +745,8 @@ test('an identified split without a daily bar blocks only that issue and ex-date
   const [base,day,later]=model.calendar([29,30,31].map(d=>hours('2026-12-'+d)));
   const old={...t,last:base.day,quoteDay:base.day,close:.16,pair:[base.day,.16,.15,.15,'']};
   const rows=[[base.day,.16,.16,.16,.16,30]];
-  const missing=(id=t.id,sid=t.securityId,kind='split')=>view.closingItem(old,{
-    baseDay:base.day,day:day.day,rows:{},pendingAdjustments:{[id]:[sid,[[day.day,kind]]]}
+  const missing=(id=t.id,sid=t.securityId,kind='split',coverage)=>view.closingItem(old,{
+    baseDay:base.day,day:day.day,rows:{},coverage,pendingAdjustments:{[id]:[sid,[[day.day,kind]]]}
   });
   const stock=missing();
   assert.equal(stock.previewRow,undefined);
@@ -767,6 +767,9 @@ test('an identified split without a daily bar blocks only that issue and ex-date
     assert.equal(model.regularPrice(stock,day,out),null);
   }
   const normal=reply([[day.open,.17]],{regularTime:day.open,previous:.16},'yahoo',day.open+1);
+  const held=missing(t.id,t.securityId,'split',{identityHolds:[t.id]});
+  assert.equal(view.adjustmentNote(held),'');
+  assert.equal(decode(normal,held,day,rows).base.previous,null);
   for(const plain of [old,missing('s:OTHER'),missing(t.id,'prior-issue'),missing(t.id,t.securityId,'cash')])
     assert.equal(decode(normal,plain,day,rows).base.previous,.16);
   const settled={...stock,last:day.day,quoteDay:day.day,close:3.17,pair:[day.day,3.17,3.16,3.16,'']};

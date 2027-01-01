@@ -129,7 +129,7 @@ function priorQuote(t){
     title:t.name+' · '+t.last+' 末次收盘 · '+window.asof+' 暂无指数日线'};
   const day=t.quoteDay||t.last,later=(view.laterGap??view.laterPrior)?.(t,window.asof);
   const note=later?' · '+(view.gapText?.(t,later)??later+' CTA 仅有前收，缺少该日 K 线'):'';
-  const pending=t.pendingAdjustments?.length?' · '+view.adjustmentNote(t):'';
+  const action=view.adjustmentNote?.(t),pending=action?' · '+action:'';
   const p=isolatedClose(t);
   if(p){
     const mode=p.move?'独立收盘':'仅收盘';
@@ -369,7 +369,7 @@ function drawList(){
     const origin=quote?.label||quote?.sessionDate||(preview&&t.previewMove?.feed);
     const feed=origin?' data-feed="'+escapeHTML(origin)+'"':'';
     const stamp=quote?.stamp?' data-stamp="'+escapeHTML(quote.stamp)+'"':
-      !sessionRows.has(id)&&t.pendingAdjustments?.length?' data-stamp="待复权"':'';
+      !sessionRows.has(id)&&view.adjustmentNote?.(t)?' data-stamp="待复权"':'';
     const last=editing?'<span class="remove" data-pin="'+id+'" title="移出自选">'+icon('minus',16)+'</span>':'<span class="pill '+trend(row.pct)+'"'+feed+'>'+formatted+'</span>';
     const badge=tab==='screen'&&screenBadges.get(id);
     const code='<strong class="ellipsis">'+escapeHTML(t.symbol)+'</strong>';
@@ -415,7 +415,7 @@ function stampQuote(notice){
   const preview=chart.item?.previewRow&&day===chart.item.last;
   const prior=chart.hasPriorCloseOnly?.(day);
   const session=chart.cycle==='day'&&previewSession(chart.item);
-  const pending=preview&&chart.item.pendingAdjustments?.length;
+  const pending=preview&&view.adjustmentNote?.(chart.item);
   const status=barNotice||(prior?'源记录':session?'历史':pending?'待复权':preview?'预览':behind?'末次':'');
   const caption=quoteDate(day)+' '+(status||unit);
   stamp.dateTime=day;
@@ -778,12 +778,12 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     $('eventsOpen').disabled=false;
     $('previewBasis').hidden=!canPreview;
     $('basis').value=preview?'preview':mode;$('basis').disabled=!available;
-    const pendingActions=t.pendingAdjustments?.length;
+    const pendingActions=view.adjustmentNote?.(t);
     chart.actionThrough=!isIndex(t)&&ledger&&!available&&priceMode!=='source'?ledger.through||'':null;
     // Older ledgers did not distinguish informational notes from blocks.
     const blocked=!!(t.identityIssue||(ledger?.blocked??ledger?.issues)?.length);
     $('eventsOpen').classList.toggle('warn',!!pendingActions||blocked);
-    $('eventsOpen').setAttribute('aria-label',pendingActions?'除权记录，'+view.adjustmentNote(t):
+    $('eventsOpen').setAttribute('aria-label',pendingActions?'除权记录，'+pendingActions:
       blocked?'除权记录，含待核事项':ledger?.issues?.length?'除权记录，含备注':'除权记录');
     chart.actionWarning=isIndex(t)?'':preview?'收盘预览 · 源行情':t.identityIssue||(!available?'复权数据未就绪':
       rows.length&&rows.length<raw.length?'已隔离存疑区间 · 自 '+rows[0][0]+' 起':blocked?'含待核记录':'');

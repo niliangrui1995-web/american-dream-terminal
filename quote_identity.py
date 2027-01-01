@@ -4,7 +4,7 @@ import re
 
 from daily_sources import Unavailable, qq_code, quote_matches
 import market_cap
-from screen_data import parse_closing_quotes, read_json, save_json, valid_print
+from screen_data import parse_closing_quotes, read_closing_archive, save_closing_archive, valid_print
 import security_master as ids
 
 
@@ -20,8 +20,9 @@ def same_print(record, observed, issue):
 
 def migrate(snapshot, root, day, feeds=None):
     path = root / "closing_quotes" / (day + ".json")
-    saved = read_json(path, {})
-    legacy = {s: r for s, r in saved.items() if "securityId" not in r and valid_print(r, day)}
+    saved = read_closing_archive(path)
+    legacy = {s: r for s, r in saved.items()
+              if isinstance(r, dict) and "securityId" not in r and valid_print(r, day)}
     if not legacy:
         return 0
     before = ids.stamp(snapshot.dbfile)
@@ -64,9 +65,9 @@ def migrate(snapshot, root, day, feeds=None):
                 if same_print(legacy[symbol], observed, issue):
                     confirmed[symbol] = issue.sid
     if confirmed:
-        if before != ids.stamp(snapshot.dbfile) or read_json(path) != saved:
+        if before != ids.stamp(snapshot.dbfile) or read_closing_archive(path) != saved:
             raise ValueError("证券目录或收盘记录在迁移期间已变化，暂停写入")
         for symbol, sid in confirmed.items():
             saved[symbol]["securityId"] = sid
-        save_json(path, saved)
+        save_closing_archive(path, saved)
     return len(confirmed)

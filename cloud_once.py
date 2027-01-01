@@ -39,7 +39,7 @@ from price_basis import QuoteBasis, version as basis_version
 import preview_recheck
 import screener
 import screen_publication
-from screen_data import event_info, read_json, save_json
+from screen_data import event_info, read_closing_archive, read_json, save_json
 from screen_service import ScreenService, quote_retry_due
 import volume_review
 
@@ -439,7 +439,7 @@ def prior_keys(state):
 
 def _preview_quotes(root, snapshot, day):
     # Read the validated projection without migrating or refreshing the archive.
-    quotes = read_json(root / "closing_quotes" / (day + ".json"), {})
+    quotes = read_closing_archive(root / "closing_quotes" / (day + ".json"))
     return volume_review.confirmed_quotes(snapshot, day, quotes)
 
 
@@ -621,11 +621,12 @@ def publish_preview(sender, snapshot, status, pending, source, now):
         if any(saved.get(k) != v for k, v in pending.quotes.items()):
             raise ValueError("本轮收盘凭据与存档不一致")
         pending = screener.ActionsPending(pending.day, pending.through, saved)
-    def build(*, original_pricing=False, strict_anchor_volume=False):
+    def build(*, original_pricing=False, strict_anchor_volume=False, remember_quotes=False):
         return close_preview.build(snapshot, status, pending, before, now, book=book if book.through else None,
-                                   original_pricing=original_pricing, strict_anchor_volume=strict_anchor_volume)
+                                   original_pricing=original_pricing, strict_anchor_volume=strict_anchor_volume,
+                                   remember_quotes=remember_quotes)
 
-    preview, payload, review = build()
+    preview, payload, review = build(remember_quotes=not replay)
     if (replay and preview != active
             and not _same_original_moves(snapshot, root, preview, active, payload, status)
             and not (preview.get("trail") and preview["stocks"] != active.get("stocks")

@@ -229,7 +229,7 @@ def confirmed_empty(db, day, book):
 
 def dated_prints(root, day, book, keys):
     """The archive filename alone does not date the vendor's last transaction."""
-    records = screen_data.read_json(Path(root) / "closing_quotes" / (day + ".json"), {})
+    records = screen_data.read_closing_archive(Path(root) / "closing_quotes" / (day + ".json"))
     return {k: records[k[2:]] for k in keys if k.startswith("s:") and k in book and book[k].sid
             and not book[k].status and getattr(book[k], "start", "") <= day
             and getattr(book[k], "ticker", k) == k
@@ -287,16 +287,38 @@ def rejected_conflicts(raw, sid):
     return set()
 
 
-def quote_differences(raw, sid):
+def _differences(raw, sid, allowed):
     """Field-level evidence belongs only to its original security and day."""
     try:
         saved, fields = json.loads(raw)
-        allowed = {"archive_close", "archive_volume", "batch_close", "batch_volume", "unclassified"}
         if sid and saved == sid and isinstance(fields, list) and set(fields) <= allowed:
             return set(fields)
     except (TypeError, ValueError, RecursionError):
         pass
     return set()
+
+
+def quote_differences(raw, sid):
+    return _differences(raw, sid, {"archive_close", "archive_volume", "batch_close", "batch_volume", "unclassified"})
+
+
+def daily_differences(raw, sid):
+    """Diagnostic field names only. A receipt cannot authorize a price or trade."""
+    return _differences(raw, sid, {"open", "high", "low", "close", "volume", "unclassified"})
+
+
+def compare_daily(bar, trade, limits):
+    fields = set()
+    if trade:
+        if bar.close != trade["price"]:
+            fields.add("close")
+        if bar.volume != trade["volume"]:
+            fields.add("volume")
+    if limits is not None:
+        for field, value in zip(("open", "high", "low"), limits, strict=True):
+            if getattr(bar, field) != value:
+                fields.add(field)
+    return fields
 
 
 def unresolved_quotes(db, day, book):

@@ -1,5 +1,6 @@
 """Recheck a dated market file without changing the original comparison set."""
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
@@ -269,12 +270,108 @@ def later_prices(owner, db, day, last, stamp):
         return False
 
 
+@contextmanager
+def reserve(db, client, records):
+    """Persist before I/O. Only an explicit no-send can release the reservation."""
+    if client.batch_deferred("MarketParquet", None):
+        raise daily_sources.BatchDeferred("MarketParquet")
+    previous = {}
+    with db:
+        for name, value in records.items():
+            previous[name] = db.execute("SELECT value FROM metadata WHERE name=?", (name,)).fetchone()
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (name, value))
+    before = client.attempts
+    try:
+        yield
+    except (daily_sources.BatchDeferred, daily_sources.MarketCacheError, OSError) as exc:
+        # A sibling worker can receive Retry-After during request spacing.
+        # Never erase the first attempt when rolling back a deferred second.
+        if client.attempts == before:
+            with db:
+                for name, value in records.items():
+                    old = previous[name]
+                    if old:
+                        db.execute("UPDATE metadata SET value=? WHERE name=? AND value=?", (old[0], name, value))
+                    else:
+                        db.execute("DELETE FROM metadata WHERE name=? AND value=?", (name, value))
+            if not isinstance(exc, daily_sources.BatchDeferred):
+                # The original could not be read or validated locally.
+                raise daily_sources.BatchDeferred("MarketParquet") from exc
+        raise
+
+
+def historical_slot(db, day, close, stamp):
+    """A missing first file, never a replacement or another expansion."""
+    review = close_review.read(db, day)
+    retry = review.get("retry")
+    if (type(review.get("step")) is not int or review["step"] not in (3, 4) or review.get("market") != "waiting"
+            or type(retry) is not int or not (close + DELAY).timestamp() <= retry <= stamp):
+        return
+    # Expansion and price receipts attest to a previously installed file.
+    # A lost original cannot be replaced with a newly downloaded version.
+    if db.execute("SELECT 1 FROM metadata WHERE name IN (?,?,?)",
+                  ("market_expansion:" + day, "market_expansion_attempt:" + day,
+                   "preview_price_attempt:" + day)).fetchone():
+        return
+    mark = "historical_market:" + day
+    row = db.execute("SELECT value FROM metadata WHERE name=?", (mark,)).fetchone()
+    if not row:
+        return 0, retry, day, mark, review
+    last = json.loads(row[0], object_pairs_hook=daily_sources.unique_fields)
+    if (set(last) == {"at", "attempt"} and type(last["attempt"]) is int and last["attempt"] in (1, 2)
+            and type(last["at"]) is int and retry <= last["at"] <= stamp):
+        return last["attempt"], last["at"] + 3600, day, mark, review
+
+
+def historical_file(plan, client, latest, slot):
+    """Only fill missing rows. Do not certify a past screen or amend its review."""
+    owner, db = plan.owner, plan.db
+    attempts, due, day, mark, review = slot
+    # Recover a completed transfer after an interruption even if both
+    # reservations were already spent. A local read never makes a request.
+    name = day + ".parquet"
+    cached = ((client.cache / name).exists() or (owner.data_root / "ten_year/stocks/qa/volume" / name).exists())
+    if not cached and (attempts >= 2 or due > plan.stamp or client.failures.get("MarketParquet")):
+        return
+    identity = ids.stamp(owner.path)
+    dated, book = ids.directory(owner.path, day, exact=True)
+    if dated != day or not book:
+        return
+    aliases = Counter(k[2:].replace("$", ".") for k in book)
+    catalog = {k for k in book if aliases[k[2:].replace("$", ".")] == 1}
+    pending = (plan.missing & catalog & owner.universe["s"]) - _excluded(plan, book)
+    targets = {k for k in pending.difference(review.get("empty", ()), cta_review.WI)
+               if not ids.blocked(book, k, day) and not owner.blocked(k, day)
+               and owner.first_seen.get(k, "") <= day and k in owner.identities
+               and book[k].sid and book[k].sid == owner.identities[k].sid
+               and ids.same_market(book[k], owner.identities[k], day)}
+    if not targets:
+        return
+    # A broken local file is not authority to replace it or charge a download.
+    if cached:
+        refs = close_review.references(owner, client, day, catalog, download=False)
+    else:
+        attempts += 1
+        record = json.dumps(dict(at=plan.stamp, attempt=attempts))
+        with reserve(db, client, {mark: record}):
+            refs = client.stocks(day, catalog)
+    if not refs or identity != ids.stamp(owner.path) or close_review.read(db, day) != review:
+        return
+    rows = [row for row in refs if row.ticker in targets]
+    added = save_primary(plan, rows, latest, cached=True)
+    with db:
+        db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)",
+                   (mark, json.dumps(dict(at=plan.stamp, attempt=attempts, cached=True))))
+    LOG.info("%s 历史市场日文件已核对，补入 %d 条", day, added)
+
+
 def due(owner, db, client, day, review, stamp):
     """One final check and at most one later opportunity on an existing run."""
     if (not isinstance(client, daily_sources.Feeds) or day <= owner.baseline["s"]
             or owner.identity_day != day or owner.identity_missing or owner.directory_error
             or review.get("step", 0) < 3 or review.get("market") != "ready"
-            or not (client.cache / (day + ".parquet")).is_file()):
+            or not (client.cache / (day + ".parquet")).is_file()
+            or client.batch_deferred("MarketParquet", None)):
         return 0
     # Older archives used the receipt itself to remember the latest attempt.
     try:
@@ -304,13 +401,12 @@ def supplement(plan, client, review, attempt):
     record = dict(at=plan.stamp, attempt=attempt)
     # Spend the retry before doing I/O. A timeout or interrupted write cannot
     # erase the last complete edition or give it a later verification time.
-    with db:
-        db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)",
-                   ("market_expansion_attempt:" + day, json.dumps(record, sort_keys=True)))
+    reservation = {"market_expansion_attempt:" + day: json.dumps(record, sort_keys=True)}
     identity = ids.stamp(owner.path)
     try:
         universe = owner.universe["s"] | book.keys()
-        base, expanded, rows = client.market_expansion(day, universe)
+        with reserve(db, client, reservation):
+            base, expanded, rows = client.market_expansion(day, universe)
         if not rows:
             return  # The retry was spent. An empty batch cannot erase a dated observation.
         previous = _receipt(db, day) if attempt == 2 else {}

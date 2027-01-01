@@ -239,6 +239,16 @@ class SessionPlan:
                     raw = self.checked.get((k, "quote_difference"), ("",))[0]
                     fields.update(session_evidence.quote_differences(raw, item.sid) or {"unclassified"})
                 details.append((day, k, "quote_difference", json.dumps([item.sid, sorted(fields)]), 0))
+        if source == "daily" and result == "mismatch" and differences:
+            for day, k, _, _, _ in receipts:
+                issue = self.owner.identities.get(k)
+                if not issue or not issue.sid or not differences.get(k):
+                    continue
+                fields = set(differences[k])
+                if self.checked.get((k, "daily"), ("",))[0] == "mismatch":
+                    raw = self.checked.get((k, "daily_difference"), ("",))[0]
+                    fields.update(session_evidence.daily_differences(raw, issue.sid) or {"unclassified"})
+                details.append((day, k, "daily_difference", json.dumps([issue.sid, sorted(fields)]), 0))
         with self.db:
             self.db.executemany(
                 "INSERT OR REPLACE INTO checked VALUES(?,?,?,?,?)",
@@ -368,7 +378,7 @@ class SessionPlan:
                     download=request_file and self.day > self.owner.baseline["s"])
                 if self.references:
                     market_recovery.save_primary(self, self.references, latest, cached=cached)
-            except ISSUES as exc:
+            except ISSUES + (OSError,) as exc:
                 self.failed("市场日文件", exc)
         if self.day != latest:
             return
@@ -604,10 +614,8 @@ class SessionPlan:
                     self.record([key], "daily", "invalid", DAILY_BACKOFF)
                 elif not rows or rows[0].volume == 0:
                     self.record([key], "daily", "absent", DAILY_BACKOFF if self.age < 10 * 3600 else 7 * 86400)
-                elif ((key in prints and (rows[0].close != prints[key]["price"]
-                                          or rows[0].volume != prints[key]["volume"]))
-                      or (key in daily_ranges and (rows[0].open, rows[0].high, rows[0].low) != daily_ranges[key])):
-                    self.record([key], "daily", "mismatch", DAILY_BACKOFF)
+                elif fields := session_evidence.compare_daily(rows[0], prints.get(key), daily_ranges.get(key)):
+                    self.record([key], "daily", "mismatch", DAILY_BACKOFF, differences={key: fields})
                 elif key in historical:
                     pending_rows[key] = rows[0]
                 else:
@@ -1156,6 +1164,7 @@ class DailyUpdater:
                         self.show(message="正在核对指数发布情况")
                         index_files(index_plans, client, db, latest)
                         self.refresh(True)
+                    self.retry_market(db, client, schedule, latest, now, runs, plans)
                     for p in plans:
                         self.show(message=f"{p.day} · 核对缺失的个股日线")
                         p.stock_history(client, latest)
@@ -1239,6 +1248,43 @@ class DailyUpdater:
                 continue
             checks[key] = trade, prior
         return checks
+
+    def retry_market(self, db, client, schedule, latest, now, runs, plans):
+        """One overdue historical market file per existing run, after the latest session."""
+        if (not latest or not isinstance(client, Feeds) or not self.full_directory
+                or self.identity_day != latest or self.identity_missing or self.directory_error):
+            return
+        stamp = int(now.timestamp())
+        oldest = recovery_start(stamp)
+        pending = []
+        # Avoid decoding every full-market review on each individual fallback tick.
+        waiting = db.execute("SELECT name FROM metadata WHERE name>=? AND name<? AND instr(value,'waiting')",
+                             ("close:" + oldest, "close:" + latest))
+        for name, in waiting:
+            day = name.removeprefix("close:")
+            if day not in runs or day not in schedule or day <= self.baseline["s"]:
+                continue
+            try:
+                slot = market_recovery.historical_slot(db, day, schedule[day], stamp)
+            except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+                LOG.warning("%s 历史市场文件补查回执不可读，保留原核验", day)
+            else:
+                if slot:
+                    pending.append(slot)
+        active = {p.day: p for p in plans}
+        for slot in sorted(pending):
+            day = slot[2]
+            before = client.attempts
+            try:
+                plan = active.get(day) or SessionPlan(self, db, day, schedule[day], now, runs[day])
+                if plan.missing & self.universe["s"]:
+                    market_recovery.historical_file(plan, client, latest, slot)
+            except BatchDeferred:
+                continue
+            except ISSUES + (OSError, AttributeError, RecursionError) as exc:
+                LOG.warning("%s 历史市场日文件暂不可用 (%s)，保留原核验", day, type(exc).__name__)
+            if client.attempts > before:
+                return
 
     def retry_daily(self, db, client, schedule, latest, now, next_close):
         """A stopped full-session sweep need not abandon a dated, positive closing print."""

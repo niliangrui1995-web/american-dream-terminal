@@ -11,6 +11,7 @@ import duckdb
 import close_review
 import daily_sources as sources
 import daily_store as store
+import market_recovery
 import preview_nasdaq
 import preview_precision
 import security_master as ids
@@ -109,7 +110,7 @@ def _probe(db, snapshot, anchor, day, stamp, client):
             "market_expansion:" + anchor, "market_expansion_attempt:" + anchor)).fetchone():
         return
     plan = _next_attempt(db, anchor, day, stamp)
-    if not plan:
+    if not plan or client.batch_deferred("MarketParquet", None):
         return
     prior, review = (close_review.read(db, d) for d in (anchor, day))
     if (prior.get("market") != "ready" or prior.get("step") not in (3, 4)
@@ -132,11 +133,12 @@ def _probe(db, snapshot, anchor, day, stamp, client):
         return
     # Persist the reservation before I/O, including a timeout or restart.
     # Keep the timestamp format used to replay accepted older previews.
-    with db:
-        db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (mark, str(stamp)))
-        _save_attempt(db, day, plan)
+    reservation = {mark: str(stamp), "preview_price_result:" + day: json.dumps(plan, sort_keys=True)}
     try:
-        base, expanded, extra = client.market_expansion(anchor, targets)
+        with market_recovery.reserve(db, client, reservation):
+            base, expanded, extra = client.market_expansion(anchor, targets)
+    except sources.BatchDeferred:
+        return
     except _SKIP as exc:
         plan["result"] = "unavailable" if isinstance(exc, sources.Unavailable) else "invalid"
         if client.retry_at:

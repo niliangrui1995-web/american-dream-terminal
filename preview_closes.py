@@ -104,7 +104,7 @@ def _nasdaq(bar, issue, receipt, dispute, batch, *, original_pricing=False):
                    or dispute is not None and receipt.get("quote") == close_review.evidence_digest(dispute))
     # The feed can contradict this sale, never provide it. Net change and
     # percentage concern a different session and have no role in this check.
-    for quotes, captured in ((batch.verified, batch.captured), (batch.pending, batch.pending_at)):
+    for quotes, captured in batch.observations():
         if key not in quotes or captured is None or captured < since:
             continue
         quote = quotes[key]
