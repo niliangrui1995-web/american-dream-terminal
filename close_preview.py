@@ -1,8 +1,10 @@
 """Verified unadjusted sessions over a frozen, authenticated market publication."""
 from decimal import Decimal, ROUND_HALF_UP
+from functools import partial
 import logging
 import re
 import sqlite3
+from typing import NamedTuple
 
 import duckdb
 
@@ -28,7 +30,7 @@ from screen_inputs import quality
 import security_master as ids
 
 
-def _when_issued(db, snapshot, prior, base, version, day, review):
+def _when_issued(db, snapshot, prior, base, version, day, review, inputs):
     # Both sessions must have an approved receipt for this exact listing.
     if review.get("step") not in (3, 4):
         return set()
@@ -42,7 +44,7 @@ def _when_issued(db, snapshot, prior, base, version, day, review):
             if confirmed(key, day, snapshot.version, review, snapshot.issues[key])}
     if not keys:
         return set()
-    anchor = close_review.read(db, base)
+    anchor = inputs.review(base, db)
     if anchor.get("step") not in (3, 4):
         return set()
     keys.difference_update(close_review.conflicts(anchor, book=prior), anchor.get("empty", ()))
@@ -99,7 +101,7 @@ def _row(snapshot, bar, prior, base, quotes, when_issued):
             bar.open, bar.high, bar.low, bar.close, volume, bar.source]
 
 
-def _split(snapshot, day, base, key, row, review, comparison):
+def _split(snapshot, day, base, key, row, review, comparison, *, inputs):
     """Check the dated exchange notice without importing an action into the ledger.
 
     https://www.nasdaqtrader.com/TraderNews.aspx?id=ECA2026-998
@@ -116,8 +118,8 @@ def _split(snapshot, day, base, key, row, review, comparison):
                 or key not in ids.reviewed_continuity(snapshot.dbfile, day).get(base, ())):
             return None
         cache = snapshot.dbfile.parent / "incoming"
-        previous, = market_file(cache / (base + ".parquet"), base, [key])
-        latest, = market_file(cache / (day + ".parquet"), day, [key])
+        previous, = market_file(cache / (base + ".parquet"), base, [key], read=inputs.market)
+        latest, = market_file(cache / (day + ".parquet"), day, [key], read=inputs.market)
         exact = Decimal(str(previous.close))
         if (not previous.volume or not float(previous.volume).is_integer()
                 or Decimal(str(row[3])) not in (exact, exact.quantize(Decimal(".01"), rounding=ROUND_HALF_UP))
@@ -141,7 +143,7 @@ def _dates(base, day, now, before):
     return days
 
 
-def _listing_changes(snapshot, days, prior):
+def _listing_changes(snapshot, days, prior, *, inputs=None):
     """Annotate a frozen catalog only after an effective, proven same-issue change."""
     rules = {r.ticker: r for r in CHANGES if r.effective in days[1:] and r.before != r.after
              and r.ticker in snapshot.issues and r.ticker in snapshot.items}
@@ -167,7 +169,7 @@ def _listing_changes(snapshot, days, prior):
             elif when == days[-2]:
                 book = prior
             else:
-                dated, book = ids.directory(snapshot.dbfile, when, exact=True)
+                dated, book = inputs.directory(when) if inputs else ids.directory(snapshot.dbfile, when, exact=True)
                 if dated != when:
                     return {}
             for key, rule in list(rules.items()):
@@ -190,10 +192,7 @@ def _listing_changes(snapshot, days, prior):
         return {}
 
 
-def build(snapshot, status, pending, before, now, *, moves=True, when_issued=True, book=None,
-          original_pricing=False, strict_anchor_volume=False, remember_quotes=False, pair_supplements=True,
-          legacy_cents=False):
-    """No skipping missing sessions or silently advancing the adjusted market."""
+def _window(snapshot, status, pending, before, now):
     base, day = before.get("asof"), pending.day
     previous = before.get("closing", {})
     previous_day = previous.get("day", day)
@@ -207,120 +206,190 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
             or (previous_day == day and previous.get("step", 0) > status["step"])
             or type(status["step"]) is not int or status["step"] not in range(1, 5)):
         raise ValueError("无法将收盘预览与正式行情匹配")
-    days = _dates(base, day, now, before)
-    anchor = days[-2]
-    prior_day, prior = ids.directory(snapshot.dbfile, anchor, exact=True)
-    review = close_review.current(snapshot, day)
+    return _dates(base, day, now, before), original
+
+
+class _Session(NamedTuple):
+    prior: dict
+    review: dict
+    qualified: set
+    today: dict
+    rows: dict
+
+
+def _session(db, inputs, days, before, pending, status, *, when_issued, keep_today):
+    """Bind source bars and optional isolated closes to the same review and issue directory."""
+    snapshot = inputs.snapshot
+    base, anchor, day = days[0], days[-2], days[-1]
+    prior_day, prior = inputs.directory(anchor)
+    review = inputs.review(day, db)
     if (prior_day != anchor or review.get("step") != status["step"]
-            or review.get("checked", 0) < previous.get("checked", 0)
+            or review.get("checked", 0) < before.get("closing", {}).get("checked", 0)
             or review.get("identity") != snapshot.issue_stamp):
         raise ValueError("预览缺少相邻交易日证券目录或当日核验记录")
     excluded = set(close_review.conflicts(review, items=snapshot.items)) | set(review.get("empty", ()))
     excluded.update(close_review.prior_only(review, items=snapshot.items))
     rows = {}
     today = {}
-    with store.connect(snapshot.dbfile) as db:
-        checked = db.execute("SELECT max(seq) FROM bars WHERE day=? AND ticker LIKE 's:%'", (day,)).fetchone()[0]
-        if checked != review.get("seq"):
-            raise ValueError("当日日线已变化，等待重新核验")
-        cutoff = before["version"] if anchor == base else snapshot.version
-        qualified = _when_issued(db, snapshot, prior, anchor, cutoff, day, review) if when_issued else ()
-        table = store.snapshot_bars(db, snapshot)
-        for row in db.execute(f"""SELECT ticker,day,open,high,low,close,volume,source, NOT EXISTS (
-                                  SELECT 1 FROM bars AS late WHERE late.ticker=b.ticker
-                                  AND late.day<=? AND late.seq>? AND late.seq<=?)
-                                FROM {table} AS b WHERE day=? AND seq>? AND seq<=? ORDER BY ticker""",
-                              (base, before["version"], snapshot.version, day, before["version"], snapshot.version)):
-            bar = store.DailyBar(*row[:-1])
-            if moves and book is not None and bar.ticker.startswith("s:"):
-                today[bar.ticker] = bar
-            if row[-1] and bar.ticker not in excluded:
-                record = _row(snapshot, bar, prior, anchor, pending.quotes, qualified)
-                if record:
-                    rows[bar.ticker] = record
+    checked = db.execute("SELECT max(seq) FROM bars WHERE day=? AND ticker LIKE 's:%'", (day,)).fetchone()[0]
+    if checked != review.get("seq"):
+        raise ValueError("当日日线已变化，等待重新核验")
+    cutoff = before["version"] if anchor == base else snapshot.version
+    qualified = _when_issued(db, snapshot, prior, anchor, cutoff, day, review, inputs) if when_issued else set()
+    table = store.snapshot_bars(db, snapshot)
+    for row in db.execute(f"""SELECT ticker,day,open,high,low,close,volume,source, NOT EXISTS (
+                              SELECT 1 FROM bars AS late WHERE late.ticker=b.ticker
+                              AND late.day<=? AND late.seq>? AND late.seq<=?)
+                            FROM {table} AS b WHERE day=? AND seq>? AND seq<=? ORDER BY ticker""",
+                          (base, before["version"], snapshot.version, day, before["version"], snapshot.version)):
+        bar = store.DailyBar(*row[:-1])
+        if keep_today and bar.ticker.startswith("s:"):
+            today[bar.ticker] = bar
+        if row[-1] and bar.ticker not in excluded:
+            record = _row(snapshot, bar, prior, anchor, pending.quotes, qualified)
+            if record:
+                rows[bar.ticker] = record
+    return _Session(prior, review, qualified, today, rows)
+
+
+def _history(inputs, days, before, status, rows, book, *, strict_anchor_volume, original_pricing):
+    snapshot = inputs.snapshot
     trail = []
     history = None
-    if anchor != base:
+    if len(days) > 2:
         root = (getattr(snapshot, "data_dir", None) or DATA) / "screening"
-        if moves and book is not None and not original_pricing:
+        if book is not None and not original_pricing:
             history = preview_adjustments.History(snapshot, days, rows, book)
         rows, trail = preview_trail.reconstruct(
-            snapshot, before, days, rows, root=root, history=history,
+            snapshot, before, days, rows, root=root, history=history, inputs=inputs,
             inactive=set(status.get("haltedSymbols", ())) | set(status.get("emptySymbols", ())),
-            strict_anchor_volume=strict_anchor_volume or original_pricing or not moves or book is None)
+            strict_anchor_volume=strict_anchor_volume or original_pricing or book is None)
         if ([entry["day"] for entry in trail] != days[1:-1]
                 or any(entry["rows"].keys() != rows.keys() for entry in trail)):
             raise ValueError("收盘预览缺少连续的历史日线")
-    stocks = sum(key.startswith("s:") for key in rows)
-    if not stocks:
-        raise ValueError("没有可核实身份并连续成交的股票日线")
-    packet = dict(day=day, baseDay=base, baseVersion=before["version"], baseIdentity=before["identity"],
-                  version=snapshot.version, rows=rows)
-    if trail:
-        packet["trail"] = trail
-    if moves:
-        coverage = gap_reasons.coverage(status)
-        if coverage:
-            packet["coverage"] = coverage
-        batch = preview_nasdaq.read_batch(snapshot, day, anchor, remember=remember_quotes)
-        try:
-            precise = {}
-            # Only a single-day comparison uses the frozen publication itself.
-            # An intermediate anchor is already projected in this packet's trail.
-            verified = preview_nasdaq.moves(snapshot, day, anchor, rows, review, split=_split, precise=precise,
-                                            frozen=before if anchor == base else None, batch=batch,
-                                            legacy_cents=legacy_cents, prints=pending.quotes)
-        except (OSError, ArithmeticError, ValueError, KeyError, TypeError, sqlite3.Error, duckdb.Error) as exc:
-            logging.getLogger("daily").warning("收盘涨跌证据不可用，保留逐股日线 (%s)", type(exc).__name__)
-        else:
-            if verified:
-                packet["moves"] = verified
-            if precise:
-                packet["preciseMoves"] = precise
-        if book is not None:
-            if book.through != pending.through:
-                raise ValueError("收盘预览期间公司行动版本发生变化")
-            adjustments = preview_adjustments.pending(snapshot, before, days, rows, trail, book, history=history)
-            if adjustments:
-                packet["pendingAdjustments"] = adjustments
-            # A contradictory action plan may not qualify for a badge. Still
-            # never compare incompatible share units as an ordinary 1x move.
-            for group in ("moves", "preciseMoves"):
-                if group in packet:
-                    for key, move in list(packet[group].items()):
-                        if move[6] == 1 and preview_source.different_units(book, key, day, packet):
-                            del packet[group][key]
-                    if not packet[group]:
-                        del packet[group]
-            raw = preview_source.comparisons(snapshot, before, days, packet, review, book, batch, pending.quotes)
-            if raw:
-                packet["sourceMoves"] = raw
-            prices = preview_nasdaq.price_moves(snapshot, before, days, packet, review, book, batch, pending.quotes,
-                                                supplements=not original_pricing)
-            if prices:
-                packet["priceMoves"] = prices
-            # Neither an independent close nor its optional adjacent comparison
-            # can supplement the candles, screening inputs or action ledger.
-            isolated = preview_closes.collect(snapshot, days, today, rows, prior, qualified,
-                                               review, pending.quotes, batch, now, coverage=coverage,
-                                               original_pricing=original_pricing)
-            if isolated:
-                packet["isolatedCloses"] = isolated
-                if len(days) >= 3 and not original_pricing and not strict_anchor_volume:
-                    pairs = preview_pairs.collect(snapshot, days, packet, today, prior, status, review, book,
-                                                  batch, now, supplements=pair_supplements)
-                    if pairs:
-                        packet["isolatedMoves"] = pairs
-        if coverage and not original_pricing:
-            notes = preview_notes.collect(snapshot, days, rows, coverage)
-            for key in packet.get("isolatedCloses", ()):
-                notes.pop(key, None)
-            if notes:
-                packet["sessionNotes"] = notes
-        if not original_pricing:
-            changes = _listing_changes(snapshot, days, prior)
-            if changes:
-                packet["listingChanges"] = changes
+    return rows, trail, history
+
+
+def _provider_moves(inputs, packet, days, before, pending, review, *, remember_quotes, legacy_cents):
+    snapshot, rows = inputs.snapshot, packet["rows"]
+    anchor, day = days[-2:]
+    batch = preview_nasdaq.read_batch(snapshot, day, anchor, remember=remember_quotes, inputs=inputs)
+    try:
+        precise = {}
+        # Only a single-day comparison uses the frozen publication itself.
+        # An intermediate anchor is already projected in this packet's trail.
+        verified = preview_nasdaq.moves(snapshot, day, anchor, rows, review, precise=precise,
+                                        split=partial(_split, inputs=inputs), inputs=inputs,
+                                        frozen=before if anchor == before["asof"] else None, batch=batch,
+                                        legacy_cents=legacy_cents, prints=pending.quotes)
+    except (OSError, ArithmeticError, ValueError, KeyError, TypeError, sqlite3.Error, duckdb.Error) as exc:
+        logging.getLogger("daily").warning("收盘涨跌证据不可用，保留逐股日线 (%s)", type(exc).__name__)
+    else:
+        if verified:
+            packet["moves"] = verified
+        if precise:
+            packet["preciseMoves"] = precise
+    return batch
+
+
+def _book_moves(inputs, packet, days, before, pending, review, book, history, batch, *, original_pricing):
+    snapshot, rows, day = inputs.snapshot, packet["rows"], days[-1]
+    if book.through != pending.through:
+        raise ValueError("收盘预览期间公司行动版本发生变化")
+    adjustments = preview_adjustments.pending(snapshot, before, days, rows, packet.get("trail", []), book,
+                                              history=history, inputs=inputs)
+    if adjustments:
+        packet["pendingAdjustments"] = adjustments
+    # A contradictory action plan may not qualify for a badge. Still
+    # never compare incompatible share units as an ordinary 1x move.
+    for group in ("moves", "preciseMoves"):
+        if group in packet:
+            for key, move in list(packet[group].items()):
+                if move[6] == 1 and preview_source.different_units(book, key, day, packet):
+                    del packet[group][key]
+            if not packet[group]:
+                del packet[group]
+    raw = preview_source.comparisons(snapshot, before, days, packet, review, book, batch, pending.quotes,
+                                     inputs=inputs)
+    if raw:
+        packet["sourceMoves"] = raw
+    prices = preview_nasdaq.price_moves(snapshot, before, days, packet, review, book, batch, pending.quotes,
+                                        supplements=not original_pricing, inputs=inputs)
+    if prices:
+        packet["priceMoves"] = prices
+
+
+def _isolated(inputs, packet, days, session, pending, status, book, batch, now, *,
+              original_pricing, strict_anchor_volume, pair_supplements):
+    """These observations may only supply display prices, never candles or screening inputs."""
+    snapshot = inputs.snapshot
+    isolated = preview_closes.collect(
+        snapshot, days, session.today, packet["rows"], session.prior, session.qualified, session.review,
+        pending.quotes, batch, now, coverage=packet.get("coverage"), original_pricing=original_pricing, inputs=inputs)
+    if not isolated:
+        return
+    packet["isolatedCloses"] = isolated
+    if len(days) >= 3 and not original_pricing and not strict_anchor_volume:
+        pairs = preview_pairs.collect(snapshot, days, packet, session.today, session.prior, status, session.review,
+                                      book, batch, now, supplements=pair_supplements, inputs=inputs)
+        if pairs:
+            packet["isolatedMoves"] = pairs
+
+
+def _annotations(inputs, packet, days, coverage, prior):
+    snapshot, rows = inputs.snapshot, packet["rows"]
+    if coverage:
+        notes = preview_notes.collect(snapshot, days, rows, coverage, inputs=inputs)
+        for key in packet.get("isolatedCloses", ()):
+            notes.pop(key, None)
+        if notes:
+            packet["sessionNotes"] = notes
+    changes = _listing_changes(snapshot, days, prior, inputs=inputs)
+    if changes:
+        packet["listingChanges"] = changes
+
+
+def build(snapshot, status, pending, before, now, *, moves=True, when_issued=True, book=None,
+          original_pricing=False, strict_anchor_volume=False, remember_quotes=False, pair_supplements=True,
+          legacy_cents=False):
+    """No skipping missing sessions or silently advancing the adjusted market."""
+    days, original = _window(snapshot, status, pending, before, now)
+    base, day = days[0], days[-1]
+    # One retry after a concurrent update. Never publish a mixture of editions.
+    for _ in range(2):
+        with store.connect(snapshot.dbfile) as db:
+            inputs = preview_trail.Inputs(snapshot, db)
+            session = _session(db, inputs, days, before, pending, status,
+                               when_issued=when_issued, keep_today=moves and book is not None)
+            review = session.review
+            rows, trail, history = _history(inputs, days, before, status, session.rows, book if moves else None,
+                                            strict_anchor_volume=strict_anchor_volume,
+                                            original_pricing=original_pricing)
+            stocks = sum(key.startswith("s:") for key in rows)
+            if not stocks:
+                raise ValueError("没有可核实身份并连续成交的股票日线")
+            packet = dict(day=day, baseDay=base, baseVersion=before["version"], baseIdentity=before["identity"],
+                          version=snapshot.version, rows=rows)
+            if trail:
+                packet["trail"] = trail
+            if moves:
+                coverage = gap_reasons.coverage(status)
+                if coverage:
+                    packet["coverage"] = coverage
+                batch = _provider_moves(inputs, packet, days, before, pending, review,
+                                        remember_quotes=remember_quotes, legacy_cents=legacy_cents)
+                if book is not None:
+                    _book_moves(inputs, packet, days, before, pending, review, book, history, batch,
+                                original_pricing=original_pricing)
+                    _isolated(inputs, packet, days, session, pending, status, book, batch, now,
+                              original_pricing=original_pricing, strict_anchor_volume=strict_anchor_volume,
+                              pair_supplements=pair_supplements)
+                if not original_pricing:
+                    _annotations(inputs, packet, days, coverage, session.prior)
+            if inputs.stable(db):
+                break
+    else:
+        raise ValueError("预览期间收盘原件或核验记录持续变化")
     payload = blocks.frame({"bars": blocks.pack(encode(packet))})
     summary = dict(day=day, baseDay=base, baseSource=original, step=status["step"],
                    version=snapshot.version, stocks=stocks, indices=len(rows) - stocks,

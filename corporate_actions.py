@@ -77,6 +77,13 @@ class Actions:
         for symbol, day, kind, reason in rejected:
             dest = self.rejected_splits if kind == "split" else self.rejected_cash
             dest[symbol][day] = reason
+        self._translate_aliases(folder)
+        self._apply_corrections(folder, before_cash_audit)
+        self._reconcile_cash(folder)
+        self._load_reviews(folder)
+        self._check_cash_units()
+
+    def _translate_aliases(self, folder):
         # Freeze the original dictionaries before translating issuer histories.
         # A previous symbol may itself have been reused by another issuer.
         aliases = read_table(folder / "event_aliases.csv")
@@ -93,6 +100,9 @@ class Actions:
                 dest[key] = {d: v for d, v in original.get(key, {}).items() if d >= cut}
                 end = r.get("prior_until") or cut
                 dest[key].update((d, v) for d, v in before.items() if d < min(end, cut))
+
+    def _apply_corrections(self, folder, before_cash_audit):
+        """Split changes precede cash overrides and share a duplicate check."""
         adjusted_dates = set()
         for r in read_table(folder / "event_corrections.csv"):
             key = source_symbol(r["symbol"])
@@ -156,6 +166,8 @@ class Actions:
                 if dest is self.cash:
                     self.rejected_cash.get(symbol, {}).pop(day, None)
                 dest[symbol][day] = val
+
+    def _reconcile_cash(self, folder):
         # Issuer-confirmed gross cash per pre-event share. On a simultaneous
         # stock dividend the declared amount is per *old* share, so include
         # the distribution on the ex-date when converting to chart units.
@@ -181,6 +193,8 @@ class Actions:
                 raise ValueError("同一笔股息同时确认和排除")
             self.cash[key].pop(day, None)
             self.rejected_cash.get(key, {}).pop(day, None)
+
+    def _load_reviews(self, folder):
         for r in read_table(folder / "price_segments.csv"):
             p, v = float(r["price_ratio"]), float(r["volume_ratio"])
             start, end = (date.fromisoformat(r[k]).isoformat() for k in ("start_et", "end_et"))
@@ -197,14 +211,15 @@ class Actions:
         for file in ("review.csv", "event_review.csv"):
             for r in read_table(folder / file):
                 self.flags[r["symbol"]].append(r)
+
+    def _check_cash_units(self):
         # A legacy UTC date or a dividend file ahead of the split file can
         # straddle a change in share units. Do not guess the cash multiplier.
         cash_day = cash_version_day(self.info)
         if cash_day > self.through:
-            self.uncertain_cash = {key for key, changes in self.splits.items()
+            self.uncertain_cash = {key for table in (self.splits, self.rejected_splits)
+                                   for key, changes in table.items()
                                    if any(self.through < d <= cash_day for d in changes)}
-            self.uncertain_cash.update(key for key, changes in self.rejected_splits.items()
-                                       if any(self.through < d <= cash_day for d in changes))
 
     def cash_units(self, key, last):
         """Convert per-share cash at the ledger horizon to the final bar's units.

@@ -55,18 +55,19 @@ def percentiles(returns):
     return np.where((size > 1) & np.isfinite(score), np.floor(score + .5), -1).astype(np.int16)
 
 
-def strength(matrix, breaks, period):
+def strength(matrix, breaks, period, *, latest_only=False):
     """Exactly N exchange sessions, never a stale or future close.
 
     A split or issuer discontinuity invalidates every comparison straddling it.
     """
-    output = np.full(matrix.shape, -1, np.int16)
-    for end in range(period, len(matrix), 100):
+    start = max(0, len(matrix) - 1) if latest_only else 0
+    output = np.full(matrix[start:].shape, -1, np.int16)
+    for end in range(max(start, period), len(matrix), 100):
         upto = min(len(matrix), end + 100)
         change = matrix[end:upto] / matrix[end-period:upto-period] - 1
         change[breaks[end:upto] != breaks[end-period:upto-period]] = np.nan
         # Keep economically identical returns tied despite binary division noise.
-        output[end:upto] = percentiles(np.round(change, 12))
+        output[end-start:upto-start] = percentiles(np.round(change, 12))
     return output
 
 
@@ -308,7 +309,7 @@ def run_rules(rules, rows, x, t, cuts, ranks, progress, stop, *, strict=False):
         if "pending" in x:
             available |= (x["pending"][part] & ALL_FIELDS) == ALL_FIELDS
 
-        def pack(arr):
+        def pack(arr, *, shape=shape, target=target, available=available):
             a = np.full(shape, np.nan)
             a[target] = np.where(available, arr, np.nan)
             return a
@@ -444,7 +445,7 @@ def screening(snapshot, pool, quotes, actions, root, source, progress, stop):
         # Only the final cross-section belongs to today's universe. Prior
         # cross-sections must come from the security pool known on each date.
         ranks[n] = np.full(prices.shape, -1, dtype=np.int16)
-        ranks[n][-1] = strength(prices[-n-1:], gaps[-n-1:], n)[-1]
+        ranks[n][-1] = strength(prices, gaps, n, latest_only=True)[0]
         samples[str(n)] = int((ranks[n][-1] >= 0).sum())
     del prices, gaps
     previous = history.load_inputs(root, pool, rows, dates, t, cuts, x, ranks)

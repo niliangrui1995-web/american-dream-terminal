@@ -132,7 +132,7 @@ def audit(snapshot, root, source):
     return dict(asof=day, securities=len(pool), first=days[0], sessions=len(days),
                 dataset=dict(asof=snapshot.asof, version=snapshot.version,
                              directoryDay=snapshot.directory_day, volumeRevision=snapshot.volume_revision,
-                             catalogSHA256=hashlib.sha256(snapshot.catalog[0]).hexdigest(),
+                             catalogSHA256=hashlib.sha256(snapshot.catalog_bytes).hexdigest(),
                              files={kind: store.file_hash(path) for kind, (path, _) in snapshot.files.items()}),
                 bars=len(x["d"]), priorRowsExcluded=pre, counts=dict(totals), actions=dict(events),
                 issues=issues, blockedSymbols=blocked_symbols, insufficientHistory=insufficient,

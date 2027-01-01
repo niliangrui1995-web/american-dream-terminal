@@ -8,6 +8,7 @@ from market_sessions import sessions
 import point_in_time
 import screen_inputs
 import screener
+from test_support import start_case
 import test_screen_boundaries as fixtures
 from test_screen_data import save_events
 from verify_actions import write_csv
@@ -16,9 +17,7 @@ import verify_screen
 
 class PriorCloseScreen(unittest.TestCase):
     def setUp(self):
-        self.screen = fixtures.DatedEvidenceTests()
-        self.addCleanup(self.screen.doCleanups)
-        self.screen.setUp()
+        self.screen = start_case(self, fixtures.DatedEvidenceTests())
         self.key = "s:ZZXC"
         self.sid = self.screen.snap.items[self.key]["securityId"]
         self.days = self.screen.case.days

@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 
 import cloud_blocks as blocks
 import cloud_once as once
+import market_snapshot
 from daily_update import SessionPlan
 from market_sessions import session_close
 from screen_data import market_close
@@ -23,11 +24,21 @@ import security_master as ids
 
 
 class BlockTests(unittest.TestCase):
+    def test_each_preview_check_reads_an_independent_packet(self):
+        packet = {"rows": {"s:A": [1, 2]}, "priceMoves": {"s:A": [3]}}
+        payload = blocks.frame({"bars": blocks.pack(once.encode(packet))})
+        changed = once._without_price_checks(payload)
+        self.assertNotIn("priceMoves", changed)
+        changed["rows"]["s:A"].pop()
+        self.assertEqual(once._preview_packet(payload), packet)
+        with self.assertRaises(ValueError):
+            once._preview_packet(payload[:-1])
+
     def test_market_dependencies_invalidate_market_builder_revision(self):
         original = Path.read_bytes
         before = blocks.builder_revision()
         for name in ("intraday.py", "quote_feed.py", "market_sessions.py", "cloud_ledger.py",
-                     "price_basis.py", "close_review.py"):
+                     "price_basis.py", "close_review.py", "daily_sources.py", "market_symbols.py"):
             def changed(p):
                 return original(p) + (b"\n# simulated update" if p.name == name else b"")
             with self.subTest(name=name), patch.object(Path, "read_bytes", changed):
@@ -206,6 +217,51 @@ class PublisherTests(unittest.TestCase):
         self.sender.publish.assert_not_called()
         self.assertEqual((result["revision"], result["bytes"], result["blocks"]), ("old", 0, 0))
 
+    def test_each_immutable_frame_is_hashed_once_including_its_quarter_link(self):
+        sender = once.Sender("https://unit.invalid", "unused")
+        quarter = blocks.frame({"s:A": b"data"})
+        digest = hashlib.sha256
+
+        def jobs():
+            link = blocks.digest(quarter)
+            yield "q20261-2", quarter, ""
+            yield "d2", blocks.frame({"@parts": once.encode({"20261": link})}), ""
+            mutable = bytearray(b"before")
+            yield "h1", mutable, "first"
+            mutable[:] = b"after"
+            yield "h2", mutable, "second"
+            yield "h3", blocks.frame({}), "empty"
+
+        def receipt(path, payload, headers):
+            self.assertEqual(path, "block")
+            self.assertIsInstance(payload, bytes)
+            self.assertEqual(headers["X-Digest"], digest(payload).hexdigest())
+            return {"digest": headers["X-Digest"]}
+
+        with patch.object(sender, "send", side_effect=receipt), patch.object(sender, "publish") as publish, \
+                patch.object(blocks.hashlib, "sha256", wraps=digest) as count:
+            once.upload(sender, self.state, self.info, jobs(), parallel=2)
+            self.assertEqual(count.call_count, 5)
+        active = publish.call_args.args[2]
+        self.assertEqual(active["h1"], digest(b"before").hexdigest())
+        self.assertEqual(active["h2"], digest(b"after").hexdigest())
+
+    def test_retries_send_the_same_immutable_bytes_and_verified_digest(self):
+        sender = once.Sender("https://unit.invalid", "unused")
+        frame = blocks.frame({"s:A": b"data"})
+        checksum = hashlib.sha256(frame).hexdigest()
+        with patch.object(once.requests, "post") as post, patch.object(once.time, "sleep"), \
+                patch.object(blocks.hashlib, "sha256", wraps=hashlib.sha256) as count:
+            reply = Mock(status_code=200)
+            reply.json.return_value = {"digest": checksum}
+            post.return_value.__enter__.side_effect = [Mock(status_code=502), reply]
+            self.assertEqual(sender.block("q20261-2", frame, ""), checksum)
+            count.assert_called_once_with(frame)
+        self.assertEqual(post.call_count, 2)
+        for call in post.call_args_list:
+            self.assertIs(call.kwargs["data"], frame)
+            self.assertEqual(call.kwargs["headers"]["X-Digest"], checksum)
+
     def test_quarters_not_referenced_by_new_catalog_are_retired_only_on_rebuild(self):
         old = "q20261-2"
         self.state["active"][old] = self.sha
@@ -223,8 +279,15 @@ class PublisherTests(unittest.TestCase):
         self.sender.publish.assert_not_called()
 
     def test_unchanged_batch_rechecks_the_manifest_but_not_staged_blocks(self):
-        self.sender.state.return_value = dict(self.state, inventory=[], size=123)
+        staged = [dict(slot="h0", digest="other"), dict(slot="h1", digest=self.sha)]
+        self.sender.state.return_value = dict(self.state, inventory=self.state["inventory"] + staged, size=123)
         self.assertEqual(once.upload(self.sender, self.state, self.info, [])["revision"], "old")
+        committed = Mock()
+        for inventory in ([], staged):
+            self.sender.state.return_value = dict(self.state, inventory=inventory)
+            with self.assertRaisesRegex(ValueError, "分块"):
+                once.upload(self.sender, self.state, self.info, [], committed=committed)
+        committed.assert_not_called()
         self.sender.state.return_value = dict(self.state, active={"h0": "different"})
         with self.assertRaisesRegex(ValueError, "分块清单"):
             once.upload(self.sender, self.state, self.info, [])
@@ -233,7 +296,8 @@ class PublisherTests(unittest.TestCase):
     def test_publish_receipt_must_match_the_readback_including_source_and_digests(self):
         sender = once.Sender("https://unit.invalid", "unused")
         info = dict(self.info, source="a" * 40, schedule=[("2026-01-07", 123)])
-        for override in ({}, {"active": {}}, {"info": dict(info, source="b" * 40)}, {"revision": "other"}):
+        for override in ({}, {"active": {}}, {"info": dict(info, source="b" * 40)}, {"revision": "other"},
+                         {"inventory": []}, {"inventory": [dict(slot="h0", digest="other")]}):
             def reply(path, body):
                 if path == "publish":
                     remote.update(json.loads(body))
@@ -241,7 +305,7 @@ class PublisherTests(unittest.TestCase):
                 self.assertEqual(path, "state")
                 return {**remote, **override}
 
-            remote = {}
+            remote = dict(inventory=self.state["inventory"])
             with self.subTest(override=override), patch.object(sender, "send", side_effect=reply) as send:
                 if override:
                     with self.assertRaisesRegex(ValueError, "远端版本"):
@@ -330,7 +394,7 @@ class OneShotTests(unittest.TestCase):
         self.now = now
         self.snap = SimpleNamespace(
             version=10, issue_stamp=123, asof=self.day, files={}, original={}, sparks={},
-            health=b"ok", catalog=(b"catalog",), baseline={"s": self.day},
+            health=b"ok", catalog_bytes=b"catalog", baseline={"s": self.day},
             items={"s:A": dict(id="s:A", last=self.day, securityId="abc")})
         self.snap.refreshed = lambda: self.snap
         self.status = dict(ready=True, running=False, error="", stale=False, day=self.day,
@@ -353,15 +417,149 @@ class OneShotTests(unittest.TestCase):
     def display(self):
         return once.display(self.snap, self.pricing, dict(day=self.day), self.screen)
 
+    def test_only_the_local_catalog_reader_needs_the_lazy_gzip(self):
+        snap = object.__new__(market_snapshot.Snapshot)
+        vars(snap).update(vars(self.snap))
+        snap.catalog_bytes = b"catalog" * 500
+        self.snap = snap
+        with patch.object(market_snapshot, "compressed", wraps=market_snapshot.compressed) as compress:
+            _, api = self.display()
+            self.assertEqual(blocks.extract(api, "instruments"), blocks.pack(snap.catalog_bytes))
+            compress.assert_not_called()
+            self.assertIs(snap.catalog, snap.catalog)
+            self.assertEqual(gzip.decompress(snap.catalog[1]), snap.catalog_bytes)
+            compress.assert_called_once_with(snap.catalog_bytes)
+
     def test_long_review_series_stay_out_of_the_shared_screen_response(self):
         history = {"abc": [["2026-12-23", 1, 940, 991, 968, 1798146000]]}
         self.report["review"] = dict(series=history, seriesDigest="c"*64, items={"abc": {"streak": 2}})
         info, api = self.display()
         shown = json.loads(gzip.decompress(blocks.extract(api, "screen")))
-        self.assertEqual(info["signalDigest"], "c"*64)
+        self.assertEqual(info["signalDigest"], once.signal_digest(history))
+        self.assertEqual(shown["review"]["seriesDigest"], info["signalDigest"])
         self.assertNotIn("series", shown["review"])
         self.assertEqual(shown["review"]["items"]["abc"]["streak"], 2)
         self.assertEqual(self.report["review"]["series"], history)
+        self.assertEqual(self.report["review"]["seriesDigest"], "c"*64)
+        self.report["review"]["series"] = {}
+        self.assertNotIn("signalDigest", self.display()[0])
+
+    def publication_fixture(self):
+        self.enterContext(patch.object(once, "Snapshot", return_value=self.snap))
+        self.enterContext(patch.object(once, "basis_version", return_value="basis"))
+        self.enterContext(patch.object(once, "QuoteBasis", return_value=self.pricing))
+        self.enterContext(patch.object(once, "update_once", return_value=(self.snap, self.status, self.screen)))
+        self.enterContext(patch.dict(once.os.environ, DREAM_SOURCE_SHA=""))
+
+    def test_signal_only_publication_preserves_active_quarters_or_rebuilds_on_missing_proof(self):
+        self.publication_fixture()
+        full = self.enterContext(patch.object(blocks, "market_blocks", return_value=[("q20264-2", b"new", "")]))
+        delta = self.enterContext(patch.object(blocks, "signal_changes"))
+        cache = self.enterContext(patch.object(once, "LedgerCache")).return_value
+        before = dict(self.display()[0], builder=blocks.builder_revision())
+        history = [dict(slot=f"h{i}", stamp=mark, digest="history")
+                   for i, mark in enumerate(blocks.history_keys(self.snap))]
+        active = {v["slot"]: v["digest"] for v in history}
+        active.update({"site": "site", "q20263-2": "old"})
+        sender = Mock()
+        sender.publish.return_value = "new"
+        inventory = history + [dict(slot=k, digest=active[k], stamp="") for k in ("site", "q20263-2")]
+        sender.state.return_value = dict(revision="old", info=before, active=active, inventory=inventory)
+        sender.block.side_effect = lambda slot, payload, stamp: blocks.digest(payload)
+        self.report["review"] = dict(series={"abc": [["2026-12-23", 1, 940, 991, 968, 1798146000]]})
+        delta.return_value = [("d2", b"new", "")]
+        once.publish_once(sender, now=self.now)
+        full.assert_not_called()
+        generated = sender.publish.call_args.args[2]
+        self.assertEqual(generated["q20263-2"], "old")
+        self.assertEqual(generated["d2"], blocks.digest(b"new"))
+        cache.save.assert_called_once_with(generated)
+
+        delta.return_value = None
+        once.publish_once(sender, now=self.now)
+        self.assertEqual(full.call_args.args[2], ())
+        generated = sender.publish.call_args.args[2]
+        self.assertNotIn("q20263-2", generated)
+        self.assertIn("q20264-2", generated)
+        before["layout"] = 1
+        once.publish_once(sender, now=self.now)
+        self.assertEqual(delta.call_count, 2)
+        self.assertEqual(full.call_count, 2)
+
+    def catalog_bytes(self):
+        return once.encode(dict(items=list(self.snap.items.values()), version=self.snap.version,
+                                identityRevision=str(self.snap.issue_stamp)))
+
+    def published_market(self):
+        self.publication_fixture()
+        for n in range(blocks.RECENT_PARTS):
+            key = "i:" + chr(65 + n)
+            self.snap.items[key] = dict(id=key, first=self.day, last=self.day, count=1)
+        self.snap.items["s:A"].update(first=self.day, count=1)
+        self.snap.catalog_bytes = self.catalog_bytes()
+        self.pricing.publication_basis.return_value = ("basis", None)
+        self.pricing.ledger.side_effect = lambda snap, key, **_: dict(
+            id=key, securityId=snap.items[key]["securityId"], events=[], issues=[])
+        self.enterContext(patch.object(blocks, "_base_rows", return_value=[]))
+        recent = [(key, [(self.day, 10, 11, 9, 10, 100)]) for key in sorted(self.snap.items)]
+        self.enterContext(patch.object(blocks, "_recent_rows", return_value=recent))
+        info, api = once.display(self.snap, self.pricing, self.status, self.screen)
+        info["builder"] = blocks.builder_revision()
+        jobs = list(blocks.market_blocks(self.snap, self.pricing))
+        rows = [dict(slot=k, digest=blocks.digest(blob), stamp=stamp)
+                for k, blob, stamp in jobs + [("api", api, ""), ("site", b"site", "")]]
+        return dict(revision="old", info=info, active={r["slot"]: r["digest"] for r in rows}, inventory=rows)
+
+    def test_same_stamp_issuer_change_updates_only_the_correct_directory_and_api(self):
+        sender = Mock()
+        sender.state.return_value = self.published_market()
+        sender.block.side_effect = lambda slot, payload, stamp: blocks.digest(payload)
+        sender.publish.return_value = "new"
+        # Restoring a directory can preserve its timestamp and sequence number.
+        self.snap.items["s:A"]["securityId"] = self.report["rows"][0]["securityId"] = "xyz"
+        self.snap.catalog_bytes = self.catalog_bytes()
+        once.publish_once(sender, now=self.now)
+        sent = {call.args[0]: call.args[1] for call in sender.block.call_args_list}
+        group = "d" + str(blocks.bucket("s:A", blocks.RECENT_PARTS))
+        self.assertEqual(set(sent), {"api", group})
+        self.assertEqual(gzip.decompress(blocks.extract(sent["api"], "instruments")), self.snap.catalog_bytes)
+        self.assertEqual(json.loads(blocks.extract(sent[group], "r:s:A"))["securityId"], "xyz")
+        self.assertEqual(json.loads(gzip.decompress(blocks.extract(sent[group], "a:s:A")))["securityId"], "xyz")
+
+    def test_legacy_manifest_revalidates_directory_without_uploading_identical_data(self):
+        sender = Mock()
+        state = sender.state.return_value = self.published_market()
+        state["info"].pop("catalogDigest", None)
+        sender.publish.return_value = "upgraded"
+        with patch.object(blocks, "market_blocks", wraps=blocks.market_blocks) as build:
+            once.publish_once(sender, now=self.now)
+            build.assert_called_once()
+        sender.block.assert_not_called()
+        _, info, active = sender.publish.call_args.args
+        self.assertEqual(active, state["active"])
+        self.assertEqual(info["catalogDigest"], hashlib.sha256(self.snap.catalog_bytes).hexdigest())
+
+    def test_unchanged_release_repairs_missing_directory_or_quarter_and_verifies_storage(self):
+        state = self.published_market()
+        rows = state["inventory"]
+        for missing in ("d2", "q20264-2"):
+            sender = Mock()
+            staged = dict(slot=missing, digest=blocks.digest(b"staged"), stamp="")
+            damaged = dict(state, inventory=[r for r in rows if r["slot"] != missing] + [staged])
+            sender.state.side_effect = [damaged, dict(state, inventory=rows + [staged])]
+            sender.block.side_effect = lambda slot, payload, stamp: blocks.digest(payload)
+            with self.subTest(missing=missing), patch.object(blocks, "market_blocks", wraps=blocks.market_blocks) as build:
+                result = once.publish_once(sender, now=self.now)
+                build.assert_called_once()
+                self.assertEqual(build.call_args.args[2], ())
+                self.assertEqual((result["revision"], result["blocks"]), ("old", 1))
+                sender.block.assert_called_once()
+                self.assertEqual(sender.block.call_args.args[0], missing)
+                sender.publish.assert_not_called()
+        # An older Worker may acknowledge an already active digest without restoring its bytes.
+        sender.state.side_effect = [damaged, damaged]
+        with self.assertRaisesRegex(ValueError, "分块"):
+            once.publish_once(sender, now=self.now)
 
     def test_published_schedule_starts_at_next_real_close_plus_thirty_minutes(self):
         info, _ = self.display()
@@ -611,7 +809,8 @@ class OneShotTests(unittest.TestCase):
         path = self.folder / "updates/cloud-progress.json"
         self.assertEqual(once.read_json(path)["pendingPublish"], dict(day=self.day, signature="good"))
         sender.state.side_effect = None
-        sender.state.return_value = dict(revision="old", active={"site": "site"}, info=None, inventory=[])
+        site = dict(slot="site", digest="site", stamp="")
+        sender.state.return_value = dict(revision="old", active={"site": "site"}, info=None, inventory=[site])
         sender.publish.return_value = "new"
         sender.block.side_effect = lambda slot, payload, stamp: blocks.digest(payload)
         market = self.enterContext(patch.object(blocks, "market_blocks", return_value=[]))
@@ -638,7 +837,7 @@ class OneShotTests(unittest.TestCase):
                    for i, mark in enumerate(blocks.history_keys(self.snap))]
         active = dict(active, **{r["slot"]: r["digest"] for r in history})
         sender.state.return_value = dict(revision="new", info=info, active=active,
-            inventory=history + [dict(slot="api", digest=active["api"], stamp="")])
+            inventory=history + [site, dict(slot="api", digest=active["api"], stamp="")])
         self.assertEqual(once.publish_once(sender, now=self.now)["revision"], "new")
         sender.publish.assert_called_once()
         market.assert_called_once()

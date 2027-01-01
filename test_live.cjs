@@ -36,8 +36,7 @@ test('a live price can never identify an old listing, different publication, ses
   assert.equal(book.read(a,at,true).stamp,'10:16:59');
   assert.equal(book.read(b,at,true),null);
   assert.equal(book.read(a,close,true),null);
-  book.retain([index.id]);
-  assert.equal(book.read(a,at,true),null);
+  assert.equal(book.read({...a,securityId:'replacement'},at,true),null);
 });
 test('a matching live prior can confirm the last preview close without borrowing yesterday’s return',()=>{
   const {book,add}=setup();
@@ -268,6 +267,7 @@ test('one same-origin connection for visible rows, cancellation on selection, hi
   answers[0]([tick]);await flush();
   sockets[0].push(tick);
   assert.equal(api.quote(a),null);
+  assert.equal(api.quote(a,true).price,tick.price);
   sockets[1].ready();
   assert.deepEqual(sockets[1].ids,[b.id,index.id]);
   sockets[1].push({...tick,id:b.id,prev:20,price:19});

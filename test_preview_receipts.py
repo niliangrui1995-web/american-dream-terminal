@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import preview_nasdaq
 from screen_data import read_json, save_json
+from test_support import start_case
 import test_preview_pairs as cases
 import test_preview_source as single
 
@@ -15,9 +16,7 @@ KEY, PEER, DAY, PRIOR = cases.KEY, cases.PEER, cases.DAY, cases.PRIOR
 
 class PreviewReceipts(unittest.TestCase):
     def setUp(self):
-        self.c = c = cases.IndependentPairs()
-        self.addCleanup(c.doCleanups)
-        c.setUp()
+        self.c = c = start_case(self, cases.IndependentPairs())
         self.folder = c.f.path.parent / "market_caps"
         self.saved = self.folder / "preview-evidence"
 
@@ -242,9 +241,7 @@ class PreviewReceipts(unittest.TestCase):
 
 class SourceReceipts(unittest.TestCase):
     def test_remembered_objection_cannot_become_a_nasdaq_comparison_or_prevent_a_later_correction(self):
-        fixture = single.SourceComparisons()
-        self.addCleanup(fixture.doCleanups)
-        fixture.setUp()
+        fixture = start_case(self, single.SourceComparisons())
         fixture.publish(netchange="-2", pctchange="-16.667%")
         source = fixture.edge.nasdaq
         preview_nasdaq.read_batch(fixture.edge.snap, single.DAY, single.FIRST, remember=True)

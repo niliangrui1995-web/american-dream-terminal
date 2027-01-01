@@ -10,6 +10,7 @@ import point_in_time
 from screen_data import save_json
 import screener
 import session_evidence
+from test_support import start_case
 import test_cta_screen as fixtures
 from test_screen_data import save_events
 import verify_screen
@@ -17,9 +18,7 @@ import verify_screen
 
 class MissingTradeScreen(unittest.TestCase):
     def setUp(self):
-        self.fixture = f = fixtures.PriorCloseScreen()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.fixture = f = start_case(self, fixtures.PriorCloseScreen())
         self.screen = s = f.screen
         self.snap, self.key, self.sid = s.snap, f.key, f.sid
         self.item = self.snap.items[self.key]

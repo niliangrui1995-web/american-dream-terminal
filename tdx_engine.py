@@ -489,6 +489,150 @@ def _coverage(a, span, mask, external):
     return seen[:,1:] - _gather(seen, left), expected
 
 
+class _DecimalChecks:
+    """Resolve ambiguous comparisons from the observations of one batch."""
+
+    def __init__(self, inputs, values, definitions, drawdowns, compute):
+        self.inputs = inputs
+        self.shape = inputs["C"].shape
+        self.values = values
+        self.definitions = definitions
+        self.drawdowns = drawdowns
+        self.compute = compute
+        # Bound both caches to this batch, including overlapping averages.
+        self.number = lru_cache(maxsize=8192)(_decimal)
+        self.exact = lru_cache(maxsize=2048)(self._exact)
+
+    def close(self):
+        # Break callbacks and the cached bound method even on an invalid rule.
+        self.exact.cache_clear()
+        del self.compute, self.exact
+
+    def _at(self, node, row, col):
+        value = self.compute(node)
+        # Comparisons of constants produce zero-dimensional arrays. Convert
+        # them to scalars before looking up the cached decimal observation.
+        return float(value) if np.ndim(value) == 0 else value[row, col]
+
+    def _exact(self, node, row, col):
+        """Recompute an ambiguous expression from the original decimal observations."""
+        if isinstance(node, str) and node in self.definitions:
+            return self.exact(self.definitions[node], row, col)
+        if isinstance(node, tuple):
+            op, *args = node
+            if op in ARITHMETIC:
+                a, b = (self.exact(arg, row, col) for arg in args)
+                return ARITHMETIC[op](a, b) if op != "/" or b else _decimal(self._at(node, row, col))
+            if op in ("neg", "pos"):
+                return self.exact(args[0], row, col) * (-1 if op == "neg" else 1)
+            if op == "REF":
+                return self.exact(args[0], row, col-int(self._at(args[1], row, col)))
+            if op == "IF":
+                return self.exact(args[1 if self._at(args[0], row, col) else 2], row, col)
+            if op == "MA":
+                n = int(self.compute(args[1]))
+                start = col+1-n
+                if args[0] in self.inputs:
+                    return sum(map(self.number, self.inputs[args[0]][row,start:col+1])) / n
+                return sum(self.exact(args[0], row, i) for i in range(start, col+1)) / n
+            if op in ("HHV", "LLV") and self.derived(args[0]):
+                n = int(self.compute(args[1]))
+                start = max(0, col+1-n) if n else 0
+                window = np.broadcast_to(self.compute(args[0]), self.shape)[row, start:col+1]
+                candidates = np.flatnonzero(_near(window, self._at(node, row, col)))
+                choose = max if op == "HHV" else min
+                return choose(self.exact(args[0], row, start+i) for i in candidates)
+            if op == "MDD":
+                loss, peak, trough = self.drawdowns[tuple(args)]
+                if loss[row,col] == 0:
+                    return Decimal(0)
+                h = self.exact(args[0], row, col-int(peak[row,col]))
+                l = self.exact(args[1], row, col-int(trough[row,col]))
+                return _decline(h, l) if h > 0 and l > 0 else Decimal("NaN")
+        return self.number(self._at(node, row, col))
+
+    def derived(self, node):
+        if isinstance(node, str) and node in self.definitions:
+            return self.derived(self.definitions[node])
+        if not isinstance(node, tuple):
+            return False
+        if node[0] in ("IF", "REF", "neg", "pos", "HHV", "LLV"):
+            return any(self.derived(arg) for arg in node[1:])
+        return node[0] in ARITHMETIC or node[0] in ("MA", "MDD")
+
+    def compare(self, op, args, a, b):
+        for side, mean in enumerate(args):
+            if (isinstance(mean, tuple) and mean[0] == "MA" and mean[1] in self.inputs
+                    and args[1-side] == ("REF", mean, 1.)):
+                # Adjacent equal-length averages share n-1 terms. Compare the
+                # exact incoming and expired observations, preserving warm-up.
+                n = int(self.compute(mean[2]))
+                source = self.values[mean[1]]
+                current, expired = source[:, n:], source[:, :-n]
+                x, y = (expired, current) if side else (current, expired)
+                result = np.full(self.shape, np.nan)
+                valid = np.isfinite(a[:, n:]) & np.isfinite(b[:, n:])
+                result[:, n:] = np.where(valid, COMPARE[op](x, y), np.nan)
+                return result
+        value = binary(op, a, b)
+        if not any(self.derived(arg) for arg in args):
+            return value
+        near = np.isfinite(value) & _near(a, b)
+        if not np.any(near):
+            return value
+
+        def decide(row, col):
+            left, right = (self.exact(arg, row, col) for arg in args)
+            if not left.is_finite() or not right.is_finite():
+                return np.nan
+            return float(COMPARE[op](left, right))
+
+        if np.ndim(value) == 0:
+            return decide(0, 0)
+        for row, col in zip(*np.nonzero(near)):
+            value[row,col] = decide(row, col)
+        return value
+
+
+def _trace(flags, node, op, args, result, mask, compute, *, expanding=False):
+    """Propagate a dependency through exactly the bars consumed by this operation."""
+    deps = [flags.get(arg) for arg in args]
+    if not (expanding and op == "COUNT") and all(d is None for d in deps):
+        return flags.get(node)
+    a = deps[0]
+    if op == "IF":
+        condition = compute(args[0])
+        used = np.where(condition != 0, deps[1] if deps[1] is not None else False,
+                        deps[2] if deps[2] is not None else False)
+        if a is not None:
+            used |= a
+    elif op == "REF":
+        used = reference(a, compute(args[1])) == 1 if a is not None else np.zeros(mask.shape, bool)
+        if deps[1] is not None:
+            used |= deps[1]
+    elif op in ("MA", "HHV", "LLV", "COUNT", "EVERY", "HHVBARS", "LLVBARS", *DRAW_DOWN):
+        span = compute(args[-1])
+        used = np.zeros(mask.shape, bool)
+        if expanding and op == "COUNT":
+            used |= np.asarray(span) <= 0
+        for dependency in deps[:-1]:
+            if dependency is not None:
+                used |= count_series(dependency, span, False) > 0
+        if deps[-1] is not None:
+            used |= deps[-1]
+    else:
+        used = np.logical_or.reduce([d for d in deps if d is not None])
+    used = used & ~mask
+    if expanding:
+        used &= np.isfinite(result)
+    elif op in ("AND", "OR"):
+        # False AND unknown, or true OR unknown, is independently settled.
+        used &= np.isnan(result)
+    if used.any():
+        flags[node] = used
+        return used
+
+
 def evaluate(rules, inputs, external, *, cumulative=None, pending=None, affected=None, strict=False,
              coverage=None, held=None):
     """Evaluate a batch and return the final observation of every assignment.
@@ -510,9 +654,6 @@ def evaluate(rules, inputs, external, *, cumulative=None, pending=None, affected
     cumulative_at = {}
     disputed = dict(pending or {})
     definitions = {r.name: r.tree for r in rules if r.name}
-    # Keep conversions local to this batch. Overlapping averages repeatedly
-    # consume the same prices near a threshold or on a flat run.
-    number = lru_cache(maxsize=8192)(_decimal)
     external_names = set()
     for field in inputs.keys() & disputed.keys():
         values[field] = np.where(disputed[field], np.nan, inputs[field])
@@ -521,130 +662,6 @@ def evaluate(rules, inputs, external, *, cumulative=None, pending=None, affected
         # Even constants and external values have no bars before listing.
         # Keep the period argument itself scalar for fixed-window functions.
         return np.where(mask, np.nan, np.broadcast_to(v, shape))
-
-    def at(node, row, col):
-        value = compute(node)
-        # Comparisons of constants produce zero-dimensional arrays. Convert
-        # them to scalars before looking up the cached decimal observation.
-        return float(value) if np.ndim(value) == 0 else value[row, col]
-
-    @lru_cache(maxsize=2048)
-    def exact(node, row, col):
-        """Recompute an ambiguous expression from the original decimal observations."""
-        if isinstance(node, str) and node in definitions:
-            return exact(definitions[node], row, col)
-        if isinstance(node, tuple):
-            op, *args = node
-            if op in ARITHMETIC:
-                a, b = (exact(arg, row, col) for arg in args)
-                return ARITHMETIC[op](a, b) if op != "/" or b else _decimal(at(node, row, col))
-            if op in ("neg", "pos"):
-                return exact(args[0], row, col) * (-1 if op == "neg" else 1)
-            if op == "REF":
-                return exact(args[0], row, col-int(at(args[1], row, col)))
-            if op == "IF":
-                return exact(args[1 if at(args[0], row, col) else 2], row, col)
-            if op == "MA":
-                n = int(compute(args[1]))
-                start = col+1-n
-                if args[0] in inputs:
-                    return sum(map(number, inputs[args[0]][row,start:col+1])) / n
-                return sum(exact(args[0], row, i) for i in range(start, col+1)) / n
-            if op in ("HHV", "LLV") and derived(args[0]):
-                n = int(compute(args[1]))
-                start = max(0, col+1-n) if n else 0
-                window = np.broadcast_to(compute(args[0]), shape)[row, start:col+1]
-                candidates = np.flatnonzero(_near(window, at(node, row, col)))
-                choose = max if op == "HHV" else min
-                return choose(exact(args[0], row, start+i) for i in candidates)
-            if op == "MDD":
-                loss, peak, trough = drawdowns[tuple(args)]
-                if loss[row,col] == 0:
-                    return Decimal(0)
-                h = exact(args[0], row, col-int(peak[row,col]))
-                l = exact(args[1], row, col-int(trough[row,col]))
-                return _decline(h, l) if h > 0 and l > 0 else Decimal("NaN")
-        return number(at(node, row, col))
-
-    def derived(node):
-        if isinstance(node, str) and node in definitions:
-            return derived(definitions[node])
-        if not isinstance(node, tuple):
-            return False
-        if node[0] in ("IF", "REF", "neg", "pos", "HHV", "LLV"):
-            return any(derived(arg) for arg in node[1:])
-        return node[0] in ARITHMETIC or node[0] in ("MA", "MDD")
-
-    def compare(op, args, a, b):
-        for side, mean in enumerate(args):
-            if (isinstance(mean, tuple) and mean[0] == "MA" and mean[1] in inputs
-                    and args[1-side] == ("REF", mean, 1.)):
-                # Adjacent equal-length averages share n-1 terms. Compare the
-                # exact incoming and expired observations, preserving warm-up.
-                n = int(compute(mean[2]))
-                source = values[mean[1]]
-                current, expired = source[:, n:], source[:, :-n]
-                x, y = (expired, current) if side else (current, expired)
-                result = np.full(shape, np.nan)
-                valid = np.isfinite(a[:, n:]) & np.isfinite(b[:, n:])
-                result[:, n:] = np.where(valid, COMPARE[op](x, y), np.nan)
-                return result
-        value = binary(op, a, b)
-        if not any(derived(arg) for arg in args):
-            return value
-        near = np.isfinite(value) & _near(a, b)
-        if not np.any(near):
-            return value
-
-        def decide(row, col):
-            left, right = (exact(arg, row, col) for arg in args)
-            if not left.is_finite() or not right.is_finite():
-                return np.nan
-            return float(COMPARE[op](left, right))
-
-        if np.ndim(value) == 0:
-            return decide(0, 0)
-        for row, col in zip(*np.nonzero(near)):
-            value[row,col] = decide(row, col)
-        return value
-
-    def trace(flags, node, op, args, result, *, expanding=False):
-        """Propagate a dependency through exactly the bars consumed by this operation."""
-        deps = [flags.get(arg) for arg in args]
-        if not (expanding and op == "COUNT") and all(d is None for d in deps):
-            return flags.get(node)
-        a = deps[0]
-        if op == "IF":
-            condition = compute(args[0])
-            used = np.where(condition != 0, deps[1] if deps[1] is not None else False,
-                            deps[2] if deps[2] is not None else False)
-            if a is not None:
-                used |= a
-        elif op == "REF":
-            used = reference(a, compute(args[1])) == 1 if a is not None else np.zeros(shape, bool)
-            if deps[1] is not None:
-                used |= deps[1]
-        elif op in ("MA", "HHV", "LLV", "COUNT", "EVERY", "HHVBARS", "LLVBARS", *DRAW_DOWN):
-            span = compute(args[-1])
-            used = np.zeros(shape, bool)
-            if expanding and op == "COUNT":
-                used |= np.asarray(span) <= 0
-            for dependency in deps[:-1]:
-                if dependency is not None:
-                    used |= count_series(dependency, span, False) > 0
-            if deps[-1] is not None:
-                used |= deps[-1]
-        else:
-            used = np.logical_or.reduce([d for d in deps if d is not None])
-        used = used & ~mask
-        if expanding:
-            used &= np.isfinite(result)
-        elif op in ("AND", "OR"):
-            # False AND unknown, or true OR unknown, is independently settled.
-            used &= np.isnan(result)
-        if used.any():
-            flags[node] = used
-            return used
 
     def compute(node):
         if isinstance(node, float):
@@ -665,20 +682,20 @@ def evaluate(rules, inputs, external, *, cumulative=None, pending=None, affected
         else:
             a, b = compute(args[0]), compute(args[1])
             if op in COMPARE:
-                v = compare(op, args, a, b)
+                v = checks.compare(op, args, a, b)
             elif op in LEVEL:
                 v = binary(op, a, b)
                 if (op in ("+", "-") and (op != "-" or args[0] != args[1])
-                        and any(derived(arg) for arg in args)):
+                        and any(checks.derived(arg) for arg in args)):
                     # A cancelled sum can feed a divisor, a period or the
                     # positive-price test in MDD before any comparison runs.
                     near = np.isfinite(v) & ((a != 0) | (b != 0)) & _near(a, -b if op == "+" else b)
                     if np.ndim(v) == 0:
                         if near:
-                            v = float(exact(node, 0, 0))
+                            v = float(checks.exact(node, 0, 0))
                     else:
                         for row, col in zip(*np.nonzero(near)):
-                            v[row,col] = float(exact(node, row, col))
+                            v[row,col] = float(checks.exact(node, row, col))
             elif op == "IF":
                 v = np.where(np.isnan(a), np.nan, np.where(a != 0, b, compute(args[2])))
             elif op == "REF":
@@ -701,13 +718,13 @@ def evaluate(rules, inputs, external, *, cumulative=None, pending=None, affected
                     if near.any():
                         v = v.copy()
                         for row, col in zip(*np.nonzero(near)):
-                            v[row,col] = float(exact(node, row, col))
+                            v[row,col] = float(checks.exact(node, row, col))
             elif op in ("COUNT", "EVERY"):
                 v = count_series(series(a), b, op == "EVERY")
             elif op in ("HHVBARS", "LLVBARS"):
                 resolve = None
-                if derived(args[0]):
-                    resolve = lru_cache(maxsize=2048)(lambda row, col: exact(args[0], row, col))
+                if checks.derived(args[0]):
+                    resolve = lru_cache(maxsize=2048)(lambda row, col: checks.exact(args[0], row, col))
                 v = extreme_bars(series(a), b, op == "HHVBARS", resolve=resolve)
             else:
                 raise RuleError(f"不支持 {op}")
@@ -720,16 +737,17 @@ def evaluate(rules, inputs, external, *, cumulative=None, pending=None, affected
         if np.ndim(v) != 0 and op not in ("EXTDATA_USER",):
             v = np.where(mask, np.nan, v)
         if disputed:
-            used = trace(disputed, node, op, args, v)
+            used = _trace(disputed, node, op, args, v, mask, compute)
             if used is not None:
                 # COUNT and extrema normally skip absent values. A quarantined
                 # observation is different: the result of that window is unknown.
                 v = np.where(used, np.nan, v)
         if cumulative is not None:
-            trace(cumulative_at, node, op, args, v, expanding=True)
+            _trace(cumulative_at, node, op, args, v, mask, compute, expanding=True)
         cache[node] = v
         return v
 
+    checks = _DecimalChecks(inputs, values, definitions, drawdowns, compute)
     latest = {}
     try:
         with localcontext() as precision, np.errstate(divide="ignore", invalid="ignore", over="ignore"):
@@ -752,10 +770,10 @@ def evaluate(rules, inputs, external, *, cumulative=None, pending=None, affected
                 latest[rule.name] = np.where(mask[:, -1], np.nan, np.broadcast_to(v, shape)[:, -1])
                 if rule.name and isinstance(rule.tree, tuple) and rule.tree[0] in ("MA", "MDD"):
                     for row in np.flatnonzero(np.isfinite(latest[rule.name])):
-                        latest[rule.name][row] = float(exact(rule.tree, row, shape[1]-1))
+                        latest[rule.name][row] = float(checks.exact(rule.tree, row, shape[1]-1))
         return latest
     finally:
         # Recursive closures otherwise retain all matrices until cyclic GC.
         # Outputs above are independent one-column copies, even on early exit.
-        exact.cache_clear()
-        compute = exact = derived = None
+        checks.close()
+        compute = None

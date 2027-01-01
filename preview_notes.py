@@ -55,7 +55,7 @@ def _matches(snapshot, key, kind, days, book, when):
         return False
 
 
-def collect(snapshot, days, rows, coverage):
+def collect(snapshot, days, rows, coverage, *, inputs=None):
     """Bind coverage to the frozen listing across every session, including gaps."""
     try:
         if not coverage or len(days) < 2 or not isinstance(rows, dict):
@@ -70,7 +70,7 @@ def collect(snapshot, days, rows, coverage):
             return {}
         # One exact directory read per session, regardless of the number of notes.
         for when in days:
-            dated, book = ids.directory(snapshot.dbfile, when, exact=True)
+            dated, book = inputs.directory(when) if inputs else ids.directory(snapshot.dbfile, when, exact=True)
             if dated != when:
                 return {}
             kinds = {k: kind for k, kind in kinds.items() if _matches(snapshot, k, kind, days, book, when)}

@@ -102,7 +102,7 @@ def _opposed(batch, entries, receipts, key, name, row):
     return False
 
 
-def comparisons(snapshot, before, days, packet, review, book, batch, quotes):
+def comparisons(snapshot, before, days, packet, review, book, batch, quotes, *, inputs=None):
     """Bind each eligible pair to its dates, security ID and exact closes."""
     day, anchor = days[-1], days[-2]
     rows = packet["rows"]
@@ -113,19 +113,19 @@ def comparisons(snapshot, before, days, packet, review, book, batch, quotes):
         return {}
     try:
         root = market_cap._root(snapshot)
+        inputs = inputs or preview_trail.Inputs(snapshot)
         if len(days) == 2:
             # The multi-session path has already verified the exact anchor
             # including previous-only trades and objections received later.
             with store.connect(snapshot.dbfile) as db:
                 anchors = preview_trail._anchors(db, snapshot, before, days, candidates, root,
-                                                 review["checked"], price_only=True)
+                                                 review["checked"], price_only=True, inputs=inputs)
         else:
             anchors = {k: row[7] for k, row in packet["trail"][-1]["rows"].items()}
         receipts = review.get("screenReceipts", {})
         if not isinstance(receipts, dict):
             return {}
-        path = close_review.late_path(root, day)
-        entries = close_review.late_entries(close_review.read_late(path), day, receipts) if path.is_file() else {}
+        entries = inputs.late(root, day, receipts)
     except _INVALID as exc:
         logging.getLogger("daily").warning("两日源价比较依据不可读，保留日线 (%s)", type(exc).__name__)
         return {}

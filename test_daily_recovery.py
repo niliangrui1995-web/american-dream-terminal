@@ -16,7 +16,8 @@ import duckdb
 import close_review
 from daily_sources import Feeds, Unavailable
 import daily_store as store
-from daily_update import DailyUpdater, SessionPlan, metadata, remember
+from daily_update import DailyUpdater, SessionPlan, index_files, metadata, remember
+import market_cap
 from market_sessions import session_close
 from market_snapshot import Snapshot
 import screen_data
@@ -290,6 +291,36 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT retry FROM runs WHERE day=?", (NEXT,)).fetchone()[0],
                          self.stamp + 1800)
 
+    def test_plan_reads_absence_receipts_once_and_rechecks_next_pass(self):
+        self.plan().record([self.key], "quote", "empty", 30 * 86400)
+        self.assertNotIn(self.key, self.plan().disputed_empty)
+        self.write_close()
+        with (patch.object(close_review, "read", wraps=close_review.read) as read,
+              patch.object(close_review, "prior_only", wraps=close_review.prior_only) as prior,
+              patch.object(session_evidence, "confirmed_empty", wraps=session_evidence.confirmed_empty) as bound):
+            plan = self.plan()
+        self.assertEqual(plan.disputed_empty, {self.key})
+        self.assertEqual((read.call_count, prior.call_count, bound.call_count), (1, 1, 1))
+        self.write_close(securityId="previous issuer")
+        self.assertNotIn(self.key, self.plan().disputed_empty)
+
+    def test_index_tail_keeps_etag_and_retries_only_unfilled_dates(self):
+        key, latest = "i:VIX", "2026-12-29"
+        self.now = utc("2026-12-30T06:00")
+        plans = [SessionPlan(self.job, self.db, day, session_close(day), self.now, None)
+                 for day in (latest, NEXT)]
+        for plan in plans:
+            plan.missing = {key}
+        remember(self.db, "etag:" + key, "old")
+        self.feed.cboe = Mock(return_value=([make_bar(key, NEXT, 12)], "new"))
+        self.feed.kaggle = Mock(return_value=[make_bar(key, latest, 15), make_bar(key, NEXT, 99)])
+        index_files(plans, self.feed, self.db, latest)
+        self.feed.cboe.assert_called_once_with(key, {p.day: p.close for p in plans}, latest, "old")
+        self.feed.kaggle.assert_called_once_with(key, {latest}, latest)
+        self.assertEqual(metadata(self.db, "etag:" + key), "new")
+        rows = self.db.execute("SELECT day,close FROM bars WHERE ticker=? ORDER BY day", (key,))
+        self.assertEqual(list(map(tuple, rows)), [(NEXT, 12), (latest, 15)])
+
     def test_bound_positive_reopens_retry_but_preserves_zero_for_independent_review(self):
         self.plan().record([self.key], "quote", "empty", 30 * 86400)
         self.write_close()
@@ -433,11 +464,107 @@ class RecoveryTests(unittest.TestCase):
         self.job.fill_one(self.db, self.feed, self.schedule, self.now + timedelta(days=1))
         self.assertIn(self.key, self.job.gaps(self.db, NEXT))
 
-    def write_nasdaq(self, volume, hour=22, day=NEXT):
-        data = market_feed(quote("AAPL", "Apple Inc.", "$11", str(volume)), asof=day)
+    def write_nasdaq(self, volume, hour=22, day=NEXT, price="$11"):
+        data = market_feed(quote("AAPL", "Apple Inc.", price, str(volume)), asof=day)
         screen_data.save_json(self.path.parent / "market_caps/source.json",
                               dict(day=day, payload=data.decode(), sha256=hashlib.sha256(data).hexdigest(),
                                    captured=f"{day}T{hour}:30:00+00:00", verified=True))
+
+    def test_rotation_cannot_assign_the_next_capture_time_to_an_older_close(self):
+        snap = Snapshot(self.path, data_dir=self.root)
+        self.write_nasdaq(12345)
+        first = utc(NEXT + "T22:30").timestamp()
+        original = market_cap.screen_closes
+        # Exercise a cache hit and a replacement between screening and comparison.
+        self.assertEqual(original(snap, NEXT), {self.key: (11., 12345)})
+
+        def rotate(*args, **kwargs):
+            data = original(*args, **kwargs)
+            self.write_nasdaq(12346, hour=23, price="$12")
+            return data
+
+        with patch.object(market_cap, "screen_closes", side_effect=rotate):
+            current, captured = screen_inputs.current_prints(snap, NEXT, {}, {})
+        self.assertEqual((current[self.key], captured), ((11., 12345), first))
+        current, captured = screen_inputs.current_prints(snap, NEXT, {}, {})
+        self.assertEqual((current[self.key], captured), ((12., 12346), first + 3600))
+        snap.directory_day = BASE
+        self.assertEqual(screen_inputs.current_prints(snap, NEXT, {}, {}), ({}, None))
+        snap.directory_day = NEXT
+        snap.issue_stamp += 1
+        snap.items[self.key]["securityId"] = "replacement"
+        self.assertEqual(screen_inputs.current_prints(snap, NEXT, {}, {}), ({}, None))
+
+    def test_secondary_and_history_read_the_verified_envelope_once_each(self):
+        self.write_nasdaq(12345)
+        raw = (self.path.parent / "market_caps/source.json").read_bytes()
+        prices = {self.key: (11., 12345)}
+        stamp = utc(NEXT + "T22:30").timestamp()
+        with patch.object(json, "loads", wraps=json.loads) as parse:
+            self.assertEqual(self.job.secondary_closes(NEXT, {}), (prices, (prices, stamp, {})))
+            self.assertEqual(sum(c.args[0] == raw for c in parse.call_args_list), 1)
+            parse.reset_mock()
+            self.assertEqual(session_evidence.recovery_closes(
+                self.job, self.db, NEXT, self.job.identities, self.job.directory, strict=True), prices)
+            self.assertEqual(sum(c.args[0] == raw for c in parse.call_args_list), 1)
+        self.job.identity_day = BASE
+        self.assertEqual(self.job.secondary_closes(NEXT, {}), (prices, None))
+        self.write_nasdaq(0)
+        self.assertEqual(self.job.secondary_closes(NEXT, {}), ({}, None))
+
+    def test_bad_same_day_source_is_not_an_absence_during_strict_recovery(self):
+        folder = self.path.parent / "market_caps"
+        self.write_nasdaq(12345)
+        original = (folder / "source.json").read_bytes()
+        bad = original.replace(b'12345', b'12346')
+        self.assertEqual(market_cap.cached_closes(folder, NEXT, self.job.directory, raw=bad), {})
+        with self.assertRaisesRegex(ValueError, "原始收盘批次核验失败"):
+            market_cap.cached_closes(folder, NEXT, self.job.directory, raw=bad, strict=True)
+        self.assertEqual(market_cap.cached_closes(folder, BASE, self.job.directory, raw=bad, strict=True), {})
+
+    def test_legacy_publication_cannot_rotate_between_cache_key_and_validation(self):
+        snap = Snapshot(self.path, data_dir=self.root)
+        self.write_nasdaq(12345)
+        path = market_cap.cache_path(snap, NEXT)
+        raw = path.with_name("source.json")
+        batch = screen_data.read_json(raw)
+        del batch["verified"]
+        screen_data.save_json(raw, batch)
+        invalid = dict(sourceSHA256="0" * 64)
+        screen_data.save_json(path, invalid)
+        read = market_cap.cached_closes
+
+        def rotate(*args, **kwargs):
+            screen_data.save_json(path, dict(sourceSHA256=batch["sha256"]))
+            return read(*args, **kwargs)
+
+        with patch.object(market_cap, "cached_closes", side_effect=rotate):
+            self.assertEqual(screen_inputs.current_prints(snap, NEXT, {}, {}), ({}, None))
+        screen_data.save_json(path, invalid)
+        self.assertEqual(screen_inputs.current_prints(snap, NEXT, {}, {}), ({}, None))
+        screen_data.save_json(path, dict(sourceSHA256=batch["sha256"]))
+        self.assertEqual(screen_inputs.current_prints(snap, NEXT, {}, {})[0][self.key], (11., 12345))
+
+    def test_legacy_closes_keep_the_source_timestamp_only_for_a_matching_publication(self):
+        snap = Snapshot(self.path, data_dir=self.root)
+        self.write_nasdaq(12345)
+        path = market_cap.cache_path(snap, NEXT)
+        raw = path.with_name("source.json")
+        batch = screen_data.read_json(raw)
+        del batch["verified"]
+        screen_data.save_json(raw, batch)
+        self.assertEqual(screen_inputs.current_prints(snap, NEXT, {}, {}), ({}, None))
+        screen_data.save_json(path, dict(sourceSHA256=batch["sha256"]))
+        prices = {self.key: (11., 12345)}
+        stamp = utc(NEXT + "T22:30").timestamp()
+        self.assertEqual(screen_inputs.current_prints(snap, NEXT, {}, {}), (prices, stamp))
+        # A price-only in-memory cache cannot supply a trusted capture time.
+        snap._screen_closes = snap._screen_closes[0], {self.key: (99., 888)}
+        self.assertEqual(screen_inputs.current_prints(snap, NEXT, {}, {}), (prices, stamp))
+        screen_data.save_json(raw, dict(batch, captured=NEXT + "T23:30:00+00:00"))
+        self.assertEqual(screen_inputs.current_prints(snap, NEXT, {}, {}), (prices, stamp + 3600))
+        screen_data.save_json(path, dict(sourceSHA256="0" * 64))
+        self.assertEqual(screen_inputs.current_prints(snap, NEXT, {}, {}), ({}, None))
 
     def test_history_retains_contrary_volume_after_nasdaq_rolls(self):
         self.plan().record([self.key], "daily", "absent", 300)

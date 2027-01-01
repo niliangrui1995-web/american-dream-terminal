@@ -11,14 +11,13 @@ import market_cap
 from screen_service import ScreenService
 import screen_publication
 import terminal
+from test_support import start_case
 import test_screener as fixtures
 
 
 class ScreenAPITests(unittest.TestCase):
     def setUp(self):
-        case = self.case = fixtures.OfflineTests()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
+        case = self.case = start_case(self, fixtures.OfflineTests())
         case.snapshot.data_dir = case.root / "service"
         self.server = terminal.LocalServer(0, case.snapshot)
         self.addCleanup(self.server.server_close)

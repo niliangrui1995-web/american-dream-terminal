@@ -99,7 +99,7 @@ def install(root, snapshot, pool, quotes, report, *, clock=time.time):
             shutil.copyfile(root / name, target)
             prior.append(name)
 
-    def replace_exports(edition, db):
+    def replace_exports(edition, _db):
         report["history"].update(edition)
         if not verified(report):
             raise ValueError("缺少当日终核凭据")

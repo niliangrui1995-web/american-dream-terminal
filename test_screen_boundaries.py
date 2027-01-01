@@ -18,6 +18,7 @@ import screen_data
 import screen_inputs
 import screener
 import tdx_engine
+from test_support import start_case
 import test_close_review as fixtures
 from test_screen_data import save_events
 import verify_rules
@@ -26,9 +27,7 @@ import verify_screen
 
 class DatedEvidenceTests(unittest.TestCase):
     def setUp(self):
-        self.staged = fixtures.StagedScreen()
-        self.addCleanup(self.staged.doCleanups)
-        self.staged.setUp()
+        self.staged = start_case(self, fixtures.StagedScreen())
         self.case = self.staged.case
         self.snap = self.staged.snap
         self.root = self.staged.root
@@ -131,6 +130,17 @@ class DatedEvidenceTests(unittest.TestCase):
         for changes in (dict(price=1, securityId="former"), dict(price=1, asof="2005-01-01"), {}):
             screen_data.save_json(path, {"ZZXC": dict(quote, **changes)})
             self.assertEqual(self.result()["rows"][2]["status"], "pass")
+
+    def test_a_replaced_late_receipt_does_not_poison_the_prior_digest(self):
+        path = self.root / "late-sample.json"
+        first = {"version": 1}
+        screen_data.save_json(path, first)
+        key = store.file_hash(path)
+        screen_data.save_json(path, {"version": 2})
+        with self.assertRaisesRegex(ValueError, "证据已变化"):
+            screen_inputs._late_digest(path, key)
+        screen_data.save_json(path, first)
+        self.assertEqual(screen_inputs._late_digest(path, key), close_review.evidence_digest(first))
 
     def test_same_size_rewrite_with_original_mtime_invalidates_prior_close(self):
         path = self.root / "closing_quotes" / (self.case.day + ".json")

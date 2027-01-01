@@ -10,6 +10,7 @@ import market_cap
 import screener
 import security_master
 from daily_sources import ET, Feeds, Unavailable
+from test_support import start_case
 import test_close_review as stages
 import test_market_cap as caps
 import test_tencent_caps as backup
@@ -17,14 +18,8 @@ from test_updates import NEXT, utc
 
 
 class FinalizationTests(unittest.TestCase):
-    def fixture(self, cls):
-        case = cls()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
-        return case
-
     def before_final(self):
-        case = self.fixture(caps.MarketCapTests)
+        case = start_case(self, caps.MarketCapTests())
         case.request.side_effect = TimeoutError("offline")
         with self.assertLogs("market_cap", level="WARNING"):
             for step, stamp in enumerate(("2026-12-24T13:30", "2026-12-24T15:00",
@@ -40,7 +35,7 @@ class FinalizationTests(unittest.TestCase):
         return case
 
     def test_standalone_screen_retries_the_primary_only_in_the_online_window(self):
-        f = self.fixture(backup.BackupTests)
+        f = start_case(self, backup.BackupTests())
         f.fail()
         self.assertEqual(market_cap.ensure_backup(f.snap, [backup.packet()]), 1)
         f.case.request.side_effect = None
@@ -88,7 +83,7 @@ class FinalizationTests(unittest.TestCase):
         self.assertEqual(case.request.call_count, 3)
 
     def test_no_verified_caps_keeps_preview_until_cache_is_ready(self):
-        screen = self.fixture(stages.StagedScreen)
+        screen = start_case(self, stages.StagedScreen())
         screen.stage(4, market="ready")
         market_cap.cache_path(screen.snap, screen.day).unlink()
         export = screen.root / "selected.csv"
@@ -110,7 +105,7 @@ class FinalizationTests(unittest.TestCase):
         self.assertTrue((screen.root / "point_in_time.sqlite3").exists())
 
     def test_missed_final_is_reported_without_backdating_a_later_close(self):
-        case = self.fixture(stages.StagedJob)
+        case = start_case(self, stages.StagedJob())
         case.feed.market_ready = True
         case.job.run(case.night)
         old = close_review.current(case.snap, NEXT)
@@ -123,7 +118,7 @@ class FinalizationTests(unittest.TestCase):
         self.assertEqual(close_review.current(case.snap, "2026-12-29")["step"], 1)
 
     def test_one_shot_reloads_failed_manifest_then_finishes_without_redownloading_bars(self):
-        screen = self.fixture(stages.StagedScreen)
+        screen = start_case(self, stages.StagedScreen())
         screen.stage(4, market="ready")
         with patch.object(Feeds, "get", side_effect=Unavailable("offline")):
             preview = screen.run_service()
@@ -147,7 +142,7 @@ class FinalizationTests(unittest.TestCase):
             self.assertEqual(final.result["version"], preview["version"])
 
     def test_missed_final_uses_original_directory_and_only_the_dated_file(self):
-        case = self.fixture(stages.StagedJob)
+        case = start_case(self, stages.StagedJob())
         case.job.run(case.start)
         directory = {key: dict(name=r["name"], category=r["category"], exchange_code="N")
                      for key, r in case.snap.original.items() if key.startswith("s:")}
@@ -163,7 +158,7 @@ class FinalizationTests(unittest.TestCase):
         self.assertEqual(security_master.directory(case.path)[0], NEXT)
 
     def test_missed_final_without_original_identity_stays_pending(self):
-        case = self.fixture(stages.StagedJob)
+        case = start_case(self, stages.StagedJob())
         case.job.run(case.start)
         progress = {}
         with patch.object(cloud, "ScreenService") as service, patch.object(cloud, "DailyUpdater") as job:
@@ -174,12 +169,12 @@ class FinalizationTests(unittest.TestCase):
         self.assertEqual(close_review.current(case.snap, NEXT)["step"], 1)
 
     def test_rebind_prior_cap_batch_after_late_bar_never_requests_live_quotes(self):
-        case = self.fixture(caps.MarketCapTests)
+        case = start_case(self, caps.MarketCapTests())
         self.assertEqual(market_cap.refresh(case.snap), 1)
         case.now.return_value = datetime(2026, 12, 28, 17, tzinfo=ET)
         case.snap.version += 1
         market_cap.revalidate_stored(case.snap, caps.DAY)
-        self.assertEqual(market_cap.screen_caps(case.snap, caps.DAY), {"s:ABC": 45679})
+        self.assertEqual(market_cap.screen_data_source(case.snap, caps.DAY)[0], {"s:ABC": 45679})
         case.request.assert_called_once()
         case.snap.directory_day = NEXT
         with self.assertRaises(ValueError):

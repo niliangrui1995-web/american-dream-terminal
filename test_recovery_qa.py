@@ -12,6 +12,7 @@ import daily_store as store
 import market_cap as market
 from price_basis import checked_plan
 from screen_data import save_json
+from test_support import start_case
 import test_market_cap as caps
 import test_screen_data as events
 import test_screener as screening
@@ -19,9 +20,7 @@ import test_screener as screening
 
 class RecoveryTests(unittest.TestCase):
     def test_older_source_no_longer_meets_quorum_after_late_stock_retries_once(self):
-        fixture = caps.MarketCapTests()
-        self.addCleanup(fixture.doCleanups)
-        fixture.setUp()
+        fixture = start_case(self, caps.MarketCapTests())
         fixture.bars([("ABC", "2026-12-23", 10.25, 2500)])
         fixture.item("SECOND", "Other Inc. Common Stock")
         fixture.request.side_effect = [
@@ -65,9 +64,7 @@ class RecoveryTests(unittest.TestCase):
                 self.assertTrue(any(d == events.DAY for d, _ in plan.issues))
 
     def screen(self, formula, history, require_all):
-        case = screening.OfflineTests()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
+        case = start_case(self, screening.OfflineTests())
         case.strategy.write_text(formula,encoding="utf-8")
         save_json(case.root/"strategy.json", dict(history=history, requireAll=require_all))
         return case

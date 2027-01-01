@@ -83,7 +83,11 @@ function createReview(){
     if(account)account.review(batch,selected,seen);
     else put('reviewProgress',advanceReview(progress,batch,row.securityId,seen));
     read();
-    if(tab==='screen')drawList();
+    if(tab==='screen'){
+      const list=$('instruments'),badge=list.querySelector('.listRow.selected .seenPick');
+      if(badge)badge.hidden=!viewed(selected);
+      else if(seen&&list.querySelector('.listRow.selected .pickCode'))drawList(false); // older row template
+    }
   }
   function attachSignals(){
     const item=chart.item,points=new Map(),host=$('signalHint');

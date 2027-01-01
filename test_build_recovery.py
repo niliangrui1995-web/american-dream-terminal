@@ -22,6 +22,7 @@ import market_snapshot
 from market_paths import INSTALL_MARKER
 import read_daily
 import universe
+from test_support import start_case
 from test_dataset_integrity import isolated
 import test_install_decade as decade
 from test_updates import BASE, FakeFeeds, fixture, make_bar, utc
@@ -84,9 +85,7 @@ class ExportTests(unittest.TestCase):
             self.assertFalse(list(data.glob("*.zip")))
 
     def test_decade_report_contract_still_exports(self):
-        case = decade.RestoreTests()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
+        case = start_case(self, decade.RestoreTests())
         n = len(case.days)
         (case.report / "stocks.csv").write_text(
             "symbol,name,category,exchange_code,first_day,last_day,bars,zero_volume,source,traded_days\n"

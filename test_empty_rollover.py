@@ -15,6 +15,7 @@ import screen_data
 import security_master as ids
 import session_evidence
 import terminal
+from test_support import start_case
 from test_close_sequence import quote
 import test_daily_recovery as recovery
 from test_updates import BASE, NEXT, make_bar, utc
@@ -26,9 +27,7 @@ TOMORROW = "2026-12-30"
 
 class EmptyRollover(unittest.TestCase):
     def setUp(self):
-        self.f = f = recovery.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, recovery.RecoveryTests())
         names = {k: dict(name=v.name, category=v.category, exchange_code=v.exchange_code)
                  for k, v in f.job.identities.items()}
         self.book = ids.observe(f.path, DAY, names)

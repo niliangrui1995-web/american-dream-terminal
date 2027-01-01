@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import daily_store as store
 from daily_sources import Feeds
 import market_recovery
+from test_support import start_case
 from test_close_sequence import quote
 import test_daily_recovery as recovery
 from test_updates import NEXT, make_bar
@@ -16,9 +17,7 @@ from test_updates import NEXT, make_bar
 
 class ConflictRetention(unittest.TestCase):
     def setUp(self):
-        self.f = f = recovery.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, recovery.RecoveryTests())
         self.key = f.key
         self.sid = f.job.identities[f.key].sid
         self.bar = replace(make_bar(self.key, NEXT), source="marketparquet")

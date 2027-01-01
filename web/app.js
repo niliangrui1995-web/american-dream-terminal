@@ -246,7 +246,7 @@ if(!['source','forward','backward'].includes(priceMode))priceMode='forward';
 let tab='watch',watch=[],recent=[],sortBy='',direction=1,editing=false;
 let selected='',isolatedSelection='',chartPending='',chartRead,requestNo=0,filter='all',found=[],focusRow=0,toastTimer;
 const query=$('query');
-let visibleIds=[],historyOrder=[],screenSequence=null,reviewUI=null;
+let visibleIds=[],historyOrder=[],screenSequence=null,reviewUI=null,drawnGroup,drawnSort;
 const menuButtons=[['settings','settingsMenu'],['indicators','indicatorMenu'],['updates','updateMenu'],
   ['shortcuts','shortcutMenu'],['clockOpen','clockMenu']];
 const menuSelector=['.menu',...menuButtons.map(([btn])=>'#'+btn)].join(',');
@@ -292,8 +292,7 @@ function addOrRemove(id){
   if(!t)return;
   watch=lists.pin(id,remove);
   if(watch.includes(id)===remove){
-    const directory=!remove&&view.directoryStatus?.(t);
-    notify(account?.problem?.()||(directory?directory+'，未加入自选':'自选未更新，请先核对证券身份'));
+    notify(account?.problem?.()||'自选未更新，请先核对证券身份');
   }else notify(t.symbol+(remove?' 已移出自选':' 已加入自选')+(!account&&!lists.persistent()?' · 仅本次有效':''));
   drawList();if(chart.item?.id===id)drawQuote(chart.item);
   if($('searchWrap').classList.contains('open'))renderResults(false);
@@ -353,7 +352,7 @@ function browseTarget(step){
   if(current===-1)return step>0?ids[0]:ids.at(-1);
   return ids[(current+step+ids.length)%ids.length];
 }
-function updateBrowse(){
+function updateBrowse(refreshReview=true){
   const ids=screenSequence?.ids||visibleIds,position=ids.indexOf(selected);
   const list=$('tabs').querySelector('.on')?.textContent||'';
   const amount=position===-1?' · '+qty(ids.length):' '+qty(position+1)+' / '+qty(ids.length);
@@ -362,7 +361,7 @@ function updateBrowse(){
   $('browsePosition').textContent=list+amount;
   $('resumeScreen').hidden=$('endSequence').hidden=!screenSequence;
   if(screenSequence)$('resumeScreen').textContent=screenSequence.label+amount;
-  reviewUI?.render();
+  if(refreshReview)reviewUI?.render();
   for(const step of [-1,1]){
     const button=$(step>0?'nextSymbol':'previousSymbol'),id=browseTarget(step);
     button.disabled=!id||id===selected;
@@ -385,7 +384,7 @@ $('nextSymbol').onclick=()=>browseSymbol(1);
 $('endSequence').onclick=endScreenSequence;
 $('resumeScreen').onclick=()=>$('screenOpen').click();
 
-function drawList(){
+function drawList(refreshReview=true){
   const focused=$('instruments').contains(document.activeElement);
   $('pickGroups').hidden=tab!=='screen';
   $('pickSingle').hidden=tab!=='screen'||!pickGroup.startsWith('path:');
@@ -404,6 +403,8 @@ function drawList(){
     return x==null?(y==null?0:1):y==null?-1:direction*(typeof x==='string'?x.localeCompare(y):x-y)
   });
   visibleIds=ids;
+  drawnGroup=tab==='screen'?pickGroup:null;
+  drawnSort=sortBy;
   if(!ids.length)editing=false;
   $('tabs').querySelectorAll('[data-tab]').forEach(b=>{
     const active=b.dataset.tab===tab;
@@ -425,13 +426,14 @@ function drawList(){
     const last=editing?'<span class="remove" data-pin="'+id+'" title="移出自选">'+icon('minus',16)+'</span>':'<span class="pill '+trend(row.pct)+'"'+feed+'>'+formatted+'</span>';
     const badge=tab==='screen'&&screenBadges.get(id);
     const code='<strong class="ellipsis">'+escapeHTML(t.symbol)+'</strong>';
-    const seen=badge&&reviewUI?.viewed(id)?'<span class="seenPick" aria-label="已复盘" title="已复盘">✓</span>':'';
+    const seen=badge?'<span class="seenPick" aria-label="已复盘" title="已复盘"'+
+      (reviewUI?.viewed(id)?'':' hidden')+'>✓</span>':'';
     const heading=badge?'<span class="pickCode">'+code+badge+seen+'</span>':code;
     return '<button class="listRow '+(id===selected?'selected':'')+'" aria-current="'+(id===selected)+'" data-id="'+id+'" title="'+title+'"><div class="name">'+companyMark(t)+'<div class="labels">'+heading+'<small class="ellipsis">'+name+'</small></div></div><span class="price"'+stamp+'>'+price(row.close)+'</span>'+last+'</button>';
   }).join('')||'<div class="blank">'+(tab==='watch'?'还没有自选标的':'暂无浏览记录')+'<br><button data-search>搜索股票或指数</button></div>';
   refreshWatchOrder(tab==='watch',editing,!!sortBy);
   if(focused)$('instruments').querySelector('.selected')?.focus({preventScroll:true});
-  updateBrowse();
+  updateBrowse(refreshReview);
   const limited=tab==='screen'&&$('screenCap').dataset.active==='true';
   if(tab==='screen'&&!ids.length){
     const message=pickNotice||(pickGroup!=='pass'?'当前筛选条件下暂无入选股票':limited?'当前市值范围内暂无入选股票':'暂无入选股票');
@@ -442,7 +444,7 @@ function drawList(){
   const pickLabel=$('screenOpen').dataset.preview==='true'?' 只初选':' 只入选';
   $('listCount').textContent=tab==='screen'&&pickNotice?pickNotice:
     ids.length+(tab==='index'?' 个指数':tab==='screen'?pickLabel:' 个标的');
-  if(account)renderProfileStatus();
+  if(account)renderProfileStatus(false);
   $('editList').hidden=tab==='index'||!ids.length;
   $('editList').innerHTML=tab==='history'?'清空记录':editing?'完成':icon('edit',15)+'编辑自选';
   if(tab==='screen')$('editList').textContent=limited?'调整市值范围':'查看规则与结果';
@@ -764,24 +766,26 @@ function recoverQuote(t,entry){
 async function select(id,remember=true,refresh=false,sequence=false,options){
   let t=byId.get(id);if(!t)return;
   if(id!==selected)hidePreview='';
-  const base=t.confirmed||t;
+  const base=t.confirmed||t,previous=selected;
   const req=++requestNo;selected=id;chartPending='';isolatedSelection='';
   chartRead?.abort();
   live?.pick(id);
   valuations?.reset();
   minutes?.loading(t);
+  $('notice').hidden=false;$('notice').textContent='正在读取 '+t.symbol+'…';
   if(!refresh){
-    if(!sequence)endScreenSequence();
+    if(!sequence)screenSequence=null;
     closePopups();showList(false);
+    // Opening a result can also switch the sidebar from another tab or group.
+    if(tab==='screen'&&(drawnGroup!==pickGroup||drawnSort!==sortBy))drawList(false);
     for(const el of document.querySelectorAll('.ticker,.listRow')){
+      if(el.dataset.id!==previous&&el.dataset.id!==id)continue;
       const active=el.dataset.id===id;
       el.setAttribute('aria-current',String(active));
       if(el.classList.contains('listRow'))el.classList.toggle('selected',active);
     }
     updateBrowse();
-  }
-  $('notice').hidden=false;$('notice').textContent='正在读取 '+t.symbol+'…';
-  reviewUI?.render();
+  }else reviewUI?.render();
   $('quote').textContent=$('quote').title='';$('photo').disabled=true;
   $('eventsOpen').disabled=$('basis').disabled=true;
   $('eventsOpen').classList.toggle('warn',false);
@@ -810,10 +814,12 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     }
     if(req!==requestNo)return;
     const ledger=entry.ledger,available=ledger?.through>=base.last;
+    const {pair,close,pct,quoteDay,previewMove}=t;
+    const modeChanged=appliedMode!==quoteMode();
     t=recoverQuote(t,entry);
     if(t.officialMove&&!view.matchesOfficial?.(t,entry.reply.rows,ledger)){
       delete t.officialMove;
-      drawList();
+      drawList(false);
       if(!$('dropdown').hidden)renderResults(false);
     }else if(t.quoteGap&&!$('dropdown').hidden)renderResults(false);
     const canPreview=!!t.previewRow&&(isIndex(t)||chart.cycle==='day');
@@ -858,7 +864,11 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     }
     const old=refresh&&chart.item?.id===id&&chart.rows.length?{n:chart.n,first:chart.rows[chart.start][0],
       latest:chart.start+chart.n===chart.rows.length,auto:chart.start===chart.defaultStart}:null;
-    chart.install(shown,rows,entry.reply);showConflict();drawQuote(shown);drawList();
+    chart.install(shown,rows,entry.reply);showConflict();drawQuote(shown);
+    // An ordinary screen walk only changes the selected row and seen marker.
+    // A recovered quote or new comparison basis can also change list order.
+    if(tab!=='screen'||refresh||modeChanged||t.pair!==pair||t.close!==close||
+       t.pct!==pct||t.quoteDay!==quoteDay||t.previewMove!==previewMove)drawList(false);
     if(chart.rows.length)valuations?.install(t,catalogVersion,catalogRevision,window.asof,
       conflictDay===t.last&&conflicts.has(t.id)||priorCloseOnly(t),ledger);
     minutes?.install(t,t.previewRow?[...raw,...extension]:raw,ledger);
@@ -881,7 +891,11 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     $('volumeCheck').disabled=isIndex(t);
     $('volLabel').title=isIndex(t)?'指数数据无成交量':'';
     $('volLabel').classList.toggle('disabled',isIndex(t));
-    if(!refresh)$('instruments').querySelector('.selected')?.scrollIntoView({block:'nearest'});
+    if(!refresh){
+      const list=$('instruments'),row=list.querySelector('.selected');
+      if(row&&row!==document.activeElement&&list.contains(document.activeElement))row.focus({preventScroll:true});
+      row?.scrollIntoView({block:'nearest'});
+    }
   }catch(e){
     if(req!==requestNo)return;
     chart.install(null,[]);
@@ -1149,7 +1163,7 @@ for(const [input,key] of [['volumeCheck','volume'],['gridCheck','grid'],['extrem
 }
 $('defaults').onclick=()=>{Object.assign(prefs,initialPrefs);updatePrefs();closeMenus()};
 let catalogVersion=-1,catalogRevision='',volumeRevision=0,loadNumber=0;
-function renderProfileStatus(){
+function renderProfileStatus(refreshReview=true){
   const button=$('watchSync'),state=account.status(),problem=account.problem?.();
   button.hidden=!problem&&tab!=='watch'&&(state==='saved'||state==='defaults');
   button.dataset.state=state;
@@ -1157,7 +1171,7 @@ function renderProfileStatus(){
   button.title=problem||(state==='defaults'?'云端还没有自选列表，点击重新检查':
     state==='pending'?'修改暂未保存，请保持此页打开，点击重试':'自选和偏好随账号同步，点击立即检查');
   button.setAttribute('aria-label',problem||(state==='defaults'?'默认自选，点击检查云端':'账号资料'+button.textContent+'，点击同步'));
-  reviewUI?.render();
+  if(refreshReview)reviewUI?.render();
 }
 if(account){
   window.addEventListener('profile-status',renderProfileStatus);
@@ -1217,8 +1231,9 @@ function applyAccount(keys,initial=false){
   }
 }
 function catalogDay(day){
-  return typeof day==='string'&&/^\d{4}-\d\d-\d\d$/.test(day)&&Number.isFinite(Date.parse(day))&&
-    new Date(day).toISOString().slice(0,10)===day;
+  if(typeof day!=='string'||!/^\d{4}-\d\d-\d\d$/.test(day))return false;
+  const time=Date.parse(day);
+  return Number.isFinite(time)&&new Date(time).toISOString().slice(0,10)===day;
 }
 const shortName=name=>name.replace(/\s+(-\s+)?(Common Stock|Ordinary Shares|Class [A-Z] Common Stock|American Depositary Shares).*$/i,'');
 function listingLabels(t,directory){
@@ -1238,13 +1253,13 @@ function clearComparison(t,note){
   t.prev=null;
   view.apply(t,[null,null,null,null,note],quoteMode());
 }
-function catalogQuote(t,pair,mode){
+function catalogQuote(t,pair,mode,validDay){
   // The catalog tail alone can be a zero-volume placeholder.
   t.catalogClose=t.close;
   if(pair!=null){
     try{
       if(!Array.isArray(pair)||pair.length!==5||typeof pair[4]!=='string'||
-         (pair[0]===null?pair[1]!=null:!catalogDay(pair[0]))||
+         (pair[0]===null?pair[1]!=null:!validDay(pair[0]))||
          pair[0]&&pair[1]==null&&!view.priorDay?.(t,pair[0])&&!pair[4].includes('CTA')||
          pair[1]==null&&pair[2]!=null||pair[2]==null&&pair[3]!=null||
          pair[0]===t.last&&pair[1]!=null&&priceDelta(pair[1],t.close)!==0)
@@ -1263,7 +1278,12 @@ async function refreshCatalog(initial=false,options,update){
     const preview=payload.previewDay?await load('/api/close-preview',options):null;
     if(options?.signal.aborted)throw options.signal.reason;
     if(sequence!==loadNumber)return;
-    if(payload.previewDay&&(!preview||!catalogDay(preview.day)||preview.day!==payload.previewDay||preview.day<=payload.asof||
+    const dates=new Map();
+    function validDay(day){
+      if(!dates.has(day))dates.set(day,catalogDay(day));
+      return dates.get(day);
+    }
+    if(payload.previewDay&&(!preview||!validDay(preview.day)||preview.day!==payload.previewDay||preview.day<=payload.asof||
        preview.cloudRevision!==payload.cloudRevision||preview.baseDay!==payload.asof||
        preview.baseIdentity!==payload.identityRevision||preview.baseVersion!==payload.version||
        !Number.isSafeInteger(preview.version)||preview.version<=payload.version||!preview.rows||
@@ -1276,7 +1296,7 @@ async function refreshCatalog(initial=false,options,update){
       extend=view.closingSeries(preview,payload.marketHours);
     }
     const nextVolumeRevision=payload.volumeRevision||0;
-    if(!Array.isArray(payload.items)||!payload.items.length||!catalogDay(payload.asof)||!Number.isSafeInteger(payload.version)||
+    if(!Array.isArray(payload.items)||!payload.items.length||!validDay(payload.asof)||!Number.isSafeInteger(payload.version)||
        basis&&(!basis.quotes||typeof basis.quotes!=='object'||Array.isArray(basis.quotes))||
        (payload.identityRevision&&(!basis||basis.version!==payload.version||basis.identityRevision!==payload.identityRevision))||
        (payload.priorRevision||'')!==(basis?.priorRevision||'')||
@@ -1305,10 +1325,10 @@ async function refreshCatalog(initial=false,options,update){
     let moves=0,sourceMoves=0,priceMoves=0,isolatedCloses=0,isolatedMoves=0;
     for(const t of payload.items){
       if(!t||typeof t.symbol!=='string'||!t.symbol||typeof t.name!=='string'||next.has(t.id)||
-         t.id!==(isIndex(t)?'i:':'s:')+t.symbol||!catalogDay(t.last)||t.last>payload.asof||
-         t.first!=null&&(!catalogDay(t.first)||t.first>t.last))throw Error('行情目录记录无效');
-      t.pct=change(t.close,t.prev);
-      if(basis&&!isIndex(t))catalogQuote(t,basis.quotes[t.id],builtMode);
+         t.id!==(isIndex(t)?'i:':'s:')+t.symbol||!validDay(t.last)||t.last>payload.asof||
+         t.first!=null&&(!validDay(t.first)||t.first>t.last))throw Error('行情目录记录无效');
+      if(basis&&!isIndex(t))catalogQuote(t,basis.quotes[t.id],builtMode,validDay);
+      else t.pct=change(t.close,t.prev);
       delete t.officialMove;
       if(!preview&&basis?.officialMoves?.[t.id]){
         const move=view.officialMove?.(t,basis,payload);
@@ -1349,8 +1369,8 @@ async function refreshCatalog(initial=false,options,update){
       account.attach(byId,DEFAULTS,initialPrefs,values=>{
         const cap=view.capRange(...values);
         return cap.error?null:[view.capInYi(cap.min),view.capInYi(cap.max)];
-      },applyAccount);
-    }else lists.attach(byId,DEFAULTS);
+      },applyAccount,view.directoryStatus);
+    }else lists.attach(byId,DEFAULTS,view.directoryStatus);
     applyAccount(account&&initial?['watch','recent','prefs','screenCapRange','chartScale','priceMode']:['watch','recent'],true);
     const changedIds=lists.replaced();
     if(changedIds.length)notify('证券身份已变更或缺少绑定，原自选或记录已隔离 · '+changedIds.map(k=>k.slice(2)).join(' '));

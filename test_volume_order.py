@@ -9,6 +9,7 @@ from daily_update import SessionPlan
 from market_sessions import session_close
 from screen_data import read_closing_archive, save_json, sync_closing_quotes
 import security_master as ids
+from test_support import start_case
 from test_updates import BASE, NEXT, utc
 import test_volume_review as fixture
 import volume_review
@@ -16,9 +17,7 @@ import volume_review
 
 class VolumeOrderTests(unittest.TestCase):
     def setUp(self):
-        self.f = fixture.VolumeReviewTests()
-        self.addCleanup(self.f.doCleanups)
-        self.f.setUp()
+        self.f = start_case(self, fixture.VolumeReviewTests())
         self.archive = self.f.root / "screening/closing_quotes" / (NEXT + ".json")
 
     def test_older_print_cannot_clear_a_conflict_but_equal_time_correction_can(self):

@@ -15,6 +15,7 @@ import numpy as np
 
 import daily_store as store
 import market_cap
+import screen_inputs
 from point_in_time import sid_of
 from daily_update import sessions
 from screen_data import save_json
@@ -26,6 +27,21 @@ from verify_screen import verify
 
 
 class RankingTests(unittest.TestCase):
+    def test_latest_strength_matches_full_history_including_gaps_and_ties(self):
+        rng = np.random.default_rng(428)
+        for window in (50, 120, 250):
+            for rows in (0, 1, window, window + 1, 420):
+                for columns in (1, 7):
+                    prices = rng.uniform(1, 20, (rows, columns))
+                    breaks = np.zeros_like(prices, dtype=np.int32)
+                    if columns > 1:
+                        prices[:, 1] = prices[:, 0]
+                        prices[-1:, 2] = np.nan
+                        breaks[-1:, 3] = 1
+                    expected = screener.strength(prices, breaks, window)[-1:]
+                    result = screener.strength(prices, breaks, window, latest_only=True)
+                    np.testing.assert_array_equal(result, expected, strict=True)
+
     def test_only_recheck_active_issues_until_latest_session_grace_period_ends(self):
         day = "2025-07-03"
         report = dict(day=day, rows=[
@@ -140,7 +156,7 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(result["samples"], {n: count - 1 for n, count in baseline["samples"].items()})
         self.assertEqual(result["rows"][1]["rps250"], 100.)
         self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["symbols"], 3)
-        self.assertIn("s:ZZXC", market_cap.screen_caps(self.snapshot, self.day))
+        self.assertIn("s:ZZXC", market_cap.screen_data_source(self.snapshot, self.day)[0])
 
     def test_nasdaq_precision_applies_to_volume_rule_not_raw_storage(self):
         key = "s:ZZXA"
@@ -212,6 +228,28 @@ class OfflineTests(unittest.TestCase):
         self.strategy.write_bytes(self.strategy.read_bytes().replace(b">=80", b">=90"))
         os.utime(self.strategy, ns=(stamp, stamp))
         self.assertNotEqual(sign(), before)
+
+    def test_source_fingerprint_reuses_only_verified_digests(self):
+        import os
+        import time
+
+        code = self.root / "market_symbols.py"
+        code.write_bytes(b"code = 1")
+        stamp = code.stat().st_mtime_ns
+        sign = lambda: screener.fingerprint(self.snapshot, self.root, self.src)
+        # Advance the clock past the conservative one-second cache cutoff.
+        with patch.object(screen_inputs, "__file__", str(self.root / "screen_inputs.py")), \
+                patch.object(store, "file_hash", wraps=store.file_hash) as digest, \
+                patch.object(time, "time_ns", return_value=time.time_ns() + 10**10):
+            before = sign()
+            self.assertIn(code, [call.args[0] for call in digest.call_args_list])
+            self.assertNotIn(self.strategy, [call.args[0] for call in digest.call_args_list])
+            self.assertEqual(sign(), before)
+            other = code.with_suffix(".new")
+            other.write_bytes(b"code = 2")
+            os.utime(other, ns=(stamp, stamp))
+            other.replace(code)
+            self.assertNotEqual(sign(), before)
 
     def test_next_close_saves_prices_while_waiting_for_actions_then_reuses_them(self):
         self.strategy.write_text("通过:=VOL>0; 通过;", encoding="utf-8")

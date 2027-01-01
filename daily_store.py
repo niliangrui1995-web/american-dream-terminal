@@ -18,11 +18,19 @@ import security_master as identities
 from market_paths import DB, ROOT as ROOT
 
 
+class _ChangedFile(Exception):
+    """A cache miss opened a different file generation."""
+
+
 @lru_cache(maxsize=4096)
 def _file_hash(path, identity):
-    # identity is the cache key, never part of the digest sent across machines.
     with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+        # A rename between the initial lookup and this open must not associate
+        # another file's bytes with the old key, even if the path is restored.
+        if _identity(os.fstat(source.fileno()), source) != identity:
+            raise _ChangedFile
+        return digest
 
 
 if os.name == "nt":
@@ -42,27 +50,42 @@ if os.name == "nt":
     _read_info.restype = wintypes.BOOL
 
 
-def file_hash(path):
-    """Reuse digests for unchanged base files and historical quote batches."""
+def _identity(info, source):
+    if os.name == "nt":
+        basic = _BasicInfo()
+        handle = msvcrt.get_osfhandle(source.fileno())
+        if (not _read_info(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic))
+                or not basic.change or not info.st_ino):
+            return None
+        # FILETIME is in 100 ns ticks since 1601, not Unix epoch ns.
+        changed = (basic.change - 116444736000000000) * 100
+    else:
+        changed = info.st_ctime_ns
+        if not changed or not info.st_ino:
+            return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed
+
+
+def file_identity(path):
+    """Return a local file version with a change clock, or None if unavailable."""
     if os.name == "nt":
         with path.open("rb") as source:
-            info = os.fstat(source.fileno())
-            basic = _BasicInfo()
-            handle = msvcrt.get_osfhandle(source.fileno())
-            if (not _read_info(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic))
-                    or not basic.change or not info.st_ino):
-                return hashlib.file_digest(source, "sha256").hexdigest()
-            # FILETIME is in 100 ns ticks since 1601, not Unix epoch ns.
-            changed = (basic.change - 116444736000000000) * 100
-    else:
-        info = path.stat()
-        changed = info.st_ctime_ns
+            return _identity(os.fstat(source.fileno()), source)
+    return _identity(path.stat(), None)
+
+
+def file_hash(path):
+    """Reuse digests for unchanged files, with a fresh read on ambiguous versions."""
+    identity = file_identity(path)
     # Several writes can share the same filesystem clock tick. Never enter
     # a digest into the long-lived cache while the file is still that fresh.
-    if time.time_ns() - changed < 1_000_000_000:
-        with path.open("rb") as source:
-            return hashlib.file_digest(source, "sha256").hexdigest()
-    return _file_hash(path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed))
+    if identity is not None and time.time_ns() - identity[-1] >= 1_000_000_000:
+        try:
+            return _file_hash(path, identity)
+        except _ChangedFile:
+            pass
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def index_evidence(db, start, end):

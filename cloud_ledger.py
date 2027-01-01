@@ -14,6 +14,13 @@ from universe import source_symbol
 LOG = logging.getLogger("once")
 MAX_BYTES = 64 * 1024 * 1024
 REQUIRED_FIELDS = {"events", "issues", "blocked", "usableFrom", "pair", "earningsSplits", "earningsFrom"}
+INDEX = "@signal-index-v1"
+
+
+def _manifest(active, index):
+    """Bind the private input index to the actual published price and directory slots."""
+    slots = sorted((k, v) for k, v in active.items() if k.startswith(("h", "q", "d")))
+    return hashlib.sha256(encode([slots, index.get("inputs"), index["signals"]])).hexdigest()
 
 
 def _read(path, builder):
@@ -45,6 +52,8 @@ class LedgerCache:
         self.path, self.builder = path, builder
         self.snapshot, self.book = snapshot, book
         self.before = _read(path, builder) if book else {}
+        self.index = self.before.pop(INDEX, None)
+        self.next_index = None
         self.after = {}
         self.approved = defaultdict(list)
         if book:
@@ -98,7 +107,7 @@ class LedgerCache:
                 or ledger.get("count") != original["count"] + n
                 or ledger.get("priorCloseDays", ()) != item.get("priorCloseDays", ())
                 or ledger.get("missingTradeDays", ()) != missing_days
-                or not REQUIRED_FIELDS.issubset(ledger)
+                or not REQUIRED_FIELDS.issubset(ledger) or "reviewSignals" in ledger
                 or stamp != self._stamp(key, mark, extra[:n])):
             return None
         if n == len(extra):
@@ -123,11 +132,27 @@ class LedgerCache:
         self.remember(key, mark, extra, rows[-1], updated)
         return updated
 
-    def save(self):
+    def can_reuse(self, state, history, recent):
+        """Staged, incomplete or unrelated online blocks cannot authorize a shortcut."""
+        index, active = self.index, state["active"]
+        if (not self.before or not isinstance(index, dict) or not isinstance(index.get("signals"), list)
+                or len(index["signals"]) != recent
+                or any(not isinstance(v, str) or len(v) != 64 for v in [index.get("inputs"), *index["signals"]])
+                or any(f"d{i}" not in active for i in range(recent))
+                or any(f"h{i}" not in active for i in range(history))
+                or index.get("manifest") != _manifest(active, index)):
+            return False
+        available = {(row["slot"], row["digest"]) for row in state["inventory"]}
+        return all((k, v) in available for k, v in active.items() if k.startswith(("h", "q", "d")))
+
+    def save(self, active=None):
         """Replace the checkpoint only after the caller verified a complete publication."""
-        if not self.after or self.after == self.before:
+        index = (dict(self.next_index, manifest=_manifest(active, self.next_index))
+                 if active and self.next_index else None)
+        if not self.after or (self.after == self.before and index == self.index):
             return
-        raw = encode([self.builder, self.after])
+        records = {**self.after, INDEX: index} if index else self.after
+        raw = encode([self.builder, records])
         if len(raw) > MAX_BYTES:
             return
         try:

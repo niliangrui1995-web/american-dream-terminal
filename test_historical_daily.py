@@ -14,6 +14,7 @@ from daily_update import DailyUpdater, calendar, remember
 from market_snapshot import Snapshot
 import screen_data
 import security_master as ids
+from test_support import start_case
 import test_daily_recovery as recovery
 from test_tencent_daily import packet
 from test_updates import BASE, NEXT, make_bar, utc
@@ -25,9 +26,7 @@ RETRY = ROLL + timedelta(days=7)
 
 class HistoricalDaily(unittest.TestCase):
     def setUp(self):
-        self.f = f = recovery.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, recovery.RecoveryTests())
         f.write_close()
         self.names = {k: dict(name=i.name, category=i.category, exchange_code=i.exchange_code)
                       for k, i in f.job.identities.items()}

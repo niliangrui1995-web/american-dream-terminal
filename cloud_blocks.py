@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+from functools import cached_property
 import gzip
 import hashlib
 import heapq
@@ -9,6 +10,8 @@ import itertools
 import json
 import re
 import struct
+import sys
+import zlib
 from pathlib import Path
 
 import duckdb
@@ -32,7 +35,17 @@ SITE = (
 )
 
 
+class Block(bytes):
+    """An immutable frame owns its checksum only for its lifetime in the upload queue."""
+
+    @cached_property
+    def checksum(self):
+        return hashlib.sha256(self).hexdigest()
+
+
 def digest(data):
+    if type(data) is Block:
+        return data.checksum
     return hashlib.sha256(data).hexdigest()
 
 
@@ -42,7 +55,8 @@ def builder_revision():
     return digest(encode([
         (name, digest((root / (name + ".py")).read_bytes()))
         for name in ("cloud_blocks", "cloud_ledger", "market_paths", "market_snapshot", "intraday", "quote_feed", "market_sessions",
-                     "daily_store", "volume_review", "closing_proof", "late_print", "market_late", "close_review", "screen_data", "listing_history",
+                     "daily_store", "daily_sources", "market_symbols", "volume_review", "closing_proof", "late_print",
+                     "market_late", "close_review", "screen_data", "listing_history",
                      "security_master", "listing_continuity", "price_basis", "corporate_actions", "event_source", "universe")
     ]))
 
@@ -73,7 +87,7 @@ def frame(items):
     blob = struct.pack(">I", len(head)) + head + body
     if len(blob) > BLOCK_LIMIT or len(head) > 128 * 1024:
         raise ValueError("数据分块超出上限")
-    return bytes(blob)
+    return Block(blob)
 
 
 def extract(blob, name):
@@ -99,6 +113,9 @@ def history_keys(snapshot):
     spans = [[] for _ in range(HISTORY_PARTS)]
     for key, item in sorted(snapshot.original.items()):
         spans[bucket(key, HISTORY_PARTS)].append([key, item["first"], item["last"], item["count"]])
+    # Two corrected interior candles may have the same count and first/last dates.
+    for key, day in sorted(getattr(snapshot, "repaired", ())):
+        spans[bucket(key, HISTORY_PARTS)].append(["repair", key, day])
     return [digest(encode(["us-day-1", stamps, part])) for part in spans]
 
 
@@ -177,7 +194,7 @@ def _increments(snapshot):
 
 def _publication_rows(snapshot, baseline, marks, cache):
     """Stream the incremental cursor first. Fetch full histories only for misses."""
-    if not cache or not cache.before:
+    if not cache or not cache.before or len(baseline) == HISTORY_PARTS:
         yield from ((k, old, extra, None) for k, old, extra in histories(snapshot))
         return
 
@@ -204,16 +221,41 @@ def _publication_rows(snapshot, baseline, marks, cache):
         yield from ((k, old, extra, None) for k, old, extra in histories(snapshot, wanted=pending))
 
 
-def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None, cache=None, signals=None):
+class _RebuildRequired(Exception):
+    """A signal-only change could not be proven. Nothing has been uploaded yet."""
+
+
+def signal_changes(snapshot, pricing, marks, cache, signals, state):
+    """Return only changed directory frames, or None to rebuild the regular market."""
+    try:
+        if not cache.can_reuse(state, HISTORY_PARTS, RECENT_PARTS):
+            raise _RebuildRequired
+        return list(market_blocks(snapshot, pricing, marks, marks=marks, cache=cache,
+                                  signals=signals, _reuse=state["active"]))
+    except _RebuildRequired:
+        # Discard any probes, including a readable but inconsistent cached ledger.
+        cache.before.clear()
+        cache.after.clear()
+        cache.next_index = None
+        return None
+
+
+def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None, cache=None, signals=None,
+                  _reuse=None):
     """Only rebuild history buckets whose sources or identity boundaries changed."""
     if marks is None:
         marks = history_keys(snapshot)
     baseline = {i: {} for i, mark in enumerate(marks) if i >= len(old_keys) or old_keys[i] != mark}
     recent = collections.defaultdict(dict)
     quarters = collections.defaultdict(dict)
+    inputs = {}
+    reviews = [dict() for _ in range(RECENT_PARTS)]
     # Audits always receive complete rows directly from the original sources.
     if check is not None:
         cache = None
+    basis = pricing.publication_basis() if pricing is not None else None
+    if basis and cache and cache.book is not basis[1]:
+        raise ValueError("复权缓存与本轮公司行动清单不一致")
     for key, old, extra, ledger in _publication_rows(snapshot, baseline, marks, cache):
         index = bucket(key, HISTORY_PARTS)
         if old and index in baseline:
@@ -221,19 +263,21 @@ def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None, cac
             baseline[index][key] = pack(encode(old)[1:-1])
         partition = bucket(key, RECENT_PARTS)
         dest = recent[partition]
-        segments = []
-        for period, group in itertools.groupby(extra, key=_quarter):
-            segments.append(period)
-            quarters[period, partition][key] = pack(encode(list(group))[1:-1])
+        parts = {period: encode(list(group))[1:-1] for period, group in itertools.groupby(extra, key=_quarter)}
+        for period, raw in parts.items():
+            target = quarters[period, partition]
+            if _reuse is None:
+                target[key] = pack(raw)
         header = dict(id=key, securityId=snapshot.items[key].get("securityId"),
-                      base=snapshot.original[key]["count"] if old is None else len(old), segments=segments)
+                      base=snapshot.original[key]["count"] if old is None else len(old), segments=list(parts))
         if quote_feed.eligible(snapshot.items[key]):
             header["intraday"] = True
         dest["r:" + key] = encode(header)
+        base_ledger = b""
         if key.startswith("s:"):
             local = ledger
             if old is not None:
-                ledger = pricing.ledger(snapshot, key, rows=old + extra)
+                ledger = pricing.ledger(snapshot, key, rows=old + extra, publication=basis)
                 # The global version belongs to the atomic manifest. A correction
                 # to one symbol must not invalidate all other action blocks.
                 local = {k: v for k, v in ledger.items()
@@ -243,23 +287,50 @@ def market_blocks(snapshot, pricing, old_keys=(), *, marks=None, check=None, cac
             # Attach only this issue's dated signals, outside the reusable
             # corporate-action cache and the immutable daily price buckets.
             points = signals.get(header["securityId"]) if signals else None
+            base_ledger = encode(local)
             if points:
-                local = dict(local, reviewSignals=points)
-            dest["a:" + key] = pack(encode(local))
+                reviews[partition][key] = points
+            raw = encode(dict(local, reviewSignals=points)) if points else base_ledger
+            dest["a:" + key] = pack(raw) if _reuse is None else raw
+        if cache:
+            # Fingerprint the exact pre-compression bytes, independent of cache-hit order.
+            # JSON escapes embedded NULs, so the component boundaries are unambiguous.
+            inputs[key] = digest(b"\0".join((dest["r:" + key], *parts.values(), base_ledger)))
         if check:
             check(key, old, extra, ledger)
+    if basis:
+        generation, book = pricing.publication_basis()
+        if generation != basis[0] or book is not basis[1]:
+            raise ValueError("发布期间公司行动清单发生变化")
     if len(recent) != RECENT_PARTS:
         raise ValueError("缺少必要的行情分块")
+    if cache:
+        cache.next_index = dict(
+            inputs=digest(encode([sys.version, zlib.ZLIB_RUNTIME_VERSION, marks, sorted(inputs.items())])),
+            signals=[digest(encode(sorted(group.items()))) for group in reviews])
+    if _reuse is not None:
+        if (cache.next_index["inputs"] != cache.index.get("inputs")
+                or {f"q{p}-{i}" for p, i in quarters} != {k for k in _reuse if k.startswith("q")}):
+            raise _RebuildRequired
     for index, values in baseline.items():
         yield f"h{index}", frame(values), marks[index]
     # A completed period is immutable until its data or identity boundary
     # changes. Bind the exact content of each referenced block to its directory.
     links = collections.defaultdict(dict)
     for period, index in sorted(quarters):
+        if _reuse is not None:
+            links[index][period] = _reuse[f"q{period}-{index}"]
+            continue
         body = frame(quarters.pop((period, index)))
-        links[index][period] = digest(body)
+        links[index][period] = body.checksum
         yield f"q{period}-{index}", body, ""
     for index, values in recent.items():
+        if _reuse is not None:
+            if cache.next_index["signals"][index] == cache.index["signals"][index]:
+                continue
+            for name in values:
+                if name.startswith("a:"):
+                    values[name] = pack(values[name])
         values["@parts"] = encode(links[index])
         yield f"d{index}", frame(values), ""
 

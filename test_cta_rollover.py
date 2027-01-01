@@ -12,6 +12,7 @@ import point_in_time
 from price_basis import QuoteBasis
 from read_daily import bars
 import security_master as ids
+from test_support import start_case
 import test_market_integrity as integrity
 from test_screen_data import save_events
 from test_updates import fixture
@@ -126,9 +127,7 @@ class PriorSessions(unittest.TestCase):
 
 class PriorArchive(unittest.TestCase):
     def setUp(self):
-        f = self.case = integrity.VintageTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = self.case = start_case(self, integrity.VintageTests())
         f.payload["history"] = {"priorCloseOnly": ["Y"]}
         f.pool["Y"]["priorCloseDays"] = [f.day]
         f.payload["rows"][0].update(rps50=None, rps120=None, status="review", issues=["CTA 仅有前收"])

@@ -13,6 +13,7 @@ from daily_sources import Feeds
 import daily_store as store
 import security_master as ids
 import session_evidence
+from test_support import start_case
 import test_daily_recovery as recovery
 from test_close_sequence import quote
 from test_updates import BASE, NEXT, make_bar
@@ -20,9 +21,7 @@ from test_updates import BASE, NEXT, make_bar
 
 class RejectedHistory(unittest.TestCase):
     def setUp(self):
-        self.f = f = recovery.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, recovery.RecoveryTests())
         self.key = f.key
         self.sid = f.job.identities[f.key].sid
         self.feed = Feeds(Event(), f.feed.cache)

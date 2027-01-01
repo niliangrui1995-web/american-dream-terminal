@@ -1,5 +1,6 @@
 """Isolated data roots, dated identity and offline export regressions."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -46,6 +47,14 @@ class DatasetTests(unittest.TestCase):
         with store.connect(path, write=True) as db:
             bars = [make_bar(key, NEXT, price) for key in keys]
             self.assertEqual(store.append(db, NEXT, bars, set(keys)), len(keys))
+
+    def test_cold_hash_does_not_bind_a_replacement_to_the_old_identity(self):
+        path = self.data / "sample.py"
+        stale = (1, 2, 3, 4, 5)
+        with patch.object(store, "file_identity", return_value=stale):
+            for raw in (b"one", b"two"):
+                path.write_bytes(raw)
+                self.assertEqual(store.file_hash(path), hashlib.sha256(raw).hexdigest())
 
     def test_explicit_root_isolates_updates_and_identity_but_allows_install_override(self):
         self.append(self.db, "i:SPX", "s:AAPL")

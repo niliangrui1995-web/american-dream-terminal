@@ -11,6 +11,7 @@ import screen_data
 import session_evidence
 from daily_update import metadata
 from market_sessions import session_close
+from test_support import start_case
 from test_close_sequence import quote
 import test_daily_recovery as recovery
 import test_feed_budget as budget
@@ -71,9 +72,7 @@ class QuoteDiagnostics(unittest.TestCase):
 
 class DailyDiagnostics(unittest.TestCase):
     def setUp(self):
-        self.f = f = recovery.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, recovery.RecoveryTests())
         self.sid = f.job.identities[f.key].sid
         f.feed.kline = Mock(return_value=[make_bar(f.key, NEXT)])
         f.plan().record([f.key], "quote", "absent", 0)
@@ -144,9 +143,7 @@ class PrintDiagnostics(unittest.TestCase):
                 ("archive", 11, 12346, ["archive_volume"]),
                 ("batch", 11.2, 12346, ["batch_close", "batch_volume"])]:
             with self.subTest(origin=origin, fields=fields):
-                case = labels.RejectionReasons()
-                self.addCleanup(case.doCleanups)
-                case.setUp()
+                case = start_case(self, labels.RejectionReasons())
                 rows = [quote(price=price, volume=size)]
                 if origin == "archive":
                     case.f.write_close(time=NEXT + " 16:00:02")
@@ -157,9 +154,7 @@ class PrintDiagnostics(unittest.TestCase):
                 self.assertEqual(json.loads(detail), [case.case.sid, fields])
 
     def test_later_size_changes_do_not_erase_a_price_objection_or_classify_a_legacy_record(self):
-        case = labels.RejectionReasons()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
+        case = start_case(self, labels.RejectionReasons())
         f, sid = case.f, case.case.sid
         f.write_close(time=NEXT + " 16:00:02")
         self.assertEqual(case.receive(quote(price=11.1)), ["price_or_size"])

@@ -7,6 +7,7 @@ import daily_sources
 import quote_identity
 import screen_data
 import session_evidence
+from test_support import start_case
 import test_close_review as staged
 import test_preview_pairs as pairs
 from test_preview_pairs import DAY, KEY, PEER
@@ -16,9 +17,7 @@ import verify_screen
 
 class ClosingRecords(unittest.TestCase):
     def setUp(self):
-        self.case = case = pairs.IndependentPairs()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
+        self.case = case = start_case(self, pairs.IndependentPairs())
         self.root, self.snap = case.f.screen, case.f.snap
         self.path = self.root / "closing_quotes" / (DAY + ".json")
         self.names = screen_data.stocks(self.snap, self.root)
@@ -147,9 +146,7 @@ class ClosingRecords(unittest.TestCase):
 
 class ScreenChecks(unittest.TestCase):
     def test_prior_and_current_archives_are_isolated_in_screen_and_verifier(self):
-        f = staged.StagedScreen()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, staged.StagedScreen())
         f.stage(4, market="ready")
         manifest = f.root / "sources/events.json"
         screen_data.save_json(manifest, dict(screen_data.read_json(manifest), finalCheck=f.day))

@@ -18,7 +18,7 @@ from market_sessions import DELAY, session_close
 import preview_nasdaq
 import preview_pairs
 from screen_data import save_json
-import security_master as ids
+from test_support import start_case
 from test_market_cap import feed, quote
 from test_preview_rebuild import packet
 import test_preview_trail as trail
@@ -32,9 +32,7 @@ NAME = "Sample Holdings - Class A Ordinary Shares"
 
 class IndependentPairs(unittest.TestCase):
     def setUp(self):
-        self.f = f = trail.PreviewTrailTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, trail.PreviewTrailTests())
         self.enterContext(patch.object(once.requests.Session, "request", side_effect=AssertionError("network")))
         self.enterContext(patch.dict(trail.BOOK, {
             KEY: dict(name=NAME, category="equity_candidate", exchange_code="Q"),

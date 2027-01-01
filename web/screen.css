@@ -5,7 +5,7 @@
 #screenOpen svg{width:15px;height:15px}
 #screenChart:hover,#screenRun:hover{background:#d8d9d8}
 .research input:focus-visible{outline:1px solid var(--accent)}
-.screenWarnings,.condition.review,.detailStatus.review{color:var(--warm)}
+.condition.review,.detailStatus.review{color:var(--warm)}
 .research{margin:auto;padding:0;overflow:hidden;border-radius:10px;color:var(--main);border:1px solid var(--stroke);
  background:var(--pane);box-shadow:0 28px 120px #0009;max-width:calc(100vw - 28px);max-height:calc(100dvh - 32px)}
 .research::backdrop{background:#04070dc7;backdrop-filter:blur(3px)}
@@ -237,8 +237,6 @@
  #screenCap input{flex:1 1 0}
  #screenOpen{padding-inline:8px;height:30px;gap:4px;font-size:13px}
  #screenOpen i{display:none}
- #eventsOpen{font-size:11px}
- .topTools{gap:6px}
 }
 @media(max-width:460px){
  #screenCap{gap:3px;font-size:12px}

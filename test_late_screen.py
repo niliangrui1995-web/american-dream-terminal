@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import point_in_time
 import screen_data
 import screen_inputs
+from test_support import start_case
 import test_close_review as stages
 from test_close_sequence import quote
 from test_updates import NEXT
@@ -62,9 +63,7 @@ class ProjectedScreen(unittest.TestCase):
                 self.assertIs(volume_review.confirmed_quotes(snap, NEXT, original), original)
 
     def test_signature_ignores_empty_receipts_and_binds_the_dated_proof(self):
-        f = stages.StagedScreen()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, stages.StagedScreen())
         with patch("late_print.signature", return_value=[]) as signature:
             initial = screen_inputs._evidence_signature(f.snap, f.root, f.day)
             self.assertEqual(initial, point_in_time.checksum([[], [], ({}, []), []]))
@@ -78,9 +77,7 @@ class ProjectedScreen(unittest.TestCase):
             self.assertNotEqual(current, screen_inputs.fingerprint(f.snap, f.root, f.case.src))
 
     def test_current_and_prior_quotes_reach_both_engines_without_a_volume_revision(self):
-        f = stages.StagedScreen()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, stages.StagedScreen())
         f.stage(4, market="ready")
         manifest = f.root / "sources/events.json"
         screen_data.save_json(manifest, dict(screen_data.read_json(manifest), finalCheck=f.day))

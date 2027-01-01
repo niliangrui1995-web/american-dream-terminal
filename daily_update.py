@@ -160,26 +160,23 @@ class SessionPlan:
         self.references = []
         self.universe = owner.universe
         self.missing = owner.gaps(db, day)
-        accepted, halted = session_evidence.no_trade(
+        absences = session_evidence.absences(
             db, day, owner.identities, root=owner.data_root / "screening")
-        self.halted = halted & self.missing
-        self.prior_only = close_review.prior_only(close_review.read(db, day), book=owner.identities)
-        self.disputed_empty = set()
+        self.halted = absences.halted & self.missing
+        self.prior_only = absences.prior_only
+        # Keep the original receipt for independent zero-volume review.
+        # A later positive close still reopens the retry and reporting path.
+        self.disputed_empty = (absences.bound_empty - absences.empty) & self.missing
         self.checked = {
             (r["ticker"], r["source"]): (r["result"], r["retry"])
             for r in db.execute("SELECT * FROM checked WHERE day=?", (day,))
         }
         empty = {k for (k, source), (result, _) in self.checked.items()
                  if source == "quote" and result == "empty"}
-        if empty - accepted:
-            bound = session_evidence.confirmed_empty(db, day, owner.identities)
-            # Keep the original receipt for independent zero-volume review.
-            # A later positive close still reopens the retry and reporting path.
-            self.disputed_empty = (bound - accepted) & self.missing
-            for key in empty - bound:
-                # Retry this listing immediately. The previous issuer's zero
-                # is not a conflicting observation of the current security.
-                self.checked[key, "quote"] = ("unbound", 0)
+        for key in empty - absences.bound_empty:
+            # Retry this listing immediately. The previous issuer's zero
+            # is not a conflicting observation of the current security.
+            self.checked[key, "quote"] = ("unbound", 0)
 
     def want(self, source, kind="s"):
         def due(key):
@@ -374,8 +371,8 @@ class SessionPlan:
         request_file = audit or (targets == eligible and (self.attempt == 1 or self.resume_stocks))
         if eligible and (request_file or cached):
             try:
-                self.references = close_review.references(
-                    self.owner, client, self.day, eligible,
+                self.references = market_recovery.primary_references(
+                    self, client, eligible, latest,
                     download=request_file and self.day > self.owner.baseline["s"])
                 if self.references:
                     market_recovery.save_primary(self, self.references, latest, cached=cached)
@@ -733,6 +730,15 @@ class SessionPlan:
         )
 
 
+def _save_index_rows(plans, key, source, rows):
+    by_day = {}
+    for bar in rows:
+        by_day.setdefault(bar.day, []).append(bar)
+    for day, plan in plans.items():
+        plan.save(by_day.get(day, []))
+        plan.index_result(key, source)
+
+
 def index_files(plans, client, db, latest):
     """Coalesce multiple offline days into one tail request per missing index."""
     for key in sorted(set().union(*(p.want("index", "i") for p in plans))):
@@ -748,9 +754,7 @@ def index_files(plans, client, db, latest):
                 for p in todo.values():
                     p.index_result(key, "Cboe", exc)
             else:
-                for day, p in todo.items():
-                    p.save([b for b in rows if b.day == day])
-                    p.index_result(key, "Cboe")
+                _save_index_rows(todo, key, "Cboe", rows)
                 if tag:
                     remember(db, tag_name, tag)
         todo = {d: p for d, p in todo.items() if key in p.missing}
@@ -761,9 +765,19 @@ def index_files(plans, client, db, latest):
                 for p in todo.values():
                     p.index_result(key, "Kaggle", exc)
             else:
-                for day, p in todo.items():
-                    p.save([b for b in rows if b.day == day])
-                    p.index_result(key, "Kaggle")
+                _save_index_rows(todo, key, "Kaggle", rows)
+
+
+class _UpdateWindow:
+    """Keep the calendar, recovery dates and checkpoint cutoffs on one clock."""
+
+    def __init__(self, first, now):
+        self.now = now
+        self.stamp = int(now.timestamp())
+        self.schedule, self.latest, self.next_close = calendar(first, now)
+        self.times = (checkpoints(first, now, self.schedule[self.latest], self.next_close)
+                      if self.latest in self.schedule else ())
+        self.step = sum(t <= self.stamp for t in self.times)
 
 
 class DailyUpdater:
@@ -1042,6 +1056,88 @@ class DailyUpdater:
                 finally:
                     client.close()
 
+    @staticmethod
+    def _current_review(db, window):
+        latest, times = window.latest, window.times
+        review = close_review.read(db, latest) if times else {}
+        if times and not review:
+            # Historical gaps can be filled, but today's directory and caps
+            # cannot certify a previous session's point-in-time screen.
+            prior = db.execute("""SELECT name FROM metadata WHERE name LIKE 'close:%'
+                                  AND name < ? ORDER BY name DESC LIMIT 1""",
+                               ("close:" + latest,)).fetchone()
+            if prior:
+                day = prior[0].removeprefix("close:")
+                if close_review.read(db, day).get("step", 0) < 4:
+                    LOG.warning("%s 未完成开盘前终核，保留原核验状态，继续处理 %s", day, latest)
+        return review
+
+    def _session_plans(self, db, client, window, runs, *, force, advance, audit, resume_stocks):
+        """Schedule eligible sessions without consuming the cooldown of deferred work."""
+        latest, now, step = window.latest, window.now, window.step
+        plans = []
+        current_plan = None
+        deferred = None
+        oldest = recovery_start(window.stamp)
+        for day, close in reversed(window.schedule.items()):
+            previous = runs.get(day)
+            checkpoint = day == latest and advance
+            check_file = day == latest and audit
+            if previous and not (checkpoint or check_file):
+                retry = previous["retry"]
+                override = force and (day == latest or retry)
+                if not override and (not retry or retry > now.timestamp()):
+                    if day == latest and resume_stocks:
+                        deferred = previous
+                    else:
+                        if day == latest and step == 2 and now >= close + timedelta(hours=6):
+                            # Keep the regular session's cooldown intact. Only
+                            # revisit partial quotes with a bound closing trade.
+                            late = SessionPlan(self, db, day, close, now, previous)
+                            late.stock_history(client, latest, late_only=True)
+                        continue
+            if (not force and previous and day < oldest and day != latest
+                    and previous["attempts"] >= 8 and previous["message"]
+                    and set(previous["message"].split("、")) <= INDIVIDUAL_FEEDS):
+                # A few persistently unavailable symbols must not
+                # wake the entire old session forever. Keep every
+                # receipt and the actual last check time for audit.
+                gaps = self.gaps(db, day)
+                if gaps <= self.universe["s"] and scattered_gaps(len(gaps), len(self.universe["s"])):
+                    with db:
+                        db.execute("UPDATE runs SET retry=NULL WHERE day=?", (day,))
+                    continue
+            p = SessionPlan(self, db, day, close, now, previous, checkpoint=checkpoint,
+                            finalizing=day == latest and step == 4,
+                            resume_stocks=day == latest and resume_stocks)
+            if day == latest:
+                current_plan = p
+            if p.missing or check_file:
+                plans.append(p)
+            elif not previous or previous["retry"] or p.resume_stocks:
+                p.finish()
+        return plans, current_plan, deferred
+
+    def _market_checks(self, db, client, window, runs, review, current_plan):
+        latest, now, step, stamp = window.latest, window.now, window.step, window.stamp
+        # A full vendor table can still contain carried-forward prices.
+        # Retry the dated check even if no symbol needs a new row.
+        if current_plan and step >= 3:
+            cta_review.check(current_plan, client, review, step)
+        elif cta_review.upgrade_due(db, latest, review, step, stamp):
+            # A parser upgrade can revisit the dated tape while
+            # every ordinary vendor and session remains on cooldown.
+            probe = SessionPlan(self, db, latest, window.schedule[latest], now, runs.get(latest))
+            cta_review.check(probe, client, review, step)
+        if step == 4:
+            attempt = market_recovery.due(self, db, client, latest, review, stamp)
+            if attempt:
+                # An upgraded installation may already have exhausted
+                # ordinary session retries. Do not wake the full sweep.
+                probe = current_plan or SessionPlan(
+                    self, db, latest, window.schedule[latest], now, runs.get(latest), finalizing=True)
+                market_recovery.supplement(probe, client, review, attempt)
+
     def run(self, now, force=False):
         if not self.running.acquire(blocking=False):
             return False
@@ -1057,11 +1153,9 @@ class DailyUpdater:
                 phase="checking",
                 message="正在核对美股交易日历",
             )
-            first = min(self.baseline.values())
-            schedule, latest, next_close = calendar(first, now)
-            times = checkpoints(first, now, schedule[latest], next_close) if latest in schedule else ()
-            stamp = int(now.timestamp())
-            step = sum(t <= stamp for t in times)
+            window = _UpdateWindow(min(self.baseline.values()), now)
+            schedule, latest, next_close = window.schedule, window.latest, window.next_close
+            times, stamp, step = window.times, window.stamp, window.step
             stages = [dict(name=name, at=at) for name, at in zip(close_review.STEPS, times)]
             if latest != self.status()["day"]:
                 self.show(step=0, review=None, gapReasons={}, missingSymbols=[], emptySymbols=[],
@@ -1075,17 +1169,7 @@ class DailyUpdater:
                 with store.connect(self.path, write=True) as db:
                     client = self.feeds(self.stop, self.path.parent / "incoming")
                     self._load_symbols()
-                    review = close_review.read(db, latest) if times else {}
-                    if times and not review:
-                        # Historical gaps can be filled, but today's directory and caps
-                        # cannot certify a previous session's point-in-time screen.
-                        prior = db.execute("""SELECT name FROM metadata WHERE name LIKE 'close:%'
-                                              AND name < ? ORDER BY name DESC LIMIT 1""",
-                                           ("close:" + latest,)).fetchone()
-                        if prior:
-                            day = prior[0].removeprefix("close:")
-                            if close_review.read(db, day).get("step", 0) < 4:
-                                LOG.warning("%s 未完成开盘前终核，保留原核验状态，继续处理 %s", day, latest)
+                    review = self._current_review(db, window)
                     self.show(step=review.get("step", 0))
                     advance = step > review.get("step", 0)
                     audit = step >= 3 and (
@@ -1097,67 +1181,11 @@ class DailyUpdater:
                                      and metadata(db, "directory_pending") == latest)
                     self.show(stockTotal=len(self.universe["s"]))
                     runs = {r["day"]: r for r in db.execute("SELECT * FROM runs")}
-                    plans = []
-                    current_plan = None
-                    deferred = None
-                    oldest = recovery_start(stamp)
-                    for day, close in reversed(schedule.items()):
-                        previous = runs.get(day)
-                        checkpoint = day == latest and advance
-                        check_file = day == latest and audit
-                        if previous and not (checkpoint or check_file):
-                            retry = previous["retry"]
-                            if not (force and (day == latest or retry)) and (
-                                not retry or retry > now.timestamp()
-                            ):
-                                if day == latest and resume_stocks:
-                                    deferred = previous
-                                else:
-                                    if day == latest and step == 2 and now >= close + timedelta(hours=6):
-                                        # Keep the regular session's cooldown intact. Only
-                                        # revisit partial quotes with a bound closing trade.
-                                        late = SessionPlan(self, db, day, close, now, previous)
-                                        late.stock_history(client, latest, late_only=True)
-                                    continue
-                        if (not force and previous and day < oldest and day != latest
-                                and previous["attempts"] >= 8 and previous["message"]
-                                and set(previous["message"].split("、")) <= INDIVIDUAL_FEEDS):
-                            # A few persistently unavailable symbols must not
-                            # wake the entire old session forever. Keep every
-                            # receipt and the actual last check time for audit.
-                            gaps = self.gaps(db, day)
-                            if gaps <= self.universe["s"] and scattered_gaps(len(gaps), len(self.universe["s"])):
-                                with db:
-                                    db.execute("UPDATE runs SET retry=NULL WHERE day=?", (day,))
-                                continue
-                        p = SessionPlan(self, db, day, close, now, previous, checkpoint=checkpoint,
-                                        finalizing=day == latest and step == 4,
-                                        resume_stocks=day == latest and resume_stocks)
-                        if day == latest:
-                            current_plan = p
-                        if p.missing or check_file:
-                            plans.append(p)
-                        elif not previous or previous["retry"] or p.resume_stocks:
-                            p.finish()
-                    # A full vendor table can still contain carried-forward prices.
-                    # Retry the dated check even if no symbol needs a new row.
-                    if current_plan and step >= 3:
-                        if resume_stocks and review.get("market") == "waiting":
-                            audit = True
-                        cta_review.check(current_plan, client, review, step)
-                    elif cta_review.upgrade_due(db, latest, review, step, stamp):
-                        # A parser upgrade can revisit the dated tape while
-                        # every ordinary vendor and session remains on cooldown.
-                        probe = SessionPlan(self, db, latest, schedule[latest], now, runs.get(latest))
-                        cta_review.check(probe, client, review, step)
-                    if step == 4:
-                        attempt = market_recovery.due(self, db, client, latest, review, stamp)
-                        if attempt:
-                            # An upgraded installation may already have exhausted
-                            # ordinary session retries. Do not wake the full sweep.
-                            probe = current_plan or SessionPlan(
-                                self, db, latest, schedule[latest], now, runs.get(latest), finalizing=True)
-                            market_recovery.supplement(probe, client, review, attempt)
+                    plans, current_plan, deferred = self._session_plans(
+                        db, client, window, runs, force=force, advance=advance, audit=audit, resume_stocks=resume_stocks)
+                    if current_plan and step >= 3 and resume_stocks and review.get("market") == "waiting":
+                        audit = True
+                    self._market_checks(db, client, window, runs, review, current_plan)
                     index_plans = []
                     for p in plans:
                         self.show(phase="loading", message=f"{p.day} · 检查股票和指数")
@@ -1314,7 +1342,7 @@ class DailyUpdater:
         """, (first, latest, until)):
             if (day in schedule and day > self.baseline["s"] and key in self.universe["s"]
                     and not self.blocked(key, day) and at <= until
-                    and (datetime.fromtimestamp(at, ET).date() - timedelta(days=30)).isoformat() <= day):
+                    and recovery_start(at) <= day):
                 pending.setdefault(day, {})[key] = at
         slots = []
         stamp = int(now.timestamp())
@@ -1477,10 +1505,10 @@ class DailyUpdater:
         stamp = int(now.timestamp())
         if int(metadata(db, "next_preview", "0")) > stamp:
             return
-        slot = self._history_slot(db, stamp, schedule)
-        if not slot or slot[0] > stamp:
+        slot = self.next_fallback(db, stamp, schedule, with_witness=True)
+        if not slot:
             return
-        _, day, key, witness = slot
+        day, key, witness = slot
         self.show(message=f"补查 {key[2:]} · {day}")
         requested = stamp + int(time.monotonic() - self.pass_start)
         remember(db, "next_preview", requested + 32)
@@ -1516,9 +1544,12 @@ class DailyUpdater:
                 "INSERT OR REPLACE INTO checked VALUES(?,?,?,?,?)", (day, key, "history", result, retry)
             )
 
-    def next_fallback(self, db, stamp, schedule):
+    def next_fallback(self, db, stamp, schedule, *, with_witness=False):
+        """Return the due day and ticker, optionally retaining the same read's evidence."""
         slot = self._history_slot(db, stamp, schedule)
-        return slot[1:3] if slot and slot[0] <= stamp else None
+        if not slot or slot[0] > stamp:
+            return None
+        return slot[1:] if with_witness else slot[1:3]
 
     def _history_slot(self, db, stamp, schedule):
         # Use exactly the same eligibility check for waking and fetching. A
@@ -1593,10 +1624,9 @@ class DailyUpdater:
         except OSError:
             return {}, None
         fresh = market_cap.cached_closes(folder, day, self.directory, raw=raw)
-        batch = fresh and market_cap._source_record(folder, day, raw=raw)
-        if not batch:
+        captured = getattr(fresh, "captured", None)
+        if not fresh or captured is None:
             return {}, None
-        captured = datetime.fromisoformat(batch[1]).timestamp()
         fresh = close_review.current_observations(
             fresh, captured, entries, receipts, lambda k: getattr(self.identities.get(k), "sid", None))
         return fresh, (fresh, captured, entries) if self.identity_day == day else None

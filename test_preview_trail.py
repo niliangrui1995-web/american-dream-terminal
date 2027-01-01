@@ -16,6 +16,7 @@ from market_snapshot import Snapshot
 import preview_trail
 from screen_data import save_json
 import security_master as ids
+from test_support import start_case
 from test_updates import fixture
 import test_when_issued_history as wi
 
@@ -258,9 +259,7 @@ class PreviewTrailTests(unittest.TestCase):
         self.assertEqual(self.check(A, I)[0]["rows"][A][8], 710)
 
     def test_when_issued_requires_prior_and_middle_session_proof(self):
-        f = wi.WhenIssuedHistory()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, wi.WhenIssuedHistory())
         proofs = {k: dict(securityId=f.first[k].sid, symbol=wi.cta_review.WI[k][2],
                            line=12*n, nyseSHA256=str(n)*64) for n, k in enumerate(wi.EXPECTED, 1)}
         anchor = dict(day=BASE, sha256="a"*64, whenIssued=proofs, previous={})

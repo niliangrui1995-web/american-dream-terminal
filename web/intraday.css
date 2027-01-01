@@ -144,7 +144,6 @@ html[data-theme="light"]{--stream:#126997}
  #eventsOpen,#basis{font-size:12px}
  #sessionStrip{height:46px;gap:3px}
  #minuteTab{margin-right:0}
- .minute-mode #minuteTools{justify-content:flex-start}
  .minute-mode #minuteTools #minuteRanges{display:flex}
  .minute-mode #minuteTools{order:4;flex-basis:100%;justify-content:space-between}
  #minuteTools #minuteRanges button,#minuteDate{font-size:12px}

@@ -19,10 +19,6 @@ def dated_receipts(root, day, book, keys):
         return {}
 
 
-def positive_prints(root, day, book, keys):
-    return {key for key, row in dated_receipts(root, day, book, keys).items() if row["volume"] > 0}
-
-
 def _reason(key, day, issue, record, local, *, legacy_cents=False):
     # close_conflict may mean that a vendor code or name was rejected. It
     # cannot by itself prove a price or volume disagreement between feeds.

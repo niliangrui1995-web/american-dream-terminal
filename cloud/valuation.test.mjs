@@ -1,5 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
+import {checkCacheRace} from "./tests/cache-race.mjs";
 import {validValuationQuery,valuations} from "./valuation.mjs";
 
 const id={id:"s:AAPL",securityId:"issuer-AAPL",version:1,revision:"initial"};
@@ -82,3 +83,10 @@ test("unusable responses are isolated from other feeds and never reused after a 
   }
   assert.equal(index,replies.length);
 });
+
+test("late valuations cannot overwrite a fresh consensus or revive an expired one",t=>
+  checkCacheRace(t,{
+    read:revision=>valuations({...id,revision:"consensus-race-"+revision},"forecast"),
+    success:()=>forecast("AAPL",[{fiscalEnd:"Dec 2026",consensusEPSForecast:2.94,noOfEstimates:10}]),
+    failure:()=>forecast("OTHER",[{}]),empty:{code:502},ttlMs:3600000,errorMs:90000
+  }));

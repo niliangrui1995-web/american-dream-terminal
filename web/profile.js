@@ -1,5 +1,12 @@
 'use strict';
 
+// Additions need a bound issue. A temporary directory notice does not break
+// that binding. Existing rows use their own SID for display and removal.
+function canListIssue(id,issue,directoryStatus=globalThis.window?.quoteView?.directoryStatus){
+  return !!issue&&(id.startsWith('i:')||typeof issue.securityId==='string'&&!!issue.securityId.trim()&&
+    (!issue.identityIssue||!!directoryStatus?.(issue)));
+}
+
 // Review only an exact screen edition. Browser tabs can mark different issues
 // in parallel; on conflict apply the individual edit to the latest account.
 function sameReview(a,b){
@@ -214,9 +221,9 @@ function createAccountProfile(seed,io){
       }),160);
     }else edit(key,()=>data,160);
   }
-  let lookup, defaults=[];
+  let lookup, canAdd, defaults=[];
   const item=id=>[id,lookup.get(id)?.securityId||''];
-  const visible=row=>lookup.has(row[0])&&item(row[0])[1]===row[1];
+  const visible=([id,sid])=>lookup.has(id)&&(id.startsWith('i:')||!!sid)&&item(id)[1]===sid;
   const packed=ids=>ids.filter(id=>lookup.has(id)).map(item);
   function list(key){
     const rows=fields[key]??(key==='watch'?defaults:[]);
@@ -226,13 +233,14 @@ function createAccountProfile(seed,io){
     const items=[...(fields.watch??defaults),...(fields.recent??[])];
     return [...new Set(items.filter(r=>lookup.has(r[0])&&!visible(r)).map(r=>r[0]))];
   }
-  function attach(catalog,standard,initialPrefs,parseCap,onChange){
+  function attach(catalog,standard,initialPrefs,parseCap,onChange,directoryStatus){
     const first=!lookup;
     lookup=catalog;
+    canAdd=id=>canListIssue(id,lookup.get(id),directoryStatus);
     changed=onChange;
     basePrefs=copy(initialPrefs);
     baseScale={cycle:'day',ranges:Object.fromEntries(Object.entries(CYCLES).map(([k,v])=>[k,v.span]))};
-    if(!defaults.length)defaults=packed(standard);
+    if(!defaults.length)defaults=standard.filter(canAdd).map(item);
     // Only the original account owned the pre-sync browser settings.
     // Missing cloud fields can be seeded once. An explicit [] is authoritative.
     if(legacy&&io.legacy){
@@ -295,11 +303,12 @@ function createAccountProfile(seed,io){
     const row=item(id);
     const fallback=key==='watch'?defaults:[];
     const original=(fields[key]??fallback).find(r=>r[0]===id);
-    if(!lookup.has(id)||id.startsWith('s:')&&(!row[1]||lookup.get(id).identityIssue))return;
-    if(key==='watch'&&original&&!same(row,original)&&!io.replaceIssue?.(id))return;
+    if(!canAdd(id))return;
+    if(key==='watch'&&original&&!same(row,original)&&
+       (lookup.get(id).identityIssue||!io.replaceIssue?.(id)))return;
     edit(key,(old=fallback)=>{
       const existing=old.find(r=>r[0]===id);
-      if(lookup.has(id)&&(!visible(row)||lookup.get(id).identityIssue))return isolated;
+      if(lookup.has(id)&&(!visible(row)||!canAdd(id)))return isolated;
       if(existing&&!same(existing,row)){
         // An explicit pin may replace a hidden row the user already had.
         // A rebased edit cannot displace a different issue from another tab.

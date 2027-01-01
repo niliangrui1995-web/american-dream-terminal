@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import daily_sources as src
 from market_sessions import session_close
+from test_support import start_case
 from test_close_sequence import quote
 import test_rejected_history as recovery
 from test_tencent_daily import DAY, ROW, listing, packet
@@ -78,9 +79,7 @@ class LabelPair(unittest.TestCase):
 
 class RejectionReasons(unittest.TestCase):
     def setUp(self):
-        self.case = case = recovery.RejectedHistory()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
+        self.case = case = start_case(self, recovery.RejectedHistory())
         self.f = case.f
 
     def receive(self, *rows):

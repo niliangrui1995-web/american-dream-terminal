@@ -63,7 +63,7 @@ i[data-icon]{width:18px;height:18px}
 .ellipsis{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .up{color:var(--up)}.down{color:var(--down)}.flat{color:var(--muted)}
 .disabled{opacity:.47}
-.top,.brand,.topTools,.actions,.searchFoot,.options,.tabs,.quote,.toolbar,.sideFoot,#chartFoot,.filterBar,.legend,.browse{display:flex;align-items:center}
+.top,.brand,.topTools,.searchFoot,.tabs,.quote,.toolbar,.sideFoot,#chartFoot,.filterBar,.legend,.browse{display:flex;align-items:center}
 #showList,#shade{display:none}
 
 /* Masthead, global search and commands */
@@ -277,8 +277,8 @@ aside{width:var(--side);flex:none;background:var(--pane);border-right:1px solid 
 /* Quotes */
 main{position:relative;min-width:0;flex:1;background:var(--base)}
 .quote{container:quote / inline-size;min-height:var(--quote);gap:clamp(15px,2vw,36px);padding:6px var(--gutter);border-bottom:1px solid var(--stroke);flex:none;align-content:center;row-gap:5px;flex-wrap:wrap}
-.identity,.value,.miniTitle{display:flex;align-items:center;gap:12px}
-.identity{min-width:0;flex-shrink:1}
+.identity,.value,.miniTitle{display:flex;align-items:center}
+.identity{min-width:0;flex-shrink:1;gap:12px}
 .identity .logo{width:37px;height:37px}
 .assetName{min-width:0}
 .miniTitle{font-size:21px;font-weight:650;line-height:25px;gap:7px;letter-spacing:.2px}
@@ -429,7 +429,7 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
 #updateMenu{width:347px;padding:18px 19px;max-height:calc(100dvh - 78px);overflow-y:auto;z-index:15}
 .syncHeading,.syncTimes>div,.syncCounts>div{display:flex;align-items:center;justify-content:space-between}
 .syncHeading h3{margin:0;font-size:15px}
-.syncHeading>span,.syncHint,.syncTimes>div,.syncCounts span{font-size:12px;color:var(--muted)}
+.syncHeading>span,.syncTimes>div,.syncCounts span{font-size:12px;color:var(--muted)}
 #syncNote{font-size:12px;line-height:1.65;color:var(--label);margin:6px 0 12px}
 #updates[data-phase=error]~#updateMenu #syncNote{color:#eabb80}
 #syncProgress{margin-bottom:12px;font-size:12px;color:#b4c2d8}
@@ -464,10 +464,9 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
 #cloudLogout[hidden],html[data-published] #screenRun{display:none}
 #checkNow i{width:15px;height:15px}
 @media(max-width:1060px){#updates{gap:8px;padding:0}.topTools{gap:12px}}
-@media(max-width:925px){.topTools{gap:9px}}
 @media(max-width:660px){
   #updates{width:25px;justify-content:center}#updates i{width:18px;height:18px}
-  .topTools{gap:4px} #settings{margin-left:0}
+  #settings{margin-left:0}
   #updateMenu{right:0;width:min(347px,calc(100vw - 20px));max-height:calc(100dvh - 64px)}
 }
 @media(prefers-reduced-motion:reduce){#updates[data-phase=loading] i,#checkNow:disabled i{animation:none}}
@@ -589,6 +588,7 @@ main{position:relative;min-width:0;flex:1;background:var(--base)}
  .brand{margin-right:3px}
  .brand img{width:25px}
  .wordmark{width:55px}
+ .topTools{gap:6px}
  .topTools time{display:none}
  .searchBox{height:32px;gap:6px;padding:0 8px}
  .searchBox input{font-size:12px}

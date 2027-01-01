@@ -12,6 +12,7 @@ import daily_store as store
 import gap_reasons
 import market_recovery as recovery
 from screen_data import save_json
+from test_support import start_case
 import test_daily_recovery as history
 import test_market_expansion as market
 import test_market_recovery as late
@@ -36,9 +37,7 @@ class QuoteScale(unittest.TestCase):
                 self.assertIs(tencent_price_matches(raw, exact), expected)
 
     def fixture(self):
-        case = late.LateFile()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
+        case = start_case(self, late.LateFile())
         return case
 
     @staticmethod

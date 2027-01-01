@@ -49,6 +49,7 @@ function unchangedCloses(item,source){
 // Apply event factors to daily observations before aggregating or drawing MAs.
 // Entries take effect at the indicated index, so they never affect that day's bar.
 function adjustedDaily(original,ledger,mode){
+  if(mode!=='source'&&mode!=='forward')throw Error('日线倍率只处理源行情或前复权');
   if(mode==='source'||!ledger?.events?.length)return original;
   const priceStep=new Float64Array(original.length).fill(1);
   const volStep=new Float64Array(original.length).fill(1);
@@ -62,9 +63,8 @@ function adjustedDaily(original,ledger,mode){
     if(!Number.isFinite(priceFactor)||!Number.isFinite(volFactor)||priceFactor<=0||volFactor<=0)throw Error('复权超出可计算范围');
     priceStep[i]=priceFactor;volStep[i]=volFactor;
   }
-  const anchor=mode==='backward'?priceStep[0]:1;
   return original.map((bar,i)=>{
-    const row=bar.slice(),factor=priceStep[i]/anchor;
+    const row=bar.slice(),factor=priceStep[i];
     for(let j=1;j<=4;j++)row[j]*=factor;
     if(row[5]!=null)row[5]*=volStep[i];
     return row;

@@ -112,7 +112,7 @@ def _read(db, report, dates, series):
             if day == dates[-2]:
                 reason = "strategy"
             continue
-        for sid, symbol, path, *scores in picks:
+        for sid, _, path, *scores in picks:
             series[sid].append([day, path, *scores, available])
         if day == dates[-2]:
             members = history.verified_members(db, number, size, digest)

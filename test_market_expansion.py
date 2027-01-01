@@ -4,12 +4,15 @@ import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import duckdb
 
+import close_review
 from daily_sources import Feeds, Unavailable, market_file
+import security_master as ids
 from test_updates import NEXT
 
 
@@ -45,6 +48,92 @@ class MarketExpansion(unittest.TestCase):
     def fetch(self, data):
         self.feed.get.return_value = data, {}
         return self.feed.market_expansion(NEXT, self.keys)
+
+    def test_alias_collision_keeps_cached_neighbors_and_never_retries_the_mapping(self):
+        keys = {"s:ABR.D", "s:ABR$D", "s:AAPL"}
+        raw = self.pack([*self.old, row("ABR.D")])
+        self.base.write_bytes(raw)
+        self.feed.get.return_value = b"", {}
+        owner = SimpleNamespace(data_root=self.root, identity_day=NEXT, identities=dict.fromkeys(keys))
+        for download in (True, False):
+            for wanted in (keys, {"s:ABR$D", "s:AAPL"}, {"s:ABR.D"}, {"s:ABR$D"}):
+                with self.subTest(download=download, wanted=wanted):
+                    bars = close_review.references(owner, self.feed, NEXT, wanted, download=download)
+                    self.assertEqual({b.ticker for b in bars}, wanted & {"s:AAPL"})
+                    self.feed.get.assert_not_called()
+                    self.assertEqual(self.base.read_bytes(), raw)
+        del owner.identities["s:ABR.D"]
+        bars = close_review.references(owner, self.feed, NEXT, {"s:ABR$D"}, download=True)
+        self.assertEqual([b.ticker for b in bars], ["s:ABR$D"])
+        self.feed.get.assert_not_called()
+
+    def test_primary_feed_separates_aliases_before_cache_or_network(self):
+        aliases = {"s:ABR.D", "s:ABR$D"}
+        keys = aliases | {"s:AAPL"}
+        raw = self.pack([*self.old, row("ABR.D")])
+        self.feed.get.return_value = raw, {}
+        self.assertEqual([b.ticker for b in self.feed.stocks(NEXT, keys)], ["s:AAPL"])
+        self.feed.get.assert_not_called()
+        self.assertEqual(self.base.read_bytes(), self.original)
+        self.base.unlink()
+        self.assertEqual(self.feed.stocks(NEXT, aliases), [])
+        self.feed.get.assert_not_called()
+        self.assertEqual([b.ticker for b in self.feed.stocks(NEXT, keys)], ["s:AAPL"])
+        self.feed.get.assert_called_once()
+        self.assertEqual(self.base.read_bytes(), raw)
+
+    def test_historical_alias_needs_its_own_dated_directory(self):
+        wanted = {"s:AAPL", "s:ABR$D"}
+        owner = SimpleNamespace(data_root=self.root, path=self.root / "daily.sqlite3", full_directory=True,
+                                identity_day="2026-12-29", identities=dict.fromkeys(wanted))
+        raw = self.pack([*self.old, row("ABR.D")])
+        self.base.write_bytes(raw)
+
+        def read():
+            bars = close_review.references(owner, self.feed, NEXT, wanted, download=True)
+            self.assertEqual(self.base.read_bytes(), raw)
+            self.feed.get.assert_not_called()
+            return {b.ticker for b in bars}
+
+        self.assertEqual(read(), {"s:AAPL"})  # No dated directory for dotted aliases.
+        with patch.object(ids, "directory", side_effect=AssertionError("unnecessary full-directory read")):
+            bars = close_review.references(owner, self.feed, NEXT, {"s:AAPL"}, download=False)
+            self.assertEqual([b.ticker for b in bars], ["s:AAPL"])
+        stock = dict(name="Sample Inc.", category="equity_candidate", exchange_code="N")
+        ids.observe(owner.path, NEXT, dict.fromkeys(wanted | {"s:ABR.D"}, stock))
+        self.assertEqual(read(), {"s:AAPL"})
+        owner.path = self.root / "other" / "daily.sqlite3"
+        ids.observe(owner.path, NEXT, dict.fromkeys(wanted, stock))
+        owner.identities["s:ABR.D"] = None
+        self.assertEqual(read(), wanted)
+
+    def test_invalid_daily_cache_is_replaced_only_after_valid_download(self):
+        self.base.write_bytes(b"invalid")
+        self.feed.get.side_effect = [(b"", {}), (self.original, {})]
+        self.assertEqual(self.feed.stocks(NEXT, self.keys), [])
+        self.assertEqual(self.base.read_bytes(), b"invalid")
+        self.assertEqual([b.ticker for b in self.feed.stocks(NEXT, self.keys)], ["s:AAPL"])
+        self.assertEqual(self.base.read_bytes(), self.original)
+        self.assertEqual(self.feed.get.call_count, 2)
+
+    def test_a_late_download_preserves_the_batch_restored_in_the_meantime(self):
+        later = self.pack([row("AAPL", close=12.)])
+
+        def restore(provider, url, **_kwargs):
+            self.assertEqual(provider, "MarketParquet")
+            self.assertTrue(url.endswith("/" + NEXT + ".parquet"))
+            self.base.write_bytes(self.original)
+            return later, {}
+
+        self.feed.get.side_effect = restore
+        for damaged in (False, True):
+            self.base.unlink()
+            if damaged:
+                self.base.write_bytes(b"invalid")
+            rows = self.feed.stocks(NEXT, self.keys)
+            self.assertEqual([(r.ticker, r.close) for r in rows], [("s:AAPL", 11.)])
+            self.assertEqual(self.base.read_bytes(), self.original)
+            self.assertFalse(list(self.cache.glob("*.part")))
 
     def test_append_only_full_universe_preferred_mapping_and_verified_reuse(self):
         raw = self.pack([row("BETA"), *reversed(self.old), row("ABR.D"), row("NOTINBOOK")])

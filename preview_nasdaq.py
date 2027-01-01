@@ -42,11 +42,7 @@ def _quotes(payload, day):
     return quotes
 
 
-def _verified(snapshot, day, base, folder, *, raw=None, identity=None):
-    if raw is None:
-        if not (folder / "source.json").is_file():
-            return None
-        raw = (folder / "source.json").read_bytes()
+def _verified(snapshot, day, base, folder, *, raw, identity=None):
     batch = json.loads(raw, object_pairs_hook=unique_fields)
     # Legacy direct downloads may omit revision stamps. Only a bound
     # original can establish a previous price after a directory change.
@@ -119,8 +115,24 @@ def _compatible(rows, observations, fields):
     return rows
 
 
-def _reading(snapshot, day, base, folder, identity, *, pending, retained, archived=None):
+def _batch_file(path, inputs):
+    if inputs is not None:
+        return inputs.batch(path)
+    return path.read_bytes() if path.is_file() else None
+
+
+def _reading(snapshot, day, base, folder, identity, *, pending, retained, archived=None, inputs=None):
     try:
+        if archived is None:
+            raw = _batch_file(folder / ("pending-volume.json" if pending else "source.json"), inputs)
+            if raw is None:
+                return None
+            if pending:
+                archived = json.loads(raw)
+                if not isinstance(archived, dict):
+                    return None
+        elif not pending:
+            raw = json.dumps(archived, allow_nan=False).encode()
         if pending:
             result = market_cap._pending_batch(folder, day, identity, getattr(snapshot, "volume_revision", 0)+1,
                                                batch=archived)
@@ -132,7 +144,6 @@ def _reading(snapshot, day, base, folder, identity, *, pending, retained, archiv
                 return None
             quotes, captured = _quotes(raw, day), stamp.timestamp()
         else:
-            raw = json.dumps(archived, allow_nan=False).encode() if archived is not None else None
             result = _verified(snapshot, day, base, folder, identity=str(identity), raw=raw)
             if not result:
                 return None
@@ -158,7 +169,7 @@ def _vetoes(reading):
     return ((quotes, stamp), (tied, stamp)) if tied else ((quotes, stamp),)
 
 
-def retained_objections(snapshot, day, base, identity, since, *, archived=None):
+def retained_objections(snapshot, day, base, identity, since, *, archived=None, inputs=None):
     """Read only dated, integrity-checked objections for the specified directory revision."""
     folder = market_cap.cache_path(snapshot, day).parent / "preview-evidence"
     found = []
@@ -167,7 +178,8 @@ def retained_objections(snapshot, day, base, identity, since, *, archived=None):
         if archived and name in archived:
             saved.append(archived[name])
         for entry in saved:
-            reading = _reading(snapshot, day, base, folder, identity, pending=pending, retained=True, archived=entry)
+            reading = _reading(snapshot, day, base, folder, identity, pending=pending, retained=True,
+                               archived=entry, inputs=inputs)
             found.extend((rows, at) for rows, at in _vetoes(reading) if at >= since)
     return tuple(found)
 
@@ -187,13 +199,13 @@ def _tie(first, other, tied):
             tied[key] = None  # More than two versions at one instant remain ambiguous.
 
 
-def _observed(snapshot, day, base, *, pending, remember):
+def _observed(snapshot, day, base, *, pending, remember, inputs):
     folder = market_cap.cache_path(snapshot, day).parent
     saved = folder / "preview-evidence"
     name = "pending-volume.json" if pending else "source.json"
     identity = snapshot.issue_stamp
-    live = _reading(snapshot, day, base, folder, identity, pending=pending, retained=False)
-    old = _reading(snapshot, day, base, saved, identity, pending=pending, retained=True)
+    live = _reading(snapshot, day, base, folder, identity, pending=pending, retained=False, inputs=inputs)
+    old = _reading(snapshot, day, base, saved, identity, pending=pending, retained=True, inputs=inputs)
     if not live or old and live[2] < old[2]:
         return live, _vetoes(old)
     same = old and live[2] == old[2]
@@ -213,18 +225,21 @@ def _observed(snapshot, day, base, *, pending, remember):
             record["previewDigest"] = close_review.evidence_digest(record)
             path = saved / name
             encoded = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
-            if not path.is_file() or path.read_bytes() != encoded:
+            previous = _batch_file(path, None)
+            if previous != encoded and (inputs is None or previous == inputs.batch(path)):
                 screen_data.atomic(path, encoded)
+                if inputs is not None:
+                    inputs.remembered(path, encoded)
         except _ERRORS as exc:
             logging.getLogger("daily").warning("预览收盘凭据暂未留存 (%s)", type(exc).__name__)
     return live, _vetoes(old) if same else ()
 
 
-def read_batch(snapshot, day, base, *, remember=False):
+def read_batch(snapshot, day, base, *, remember=False, inputs=None):
     """Only live, authenticated bytes can grant a return or establish a print."""
     try:
-        live, held = _observed(snapshot, day, base, pending=False, remember=remember)
-        proposal, objections = _observed(snapshot, day, base, pending=True, remember=remember)
+        live, held = _observed(snapshot, day, base, pending=False, remember=remember, inputs=inputs)
+        proposal, objections = _observed(snapshot, day, base, pending=True, remember=remember, inputs=inputs)
     except _ERRORS:
         return Batch({}, None, {}, None)
     verified, stamp = live[1:3] if live else ({}, None)
@@ -238,13 +253,16 @@ def read_batch(snapshot, day, base, *, remember=False):
     return Batch(_compatible(verified, retained, _FIELDS[:3]), stamp, pending, when, retained)
 
 
-def _preceding_source(snapshot, folder, day, latest):
+def _preceding_source(snapshot, folder, day, latest, inputs):
     """An archive supplies a price only after a validated, explicitly linked rollover."""
-    raw = (folder / "source.json").read_bytes()
+    raw = _batch_file(folder / "source.json", inputs)
+    if raw is None:
+        return None
     active = json.loads(raw, object_pairs_hook=unique_fields)
-    path = folder / "pending-volume.json"
-    pending = json.loads(path.read_bytes(), object_pairs_hook=unique_fields) if path.is_file() else {}
-    record = market_cap._prior_original(folder)
+    proposal = _batch_file(folder / "pending-volume.json", inputs)
+    pending = json.loads(proposal, object_pairs_hook=unique_fields) if proposal is not None else {}
+    prior = _batch_file(folder / "prior-closing.json", inputs)
+    record = market_cap._prior_original(folder, raw=prior) if prior is not None else {}
     if active["day"] == latest:
         if not _verified(snapshot, latest, day, folder, raw=raw):
             return None
@@ -274,7 +292,7 @@ def _preceding_source(snapshot, folder, day, latest):
     return active, raw, pending, record.get("objections") if record.get("day") == day else None
 
 
-def previous_closes(snapshot, days, review):
+def previous_closes(snapshot, days, review, *, inputs=None):
     """Verify the original batch against its own review, not today's directory revision."""
     base, day, latest = days[-3:]
     try:
@@ -282,7 +300,7 @@ def previous_closes(snapshot, days, review):
         if type(identity) is not int or identity <= 0:
             return None
         folder = market_cap.cache_path(snapshot, day).parent
-        original = _preceding_source(snapshot, folder, day, latest)
+        original = _preceding_source(snapshot, folder, day, latest, inputs)
         if not original:
             return None
         source, raw, pending, saved = original
@@ -305,7 +323,7 @@ def previous_closes(snapshot, days, review):
                 if pending["identityRevision"] != str(identity):
                     return None
                 objections = observed
-        held = retained_objections(snapshot, day, base, identity, captured, archived=saved)
+        held = retained_objections(snapshot, day, base, identity, captured, archived=saved, inputs=inputs)
         return Batch(_compatible(rows, held, _FIELDS[:3]), captured, objections, stamp, held)
     except _ERRORS:
         return None
@@ -346,7 +364,7 @@ def _move(snapshot, day, base, key, row, review, quote, split, *, price_only=Fal
     return [sid, prior, float(comparison), close, float(delta), float(pct), factor]
 
 
-def price_moves(snapshot, before, days, packet, review, book, batch, prints, *, supplements=True):
+def price_moves(snapshot, before, days, packet, review, book, batch, prints, *, supplements=True, inputs=None):
     """Confirm the price comparison separately from the source bar's share count."""
     base, day = days[-2:]
     try:
@@ -361,11 +379,11 @@ def price_moves(snapshot, before, days, packet, review, book, batch, prints, *, 
             return {}
         root = market_cap._root(snapshot)
         receipts = review.get("screenReceipts", {})
-        path = close_review.late_path(root, day)
-        entries = close_review.late_entries(close_review.read_late(path), day, receipts) if path.is_file() else {}
+        inputs = inputs or preview_trail.Inputs(snapshot)
+        entries = inputs.late(root, day, receipts)
         exact = preview_precision.matched(snapshot, day, base, rows, review, quotes, keys, root=root,
                                           frozen=before if len(days) == 2 else None, price_only=True,
-                                          supplements=supplements)
+                                          supplements=supplements, inputs=inputs)
     except _ERRORS:
         return {}
     result = {}
@@ -390,7 +408,7 @@ def price_moves(snapshot, before, days, packet, review, book, batch, prints, *, 
                 if (key in receipts and (not isinstance(receipts[key], dict) or not receipts[key].get("securityId"))
                         or not close_review.current_observations(
                             {key: (float(close), int(quote["volume"]))}, batch.captured,
-                            entries, receipts, lambda _: row[0])):
+                            entries, receipts, lambda _, sid=row[0]: sid)):
                     continue
             move[1] = row[3]
             result[key] = [*move, base, source]
@@ -399,9 +417,9 @@ def price_moves(snapshot, before, days, packet, review, book, batch, prints, *, 
     return result
 
 
-def _prior_holds(snapshot, root, base, moves):
+def _prior_holds(snapshot, root, base, moves, inputs):
     """A confirmed disagreement about the preceding close survives a change of date."""
-    review = close_review.current(snapshot, base)
+    review = inputs.review(base)
     held = set(review.get("empty", ()))
     held.update(close_review.prior_only(review, items=snapshot.items))
     held.update(close_review.zero_pending(review, items=snapshot.items))
@@ -410,9 +428,9 @@ def _prior_holds(snapshot, root, base, moves):
         if not isinstance(fields, list) or not fields or any(f not in ("o", "h", "l", "v") for f in fields):
             held.add(key)
     path = close_review.late_path(root, base)
-    if path.is_file():
+    if inputs.available(path):
         try:
-            entries = close_review.late_entries(close_review.read_late(path), base, review.get("screenReceipts", {}))
+            entries = inputs.late(root, base, review.get("screenReceipts", {}))
         except _ERRORS as exc:
             # This optional archive cannot turn a failure to read into a
             # market-wide price objection. Keep explicit review holds above.
@@ -425,14 +443,14 @@ def _prior_holds(snapshot, root, base, moves):
 
 
 def moves(snapshot, day, base, rows, review, *, split=None, precise=None, frozen=None, batch=None,
-          legacy_cents=False, prints=None):
+          legacy_cents=False, prints=None, inputs=None):
     """Return corroborated changes only. Missing evidence never suppresses a source bar."""
     try:
         if (snapshot.asof != day or snapshot.directory_day != day or review.get("identity") != snapshot.issue_stamp
                 or base >= day):
             return {}
         if batch is None:
-            batch = read_batch(snapshot, day, base)
+            batch = read_batch(snapshot, day, base, inputs=inputs)
         quotes, captured = batch.eligible(), batch.captured
         if not quotes:
             return {}
@@ -442,8 +460,8 @@ def moves(snapshot, day, base, rows, review, *, split=None, precise=None, frozen
         receipts = {k: r for k, r in saved.items() if isinstance(r, dict)}
         rejected = saved.keys() - receipts.keys()
         root = market_cap._root(snapshot)
-        path = close_review.late_path(root, day)
-        entries = close_review.late_entries(close_review.read_late(path), day, receipts) if path.is_file() else {}
+        inputs = inputs or preview_trail.Inputs(snapshot)
+        entries = inputs.late(root, day, receipts)
         result, observations = {}, {}
         for key, row in rows.items():
             quote = quotes.get(key)
@@ -459,7 +477,7 @@ def moves(snapshot, day, base, rows, review, *, split=None, precise=None, frozen
         if precise is not None:
             unresolved = (rows.keys() & quotes.keys()) - result.keys()
             exact = preview_precision.matched(snapshot, day, base, rows, review, quotes, unresolved,
-                                              root=root, frozen=frozen, legacy_cents=legacy_cents)
+                                              root=root, frozen=frozen, legacy_cents=legacy_cents, inputs=inputs)
             extra = {}
             for key, (prior, price) in exact.items():
                 try:
@@ -485,7 +503,7 @@ def moves(snapshot, day, base, rows, review, *, split=None, precise=None, frozen
         # Chained previews and precise moves check the prior session when
         # reconstructing their raw anchors. Check direct single-day moves too.
         if frozen is not None and result:
-            fresh.difference_update(_prior_holds(snapshot, root, base, result))
+            fresh.difference_update(_prior_holds(snapshot, root, base, result, inputs))
         for key in fresh & (entries.keys() | receipts.keys()):
             try:
                 if key in entries and not isinstance(entries[key], dict):

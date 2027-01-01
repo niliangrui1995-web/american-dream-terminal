@@ -164,7 +164,13 @@ class CompanyLogos:
         try:
             payload = self._image(ref)
             with self.lock:
-                self.memory[digest] = (time.monotonic() + (3600 if payload else 90), payload)
+                now = time.monotonic()
+                # All verified responses for this digest contain the same bitmap.
+                # A late reader may fill a miss, but must not restart a live TTL.
+                current = self.memory.get(digest)
+                if current and current[0] > now and (current[1] is not None or payload is None):
+                    return current[1]
+                self.memory[digest] = (now + (3600 if payload else 90), payload)
                 self.memory.move_to_end(digest)
                 if len(self.memory) > 192:
                     self.memory.popitem(last=False)
@@ -184,6 +190,6 @@ class CompanyLogos:
                 data = fetch(source_url(src))
             except (requests.RequestException, ValueError):
                 return None
-        if not data or len(data) > MAX_BYTES or fingerprint(data) != digest:
-            return None
+            if not data or len(data) > MAX_BYTES or fingerprint(data) != digest:
+                return None
         return {"image": "data:" + mime + ";base64," + b64encode(data).decode("ascii")}

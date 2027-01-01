@@ -12,6 +12,7 @@ import daily_store as store
 from market_sessions import session_close
 from screen_data import save_json
 import security_master as ids
+from test_support import start_case
 import test_daily_recovery as recovery
 from test_tencent_daily import DAY, ROW, listing, packet
 
@@ -110,9 +111,7 @@ class FeedBudget(unittest.TestCase):
                 self.assertEqual(feed.bad_responses["腾讯日线", "Q"], count)
 
     def universe(self, count, *, other=False, mixed=False, preferred=False, venue_run=1):
-        f = recovery.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, recovery.RecoveryTests())
         f.day = "2026-12-29"
         f.close = session_close(f.day)
         f.now = f.close + timedelta(hours=9)
@@ -315,9 +314,7 @@ class FeedBudget(unittest.TestCase):
         self.assertEqual(f.plan().checked["s:APREF", "daily"][0], "absent")
 
     def test_already_deferred_endpoint_does_not_spend_the_late_retry(self):
-        f = recovery.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, recovery.RecoveryTests())
         f.write_close()
         f.now = f.close + timedelta(hours=7)
         plan = f.plan()

@@ -1,5 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
+import {checkCacheRace} from "./tests/cache-race.mjs";
 import {decodeTrade,chartTrade,validHours,liveDirectory,relay,liveRequest} from "./live.mjs";
 
 const day="2026-11-27",open=Date.parse(day+"T14:30:00Z")/1000,close=open+12600;
@@ -77,6 +78,12 @@ test("HTTP fallback rejects old dates and incorrect identities, never borrows a 
   assert.equal(chartTrade("i:SPX",sp,hours,at).id,"i:SPX");
   assert.equal(chartTrade("i:DJI",sp,hours,at),null);
 });
+function liveBatch(store) {
+  const body='["s:ABC"]',origin="https://example.invalid";
+  const req=new Request(origin+"/api/live",{method:"POST",body,headers:{
+    Origin:origin,Cookie:"private=1","X-Atlas-Request":"live","Content-Type":"application/json","Content-Length":String(body.length)}});
+  return liveRequest(req,"session",store,{"Cache-Control":"no-store"});
+}
 test("a validated HTTP batch strips credentials, respects the cache and conceals the session lease",async t=>{
   t.mock.method(Date,"now",()=>at*1000);
   let calls=0;
@@ -88,11 +95,8 @@ test("a validated HTTP batch strips credentials, respects the cache and conceals
     return Response.json(chart());
   });
   const store={read:(sid,path,ids)=>({...liveDirectory(snapshot,ids,ticker),expires:close})};
-  const body='["s:ABC"]',origin="https://example.invalid";
   for(let i=0;i<2;i++){
-    const req=new Request(origin+"/api/live",{method:"POST",body,headers:{
-      Origin:origin,Cookie:"private=1","X-Atlas-Request":"live","Content-Type":"application/json","Content-Length":String(body.length)}});
-    const res=await liveRequest(req,"session",store,{"Cache-Control":"no-store"});
+    const res=await liveBatch(store);
     const value=await res.json();
     assert.equal(res.headers.get("X-Dream-Revision"),snapshot.revision);
     assert.equal(value.expires,undefined);
@@ -101,6 +105,21 @@ test("a validated HTTP batch strips credentials, respects the cache and conceals
   }
   assert.equal(calls,1);
 });
+
+test("slow snapshots cannot displace a newer tick or borrow another listing's tick",t=>
+  checkCacheRace(t,{
+    async read(sid) {
+      const store={read:()=>({hours,expires:close,version:1,revision:"race",items:[["s:ABC",sid]]})};
+      return (await (await liveBatch(store)).json()).ticks;
+    },
+    success:()=>Response.json(chart()),failure:()=>Response.json({}),
+    older:()=>{
+      const doc=chart();
+      Object.assign(doc.chart.result[0].meta,{regularMarketTime:at-10,regularMarketPrice:12});
+      return Response.json(doc);
+    },
+    empty:[],ttlMs:5000,errorMs:18000,at:at*1000
+  }));
 
 class Socket extends EventTarget {
   sent=[];

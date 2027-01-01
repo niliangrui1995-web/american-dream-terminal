@@ -1,15 +1,17 @@
 """The incremental publisher must produce the full reader's exact bytes."""
 import gzip
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import duckdb
 
 import cloud_blocks as blocks
+import cloud_once as once
 from cloud_ledger import LedgerCache
 from corporate_actions import Actions
 import daily_store as store
@@ -79,6 +81,95 @@ class IncrementalLedgerTests(unittest.TestCase):
             self.assertEqual(self.build(self.cache(), **options), reference)
             self.assertEqual({call.args[1] for call in replay.call_args_list}, expected)
 
+    def published(self):
+        self.add()
+        self.add(day="2026-07-01", close=11.25)
+        self.add("s:B")
+        cache = self.cache()
+        blobs = {k: b for k, b, _ in blocks.market_blocks(
+            self.snap, self.pricing, marks=self.marks, cache=cache)}
+        cache.save({k: blocks.digest(b) for k, b in blobs.items()})
+        return blobs
+
+    def remote(self, blobs):
+        active = {k: blocks.digest(b) for k, b in blobs.items()}
+        inventory = [dict(slot=k, digest=v, stamp=self.marks[int(k[1:])] if k.startswith("h") else "")
+                     for k, v in active.items()]
+        return dict(info=None, active=active, inventory=inventory)
+
+    def test_new_changed_and_withdrawn_signals_match_full_build_byte_for_byte(self):
+        blobs = self.published()
+        points = [["2026-03-30", 2, 990, 978, None, 1774933200]]
+        other = [["2026-03-31", 1, 920, 965, None, 1775019600]]
+        for signals, changed in (({"issue-s:A": points}, "A"),
+                                 ({"issue-s:A": other, "issue-s:B": points}, "AB"),
+                                 ({"issue-s:B": points}, "A"),
+                                 ({"issue-s:B": points, "old-issue": other}, ""),
+                                 (None, "B")):
+            with self.subTest(signals=signals):
+                state, cache = self.remote(blobs), self.cache()
+                with patch.object(blocks, "_base_rows", side_effect=AssertionError("unexpected scan")), \
+                        patch.object(blocks, "pack", wraps=blocks.pack) as pack:
+                    jobs = blocks.signal_changes(self.snap, self.pricing, self.marks, cache, signals, state)
+                    self.assertEqual(pack.call_count, len(changed))
+                self.assertEqual({k for k, _, _ in jobs},
+                                 {f"d{blocks.bucket('s:' + s, blocks.RECENT_PARTS)}" for s in changed})
+                sender = Mock()
+                sender.block.side_effect = lambda slot, body, mark: blocks.digest(body)
+                once.upload(sender, state, dict(asof="2026-07-01", count=len(self.snap.items)), jobs,
+                            committed=cache.save)
+                blobs.update((k, b) for k, b, _ in jobs)
+                self.assertEqual(sender.publish.call_args.args[2], self.remote(blobs)["active"])
+                self.assertEqual(blobs, {k: b for k, b, _ in blocks.market_blocks(
+                    self.snap, self.pricing, marks=self.marks, signals=signals)})
+                self.assertNotIn("reviewSignals", self.cache().before["s:A"][-1])
+
+    def test_signal_reuse_requires_complete_verified_private_index_and_active_inventory(self):
+        legacy = self.cache()
+        state = self.remote(self.published())
+        modified = self.cache()
+        modified.index["signals"][0] = "0" * 64
+        missing = next(k for k in state["active"] if k.startswith("q"))
+        staged = dict(state, inventory=[v for v in state["inventory"] if v["slot"] != missing])
+        moved = dict(state, active=dict(state["active"], d2="0" * 64),
+                     inventory=state["inventory"] + [dict(slot="d2", digest="0" * 64)])
+        for cache, remote in ((legacy, state), (self.cache("other-builder"), state), (modified, state),
+                              (self.cache(), staged), (self.cache(), moved)):
+            with patch.object(blocks, "_publication_rows", side_effect=AssertionError("unexpected probe")):
+                self.assertIsNone(blocks.signal_changes(self.snap, self.pricing, self.marks, cache, None, remote))
+        # Independently staged content does not invalidate the active release.
+        state["inventory"].append(dict(slot="d2", digest="0" * 64))
+        self.assertEqual(blocks.signal_changes(self.snap, self.pricing, self.marks, self.cache(), None, state), [])
+
+    def test_same_sequence_correction_or_changed_issue_cannot_reuse_a_signal_partition(self):
+        state = self.remote(self.published())
+        original = self.path.read_bytes()
+
+        def rejected(cache):
+            self.assertIsNone(blocks.signal_changes(self.snap, self.pricing, self.marks, cache, None, state))
+            self.assertFalse(cache.after)
+            self.assertEqual(self.path.read_bytes(), original)
+
+        cache = self.cache()
+        cache.before["s:A"][-1]["pair"][1] = 100
+        rejected(cache)
+        with patch.dict(self.snap.items["s:A"], securityId="other-issue"):
+            rejected(self.cache())
+        with patch.dict(self.book.cash["A"], {"2026-03-31": .5}):
+            rejected(self.cache())
+        with store.connect(self.snap.dbfile, write=True) as db:
+            db.execute("UPDATE bars SET volume=400 WHERE ticker='s:A' AND day='2026-04-01'")
+            db.commit()
+        rejected(self.cache())
+
+    def test_history_stamps_cover_corrected_dates_inside_unchanged_boundaries(self):
+        self.snap.repaired = [("s:A", "2026-03-30")]
+        first = blocks.history_keys(self.snap)
+        self.snap.repaired = [("s:A", "2026-03-31")]
+        second = blocks.history_keys(self.snap)
+        self.assertEqual([i for i, (a, b) in enumerate(zip(first, second)) if a != b],
+                         [blocks.bucket("s:A", blocks.HISTORY_PARTS)])
+
     def test_warm_and_regular_append_need_no_base_scan_and_rebuild_latest_pair(self):
         with patch.object(blocks, "_base_rows", side_effect=AssertionError("unexpected scan")):
             self.assertEqual(self.build(self.cache()), self.first)
@@ -87,6 +178,58 @@ class IncrementalLedgerTests(unittest.TestCase):
         self.compare(set())
         self.assertEqual(self.cache().before["s:A"][-1]["pair"], ["2026-07-01", 11.25, 11.0, 11.0, ""])
         self.compare(set())
+
+    def test_forced_full_rebuild_reads_incremental_rows_only_once(self):
+        self.add()
+        with patch.object(blocks, "_recent_rows", wraps=blocks._recent_rows) as recent:
+            list(blocks.market_blocks(self.snap, self.pricing, marks=self.marks, cache=self.cache()))
+            self.assertEqual(recent.call_count, 1)
+
+    def test_publication_pins_one_book_and_rechecks_each_boundary(self):
+        for cache in (None, self.cache()):
+            with self.subTest(warm=bool(cache)), patch("price_basis.version", wraps=version) as check:
+                self.assertEqual(self.build(cache), self.first)
+                self.assertEqual(check.call_count, 2)
+        with patch("price_basis.version", return_value="changed"):
+            with self.assertRaisesRegex(ValueError, "公司行动清单"):
+                self.build(self.cache())
+        with patch("price_basis.version", side_effect=[self.pricing.generation, "changed"]):
+            with self.assertRaisesRegex(ValueError, "公司行动清单"):
+                self.build()
+        # Normal interactive reads must still check the files for every request.
+        with patch("price_basis.version", wraps=version) as check:
+            for key, rows, _ in blocks.histories(self.snap, wanted={"s:A", "s:B"}):
+                self.pricing.ledger(self.snap, key, rows=rows)
+            self.assertEqual(check.call_count, 2)
+
+    def test_an_in_memory_book_switch_cannot_mix_two_generations(self):
+        def replace_book(key, *_):
+            if key == "s:A":
+                self.pricing.book = Actions(self.pricing.root)
+
+        with self.assertRaisesRegex(ValueError, "公司行动清单"):
+            self.build(check=replace_book)
+
+    def test_replacing_a_review_with_same_size_and_mtime_interrupts_publication(self):
+        from test_screen_data import save_events
+
+        root = self.pricing.root
+        review = save_events(root, end="2026-07-31") / "review.csv"
+        review.write_bytes(b"symbol,day,severity,reason\nA,2026-03-31,hold,proof\n")
+        self.pricing = QuoteBasis(root)
+        original, _ = self.pricing.publication_basis()
+
+        def replace_review(key, *_):
+            if key == "s:A":
+                info = review.stat()
+                new = review.with_suffix(".new")
+                new.write_bytes(review.read_bytes().replace(b"A,", b"B,"))
+                os.utime(new, ns=(info.st_atime_ns, info.st_mtime_ns))
+                new.replace(review)
+
+        with self.assertRaisesRegex(ValueError, "公司行动清单"):
+            self.build(check=replace_review)
+        self.assertNotEqual(version(root), original)
 
     def test_corrected_prefix_gaps_zero_volume_and_backfill_replay_only_one_symbol(self):
         self.add(day="2026-04-02")
@@ -193,7 +336,8 @@ class IncrementalLedgerTests(unittest.TestCase):
         cache.before["s:C"][1] = -1
         cache.before["s:D"] = []
         cache.before["s:E"][-1].pop("events")
+        cache.before["s:F"][-1]["reviewSignals"] = [["2026-03-30", 1]]
         with patch.object(self.pricing, "ledger", wraps=self.pricing.ledger) as replay:
             self.assertEqual(self.build(cache), self.first)
-        self.assertEqual({call.args[1] for call in replay.call_args_list}, {"s:" + k for k in "ABCDE"})
+        self.assertEqual({call.args[1] for call in replay.call_args_list}, {"s:" + k for k in "ABCDEF"})
         self.compare(set())

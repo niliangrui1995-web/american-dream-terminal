@@ -22,6 +22,7 @@ import screen_data
 from screen_service import ScreenService
 import screener
 import terminal
+from test_support import start_case
 import test_screener as fixtures
 from test_updates import BASE, NEXT, FakeFeeds, fixture, utc
 from test_market_cap import feed as market_feed, quote
@@ -292,9 +293,7 @@ class StagedJob(unittest.TestCase):
 
 class StagedScreen(unittest.TestCase):
     def setUp(self):
-        case = fixtures.OfflineTests("test_price_only_strategy_needs_no_side_files")
-        self.addCleanup(case.doCleanups)
-        case.setUp()
+        case = start_case(self, fixtures.OfflineTests("test_price_only_strategy_needs_no_side_files"))
         self.case = case
         self.root = case.root
         self.snap = case.snapshot

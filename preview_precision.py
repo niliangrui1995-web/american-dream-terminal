@@ -139,7 +139,7 @@ def _prior_observations(db, folder, base, day, review, rows, keys, market):
         return
 
 
-def _eligible(key, row, raw, previous, current, quote, *, price_only=False, legacy_cents=False):
+def _eligible(row, raw, previous, current, quote, *, price_only=False, legacy_cents=False):
     if not raw or not previous or not current:
         return False
     prior_price, prior_volume, prior_source = raw
@@ -191,7 +191,7 @@ def _tape_agrees(review, bar, sid):
     return preview_trail.tape_agrees(review, bar.day, bar.ticker, sid, bar.close)
 
 
-def _anchors(db, snapshot, base, frozen):
+def _anchors(db, snapshot, base, frozen, *, inputs=None):
     """An amendment outside the publication cannot certify its original shares."""
     version = snapshot.version
     revision = current = getattr(snapshot, "volume_revision", 0)
@@ -203,9 +203,15 @@ def _anchors(db, snapshot, base, frozen):
             return {}
 
     def at(cutoff):
+        key = base, version, cutoff
+        if inputs and key in inputs.anchors:
+            return inputs.anchors[key]
         table = store.observed_bars(db, snapshot.issues, cutoff)
-        return {k: (c, v, source) for k, c, v, source in db.execute(
+        result = {k: (c, v, source) for k, c, v, source in db.execute(
             f"SELECT ticker,close,volume,source FROM {table} WHERE day=? AND seq<=?", (base, version))}
+        if inputs:
+            inputs.anchors[key] = result
+        return result
 
     rows = at(revision)
     if revision == current:
@@ -215,19 +221,20 @@ def _anchors(db, snapshot, base, frozen):
 
 
 def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen, price_only=False,
-            supplements=False, legacy_cents=False):
+            supplements=False, legacy_cents=False, inputs=None):
     """Return exact prices for independent final validation. Never edit a bar."""
     if review.get("step") not in (3, 4) or review.get("market") != "ready" or not keys:
         return {}
     try:
         folder = snapshot.dbfile.parent / "incoming"
         paths = [folder / (d + ".parquet") for d in (base, day)]
-        if not all(path.is_file() for path in paths):
+        inputs = inputs or preview_trail.Inputs(snapshot)
+        if not all(inputs.available(path) for path in paths):
             return {}
         candidates = _unique(snapshot.issues, keys)
         if not candidates:
             return {}
-        previous = {b.ticker: b for b in market_file(paths[0], base, candidates)}
+        previous = {b.ticker: b for b in market_file(paths[0], base, candidates, read=inputs.market)}
         with store.connect(snapshot.dbfile) as db:
             if price_only and supplements:
                 _add_missing(db, folder, base, candidates, previous, review.get("checked"))
@@ -236,14 +243,14 @@ def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen, pr
             # including those received after the preceding session's review.
             prior, checked, denied = preview_trail._edition(db, snapshot, root, base, review.get("checked", 0),
                                                           base=True, price_only=price_only,
-                                                          market=previous if price_only else None)
+                                                          market=previous if price_only else None, inputs=inputs)
             if price_only or not legacy_cents:
-                prints = preview_trail._quotes(db, snapshot, root, base, denied)
-            raw = _anchors(db, snapshot, base, frozen)
+                prints = preview_trail._quotes(db, snapshot, root, base, denied, inputs=inputs)
+            raw = _anchors(db, snapshot, base, frozen, inputs=inputs)
             selected = _unique(prior, (previous.keys() - denied) & raw.keys())
             if not selected:
                 return {}
-            current = {b.ticker: b for b in market_file(paths[1], day, selected)}
+            current = {b.ticker: b for b in market_file(paths[1], day, selected, read=inputs.market)}
             if price_only and supplements and review["step"] == 4:
                 _add_missing(db, folder, day, selected, current, review.get("checked"))
         result = {}
@@ -251,7 +258,7 @@ def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen, pr
             try:
                 if (key == SLBT.ticker and day == SLBT.effective or key not in prior
                         or ids.blocked(prior, key, base) or prior[key].sid != rows[key][0]
-                        or not _eligible(key, rows[key], raw.get(key), previous.get(key),
+                        or not _eligible(rows[key], raw.get(key), previous.get(key),
                                          current.get(key), quotes[key], price_only=price_only,
                                          legacy_cents=legacy_cents)):
                     continue

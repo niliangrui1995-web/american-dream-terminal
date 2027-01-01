@@ -1,7 +1,9 @@
 """Offline checks for issuer artwork. No external services or production prices."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch, Mock
@@ -104,7 +106,9 @@ class CompanyLogoTests(unittest.TestCase):
             self.assertIsNone(cache.read(self.snap, "r2", "s:TEST", self.tag))
             self.assertIsNone(cache.read(object(), "r1", "s:TEST", self.tag))
             self.assertIsNone(cache.read(self.snap, "r1", "s:TEST", "older"))
-            self.assertTrue(cache.read(self.snap, "r1", "s:TEST", self.tag)["image"].startswith("data:image/png;"))
+            with patch.object(logos, "fingerprint", wraps=logos.fingerprint) as verify:
+                self.assertTrue(cache.read(self.snap, "r1", "s:TEST", self.tag)["image"].startswith("data:image/png;"))
+                verify.assert_called_once_with(self.bitmap)
             self.batch["caps"].clear()
             cache.install(self.snap, self.batch, "r2")
             self.assertIsNone(cache.read(self.snap, "r2", "s:TEST", self.tag))
@@ -121,6 +125,57 @@ class CompanyLogoTests(unittest.TestCase):
                         image = cache.read(self.snap, "r1", "s:TEST", self.tag)
                         self.assertEqual(bool(image), result == self.bitmap)
                     download.assert_called_once_with("https://logoapi.sh/icon/example.com.png?size=128")
+
+    def test_slow_response_does_not_displace_or_extend_an_approved_bitmap(self):
+        self.enterContext(patch.object(logos, "registry", return_value=self.brands))
+        clock = self.enterContext(patch.object(logos, "time"))
+
+        def scenario(elapsed, success):
+            with self.subTest(elapsed=elapsed, success=success), TemporaryDirectory() as tmp, ThreadPoolExecutor(1) as pool:
+                cache = logos.CompanyLogos(tmp)
+                cache.install(self.snap, self.batch, "r1")
+                clock.monotonic.return_value = 100
+                started, finish = Event(), Event()
+
+                def download(url):
+                    self.assertEqual(url, "https://logoapi.sh/icon/example.com.png?size=128")
+                    if not started.is_set():
+                        started.set()
+                        self.assertTrue(finish.wait(5))
+                        if success:
+                            return self.bitmap
+                        raise logos.requests.Timeout()
+                    return self.bitmap if clock.monotonic() == 100 else None
+
+                def read():
+                    return cache.read(self.snap, "r1", "s:TEST", self.tag)
+
+                with patch.object(logos, "fetch", side_effect=download) as fetch:
+                    first = pool.submit(read)
+                    try:
+                        self.assertTrue(started.wait(5))
+                        good = read()
+                        self.assertTrue(good)
+                        clock.monotonic.return_value += elapsed
+                    finally:
+                        finish.set()
+                    expected = good if elapsed < 3600 else None
+                    self.assertEqual(first.result(), expected)
+                    self.assertEqual(read(), expected)
+                    self.assertIsNone(cache.read(self.snap, "r2", "s:TEST", self.tag))
+                    self.assertEqual(fetch.call_count, 2)
+                    clock.monotonic.return_value = 3700
+                    self.assertIsNone(read())
+                    calls = 3 if expected else 2
+                    clock.monotonic.return_value += 89
+                    self.assertIsNone(read())
+                    self.assertEqual(fetch.call_count, calls)
+                    clock.monotonic.return_value += 1
+                    self.assertIsNone(read())
+                    self.assertEqual(fetch.call_count, calls + 1)
+
+        for elapsed, success in ((2, False), (3600, False), (2, True)):
+            scenario(elapsed, success)
 
     def test_size_limit_and_no_redirects(self):
         with patch.object(logos.requests, "get") as get:

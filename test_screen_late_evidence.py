@@ -19,6 +19,7 @@ import screen_inputs
 import screener
 import security_master as ids
 import session_evidence
+from test_support import start_case
 import test_close_review as close_cases
 import test_dataset_integrity as data_cases
 import test_screen_boundaries as boundary_cases
@@ -29,9 +30,7 @@ import verify_screen
 
 class LateNasdaqTests(unittest.TestCase):
     def setUp(self):
-        self.stage = close_cases.StagedScreen()
-        self.addCleanup(self.stage.doCleanups)
-        self.stage.setUp()
+        self.stage = start_case(self, close_cases.StagedScreen())
         self.case = self.stage.case
         self.root, self.snap, self.day = self.stage.root, self.stage.snap, self.stage.day
         self.stage.stage(4, market="ready")
@@ -159,9 +158,7 @@ class LateNasdaqTests(unittest.TestCase):
 
 class LateRolloverTests(unittest.TestCase):
     def setUp(self):
-        self.f = boundary_cases.DatedEvidenceTests()
-        self.addCleanup(self.f.doCleanups)
-        self.f.setUp()
+        self.f = start_case(self, boundary_cases.DatedEvidenceTests())
         self.f.advance()  # An incremental day, not the retained base snapshot.
         self.data = self.f.root
         self.f.root = self.f.case.root = self.data / "screening"
@@ -446,9 +443,7 @@ class LateRolloverTests(unittest.TestCase):
 
 class EmptyIdentityTests(unittest.TestCase):
     def setUp(self):
-        self.f = data_cases.DatasetTests()
-        self.addCleanup(self.f.doCleanups)
-        self.f.setUp()
+        self.f = start_case(self, data_cases.DatasetTests())
         self.key = "s:AAPL"
         self.db = self.enterContext(store.connect(self.f.db, write=True))
         with self.db:

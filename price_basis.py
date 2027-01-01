@@ -173,10 +173,12 @@ def version(root):
     files = []
     for path in ledger_files(root):
         try:
-            info = path.stat()
+            # A restored file can keep both size and mtime. Reuse the digest
+            # only while the underlying file identity remains trustworthy.
+            fingerprint = store.file_hash(path)
         except FileNotFoundError:
             continue
-        files.append((path.name, info.st_size, info.st_mtime_ns))
+        files.append((path.name, fingerprint))
     return hashlib.sha256(repr(files).encode()).hexdigest()[:24]
 
 
@@ -259,9 +261,23 @@ class QuoteBasis:
                                   issue_start=item.get("issueStart"), prior_days=held_days(item),
                                   missing_days=item.get("missingTradeDays", ()))
 
-    def ledger(self, snapshot, key, *, rows=None):
+    def publication_basis(self):
+        """Check the fixed book at both ends of a batch, including full cache hits."""
         with self.lock:
-            book = self._current()
+            if self.generation is None:
+                self._current()
+            if self.error or self.generation != version(self.root):
+                raise ValueError("发布期间公司行动清单发生变化或不可用")
+            return self.generation, self.book
+
+    def ledger(self, snapshot, key, *, rows=None, publication=None):
+        with self.lock:
+            if publication is None:
+                book = self._current()
+            else:
+                generation, book = publication
+                if self.generation != generation or self.book is not book:
+                    raise ValueError("发布期间公司行动清单发生变化")
             item = snapshot.items[key]
             fields = dict(version=snapshot.version, id=key, securityId=item.get("securityId"),
                           revision=self.generation, through=book.through if book else "",

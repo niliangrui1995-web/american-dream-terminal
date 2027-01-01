@@ -35,7 +35,7 @@ import official_moves
 from market_paths import DATA, ROOT
 from market_sessions import DELAY
 from market_snapshot import Snapshot, encode
-from point_in_time import archived
+from point_in_time import archived, checksum as signal_digest
 from price_basis import QuoteBasis, version as basis_version
 import preview_recheck
 import screener
@@ -72,12 +72,20 @@ def read_key(path):
     return key
 
 
+def _missing_blocks(state):
+    """A staged digest, even in the right slot, cannot stand in for the active bytes."""
+    stored = {(row["slot"], row["digest"]) for row in state.get("inventory") or ()}
+    return {slot for slot, checksum in state["active"].items() if (slot, checksum) not in stored}
+
+
 def verify_readback(remote, expected):
     """Verify the committed manifest, ignoring separately staged blocks and storage stats."""
     if remote.get("revision") != expected["revision"]:
         raise ValueError("远端版本已变化，需重新核对")
     if remote.get("active") != expected["active"] or remote.get("info") != expected["info"]:
         raise ValueError("远端版本号相同，但分块清单或发布信息与预期不符")
+    if _missing_blocks(remote):
+        raise ValueError("远端版本缺少清单所指的分块，需重新核对")
 
 
 class Sender:
@@ -165,11 +173,16 @@ def display(snapshot, pricing, update, screen):
     # verified result on disk unchanged, including its full digest.
     public = report
     review = report.get("review") or {}
-    if review.get("series"):
-        public = dict(report, review={k: v for k, v in review.items() if k != "series"})
+    if review.get("series") or review.get("seriesDigest"):
+        # Older snapshots may lack a digest. A stale one must never hide a changed
+        # or withdrawn signal from the directory builder.
+        review = dict(review)
+        series = review.pop("series", None)
+        review["seriesDigest"] = signal_digest(series) if series else ""
+        public = dict(report, review=review)
     api = {
         "health": snapshot.health,
-        "instruments": snapshot.catalog[0],
+        "instruments": snapshot.catalog_bytes,
         "quotes": encode(quotes),
         "market-caps": encode(caps),
         "screen": encode(public),
@@ -192,6 +205,8 @@ def display(snapshot, pricing, update, screen):
     info = dict(asof=snapshot.asof, version=snapshot.version, count=len(snapshot.items),
                 priorRevision=details["priorRevision"],
                 volumeRevision=details["volumeRevision"],
+                # A restored directory can retain its mtime while changing the issuer.
+                catalogDigest=blocks.digest(api["instruments"]),
                 layout=2, ledgerThrough=quotes["through"], liveHours=future,
                 hasCaps=bool(caps.get("caps")),
                 basis=quotes["revision"], identity=identity, update=details, screen=status)
@@ -374,7 +389,7 @@ def comparable(info):
     return value
 
 
-def upload(sender, state, info, jobs, *, parallel=3, validate=None, rebuild_quarters=False):
+def upload(sender, state, info, jobs, *, parallel=3, validate=None, rebuild_quarters=False, committed=None):
     """Content-identical blocks already staged on the edge need no second upload."""
     inventory = {(v["slot"], v["digest"]): v.get("stamp") for v in state["inventory"]}
     active = {k: v for k, v in state["active"].items()
@@ -399,7 +414,10 @@ def upload(sender, state, info, jobs, *, parallel=3, validate=None, rebuild_quar
 
         try:
             for slot, payload, stamp in jobs:
-                checksum = blocks.digest(payload)
+                # Freeze caller-owned buffers before computing or queuing their digest.
+                if type(payload) is not blocks.Block:
+                    payload = blocks.Block(payload)
+                checksum = payload.checksum
                 marks.pop(slot, None)
                 if (slot, checksum) in inventory:
                     active[slot] = checksum
@@ -429,6 +447,8 @@ def upload(sender, state, info, jobs, *, parallel=3, validate=None, rebuild_quar
         verify_readback(sender.state(), state)
     else:
         revision = sender.publish(state, info, active)
+    if committed:
+        committed(active)
     return dict(revision=revision, blocks=count, bytes=size, day=info["asof"], count=info["count"])
 
 
@@ -445,9 +465,14 @@ def _preview_quotes(root, snapshot, day):
     return volume_review.confirmed_quotes(snapshot, day, quotes)
 
 
+def _preview_packet(payload):
+    """Every compatibility check edits its own copy of the original packet."""
+    return json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+
+
 def _without_price_checks(payload):
     """Reconstruct the generation that already published per-stock moves and actions."""
-    packet = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    packet = _preview_packet(payload)
     packet.pop("isolatedMoves", None)
     packet.pop("listingChanges", None)
     packet.pop("sessionNotes", None)
@@ -474,8 +499,8 @@ def _only_display_additions(preview, payload, active, original):
             or blocks.digest(payload) != preview.get("digest")
             or dict(preview, digest=active["digest"]) != active):
         return False
-    before = json.loads(gzip.decompress(blocks.extract(previous, "bars")))
-    current = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    before = _preview_packet(previous)
+    current = _preview_packet(payload)
     for name in ("priceMoves", "isolatedCloses", "pendingAdjustments", "sessionNotes", "listingChanges",
                  "isolatedMoves"):
         old, new = before.get(name, {}), current.get(name, {})
@@ -496,8 +521,8 @@ def _only_restored_chains(preview, payload, active, original):
     if (not preview.get("trail") or summary != active or blocks.digest(previous) != active.get("digest")
             or blocks.digest(payload) != preview.get("digest")):
         return False
-    before = json.loads(gzip.decompress(blocks.extract(previous, "bars")))
-    current = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    before = _preview_packet(previous)
+    current = _preview_packet(payload)
     added = current["rows"].keys() - before["rows"].keys()
     if (not added or not added <= before.get("isolatedCloses", {}).keys()
             or dict(active, stocks=active["stocks"] + len(added), digest=preview["digest"]) != preview):
@@ -556,7 +581,7 @@ def _same_original_moves(snapshot, root, preview, active, payload, status):
     """
     if preview["stocks"] != active.get("stocks") or blocks.digest(payload) != preview.get("digest"):
         return False
-    packet = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    packet = _preview_packet(payload)
 
     def matches():
         original = blocks.frame({"bars": blocks.pack(encode(packet))})
@@ -625,8 +650,8 @@ def _same_cent_preview(snapshot, root, preview, active, payload, status, build):
     summary, previous, _ = build(report=older, legacy_cents=True)
     if summary != active or blocks.digest(previous) != active.get("digest"):
         return False
-    before = json.loads(gzip.decompress(blocks.extract(previous, "bars")))
-    after = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    before = _preview_packet(previous)
+    after = _preview_packet(payload)
     if "gapReasons" in status:
         if (encode(before.get("coverage", {}).get("gapReasons")) != encode(older["gapReasons"])
                 or encode(after.get("coverage", {}).get("gapReasons")) != encode(current)):
@@ -772,25 +797,40 @@ def _publish_once(sender, offline, deploy_site, now, phase):
     if (before.get("asof") == info["asof"] and before.get("hasCaps") and not info["hasCaps"]):
         raise ValueError("同一交易日已发布有效市值，暂不以空数据覆盖")
     marks = blocks.history_keys(snapshot)
-    old = prior_keys(state)
+    missing = _missing_blocks(state)
+    if "site" in missing and not deploy_site:
+        raise ValueError("远端版本缺少网页分块，请使用 --deploy-site 同步网页")
+    # A directory and its quarters must be verified together. Rebuild from
+    # source on loss, then upload only exact (slot, digest) misses.
+    old = () if any(slot.startswith(("d", "q")) for slot in missing) else prior_keys(state)
     if source:
         info["source"] = source
     info["builder"] = blocks.builder_revision()
-    same = (all(info[field] == before.get(field) for field in
-                ("asof", "version", "count", "identity", "basis", "layout", "ledgerThrough"))
-            and info.get("volumeRevision", 0) == before.get("volumeRevision", 0)
-            and info.get("priorRevision", "") == before.get("priorRevision", "")
-            and info.get("signalDigest") == before.get("signalDigest")
-            and info["builder"] == before.get("builder") and marks == old)
+    market_fields = ("asof", "version", "count", "identity", "catalogDigest", "basis", "layout",
+                     "ledgerThrough", "builder")
+    same_market = (all(info[field] == before.get(field) for field in market_fields)
+                   and info.get("volumeRevision", 0) == before.get("volumeRevision", 0)
+                   and info.get("priorRevision", "") == before.get("priorRevision", "")
+                   and marks == old)
+    same = same_market and info.get("signalDigest") == before.get("signalDigest")
     cache = None if same else LedgerCache(DATA / "updates" / "cloud-ledgers-v1.gz", info["builder"],
                                          snapshot, pricing.book)
+    signals = (screen.result.get("review") or {}).get("series")
+    changes = None
+    if same_market and not same:
+        changes = blocks.signal_changes(snapshot, pricing, marks, cache, signals, state)
+        if changes is None:
+            # Missing, legacy or inconsistent local proof. Verify from source,
+            # even when all the remote history stamps appear unchanged.
+            old = ()
 
     def resources():
         if deploy_site:
             yield "site", blocks.site_block(), ""
-        if not same:
-            yield from blocks.market_blocks(snapshot, pricing, old, marks=marks, cache=cache,
-                                            signals=(screen.result.get("review") or {}).get("series"))
+        if changes is not None:
+            yield from changes
+        elif not same:
+            yield from blocks.market_blocks(snapshot, pricing, old, marks=marks, cache=cache, signals=signals)
         yield "api", api, ""
 
     def validate():
@@ -806,10 +846,9 @@ def _publish_once(sender, offline, deploy_site, now, phase):
             raise ValueError("发布时行情或复权版本发生变化，保留上一版")
 
     phase.name = "publish"
-    result = upload(sender, state, info, resources(), validate=validate, rebuild_quarters=not same)
+    result = upload(sender, state, info, resources(), validate=validate,
+                    rebuild_quarters=not same and changes is None, committed=cache.save if cache else None)
     phase.name = "readback"
-    if cache:
-        cache.save()
     path = DATA / "updates" / "cloud-progress.json"
     progress = read_json(path, {})
     if progress.get("pendingPublish") == dict(day=status["day"], signature=info["screen"]["signature"]):

@@ -17,6 +17,7 @@ import daily_store as store
 from daily_update import DailyUpdater, SessionPlan, calendar, metadata, remember
 import market_recovery
 import security_master as ids
+from test_support import start_case
 from test_feed_budget import response
 import test_market_recovery as expansion
 import test_preview_recheck as preview
@@ -271,9 +272,7 @@ class HistoricalMarket(unittest.TestCase):
         self.assertEqual(json.loads(metadata(self.db, MARK))["attempt"], 2)
 
     def test_cooldown_never_spends_market_expansion_or_preview_slots(self):
-        case = expansion.LateFile()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
+        case = start_case(self, expansion.LateFile())
         case.feed.blocked.add("MarketParquet")
         self.assertFalse(case.attempt())
         case.feed.get.assert_not_called()
@@ -282,9 +281,7 @@ class HistoricalMarket(unittest.TestCase):
             self.assertFalse(case.attempt())
         self.assertFalse(metadata(case.f.db, "market_expansion_attempt:" + case.f.day))
         self.assertEqual(case.attempt(), 1)
-        prev = preview.PreviousPrice()
-        self.addCleanup(prev.doCleanups)
-        prev.setUp()
+        prev = start_case(self, preview.PreviousPrice())
         with patch.object(source.Feeds, "market_expansion", side_effect=source.BatchDeferred("MarketParquet")):
             prev.attempt()
         self.assertFalse(metadata(prev.db, "preview_price_attempt:" + preview.DAY))
@@ -322,9 +319,7 @@ class HistoricalMarket(unittest.TestCase):
             self.assertEqual(metadata(self.db, MARK), value)
 
     def test_invalid_base_refunds_only_the_local_read_not_a_bad_server_response(self):
-        case = expansion.LateFile()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
+        case = start_case(self, expansion.LateFile())
         f = case.f
         mark = "market_expansion_attempt:" + f.day
         case.main.write_bytes(b"not a parquet file")

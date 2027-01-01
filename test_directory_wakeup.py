@@ -6,6 +6,7 @@ import daily_store as store
 from daily_sources import Unavailable
 from daily_update import DailyUpdater, SessionPlan
 import security_master as ids
+from test_support import start_case
 import test_close_review as staged
 from test_updates import BASE, NEXT, utc
 
@@ -16,9 +17,7 @@ BOOK = {"s:AAPL": dict(name="Apple Inc.", category="equity_candidate", exchange_
 
 class DirectoryWakeup(TestCase):
     def setUp(self):
-        self.f = f = staged.StagedJob()
-        f.setUp()
-        self.addCleanup(f.doCleanups)
+        self.f = f = start_case(self, staged.StagedJob())
         ids.observe(f.path, BASE, BOOK)
         f.feed.market_ready = True
 

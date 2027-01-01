@@ -9,6 +9,7 @@ import requests
 from daily_sources import Feeds, Unavailable
 import daily_store as store
 import session_evidence as evidence
+from test_support import start_case
 import test_session_evidence as cases
 
 
@@ -52,9 +53,7 @@ class HaltTransportTests(unittest.TestCase):
                 evidence.parse_halts(response, cases.NEXT, cases.NOW.timestamp(), deletions=False)
 
     def test_live_adapter_can_confirm_a_missing_session_without_fabricating_a_bar(self):
-        fixture = cases.GapTests()
-        self.addCleanup(fixture.doCleanups)
-        fixture.setUp()
+        fixture = start_case(self, cases.GapTests())
         evidence.reconcile(fixture.plan, self.feed(cases.rss()))
         self.assertEqual(fixture.plan.halted, {fixture.key})
         self.assertEqual(store.read_rows(fixture.key, path=fixture.path), [])

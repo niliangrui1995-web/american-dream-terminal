@@ -12,6 +12,7 @@ import close_review
 import cloud_once as once
 from market_sessions import DELAY, session_close
 from screen_data import read_json, save_json
+from test_support import start_case
 from test_market_cap import feed, quote
 from test_preview_rebuild import packet
 import test_preview_trail as trail
@@ -21,9 +22,7 @@ from test_updates import utc
 
 class ContinuousPreview(unittest.TestCase):
     def setUp(self):
-        self.f = f = trail.PreviewTrailTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, trail.PreviewTrailTests())
         f.setup_chain()
         self.now = utc(trail.END + "T21:45")
         review = close_review.read(f.db, trail.END)
@@ -241,9 +240,7 @@ class ContinuousPreview(unittest.TestCase):
         self.assertEqual(set(packet(self.build()[1])["rows"]), {trail.A, trail.I})
 
     def test_base_parquet_trade_uses_its_own_date_and_volume(self):
-        f = trail.PreviewTrailTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, trail.PreviewTrailTests())
         first = "2026-12-24"
         f.days = [first, "2026-12-28", trail.BASE, trail.MIDDLE, trail.END]
         f.before = dict(asof=first, version=0)

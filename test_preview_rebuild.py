@@ -11,6 +11,7 @@ import close_preview
 import close_review
 import daily_store as store
 from screen_data import read_json, save_json
+from test_support import start_case
 from test_market_cap import feed, quote
 from test_screen_data import save_events
 from test_updates import utc
@@ -23,9 +24,7 @@ def packet(blob):
 
 class PreviewRebuild(unittest.TestCase):
     def setUp(self):
-        f = self.f = wi.WhenIssuedHistory()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = self.f = start_case(self, wi.WhenIssuedHistory())
         self.enterContext(patch.object(once, "DATA", f.root))
         self.enterContext(patch.dict(once.os.environ, DREAM_SOURCE_SHA="e" * 40))
         self.enterContext(patch.object(once.screener, "strategies"))

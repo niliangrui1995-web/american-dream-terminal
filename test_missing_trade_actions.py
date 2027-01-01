@@ -11,6 +11,7 @@ import point_in_time
 from price_basis import checked_rows
 from screen_data import save_json
 import screener
+from test_support import start_case
 import test_missing_trade_screen as fixtures
 from test_screen_data import save_events
 import verify_screen
@@ -62,9 +63,7 @@ class HeldExDates(unittest.TestCase):
 
 class ArchivedRanks(unittest.TestCase):
     def test_late_dividend_on_a_missing_trade_day_blocks_a_previously_verified_rank(self):
-        f = fixtures.MissingTradeScreen()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, fixtures.MissingTradeScreen())
         s = f.screen
         # The first publication predates both the trade receipt and the action.
         f.archive.unlink()

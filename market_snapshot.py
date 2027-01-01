@@ -1,6 +1,6 @@
 """One consistent, read-only generation of the local market catalog and its daily bars."""
 import csv
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import gzip
 import json
 
@@ -209,11 +209,16 @@ class Snapshot:
                               volumeRevision=getattr(self, "volume_revision", 0),
                               marketHours=intraday.schedule(self.asof),
                               directoryDay=self.directory_day, identityRevision=str(self.issue_stamp)))
-        self.catalog = payload, compressed(payload)
+        self.catalog_bytes = payload
         self.health = encode(
             dict(service=SERVICE, asof=self.asof, count=len(self.items), version=self.version)
         )
         self.bars = lru_cache(maxsize=64)(self._bars)
+
+    @cached_property
+    def catalog(self):
+        """Only local HTTP readers need this encoding. The publisher packs its own."""
+        return self.catalog_bytes, compressed(self.catalog_bytes)
 
     def _bars(self, key):
         prefix, symbol = key.split(":", 1)

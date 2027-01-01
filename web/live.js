@@ -110,9 +110,7 @@ window.liveQuotes=(()=>{
         q.volumeTime&&'累计量 '+clock(session,q.volumeTime)].filter(Boolean).join(' · ');
       return {...q,ref,refDay:ref?day:null,isolated,precise,pct,label,live,stamp,title,day:session.day,m:(q.ts-session.midnight)/60};
     }
-    return {add,read,identity,get:id=>prices.get(id),retain:ids=>{
-      for(const id of prices.keys())if(!ids.includes(id))prices.delete(id);
-    }};
+    return {add,read,identity,get:id=>prices.get(id)};
   }
 
   function create({lookup,disputed,indices,repaint,transition,refresh}){

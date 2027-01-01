@@ -4,6 +4,7 @@ import json
 import unittest
 
 import official_moves
+from test_support import start_case
 import test_previous_closes as previous
 from price_basis import QuoteBasis
 from test_preview_pairs import DAY, FIRST, KEY, PRIOR
@@ -13,9 +14,7 @@ from test_screen_data import save_events
 
 class OfficialMovesTests(unittest.TestCase):
     def setUp(self):
-        self.p = p = previous.PreviousCloseTests()
-        self.addCleanup(p.doCleanups)
-        p.setUp()
+        self.p = p = start_case(self, previous.PreviousCloseTests())
         self.f = p.f
         self.status = p.c.status
         self.now = p.c.now

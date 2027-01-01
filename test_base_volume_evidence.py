@@ -8,14 +8,13 @@ import duckdb
 
 import market_cap
 import screen_data
+from test_support import start_case
 import test_screen_boundaries as fixtures
 
 
 class BaselineVolumeTests(unittest.TestCase):
     def setUp(self):
-        f = self.f = fixtures.DatedEvidenceTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = self.f = start_case(self, fixtures.DatedEvidenceTests())
         self.key = "s:ZZXA"
         self.day = f.case.day
         f.case.save_caps(self.day, volumes={self.key: 4023})
@@ -64,7 +63,7 @@ class BaselineVolumeTests(unittest.TestCase):
                     self.assertEqual(market_cap.base_volumes(f.snap)[self.key][3], 4023)
                     observations.assert_called_once_with(f.snap, self.day)
                 market_cap.revalidate_stored(f.snap, f.snap.directory_day)
-                self.assertEqual(len(market_cap.screen_caps(f.snap, f.snap.directory_day)), 4)
+                self.assertEqual(len(market_cap.screen_data_source(f.snap, f.snap.directory_day)[0]), 4)
                 self.assertEqual(market_cap.base_volumes(f.snap)[self.key][3], 4023)
         f.formula("REF(VOL,1)=4023;")
         self.assertEqual(f.result()["rows"][0]["status"], "pass")

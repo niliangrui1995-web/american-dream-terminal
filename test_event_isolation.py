@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import cloud_once
+from test_support import start_case
 import test_close_review as stages
 import test_cloud_ledger as ledger
 import test_preview_source as preview
@@ -39,12 +40,6 @@ class EventIsolation(unittest.TestCase):
 
     def plan(self, symbol, rows=None):
         return checked_rows(Actions(self.root), symbol, rows or self.rows, DAYS[0])
-
-    def fixture(self, cls):
-        case = cls()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
-        return case
 
     def test_replayed_receipt_must_match_each_rejected_row_and_never_supply_an_event(self):
         folder, receipt = install(self.root, [("ZZ", DAY, "1:3"), ("ZZ", DAY, "1:3"), ("ZZ", DAY, "1:4")],
@@ -123,7 +118,7 @@ class EventIsolation(unittest.TestCase):
             self.assertEqual(result["pair"][3], 10.)
 
     def test_only_affected_ledger_rebuilt_on_isolation_and_on_repair(self):
-        case = self.fixture(ledger.IncrementalLedgerTests)
+        case = start_case(self, ledger.IncrementalLedgerTests())
         for table in (case.book.rejected_splits, case.book.rejected_cash):
             table["A"]["2026-03-31"] = "duplicate"
             case.compare({"s:A"})
@@ -133,7 +128,7 @@ class EventIsolation(unittest.TestCase):
             self.assertEqual(case.build(case.cache()), case.first)
 
     def test_invalid_split_has_no_badge_and_no_fake_one_to_one_return_in_preview(self):
-        case = self.fixture(preview.SourceComparisons)
+        case = start_case(self, preview.SourceComparisons())
         install(case.home, [("AAPL", preview.DAY, "bad")], end=preview.FIRST)
         case.publish()
         case.assertSource(False)
@@ -144,7 +139,7 @@ class EventIsolation(unittest.TestCase):
         case.assertSource()
 
     def test_screen_still_runs_and_verifies_other_stocks_with_a_bad_row(self):
-        case = self.fixture(screening.OfflineTests)
+        case = start_case(self, screening.OfflineTests())
         install(case.root, [("OTHER", case.day, "1:0"), ("ZZXC", case.day, "1:2"),
                             ("ZZXC", case.day, "1:3")], [("NONPOOL", case.day, None)], end=case.day)
         result = case.run_case()
@@ -161,7 +156,7 @@ class EventIsolation(unittest.TestCase):
                 self.check_next_job(cloud)
 
     def check_next_job(self, cloud):
-        case = self.fixture(stages.StagedScreen)
+        case = start_case(self, stages.StagedScreen())
         case.stage(4, market="ready")
         cash = [("ZZXA", case.case.days[10], 2.)]
         day = case.day

@@ -110,11 +110,24 @@ def _prior_ranks(path, day, symbols):
     return result
 
 
-def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
-    if report is None:
-        report = read_json(root / "latest.json")
-    identity = screen_identity(snapshot, root, source)
-    check(report and report["signature"] == close_review.evidence_digest(identity), "结果缺失或已经过期")
+def _rank_reader(output, day, symbols):
+    """Load at most one batch of historical ranks, on the first actual request."""
+    batch_size = 64
+    batches = {symbol: i - i % batch_size for i, symbol in enumerate(symbols)}
+    first, rows = None, {}
+
+    def read(symbol):
+        nonlocal first, rows
+        if batches[symbol] != first:
+            rows.clear()
+            first = batches[symbol]
+            rows = _prior_ranks(output / "rps.parquet", day, symbols[first:first+batch_size])
+        return rows.pop(symbol, {})
+
+    return read
+
+
+def _check_strategy(snapshot, root, report):
     day = report["day"]
     check(report["meta"].get("minMarketCap") == MIN_MARKET_CAP_USD, "最低市值条件不一致")
     check(report["meta"].get("excludeUSDepositary") is True, "未执行美国存托股排除规则")
@@ -127,6 +140,144 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     check(bool(alternate) == bool(comparison), "缺少回撤对照或出现多余模式")
     if alternate:
         check(comparison["meta"] == dict(alternate[1], capAsOf=asof, **origin), "对照模式版本不一致")
+    return caps, rules, meta, alternate
+
+
+class _HistoryAudit:
+    """Independent reconstruction for one stock from its raw observations."""
+
+    def __init__(self, symbol, days, prices, volumes, pending, plan):
+        self.symbol, self.days, self.plan = symbol, days, plan
+        self.prices, self.volumes, self.pending = prices, volumes, pending
+        self.floor_day = max([plan.usable_from, *(d for d, _ in plan.issues)])
+        # Reconstruct uncertain dividend steps from the original observations,
+        # independently of the batch's adjusted-price and rank masks.
+        self.cash_steps = []
+        for idx, _, _, kind, *_ in plan.events:
+            if kind != "cash":
+                continue
+            trade = next((i for i in range(idx-1, -1, -1) if volumes[i] > 0), idx-1)
+            if (pending[trade] | pending[idx-1]) & FIELDS["c"]:
+                self.cash_steps.append(idx)
+
+    def scalar_inputs(self, bars, indices, dates, missing, row, prior_ranks):
+        """Place held observations in the scalar sequence before rule evaluation."""
+        sym, ts, pending = self.symbol, self.days, self.pending
+        start = bisect_left(ts, self.floor_day)
+        data, valid = verify_rules.adjusted_inputs(
+            bars, start, len(ts), self.plan.events,
+            pending[start:] if pending.any() else None)
+        rank_flags = pending[start:][valid]
+        if self.cash_steps:
+            before = int(valid[:max(0, max(self.cash_steps)-start)].sum())
+            for field in "OHLC":
+                data[field][:before] = [verify_rules.DISPUTED]*before
+        sessions = indices[start:][valid]
+        if missing:
+            sessions = sessions.tolist()
+            rank_flags = rank_flags.tolist()
+            for when in missing:
+                index = bisect_left(dates, when)
+                check(index < len(dates) and dates[index] == when, f"{sym} 待核成交日不在交易日历内")
+                pos = bisect_left(sessions, index)
+                sessions.insert(pos, index)
+                rank_flags.insert(pos, sum(RANK_FIELDS.values()))
+                for series in data.values():
+                    series.insert(pos, verify_rules.DISPUTED)
+        held_steps = getattr(self.plan, "held_steps", ())
+        prior = None
+
+        def external(channel, i):
+            nonlocal prior
+            n = PERIODS.get(channel)
+            if not n:
+                return None
+            if rank_flags[i] & RANK_FIELDS[n]:
+                return verify_rules.DISPUTED
+            end = sessions[i]
+            if self.cash_steps and any(end - n < indices[step] <= end for step in self.cash_steps):
+                return verify_rules.DISPUTED
+            if held_steps and any((end < n or dates[end - n] < d) and d <= dates[end] for d in held_steps):
+                return verify_rules.DISPUTED
+            if i == len(data["C"]) - 1:
+                value = row["rps" + str(n)]
+            elif prior_ranks is not None:
+                if prior is None:
+                    prior = prior_ranks(sym)
+                values = prior.get(dates[end])
+                value = values[channel-1] if values is not None else None
+            else:
+                return None
+            return None if value is None else round(value * 10)
+
+        return data, external
+
+    def check_selection(self, r, meta, dates, eligible):
+        sym, ts, volumes, plan = self.symbol, self.days, self.volumes, self.plan
+        traded = int((volumes[bisect_left(ts, self.floor_day):] > 0).sum())
+        check(eligible and not r["issues"] and
+              r["values"][-1] == 1 and traded == r["tradedBars"] and traded >= meta["history"],
+              f"{sym} 不满足入选前提")
+        if meta.get("requireAll"):
+            check(None not in r["values"], f"{sym} 入选指标有空值")
+            start = len(ts) - meta["history"]
+            if r.get("cumulativeCount"):
+                start = 0
+            check(all(volumes[start:] > 0) and ts[start:] == dates[start-len(ts):].tolist()
+                  and plan.usable_from <= ts[start] and all(d < ts[start] for d, _ in plan.issues),
+                  f"{sym} 入选窗口存在缺口、零成交或公司行动疑点")
+
+    def record_returns(self, dates, returns):
+        sym, ts, plan = self.symbol, self.days, self.plan
+        prices, volumes, pending = self.prices, self.volumes, self.pending
+        # Only the four endpoints and action steps between them are needed.
+        # Reconstruct price multipliers independently, in reverse date order.
+        multipliers = {}
+        for i, p, *_ in plan.events:
+            multipliers[i] = multipliers.get(i, 1.) * p
+        for n in returns:
+            if len(dates) <= n:
+                continue
+            start = dates[-n-1]
+            k = bisect_left(ts, start)
+            if (ts[k] != start or not volumes[k] or pending[k] & ENDPOINT or plan.usable_from > start or
+                    any(k < step for step in self.cash_steps) or
+                    any(start < d <= dates[-1] for d, _ in plan.issues)):
+                continue
+            factor = 1.
+            for index in sorted(multipliers, reverse=True):
+                if index > k:
+                    factor *= multipliers[index]
+            anchor = adjusted_prices(prices[k:k+1], np.array([factor]))[0] if factor != 1 else prices[k]
+            returns[n][sym] = float(prices[-1] / anchor - 1)
+
+
+def _check_ranks(output, report, rows, returns):
+    day = report["day"]
+    with duckdb.connect(config={"threads": 3}) as db:
+        data = db.execute("SELECT symbol,rps50,rps120,rps250 FROM read_parquet(?) WHERE date_et=?::date",
+                          [str(output / "rps.parquet"), day]).fetchall()
+    cache = {s: dict(zip((50, 120, 250), v, strict=True)) for s, *v in data}
+    check(len(cache) == len(data) == sum(r["last"] == day for r in rows.values()), "排名缓存末日条数不符")
+    samples = {}
+    for n, values in returns.items():
+        ranks = rank_by_sort(values)
+        mismatch = [s for s, r in rows.items() if
+                    r["rps"+str(n)] != ranks.get(s) or cache.get(s, {}).get(n) != ranks.get(s)]
+        check(not mismatch, f"{n}日排名不一致 {len(mismatch)} 个，示例 {mismatch[:8]}")
+        samples[str(n)] = len(ranks)
+    check(samples == report["samples"], "排名样本数不一致")
+    return samples
+
+
+def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
+    if report is None:
+        report = read_json(root / "latest.json")
+    identity = screen_identity(snapshot, root, source)
+    check(report and report["signature"] == close_review.evidence_digest(identity), "结果缺失或已经过期")
+    day = report["day"]
+    caps, rules, meta, alternate = _check_strategy(snapshot, root, report)
+    comparison = report.get("comparison")
     if output is None:
         output = root / "preview" if report.get("preliminary") else root
     review = close_review.current(snapshot, day)
@@ -166,9 +317,7 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     other_status = {}
     ledger = []
     branches = {r.name:i for i,r in enumerate(rules) if r.name in meta["branches"]}
-    symbols = tuple(pool)
-    batch_size = 64
-    prior_start, prior_rows = -1, {}
+    prior_ranks = _rank_reader(output, day, tuple(pool)) if history.get("priorDays") else None
     for j, (sym, item) in enumerate(pool.items()):
         r = rows[sym]
         lo, hi = cuts[j:j+2]
@@ -180,15 +329,7 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         plan = checked_plan(book, sym, ts, x["o"][lo:hi], prices, volumes, snapshot.baseline["s"],
                             issue_start=item.get("issueStart"), prior_days=held,
                             missing_days=item.get("missingTradeDays", ()))
-        # Reconstruct uncertain dividend steps from the original observations,
-        # independently of the batch's adjusted-price and rank masks.
-        cash_steps = []
-        for idx, _, _, kind, *_ in plan.events:
-            if kind != "cash":
-                continue
-            trade = next((i for i in range(idx-1, -1, -1) if volumes[i] > 0), idx-1)
-            if (pending[trade] | pending[idx-1]) & FIELDS["c"]:
-                cash_steps.append(idx)
+        audit = _HistoryAudit(sym, ts, prices, volumes, pending, plan)
         ledger.extend((sym, d, msg) for d, msg in (*plan.warnings, *plan.issues))
         check(sid_of(item) == r["securityId"], f"{sym} 证券身份有变更")
         cap = caps.get(item["id"])
@@ -219,7 +360,7 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         must_check = not r["issues"] or alt_status == "pass"
         if must_check:
             check(eligible, f"{sym} 不满足当日行情核验条件")
-        floor_day = max([plan.usable_from, *(d for d, _ in plan.issues)])
+        floor_day = audit.floor_day
         missing = [d for d in sorted(held) if (d == day or max(dates[0], floor_day) <= d < day) and d not in ts]
         held_steps = getattr(plan, "held_steps", ())
         if (missing and ts[-1] > missing[-1] and volumes[-1] == 0
@@ -233,57 +374,8 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         # scalar sequences, independently of the batch's padded coordinates.
         replay_hold = missing or (held_steps and ts[-1] >= floor_day and volumes[-1] > 0)
         if must_check or replay_hold:
-            start = bisect_left(ts, floor_day)
-            data, valid = verify_rules.adjusted_inputs(
-                {k:v[lo:hi] for k,v in x.items()}, start, len(ts), plan.events,
-                pending[start:] if pending.any() else None)
-            rank_flags = pending[start:][valid]
-            if cash_steps:
-                before = int(valid[:max(0, max(cash_steps)-start)].sum())
-                for field in "OHLC":
-                    data[field][:before] = [verify_rules.DISPUTED]*before
-            sessions = t[lo+start:hi][valid]
-            if missing:
-                sessions = sessions.tolist()
-                rank_flags = rank_flags.tolist()
-                for when in missing:
-                    index = bisect_left(dates, when)
-                    check(index < len(dates) and dates[index] == when, f"{sym} 待核成交日不在交易日历内")
-                    pos = bisect_left(sessions, index)
-                    sessions.insert(pos, index)
-                    rank_flags.insert(pos, sum(RANK_FIELDS.values()))
-                    for series in data.values():
-                        series.insert(pos, verify_rules.DISPUTED)
-            prior = None
-
-            def external(channel, i, *, sessions=sessions, held_steps=held_steps):
-                nonlocal prior, prior_start, prior_rows
-                n = PERIODS.get(channel)
-                if not n:
-                    return None
-                if rank_flags[i] & RANK_FIELDS[n]:
-                    return verify_rules.DISPUTED
-                if cash_steps and any(sessions[i]-n < t[lo+step] <= sessions[i] for step in cash_steps):
-                    return verify_rules.DISPUTED
-                if held_steps and any((sessions[i] < n or dates[sessions[i]-n] < d)
-                                      and d <= dates[sessions[i]] for d in held_steps):
-                    return verify_rules.DISPUTED
-                if i == len(data["C"]) - 1:
-                    value = r["rps"+str(n)]
-                elif report["history"].get("priorDays"):
-                    if prior is None:
-                        first = j // batch_size * batch_size
-                        if first != prior_start:
-                            prior_rows.clear()
-                            prior_start = first
-                            prior_rows = _prior_ranks(output/"rps.parquet", day, symbols[first:first+batch_size])
-                        by_day = prior_rows.pop(sym, {})
-                        prior = [by_day.get(dates[index]) for index in sessions]
-                    value = prior[i][channel-1] if prior[i] is not None else None
-                else:
-                    return None
-                return None if value is None else round(value*10)
-
+            data, external = audit.scalar_inputs(
+                {k: v[lo:hi] for k, v in x.items()}, t[lo:hi], dates, missing, r, prior_ranks)
             if not r["issues"] or replay_hold:
                 scalar_checks += verify_rules.compare(rules,r["values"],data,external,sym,
                                                       strict=meta["requireAll"])
@@ -299,56 +391,11 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
                 check((alt_status == "pass") == (not changed.get("issues", r["issues"]) and alt[-1] == 1
                         and cap is not None and cap >= MIN_MARKET_CAP_USD), f"{sym} 对照模式信号不符")
         if r["status"] == "pass":
-            floor = max([plan.usable_from, *(d for d, _ in plan.issues)])
-            traded = int((volumes[bisect_left(ts, floor):] > 0).sum())
-            check(ts[-1] == day and volumes[-1] > 0 and not bad and not r["issues"] and
-                  r["values"][-1] == 1 and traded == r["tradedBars"] and traded >= report["meta"]["history"],
-                  f"{sym} 不满足入选前提")
-            check(eligible, f"{sym} 行情与证券身份不一致")
-            if report["meta"].get("requireAll"):
-                check(None not in r["values"], f"{sym} 入选指标有空值")
-                start = len(ts) - report["meta"]["history"]
-                if r.get("cumulativeCount"):
-                    start = 0
-                check(all(volumes[start:] > 0) and ts[start:] == dates[start-len(ts):].tolist()
-                      and plan.usable_from <= ts[start] and all(d < ts[start] for d, _ in plan.issues),
-                      f"{sym} 入选窗口存在缺口、零成交或公司行动疑点")
+            audit.check_selection(r, report["meta"], dates, eligible)
             selected.add(sym)
-        if not eligible:
-            continue
-        # Only the four endpoints and action steps between them are needed.
-        # Reconstruct price multipliers independently, in reverse date order.
-        multipliers = {}
-        for i, p, *_ in plan.events:
-            multipliers[i] = multipliers.get(i, 1.) * p
-        for n in returns:
-            if len(dates) <= n:
-                continue
-            start = dates[-n-1]
-            k = bisect_left(ts, start)
-            if (ts[k] != start or not volumes[k] or pending[k] & ENDPOINT or plan.usable_from > start or
-                    any(k < step for step in cash_steps) or
-                    any(start < d <= day for d, _ in plan.issues)):
-                continue
-            factor = 1.
-            for index in sorted(multipliers, reverse=True):
-                if index > k:
-                    factor *= multipliers[index]
-            anchor = adjusted_prices(prices[k:k+1], np.array([factor]))[0] if factor != 1 else prices[k]
-            returns[n][sym] = float(prices[-1] / anchor - 1)
-    with duckdb.connect(config={"threads": 3}) as db:
-        data = db.execute("SELECT symbol,rps50,rps120,rps250 FROM read_parquet(?) WHERE date_et=?::date",
-                          [str(output / "rps.parquet"), day]).fetchall()
-    cache = {s: dict(zip((50, 120, 250), v, strict=True)) for s, *v in data}
-    check(len(cache) == len(data) == sum(r["last"] == day for r in rows.values()), "排名缓存末日条数不符")
-    samples = {}
-    for n, values in returns.items():
-        ranks = rank_by_sort(values)
-        mismatch = [s for s, r in rows.items() if
-                    r["rps"+str(n)] != ranks.get(s) or cache.get(s, {}).get(n) != ranks.get(s)]
-        check(not mismatch, f"{n}日排名不一致 {len(mismatch)} 个，示例 {mismatch[:8]}")
-        samples[str(n)] = len(ranks)
-    check(samples == report["samples"], "排名样本数不一致")
+        if eligible:
+            audit.record_returns(dates, returns)
+    samples = _check_ranks(output, report, rows, returns)
     if alternate:
         other = {s for s,status in other_status.items() if status == "pass"}
         check(Counter(other_status.values()) == comparison["counts"] and

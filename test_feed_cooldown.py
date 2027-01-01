@@ -16,6 +16,7 @@ import screen_data
 import screen_service
 import session_evidence
 import tencent_caps
+from test_support import start_case
 from test_close_sequence import quote
 from test_feed_budget import response
 import test_session_evidence as sessions
@@ -198,9 +199,7 @@ class FeedCooldown(unittest.TestCase):
         self.assertEqual(set(receipt["securities"]), {str(i) for i in range(75)})
 
     def test_deferred_raw_does_not_consume_a_slot_or_replace_the_receipt(self):
-        f = sessions.GapTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, sessions.GapTests())
         f.prices.return_value = {f.key: (11., 113)}
         f.quote()
         f.feed.kline.side_effect = BatchDeferred("腾讯日线")
@@ -212,9 +211,7 @@ class FeedCooldown(unittest.TestCase):
         self.assertEqual(f.plan.added, 1)
 
     def test_deferred_zero_is_not_charged_an_hour(self):
-        f = zeros.Reconciliation()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, zeros.Reconciliation())
         f.feed.kline.side_effect = BatchDeferred("腾讯日线")
         self.assertEqual(f.fix(), 0)
         self.assertNotIn("retry", f.review["zeroPending"][f.key])

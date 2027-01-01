@@ -1,19 +1,23 @@
 """Rebuild only the unadjusted sessions between a frozen publication and today's preview."""
 from collections import Counter
 from decimal import Decimal
+import hashlib
 from itertools import chain
+from json import loads
 from math import isfinite
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import duckdb
 
 import close_review
 import cta_review
-from daily_sources import market_file
+from daily_sources import market_file, market_rows
 import daily_store as store
 import market_cap
 from market_sessions import DELAY, session_close
-from screen_data import read_json, valid_print
+from screen_data import valid_print
 from screen_inputs import quality
 import security_master as ids
 import session_evidence
@@ -22,6 +26,109 @@ import volume_review
 
 _STOCK = ("tencent_close", "tencent", "marketparquet", "market_history", "cta_nyse")
 _INDEX = ("cnyes", "cboe", "benjaminpo", "tencent")
+
+
+class Inputs:
+    """One preview's original observations. Never share a verdict or a mutable projection."""
+
+    def __init__(self, snapshot, db=None):
+        self.snapshot = snapshot
+        self._identity = ids.stamp(snapshot.dbfile)
+        self._revision = db.execute("PRAGMA data_version").fetchone()[0] if db else None
+        self._directories = {}
+        self._files = {}
+        self._digests = {}
+        self._market_versions = {}
+        self._changed = False
+        self._missing = set()
+        self._reviews = {}
+        self.anchors = {}
+
+    def directory(self, day):
+        if day not in self._directories:
+            self._directories[day] = ids.directory(self.snapshot.dbfile, day, exact=True)
+        return self._directories[day]
+
+    def review(self, day, db=None):
+        if day not in self._reviews:
+            self._reviews[day] = (close_review.read(db, day) if db is not None
+                                  else close_review.current(self.snapshot, day))
+        return self._reviews[day]
+
+    def available(self, path):
+        if path.is_file():
+            return True
+        self._missing.add(path)
+        return False
+
+    def _original(self, path):
+        # Bind the digest to the actual bytes parsed, never to a separate open.
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if self._digests.setdefault(path, digest) != digest:
+            # A failed parse can be retried, but not with another edition.
+            self._changed = True
+        return raw
+
+    def batch(self, path):
+        """Freeze live and retained provider files, including an absent proposal."""
+        if path not in self._files:
+            self._files[path] = self._original(path) if self.available(path) else None
+        return self._files[path]
+
+    def remembered(self, path, raw):
+        """A successful write by this preview advances its own retained copy."""
+        self._missing.discard(path)
+        self._files[path] = raw
+        self._digests[path] = hashlib.sha256(raw).hexdigest()
+
+    def market(self, path, day):
+        key = path, day
+        if key not in self._files:
+            # DuckDB opens the file itself. Check its identity and change
+            # clock across the read, including replacement followed by restore.
+            identity = store.file_identity(path)
+            if identity is None:
+                with TemporaryDirectory() as folder:
+                    copy = Path(folder) / path.name
+                    copy.write_bytes(self._original(path))
+                    rows = market_rows(copy, day)
+            else:
+                self._market_versions.setdefault(path, identity)
+                self._digests.setdefault(path, store.file_hash(path))
+                rows = market_rows(path, day)
+            # A failed read remains retryable by an independent comparison.
+            self._files[key] = rows
+        return self._files[key]
+
+    def late(self, root, day, receipts):
+        path = close_review.late_path(root, day)
+        if not self.available(path):
+            return {}
+        if path not in self._files:
+            self._files[path] = close_review.read_late(path, raw=self._original(path))
+        return close_review.late_entries(self._files[path], day, receipts)
+
+    def quotes(self, root, day):
+        path = root / "closing_quotes" / (day + ".json")
+        if not self.available(path):
+            return {}
+        if path not in self._files:
+            self._files[path] = loads(self._original(path))
+        return self._files[path]
+
+    def stable(self, db):
+        # A directory change needs a new snapshot. A rolled evidence file or
+        # a new SQLite commit can be re-read against the same frozen snapshot.
+        if self._identity != ids.stamp(self.snapshot.dbfile):
+            raise ValueError("预览期间证券目录发生变化")
+        try:
+            return (not self._changed and self._revision == db.execute("PRAGMA data_version").fetchone()[0]
+                    and not any(path.is_file() for path in self._missing)
+                    and all(store.file_identity(path) == identity for path, identity in self._market_versions.items())
+                    and all(store.file_hash(path) == digest for path, digest in self._digests.items()))
+        except OSError:
+            return False
 
 
 def price_objection(record, sid, close):
@@ -86,12 +193,12 @@ def tape_agrees(review, day, key, sid, price):
 
 
 def _edition(db, snapshot, root, day, cutoff, *, base=False, price_only=False, market=None, frozen_prices=None,
-             directory=None):
-    # The multi-day builder already read the exact directory for its comparison day.
-    dated, book = ids.directory(snapshot.dbfile, day, exact=True) if directory is None else directory
+             directory=None, inputs=None):
+    inputs = inputs or Inputs(snapshot)
+    dated, book = inputs.directory(day) if directory is None else directory
     if dated != day or not book:
         raise ValueError(day + " 缺少当日证券目录")
-    review = close_review.read(db, day)
+    review = inputs.review(day, db)
     if not base or "checked" in review:
         checked = review.get("checked")
         if type(checked) is not int or not (session_close(day) + DELAY).timestamp() <= checked <= cutoff:
@@ -135,11 +242,11 @@ def _edition(db, snapshot, root, day, cutoff, *, base=False, price_only=False, m
 
     block(review.get("cta", {}).get("previous", {}))
     path = close_review.late_path(root, day)
-    if path.is_file():
+    if inputs.available(path):
         receipts = review.get("screenReceipts", {})
         valid = {k: r for k, r in receipts.items() if isinstance(r, dict)}
         veto.update(receipts.keys() - valid.keys())
-        entries = close_review.late_entries(close_review.read_late(path), day, valid)
+        entries = inputs.late(root, day, valid)
         if price_only:
             for key, record in entries.items():
                 item = snapshot.items.get(key, {})
@@ -181,10 +288,11 @@ def _installed(snapshot, day):
     return records
 
 
-def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False, history=None, frozen_prices=None):
+def _anchors(db, snapshot, before, days, rows, root, cutoff, *, inputs, price_only=False, history=None,
+             frozen_prices=None):
     day, version = days[0], before["version"]
     book, review, veto = _edition(db, snapshot, root, day, cutoff, base=True, price_only=price_only,
-                                  frozen_prices=frozen_prices)
+                                  frozen_prices=frozen_prices, inputs=inputs)
     if history:
         history.observe(day, book)
     revision = before.get("volumeRevision", before.get("update", {}).get("volumeRevision", 0))
@@ -193,7 +301,7 @@ def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False
         raise ValueError("正式行情的成交量核验版本不符")
     frozen = SimpleNamespace(dbfile=snapshot.dbfile, version=version, volume_revision=revision,
                              issues=book, items=snapshot.items)
-    quotes = _quotes(db, frozen, root, day, veto)
+    quotes = _quotes(db, frozen, root, day, veto, inputs=inputs)
     receipts = review.get("screenReceipts", {}) if price_only else {}
     # New observations must belong to the preview window. An amendment to
     # the published part of this symbol cannot be spliced into its old chart.
@@ -213,7 +321,7 @@ def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False
         f"SELECT ticker,day,open,high,low,close,volume,source FROM {table} WHERE day=? AND seq<=?", (day, version))}
     disputed = ((frozen_prices or {}).keys() & rows.keys() & saved.keys()) - veto
     market = {k for k in disputed if "market" in review["sourceFields"][k]}
-    references = _references(snapshot, day, book, market)
+    references = _references(snapshot, day, book, market, inputs)
     base = None
     prices = {}
     earlier = history.headers if history else {}
@@ -297,14 +405,16 @@ def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False
     return prices
 
 
-def _references(snapshot, day, book, keys):
+def _references(snapshot, day, book, keys, inputs):
     if not keys:
         return {}
     aliases = Counter(k[2:].replace("$", ".") for k in book)
     unique = [k for k in keys if aliases[k[2:].replace("$", ".")] == 1]
     path = snapshot.dbfile.parent / "incoming" / (day + ".parquet")
     try:
-        return {r.ticker: r for r in market_file(path, day, unique)} if path.is_file() else {}
+        if not inputs.available(path):
+            return {}
+        return {r.ticker: r for r in market_file(path, day, unique, read=inputs.market)}
     except (OSError, ValueError, duckdb.Error):
         return {}
 
@@ -322,10 +432,12 @@ def _corroborated(bar, quote, ref):
     return quote is not None and bar.source in ("market_history", "marketparquet")
 
 
-def _quotes(db, snapshot, root, day, veto):
-    quotes = read_json(root / "closing_quotes" / (day + ".json"), {})
+def _quotes(db, snapshot, root, day, veto, *, inputs=None):
+    quotes = (inputs or Inputs(snapshot)).quotes(root, day)
     if not isinstance(quotes, dict):
         raise ValueError(day + " 历史收盘凭据格式错误")
+    # Corrections may remove rows. Each version needs its own projection.
+    quotes = quotes.copy()
     corrected = set()
     if getattr(snapshot, "volume_revision", 0):
         # Older volume proofs use a separate timestamp when rebinding the
@@ -353,17 +465,17 @@ def _quotes(db, snapshot, root, day, veto):
         return quotes
 
 
-def _session(db, table, snapshot, root, day, version, rows, prior, remaining, cutoff, history):
-    book, review, veto = _edition(db, snapshot, root, day, cutoff)
+def _session(db, table, snapshot, root, day, version, rows, prior, remaining, cutoff, history, inputs):
+    book, review, veto = _edition(db, snapshot, root, day, cutoff, inputs=inputs)
     if history:
         history.observe(day, book)
-    quotes = _quotes(db, snapshot, root, day, veto)
+    quotes = _quotes(db, snapshot, root, day, veto, inputs=inputs)
     bars = [(r[0], store.DailyBar(*r[1:])) for r in db.execute(
         f"""SELECT seq,ticker,day,open,high,low,close,volume,source FROM {table}
             WHERE day=? AND seq>? AND seq<=? ORDER BY ticker""", (day, version, snapshot.version))
         if r[1] in prior and r[1] not in veto]
     late = {b.ticker for seq, b in bars if b.ticker.startswith("s:") and seq > review["seq"]}
-    refs = _references(snapshot, day, book, late)
+    refs = _references(snapshot, day, book, late, inputs)
     result = {}
     for seq, bar in bars:
         key, volume = bar.ticker, bar.volume
@@ -393,14 +505,14 @@ def _session(db, table, snapshot, root, day, version, rows, prior, remaining, cu
     return result
 
 
-def _restored_holds(db, snapshot, days, frozen_prices, trail, current):
+def _restored_holds(db, snapshot, days, frozen_prices, trail, current, inputs):
     """Recheck independent stop-trading and price observations on every recovered date."""
     issues = {k: snapshot.issues[k] for k in frozen_prices.keys() & current.keys()}
     held = set()
     if issues:
         for day, rows in zip(days, [None, *(part["rows"] for part in trail), current], strict=True):
             held.update(session_evidence.confirmed(db, day, issues, strict=True))
-            review = close_review.read(db, day)
+            review = inputs.review(day, db)
             for key, issue in issues.items():
                 price = frozen_prices[key] if rows is None else rows[key][7]
                 if not tape_agrees(review, day, key, issue.sid, price):
@@ -408,29 +520,32 @@ def _restored_holds(db, snapshot, days, frozen_prices, trail, current):
     return held
 
 
-def reconstruct(snapshot, before, days, rows, *, root, history=None, strict_anchor_volume=False, inactive=()):
+def reconstruct(snapshot, before, days, rows, *, root, history=None, strict_anchor_volume=False, inactive=(),
+                inputs=None):
     """Only return complete per-security chains. The caller checks the calendar and latest session."""
     if (len(days) < 3 or days[0] != before["asof"] or days[-1] != snapshot.asof
             or days[-1] != snapshot.directory_day or any(a >= b for a, b in zip(days, days[1:]))
             or not 0 <= before["version"] < snapshot.version):
         raise ValueError("收盘预览的历史交易日与行情版本不符")
+    inputs = inputs or Inputs(snapshot)
     trail = []
     with store.connect(snapshot.dbfile) as db:
         db.execute("BEGIN")
-        cutoff = close_review.read(db, days[-1]).get("checked")
+        cutoff = inputs.review(days[-1], db).get("checked")
         if type(cutoff) is not int:
             raise ValueError("预览缺少本轮核验时间")
         frozen_prices = {} if not strict_anchor_volume else None
-        prior = _anchors(db, snapshot, before, days, rows, root, cutoff, history=history, frozen_prices=frozen_prices)
+        prior = _anchors(db, snapshot, before, days, rows, root, cutoff, history=history, frozen_prices=frozen_prices,
+                         inputs=inputs)
         table = store.snapshot_bars(db, snapshot)
         for i, day in enumerate(days[1:-1], 1):
             session = _session(db, table, snapshot, root, day, before["version"], rows, prior,
-                               len(days) - 1 - i, cutoff, history)
+                               len(days) - 1 - i, cutoff, history, inputs)
             trail.append(dict(day=day, rows=session))
             prior = {key: record[7] for key, record in session.items()}
         current = {key: row for key, row in rows.items() if key in prior and row[3] == prior[key]}
         if frozen_prices:
-            held = _restored_holds(db, snapshot, days, frozen_prices, trail, current)
+            held = _restored_holds(db, snapshot, days, frozen_prices, trail, current, inputs)
             for key in held | (frozen_prices.keys() & inactive):
                 current.pop(key, None)
     if not any(k.startswith("s:") for k in current):

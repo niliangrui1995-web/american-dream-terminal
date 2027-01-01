@@ -9,6 +9,7 @@ from corporate_actions import Actions
 import daily_store as store
 from market_snapshot import Snapshot
 from price_basis import QuoteBasis, checked_rows, last_pair
+from test_support import start_case
 import test_cloud_ledger as cloud
 import test_cta_review as receipts
 from test_screen_data import save_events
@@ -146,9 +147,7 @@ class QuoteTests(unittest.TestCase):
 
 class PublicationTests(unittest.TestCase):
     def test_unchanged_price_revision_cannot_hide_evidence_arriving_during_audit(self):
-        f = receipts.CTAReview()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, receipts.CTAReview())
         root = f.job.path.parent.parent
         home = root / "screening"
         home.mkdir(exist_ok=True)
@@ -167,9 +166,7 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(result["counts"]["priorCloseOnly"], 1)
 
     def test_ledger_rebuild_and_incremental_append_match_cold_replay(self):
-        f = cloud.IncrementalLedgerTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, cloud.IncrementalLedgerTests())
         item = f.snap.items["s:A"]
         item["priorCloseDays"] = [item["last"]]
         f.compare({"s:A"})

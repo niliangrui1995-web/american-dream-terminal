@@ -9,7 +9,7 @@ import threading
 import duckdb
 
 import daily_store as store
-from daily_sources import market_file
+from daily_sources import MarketCacheError, market_file, unique_market_keys
 from screen_data import valid_print
 import security_master as ids
 
@@ -68,9 +68,9 @@ def evidence_digest(data):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def read_late(path):
+def read_late(path, *, raw=None):
     try:
-        proof = json.loads(path.read_bytes())
+        proof = json.loads(path.read_bytes() if raw is None else raw)
     except ValueError as exc:
         raise ValueError(path.stem + " 补充收盘证据格式错误") from exc
     if not isinstance(proof, dict) or not proof:
@@ -287,8 +287,26 @@ def conflicts(review, *, items=None, book=None):
     return result
 
 
-def references(owner, client, day, keys, *, download):
+def references(owner, client, day, keys, *, download, directory=None):
     """Prefer a validated local daily file, including the original backfill's QC copy."""
+    if directory is None:
+        current = getattr(owner, "identity_day", "")
+        directory = ()
+        if current == day:
+            directory = owner.identities
+        elif current:
+            # Only a dotted vendor symbol can have a second, dollar-sign spelling.
+            # Today's unique match cannot certify that symbol for a missing edition.
+            keys = set(keys)
+            dotted = {k for k in keys if "." in k or "$" in k}
+            if dotted:
+                path = getattr(owner, "path", None)
+                dated, directory = ids.directory(path, day, exact=True) if path else ("", {})
+                if dated != day or not directory:
+                    keys -= dotted
+    keys = unique_market_keys(keys, directory)
+    if not keys:
+        return []
     name = day + ".parquet"
     for path in (client.cache / name, owner.data_root / "ten_year/stocks/qa/volume" / name):
         if path.is_file():
@@ -296,7 +314,7 @@ def references(owner, client, day, keys, *, download):
                 bars = market_file(path, day, keys)
                 if bars:
                     return bars
-            except (ValueError, duckdb.Error):
+            except (MarketCacheError, duckdb.Error):
                 # Feeds.stocks can replace its own broken download. Never edit the original.
                 continue
     if download:

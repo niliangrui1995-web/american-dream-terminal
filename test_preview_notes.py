@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import gap_reasons
 import security_master as ids
+from test_support import start_case
 import test_listing_continuity as listings
 import test_preview_closes as isolated
 import test_preview_trail as trail
@@ -163,9 +164,7 @@ class PreviewNotes(unittest.TestCase):
             self.assertFalse(collect(self.snap, DAYS, {}, broken))
 
     def test_actual_snapshot_does_not_infer_notes_from_absent_price_history(self):
-        f = trail.PreviewTrailTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, trail.PreviewTrailTests())
         f.stage(trail.BASE, (trail.A, trail.B, trail.I), 12)
         f.stage(trail.MIDDLE, (trail.A, trail.I), 13)
         f.reload()
@@ -178,9 +177,7 @@ class PreviewNotes(unittest.TestCase):
         )
 
     def test_packet_keeps_isolated_close_and_preserves_legacy_replay(self):
-        case = isolated.IsolatedCloses()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
+        case = start_case(self, isolated.IsolatedCloses())
         case.missing_session()
         priced = case.check(True)
         self.assertNotIn(isolated.K, priced.get("sessionNotes", {}))

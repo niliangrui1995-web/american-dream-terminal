@@ -134,7 +134,7 @@ function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBo
         url==='/api/close-preview'&&state.previewRevision||url==='/api/screen'&&state.nextRevision||state.revision}})});
   const run=code=>vm.runInContext(code,env);
   Object.assign(env,vm.runInNewContext(readFileSync(join(__dirname,'web','profile.js'),'utf8')+
-    '\n({sameReview,advanceReview})'));
+    '\n({sameReview,advanceReview,canListIssue})'));
   for(const name of ['names.js','chart.js','quotes.js','watchlist.js','market-sync.js','updates.js','app.js','review.js','screen.js']){
     const source=readFileSync(join(__dirname,'web',name),'utf8');
     if(name==='app.js'&&onBoot)onBoot(env,run);
@@ -186,6 +186,61 @@ function publishedFixture(options){
   app.state.revision='current';
   return {...app,checks:()=>checks};
 }
+
+function listFixture(cloud,{saved=false,sid='US-'+'a'.repeat(24),...options}={}){
+  const rows=saved?[['s:QA000',sid]]:[],fields={watch:rows,recent:rows};
+  const storage={'atlas.localLists':JSON.stringify({version:1,revision:1,...fields})};
+  const build=vm.runInNewContext(readFileSync(join(__dirname,'web','profile.js'),'utf8')+'\ncreateAccountProfile',
+    {CYCLES:{day:{span:6}},TextEncoder});
+  const account=cloud?build({fields,tag:'test',revision:1},{
+    visible:()=>false,cancel(){},status(){},later:()=>1,id:()=>1,request:()=>new Promise(()=>{})
+  }):null;
+  const app=fixture(2,account,cloud,{...options,storage});
+  if(cloud)app.state.revision='current';
+  app.state.issues={QA000:sid};
+  return app;
+}
+
+test('本机和云端按相同的证券绑定加入自选和最近记录，目录暂缺不等于身份冲突',async()=>{
+  for(const cloud of [false,true]){
+    for(const [identityIssue,allowed,sid] of [
+      ['',true],['当期交易所目录未列出',true],['交易所目录未就绪，暂停合并新日线',true],
+      ['代码重新出现，证券身份待核实',false],['同代码的发行人 CIK 改变，待核实',false],
+      ['当期交易所目录未列出，另有身份冲突',false],['',false,''],['当期交易所目录未列出',false,'']
+    ]){
+      const {run,ready,el,state,documentListeners,errors}=listFixture(cloud,{sid});
+      state.listings={QA000:{identityIssue}};
+      await ready();
+      run("query.value='QA000';$('dropdown').hidden=false;renderResults()");
+      assert.match(el('results').innerHTML,/data-pin="s:QA000"/);
+      const pin=()=>documentListeners.click({target:{closest:key=>key==='[data-pin]'?{dataset:{pin:'s:QA000'}}:null}});
+      pin();
+      const context=JSON.stringify({cloud,identityIssue,sid});
+      assert.equal(run("watch.includes('s:QA000')"),allowed,context);
+      assert.match(el('toast').textContent,allowed?/已加入自选/:/核对证券身份/,context);
+      await run("select('s:QA000',true)");
+      assert.equal(run("recent.includes('s:QA000')"),allowed,context);
+      if(allowed){pin();assert.equal(run("watch.includes('s:QA000')"),false)}
+      assert.deepEqual(errors,[]);
+    }
+    const {run,ready,state}=listFixture(cloud,{saved:true});
+    state.listings={QA000:{identityIssue:'代码重新出现，证券身份待核实'}};
+    await ready();
+    assert.equal(run("watch.includes('s:QA000')"),true);
+    run("addOrRemove('s:QA000');tab='history';$('editList').click()");
+    assert.equal(run("watch.length+recent.length"),0);
+    const reused=listFixture(cloud,{saved:true});
+    const prior=reused.state.issues.QA000;
+    reused.state.issues.QA000='US-'+'b'.repeat(24);
+    reused.state.listings={QA000:{identityIssue:'当期交易所目录未列出'}};
+    await reused.ready();
+    await reused.run("addOrRemove('s:QA000');select('s:QA000')");
+    assert.equal(reused.run("watch.length+recent.length"),0);
+    reused.state.issues.QA000=prior;
+    await reused.run('refreshCatalog()');
+    assert.equal(reused.run("watch.length+recent.length"),2);
+  }
+});
 
 test('an open page distinguishes a new site from data-only publications without interrupting polling',async()=>{
   const loadedSite='1'.repeat(64),newSite='2'.repeat(64);
@@ -2863,6 +2918,36 @@ test('search and CSV explicitly describe the active scope after group and market
   assert.equal(el('screenScope').hidden,true);
 });
 
+test('搜索和排序复用整组统计，单强和市值范围变化重新统计交叉原因',async()=>{
+  const {run,el,state,ready,settle}=fixture(120);
+  state.review={comparable:true,priorDay:'2026-11-25',items:{},departed:[]};
+  state.changes={
+    QA000:{status:'review',hits:[],issues:['历史不足','缺当日日线']},
+    QA001:{status:'review',hits:[],issues:['历史不足']}
+  };
+  run("Option=class{constructor(text,value){this.text=text;this.value=value}}");
+  await ready();el('screenOpen').click();await settle();
+  run("let checks=0;const oldMatch=reviewMatch;reviewMatch=(...a)=>{checks++;return oldMatch(...a)}");
+  el('screenFind').value='QA001';el('screenFind').oninput();
+  assert.equal(el('screenCount').textContent,'共 1 只');
+  assert.equal(run('checks'),0);
+  el('screenGroups').onclick({target:{closest:()=>({dataset:{group:'review'}})}});
+  const choice=el('screenReason'),label=id=>choice.children.find(option=>option.value===id)?.text;
+  assert.equal(label('history'),'历史过短 · 2');
+  assert.equal(label('gaps'),'缺交易日或成交量 · 1');
+  const options=choice.children;
+  el('screenCols').onclick({target:{closest:()=>({dataset:{sort:'close'}})}});
+  assert.equal(choice.children,options);
+  assert.equal(run('checks'),0);
+  assert.match(el('screenGroupButtons').innerHTML,/强势股 <b>59</);
+  el('screenOnlySingle').onchange({target:{checked:false}});
+  assert.match(el('screenGroupButtons').innerHTML,/强势股 <b>118</);
+  el('screenCapMin').value='101';el('screenCapMin').oninput();
+  assert.equal(label('history'),'历史过短 · 1');
+  assert.equal(label('gaps'),undefined);
+  assert.match(el('screenSave').title,/待核查.*1 只/);
+});
+
 test('a missing session and a disputed zero stay blank in the screen and CSV, with a separate zero filter',async()=>{
   const {el,state,ready,run,settle}=fixture(3);
   const pending={status:'review',hits:[],marketCap:null};
@@ -3090,6 +3175,39 @@ test('keyboard navigation follows the filtered screen across a page boundary; nu
  assert.equal(el('screenPage').textContent,'1 / 1');
 });
 
+test('目录每批只验证一次重复日期，股票直接按正式基准计算，指数与旧目录保留原价',async()=>{
+  const {run,ready,state,errors}=fixture(20);
+  state.listings=Object.fromEntries(Array.from({length:20},(_,i)=>['QA'+String(i).padStart(3,'0'),{prev:8}]));
+  run(`const read=fetch,dates=[],oldDate=catalogDay,oldChange=priceChange;
+    let legacy=false,rawReturns=0;
+    catalogDay=d=>{dates.push(d);return oldDate(d)};
+    priceChange=(a,b,relative,...args)=>{
+      if(relative&&b===8)rawReturns++;
+      return oldChange(a,b,relative,...args);
+    };
+    fetch=async url=>{
+      const r=await read(url);
+      if(url==='/api/quotes'&&legacy)return {...r,ok:false,status:404};
+      if(url!=='/api/instruments')return r;
+      return {...r,json:async()=>{
+        const x=await r.json();
+        if(legacy)delete x.identityRevision;
+        x.items.push({...x.items[0],id:'i:QA',category:'index',symbol:'QA',prev:6,securityId:null});
+        return x;
+      }};
+    }`);
+  await ready();
+  assert.deepEqual(Array.from(run('dates')).sort(),['2026-11-25','2026-11-27']);
+  assert.equal(run('rawReturns'),0);
+  assert.equal(run("byId.get('i:QA').pct"),100);
+  assert.equal(run("byId.get('s:QA008').pct"),20);
+  await run('legacy=true;refreshCatalog()');
+  assert.equal(run("byId.get('s:QA008').pct"),50);
+  assert.equal(run("byId.get('i:QA').pct"),100);
+  assert.equal(run("dates.filter(d=>d==='2026-11-25').length"),2);
+  assert.deepEqual(errors,[]);
+});
+
 test('a catalog revision keeps corporate actions available even when bar count is unchanged',async()=>{
  const {el,run,state,ready,settle}=fixture();await ready();
  assert.equal(run('cache.has(selected)'),true);state.version++;
@@ -3107,13 +3225,10 @@ test('identity holds suppress an unverified return also in the chart tooltip',as
 
 test('已不在目录的代码只列历史价，真实的复权异议和同代码重现仍独立处理',async()=>{
   const old='2026-12-28',absent='当期交易所目录未列出';
-  const {run,el,ready,state,errors}=publishedFixture({day:'2026-12-31',first:'2026-12-24'});
+  const {run,el,ready,state,errors}=listFixture(true,{saved:true,day:'2026-12-31',first:'2026-12-24'});
   state.listings={QA000:{last:old,identityIssue:absent,missingTradeDays:['2026-12-23']}};
   state.actionIssues=[[old,absent]];state.actionBlocked=[];
   run(`const original=fetch;
-    let saved=true;
-    account.list=k=>k==='watch'&&saved?['s:QA000']:[];
-    account.pin=(id,remove)=>{if(remove)saved=false;return account.list('watch')};
     fetch=async url=>{
       const reply=await original(url);
       return {...reply,json:async()=>{
@@ -3147,7 +3262,8 @@ test('已不在目录的代码只列历史价，真实的复权异议和同代�
   run("addOrRemove('s:QA000')");
   assert.equal(run("watch.includes('s:QA000')"),false);
   run("addOrRemove('s:QA000')");
-  assert.match(el('toast').textContent,/目录未列.*未加入自选/);
+  assert.equal(run("watch.includes('s:QA000')"),true);
+  assert.match(el('toast').textContent,/已加入自选/);
   assert.equal(run("heldReturn({close:12,pct:null,missingTradeDays:['2019-01-02'],quoteNote:'公司行动未就绪'})"),false);
   assert.equal(run("heldReturn({close:12,pct:null,missingTradeDays:['2026-12-23'],quoteNote:'比较区间含缺失日线，涨跌待核'})"),true);
   state.version++;
@@ -3419,6 +3535,38 @@ test('verified deltas filter and sort independently, including old tickers with 
   el('screenCapMin').value='102';el('screenCapMin').oninput();
   assert.equal(el('screenCount').textContent,'共 1 只');
   assert.doesNotMatch(el('screenList').innerHTML,/已离池/);
+});
+
+test('切换复盘股票只更新选中行和已看标记，加载和失败时保留列表位置并禁用操作',async()=>{
+  const {state,run,el,ready,settle,errors}=fixture(4);addReview(state);
+  await ready();el('screenOpen').click();await settle();
+  run("tab='screen';drawList();reviewUI.setOpen(true)");
+  const list=el('instruments'),badge={hidden:true},prior=el('priorPick'),next=el('nextPick');
+  list.querySelector=q=>q==='.listRow.selected .seenPick'?badge:q==='.selected'?next:null;
+  list.contains=node=>node===prior||node===next;
+  prior.focus();
+  list.scrollTop=123;
+  run(`let draws=0,renders=0;
+    const oldDraw=drawList,oldRender=reviewUI.render;
+    drawList=(...a)=>{draws++;return oldDraw(...a)};
+    reviewUI.render=(...a)=>{renders++;return oldRender(...a)}`);
+  const pick=run("select('s:QA001',true,false,true)");
+  assert.equal(el('reviewPin').disabled,true);
+  assert.match(el('reviewBody').innerHTML,/QA001/);
+  await pick;
+  assert.equal(run('draws'),0);
+  assert.ok(run('renders')<=2);
+  assert.equal(badge.hidden,false);
+  assert.equal(el('reviewPin').disabled,false);
+  assert.equal(list.scrollTop,123);
+  assert.equal(run('document.activeElement.id'),'nextPick');
+  state.failBars=true;
+  el('reviewSkip').click();await settle();
+  assert.equal(badge.hidden,true);
+  assert.equal(el('reviewPin').disabled,true);
+  assert.equal(el('notice').hidden,false);
+  assert.equal(run("reviewUI.viewed('s:QA003')"),false);
+  assert.equal(errors.length,1);
 });
 
 test('resume skips seen issues, deliberately skipped or failed charts stay unread, new batches reset',async()=>{

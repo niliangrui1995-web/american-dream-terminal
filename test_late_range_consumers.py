@@ -19,6 +19,7 @@ from read_daily import bars
 import screen_data
 import screen_inputs
 import screener
+from test_support import start_case
 import test_missing_trade_dates as gaps
 from test_screen_data import feed_line, save_events
 import test_screener as screens
@@ -42,9 +43,7 @@ class LateRangeConsumers(unittest.TestCase):
         return plan, review
 
     def test_project_price_and_volume_together_without_rewriting_the_source(self):
-        f = fixtures.VolumeReviewTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, fixtures.VolumeReviewTests())
         ref = replace(f.ref, low=8.95, volume=10050)
         f.feed.get.return_value = (fixtures.observation(10050, **{"1": "Apple Inc.", "34": "8.95"}), {})
         plan, review = self.overnight(f.owner, f.db, ref, f.feed)
@@ -111,9 +110,7 @@ class LateRangeConsumers(unittest.TestCase):
     def test_a_higher_high_can_arrive_with_or_without_a_lower_low(self):
         for low in (9., 8.95):
             with self.subTest(low=low):
-                f = fixtures.VolumeReviewTests()
-                self.addCleanup(f.doCleanups)
-                f.setUp()
+                f = start_case(self, fixtures.VolumeReviewTests())
                 ref = replace(f.ref, high=12.05, low=low, volume=10050)
                 f.feed.get.return_value = (fixtures.observation(10050, **{"1": "Apple Inc.", "33": "12.05",
                                                                         "34": str(low)}), {})
@@ -124,9 +121,7 @@ class LateRangeConsumers(unittest.TestCase):
                 self.assertEqual(json.loads(f.snap.bars(f.key)[0])["rows"][-1][1:6], [10, 12, 9, 11, 10000])
 
     def test_late_december_30_range_does_not_fill_december_29(self):
-        f = gaps.MissingTradeDates()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, gaps.MissingTradeDates())
         key, day = gaps.KEY, gaps.WED
         f.archive()
         f.archive(day, price=18.25, volume=1207)

@@ -1,6 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {checkCacheRace} from './tests/cache-race.mjs';
 import {minutes,validMinuteQuery} from './intraday.mjs';
+import {valueCache} from './quote-feed.mjs';
 
 const identity={id:'s:BRK.B',securityId:'current',version:13,revision:'batch-A'};
 function raw(){
@@ -51,4 +53,30 @@ test('a malformed, misidentified or oversized feed fails closed without forwardi
     assert.deepEqual(await minutes(id,'yahoo'),{code:502});
   }
   assert.equal(i,bad.length);
+});
+
+test('late responses keep the newer minute quote for its original lifetime and issuer only',t=>
+  checkCacheRace(t,{
+    read:securityId=>minutes({...identity,revision:'minute-race',securityId},'yahoo'),
+    success:()=>respond(raw()),failure:()=>{throw Error('timeout')},
+    older:()=>{
+      const sample=raw();
+      Object.assign(sample.meta,{regularMarketTime:1798135140,regularMarketPrice:502});
+      return respond(sample);
+    },
+    empty:{code:502},ttlMs:45000,errorMs:15000
+  }));
+
+test('a late success can replace a newer failure without displacing unrelated entries',async()=>{
+  const cached=valueCache(2),first=Promise.withResolvers();
+  const read=(key,value)=>cached(key,45000,15000,()=>value);
+  const pending=read('A',first.promise);
+  assert.equal(await read('B',1),1);
+  assert.equal(await read('A',null),null);
+  first.resolve(2);
+  assert.equal(await pending,2);
+  assert.equal(await read('B',0),1);
+  assert.equal(await read('A',0),2);
+  assert.equal(await read('C',3),3);
+  assert.equal(await read('B',4),4);
 });

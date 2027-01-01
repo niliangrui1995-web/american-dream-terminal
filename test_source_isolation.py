@@ -8,15 +8,14 @@ from unittest.mock import Mock, patch
 import daily_sources as src
 import daily_store
 import security_master as ids
+from test_support import start_case
 import test_daily_recovery as recovery
 import test_updates as fixtures
 
 
 class IndexIsolation(unittest.TestCase):
     def setUp(self):
-        self.run_at = fixtures.TestUpdates()
-        self.addCleanup(self.run_at.doCleanups)
-        self.run_at.setUp()
+        self.run_at = start_case(self, fixtures.TestUpdates())
         self.feed = self.run_at.feed
 
     def test_primary_shape_failures_and_out_of_range_time_allow_a_fallback(self):
@@ -167,9 +166,7 @@ class DirectoryIsolation(unittest.TestCase):
             read([self.header + "|Symbol", *lines[1:]])
 
     def test_required_directory_retries_without_promoting_unverified_history(self):
-        f = recovery.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, recovery.RecoveryTests())
         names = {k: dict(name=r.name, category=r.category, exchange_code=r.exchange_code)
                  for k, r in f.job.identities.items()}
         f.job.feeds = lambda *args: f.feed

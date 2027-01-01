@@ -22,6 +22,7 @@ import preview_trail
 from screen_data import save_json
 import screener
 import security_master as ids
+from test_support import start_case
 from test_preview_rebuild import packet
 import test_preview_trail as trail
 
@@ -34,9 +35,7 @@ CIK = 1836754
 
 class TransferPreview(unittest.TestCase):
     def prepare(self, *, previous=True, today=True, chain=False, registered=False, manual=False):
-        self.f = f = trail.PreviewTrailTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, trail.PreviewTrailTests())
         old = dict(name=OLD, category="equity_candidate", exchange_code="A")
         # The historical exchange directory has the exact stock and venue.
         # The auxiliary SEC list need not have provided a CIK on those days.

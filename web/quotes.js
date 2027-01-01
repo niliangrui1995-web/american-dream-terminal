@@ -86,6 +86,7 @@ window.quoteView = (() => {
   const tencent=source=>source==='tencent'||source==='tencent_close';
   const marketSources=new Set(['tencent','tencent_close','marketparquet','market_history']);
   const stockSources=new Set([...marketSources,'cta_nyse']);
+  const slbtSplit=(t,packet)=>t.id==='s:SLBT'&&packet.day==='2026-12-30';
   function exactOrRounded(exact,raw,source,priceOnly=false){
     // Check each raw price independently. A legacy cent-rounded packet
     // must also reproduce the Tencent quote at its sub-dollar precision.
@@ -111,7 +112,7 @@ window.quoteView = (() => {
     const [sid,base,reference,close,amount,pct,factor,anchor,priorSource]=record;
     if(sid!==t.securityId||base!==t.close||![base,reference,close,amount,pct,factor].every(Number.isFinite)||
        base<=0||reference<=0||close<=0)return null;
-    const split=t.id==='s:SLBT'&&packet.day==='2026-12-30';
+    const split=slbtSplit(t,packet);
     if(precise){
       if(priceOnly&&(anchor!==packet.baseDay||!marketSources.has(priorSource)||!marketSources.has(source)||
          t.previewRow&&t.previewRow[6]!==priorSource))return null;
@@ -141,7 +142,7 @@ window.quoteView = (() => {
     const pair=packet.sourceMoves?.[t.id];
     if(!Array.isArray(pair)||pair.length!==5||Object.hasOwn(packet.moves??{},t.id)||
        Object.hasOwn(packet.preciseMoves??{},t.id)||Object.hasOwn(packet.priceMoves??{},t.id)||!stockSources.has(t.previewRow[6])||
-       (t.id==='s:SLBT'&&packet.day==='2026-12-30'))return null;
+       slbtSplit(t,packet))return null;
     const [sid,base,prior,day,close]=pair;
     if(!sid||sid!==t.securityId||base!==anchor||day!==packet.day||day!==t.last||
        prior!==t.prev||close!==t.close||![prior,close].every(p=>Number.isFinite(p)&&p>0))return null;
@@ -269,7 +270,7 @@ window.quoteView = (() => {
     const pair=packet.isolatedMoves?.[t.id];
     if(sessions.length<2||!Array.isArray(pair)||pair.length!==7||!marketSources.has(p.source)||
        !consistentIdentity(t.id,packet.coverage,packet.day)||
-       (t.id==='s:SLBT'&&packet.day==='2026-12-30')||
+       slbtSplit(t,packet)||
        events.some(([d,k])=>d===packet.day&&k==='split')||
        (Object.hasOwn(packet.pendingAdjustments??{},t.id)&&!events.length)||
        packet.trail.some(part=>Object.hasOwn(part.rows,t.id)))return null;
@@ -435,7 +436,7 @@ window.quoteView = (() => {
       (!ledger.first || ledger.first === t.first) && (ledger.count == null || ledger.count === t.count) &&
       (!revision || ledger.revision === revision);
   }
-  function series(original, ledger, mode, adjust) {
+  function series(original, ledger, mode, adjust=adjustedDaily) {
     let first = ledger?.usableFrom || '';
     if (mode !== 'source') {
       for (const [day] of ledger?.blocked || []) if (day > first) first = day;
@@ -465,8 +466,14 @@ window.quoteView = (() => {
   }
   function compare(t, rows, mode) {
     if (!t.id.startsWith('s:')) return;
-    const traded = rows.filter(r => r[5] > 0);
-    const last = traded.at(-1), prev = traded.at(-2);
+    let last, prev;
+    for (let i=rows.length-1; i>=0; --i) {
+      const bar=rows[i];
+      if (bar[5]>0) {
+        if (last) {prev=bar;break}
+        last=bar;
+      }
+    }
     if (!last) return;
     if(t.pair&&t.quoteDay!==last[0])throw Error('实际成交日期不一致');
     const held=comparisonDay(t,prev?.[0]||last[0],last[0]);
@@ -591,13 +598,7 @@ window.quoteView = (() => {
     const digits = String(value).padStart(9, '0');
     return (digits.slice(0,-8) + '.' + digits.slice(-8)).replace(/\.?0+$/, '');
   }
-  function sameIssue(ids, identities, lookup) {
-    return ids.filter(id => {
-      const item = lookup.get(id);
-      return item && (!identities[id] || !item.securityId || identities[id] === item.securityId);
-    });
-  }
   return {apply, title, subtitle, officialMove, matchesOfficial, adjustmentNote, closingItem, closingSeries, verify, series, compare, priorDay, missingDay, comparisonDay, laterPrior, laterGap, gapText,
-    directoryStatus, actionNotes, sameIssue, marketCap, priorLogoDay, verifiedVolume, capText, capTitle, capBasis,
+    directoryStatus, actionNotes, marketCap, priorLogoDay, verifiedVolume, capText, capTitle, capBasis,
     capRange, inCapRange, capInYi};
 })();

@@ -137,11 +137,24 @@ class DecadeStockTests(unittest.TestCase):
                 "low": "$1,010.25", "close": "$1,070", "volume": "36"
             }]}}
         }))
-        self.assertEqual(dec.nasdaq_bar(first, "EX.A", dec.END), (1025, 1100, 1010.25, 1070, 36))
+        body = first.read_bytes()
+        self.assertEqual(dec._nasdaq_bar(body, "EX.A", dec.END), (1025, 1100, 1010.25, 1070, 36))
         with self.assertRaisesRegex(ValueError, "listing"):
-            dec.nasdaq_bar(first, "EX.B", dec.END)
+            dec._nasdaq_bar(body, "EX.B", dec.END)
         with self.assertRaisesRegex(ValueError, "historical quote"):
-            dec.nasdaq_bar(first, "EX.A", dec.START)
+            dec._nasdaq_bar(body, "EX.A", dec.START)
+
+    def test_manifest_digest_refers_to_the_rows_used_after_same_length_edit(self):
+        path = self.partial_manifest()
+        before = dec.sha256(path)
+        pinned = dec._ReviewManifest(path)
+        path.write_bytes(path.read_bytes().replace(b"50000", b"49999"))
+        self.assertNotEqual(before, dec.sha256(path))
+        dec.release(self.db, self.root, partials=pinned)
+        volume = self.db.execute(
+            "SELECT volume FROM stocks WHERE symbol='EXB' AND date_et='2021-12-27'").fetchone()
+        self.assertEqual(volume, (50000,))
+        self.assertEqual(pinned.digest(), before)
 
     def test_partial_cannot_reduce_volume_without_official_evidence(self):
         path = self.partial_manifest(volume=36)
@@ -194,7 +207,17 @@ class DecadeStockTests(unittest.TestCase):
         dec.revise_early_history(self.db, self.root, manifest)
 
     def test_reviewed_correction_matches_existing_vendor_basis_only_once(self):
-        self.reviewed_correction()
+        reads = []
+        original = Path.open
+
+        def tracked(path, mode="r", *args, **kwargs):
+            if path.name == "replacements.csv" and "r" in mode:
+                reads.append(path)
+            return original(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", tracked):
+            self.reviewed_correction()
+        self.assertEqual(reads, [self.root / "replacements.csv"])
         self.assertEqual(self.db.execute(
             "SELECT open,high,low,close,volume,adjustment FROM revised"
         ).fetchone(), (20, 30, 10, 25, 1000, "vendor_basis"))
@@ -204,6 +227,21 @@ class DecadeStockTests(unittest.TestCase):
     def test_reviewed_correction_rejects_volume_disagreement(self):
         with self.assertRaisesRegex(ValueError, "disagree on OHLCV"):
             self.reviewed_correction(secondary_volume=9999)
+
+    def test_replacing_secondary_after_read_cannot_change_pinned_quote(self):
+        original = Path.read_bytes
+        changed = []
+
+        def rotate(path):
+            body = original(path)
+            if path.name == "BCTX_sina.txt":
+                changed.append(path)
+                path.write_bytes(body.replace(b"9999", b"10000"))
+            return body
+
+        with patch.object(Path, "read_bytes", rotate), self.assertRaisesRegex(ValueError, "disagree on OHLCV"):
+            self.reviewed_correction(secondary_volume=9999)
+        self.assertEqual(changed, [self.root / "BCTX_sina.txt"])
 
     def test_reviewed_correction_rejects_stale_snapshot(self):
         with self.assertRaisesRegex(ValueError, "stale or ineligible"):

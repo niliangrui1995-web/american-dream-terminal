@@ -22,6 +22,7 @@ from closing_proof import SUFFIX, market_suffix
 from daily_store import DailyBar
 from listing_continuity import IPXX, LGCY, SLBT, SLGL
 from market_sessions import ET, session_close
+from market_symbols import CBOE_OHLC, CBOE_PREFIX, history_symbol, history_url
 from security_master import SEC, clean, issue_id, listing_at, parse_listings, parse_sec
 
 UTC = timezone.utc
@@ -29,12 +30,7 @@ LOG = logging.getLogger("feeds")
 BAD_RESPONSE_LIMIT = 8
 MARKET_LIMIT = 8_388_608
 MARKET_URL = "https://marketparquet.com/api/data/download/stock_daily/{}.parquet"
-CBOE = set(
-    (
-        "XSP VIX VIX1D VIX9D VIX3M VIX6M VIX1Y VXN RVX VXD VXAPL VXAZN VXIBM VXGS VXGOG "
-        "VXSMH SPOTVOL COR1M COR3M COR6M COR9M COR1Y COR10D COR30D COR70D COR90D"
-    ).split()
-)
+CBOE = frozenset(CBOE_OHLC)
 CNYES = {
     "SPX": "INX",
     "DJI": "DJI",
@@ -64,7 +60,11 @@ class BatchDeferred(Unavailable):
 
 
 class MarketCacheError(ValueError):
-    """The retained market file failed validation before any request."""
+    """A market file failed validation, independently of the requested symbols."""
+
+
+class MarketAliasError(ValueError):
+    """Different securities share a vendor symbol. Re-downloading cannot resolve it."""
 
 
 def _retry_at(value):
@@ -104,19 +104,29 @@ def make_bar(key, day, o, h, l, c, v, source):
         return None
 
 
-def _market_codes(keys):
+def _market_codes(keys, *, strict=True):
     mapping = {}
     for key in keys:
         if key.startswith("s:"):
             symbol = key[2:].replace("$", ".")
             if symbol in mapping:
-                raise ValueError("不同证券映射到相同报价代码")
-            mapping[symbol] = key
+                if strict:
+                    raise MarketAliasError("不同证券映射到相同报价代码")
+                mapping[symbol] = None  # A third spelling must not resurrect an ambiguous code.
+            else:
+                mapping[symbol] = key
     return mapping
 
 
-def market_file(path, day, keys):
-    mapping = _market_codes(keys)
+def unique_market_keys(keys, directory=()):
+    """Count aliases across the dated directory before narrowing to requested stocks."""
+    wanted = set(keys)
+    mapping = _market_codes(wanted.union(directory), strict=False)
+    return wanted.intersection(mapping.values())
+
+
+def market_rows(path, day):
+    """Read and validate the whole original before any security-specific selection."""
     with duckdb.connect(config={"threads": 2, "memory_limit": "256MB"}) as con:
         rows = con.execute(
             """
@@ -126,15 +136,34 @@ def market_file(path, day, keys):
             [str(path)],
         ).fetchall()
     if not rows or len(rows) > 50000 or any(d != day or kind != "Stock" for _, d, kind, *_ in rows):
-        raise ValueError("股票日文件交易日或类型不符")
-    if len({r[0] for r in rows}) != len(rows):
-        raise ValueError("股票日文件有重复代码")
+        raise MarketCacheError("股票日文件交易日或类型不符")
+    records = {r[0]: r[3:] for r in rows}
+    if len(records) != len(rows):
+        raise MarketCacheError("股票日文件有重复代码")
+    return records
+
+
+def market_file(path, day, keys, *, read=market_rows):
+    mapping = _market_codes(keys)
     return [
         b
-        for symbol, _, _, *ohlcv in rows
+        for symbol, ohlcv in read(path, day).items()
         if symbol in mapping
         if (b := make_bar(mapping[symbol], day, *ohlcv, "marketparquet"))
     ]
+
+
+@contextmanager
+def _market_draft(folder, day, data):
+    """Close before DuckDB reads the file and remove any uncommitted draft."""
+    tmp = NamedTemporaryFile(dir=folder, prefix=day + ".", suffix=".part", delete=False)
+    draft = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(data)
+        yield draft
+    finally:
+        draft.unlink(missing_ok=True)
 
 
 def _market_digest(path):
@@ -722,13 +751,7 @@ def parse_index_tail(data, key, days):
 
 
 def mh_code(ticker):
-    symbol = ticker[2:]
-    if symbol == "NE.A":
-        return "NE.WSA"
-    for suffix, name in ((".W", ".WS"), (".U", ".U"), (".R", ".RT")):
-        if symbol.endswith(suffix):
-            return symbol[:-2] + name
-    return symbol.replace("$", ".PR")
+    return history_symbol(ticker[2:])
 
 
 def unique_fields(pairs):
@@ -1008,28 +1031,39 @@ class Feeds:
 
     def stocks(self, day, keys):
         """One immutable session file. Keep a successful transfer until the commit succeeds."""
+        keys = unique_market_keys(keys)
+        if not keys:
+            return []
         self.cache.mkdir(parents=True, exist_ok=True)
         final = self.cache / (day + ".parquet")
-        if final.exists():
+
+        def cached():
+            if not final.exists():
+                return None
             try:
                 return market_file(final, day, keys)
-            except (ValueError, duckdb.Error):
-                final.unlink()
+            except (MarketCacheError, duckdb.Error):
+                # Replace a broken file only after validating the entire new download.
+                return None
+
+        existing = cached()
+        if existing is not None:
+            return existing
         data, _ = self.get("MarketParquet", MARKET_URL.format(day), limit=MARKET_LIMIT, delay=1.15)
         if not data:
             return []
         if data[:4] != b"PAR1" or data[-4:] != b"PAR1":
             raise Unavailable("日文件不完整")
-        draft = final.with_suffix(".part")
-        try:
-            draft.write_bytes(data)
+        with _market_draft(self.cache, day, data) as draft:
             rows = market_file(draft, day, keys)
             if not rows:
                 raise Unavailable("日文件无对应证券")
+            # A restore may have completed while the network request was in flight.
+            existing = cached()
+            if existing is not None:
+                return existing
             draft.replace(final)
             return rows
-        finally:
-            draft.unlink(missing_ok=True)
 
     def market_expansion(self, day, keys):
         """Check a later batch without replacing the first dated comparison file."""
@@ -1052,11 +1086,7 @@ class Feeds:
             raise ValueError("补报期间原市场日文件发生变化")
         if digest == initial:
             return initial, digest, ()
-        tmp = NamedTemporaryFile(dir=self.cache, prefix=day + ".", suffix=".part", delete=False)
-        draft = Path(tmp.name)
-        try:
-            with tmp:
-                tmp.write(data)
+        with _market_draft(self.cache, day, data) as draft:
             updated = _market_edition(draft, when)
             if _market_digest(draft) != digest or _market_digest(base) != initial:
                 raise ValueError("补报核验期间文件发生变化")
@@ -1070,8 +1100,6 @@ class Feeds:
                 else:
                     draft.replace(saved)
             return initial, digest, additions
-        finally:
-            draft.unlink(missing_ok=True)
 
     def listings(self):
         raw, _ = self.get(
@@ -1229,7 +1257,7 @@ class Feeds:
         symbol = key[2:]
         if symbol not in CBOE:
             raise ValueError("未知指数")
-        url = f"https://cdn-api.cboe.com/api/global/us_indices/daily_prices/{symbol}_History.csv"
+        url = f"{CBOE_PREFIX}{symbol}_History.csv"
         oldest = min(closes.values()).astimezone(UTC)
         span = (date.fromisoformat(latest) - date.fromisoformat(min(closes))).days + 1
         headers = {
@@ -1248,8 +1276,7 @@ class Feeds:
         return rows, response.get("ETag")
 
     def history(self, key, day):
-        code = quote(mh_code(key), safe="")
-        url = f"https://getmarkethistory.com/api/v1/bars/stocks/us/{code}/1d?start={day}&end={day}"
+        url = f"{history_url(mh_code(key))}?start={day}&end={day}"
         data, headers = self.get("Market History", url, delay=31, limit=32768)
         if not data.strip():
             return []

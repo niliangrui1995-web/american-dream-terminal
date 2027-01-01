@@ -18,15 +18,14 @@ import screen_data
 import screener
 import security_master as ids
 import session_evidence
+from test_support import start_case
 import test_screen_boundaries as fixtures
 from test_session_evidence import rss
 
 
 class PresumptionTests(unittest.TestCase):
     def setUp(self):
-        self.f = f = fixtures.DatedEvidenceTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, fixtures.DatedEvidenceTests())
         self.day = f.case.day
         self.stamp = int(session_close(self.day).timestamp()) + 3600
         self.key = "s:IPO"

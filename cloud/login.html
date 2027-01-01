@@ -707,7 +707,7 @@ function city(t,drift,reach,pull){
  back();
  grid(grad(0,298,0,534,paint.paper+'00',paint.paper+'88',paint.paper),start,298,reach*2,236);
 }
-function floor(t,x,spread,reach,pull){
+function floor(x,spread,reach,pull){
  const wash=ctx.createRadialGradient(0,0,12,0,0,360);
  wash.addColorStop(0,paint.glow);wash.addColorStop(1,paint.fade);
  go(399,526,0,1,.21);grid(wash,-360,-360,720,720);back();
@@ -733,7 +733,7 @@ function debris(t,at,x,y,power,n){
  for(let i=0;i<n;i++){
    const d=i*2.399,m=(47+i*21%96)*power;
    go(m*cos(d)*u,m*sin(d)*u+97*u*u-47*u,d+2*u);
-   grid(i%3?red:ivory,0,0,(3+i*13%13)*power,1+i%3);back();
+   grid(i%3?red:ivory,0,0,3*power,1+i%3);back();
  }
  back();
 }
@@ -745,7 +745,7 @@ function film(t,reach,pan){
  go(5*thud,6*thud);
  city(t,drift,reach,pan);
  const pull=K(2.33,0,2.62,1,2.95,1,3.49,0),zoom=1-.19*pull;
- floor(t,lerp(236,center,zoom),zoom*K(1.48,.65,2.2,.55,2.61,.89,3.76,1.11),reach,pan);
+ floor(lerp(236,center,zoom),zoom*K(1.48,.65,2.2,.55,2.61,.89,3.76,1.11),reach,pan);
  go(236*(1-zoom),523*(1-zoom),0,zoom);
  if(t>1.1&&t<2.45){
    go(0,0);ctx.globalAlpha=K(1.1,0,1.65,1,2.29,.8,2.45,0);

@@ -19,16 +19,13 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from market_symbols import CBOE_OHLC as OHLC, CBOE_PREFIX as PREFIX
+
 ROOT = Path(__file__).resolve().parent / "data"
 RAW = ROOT / "raw" / "cboe"
 TARGET = ROOT / "normalized" / "cboe_1d.parquet"
 REPORT = ROOT / "reports"
-PREFIX = "https://cdn-api.cboe.com/api/global/us_indices/daily_prices/"
-OHLC = (
-    "XSP VIX VIX1D VIX9D VIX3M VIX6M VIX1Y VXN RVX VXD VXAPL VXAZN VXIBM VXGS VXGOG "
-    "VXSMH SPOTVOL COR1M COR3M COR6M COR9M COR1Y COR10D COR30D COR70D COR90D"
-).split()
-LEVELS = "SPX OEX RUI RUT DJX SIXB SIXC SIXE SIXI SIXM SIXR SIXRE SIXT SIXU SIXV SIXY".split()
+LEVELS = tuple("SPX OEX RUI RUT DJX SIXB SIXC SIXE SIXI SIXM SIXR SIXRE SIXT SIXU SIXV SIXY".split())
 START = "2021-12-25"
 END = "2026-12-24"
 

@@ -11,11 +11,12 @@ import close_review
 import cta_review
 from daily_sources import Feeds, Unavailable
 import daily_store as store
-from daily_update import DailyUpdater, remember
+from daily_update import DailyUpdater, metadata, remember
 import market_recovery as recovery
 from market_snapshot import Snapshot
 import preview_precision
 import security_master as ids
+from test_support import start_case
 import test_cta_review as cta
 from test_cta_regular import regular
 import test_daily_recovery as samples
@@ -25,12 +26,8 @@ from test_updates import BASE, NEXT, utc, make_bar
 
 class LateFile(unittest.TestCase):
     def setUp(self):
-        self.f = f = samples.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
-        self.source = files.MarketExpansion()
-        self.addCleanup(self.source.doCleanups)
-        self.source.setUp()
+        self.f = f = start_case(self, samples.RecoveryTests())
+        self.source = start_case(self, files.MarketExpansion())
         self.feed = Feeds(Event(), f.path.parent / "incoming")
         self.addCleanup(self.feed.close)
         self.feed.cache.mkdir(parents=True, exist_ok=True)
@@ -75,6 +72,26 @@ class LateFile(unittest.TestCase):
             self.assertFalse(self.attempt())
         self.assertEqual(self.feed.get.call_count, 2)
         self.assertEqual(close_review.read(self.f.db, NEXT), self.step)
+
+    def test_alias_preflight_does_not_spend_either_expansion_attempt(self):
+        f = self.f
+        f.write_close()
+        keys = f.job.universe["s"]
+        mark = "market_expansion_attempt:" + NEXT
+        self.feed.get.side_effect = [(self.original, {}), (self.more, {})]
+        for attempt in (1, 2):
+            before = metadata(f.db, mark)
+            keys.add("s:ABR.D")  # The existing preferred share uses s:ABR$D.
+            with self.assertLogs("daily", "WARNING"):
+                self.assertFalse(self.attempt())
+            self.assertEqual(metadata(f.db, mark), before)
+            self.assertEqual(self.feed.get.call_count, attempt - 1)
+            keys.remove("s:ABR.D")
+            self.assertEqual(self.attempt(), attempt - 1)
+            self.assertEqual(json.loads(metadata(f.db, mark))["attempt"], attempt)
+            f.now += timedelta(hours=1)
+        self.assertEqual(self.feed.get.call_count, 2)
+        self.assertEqual(self.receipt()["accepted"], {f.key: f.job.identities[f.key].sid})
 
     def test_failed_retry_does_not_erase_price_evidence_from_the_first_probe(self):
         # One extra share prevents a new candle. The dated price edition is
@@ -486,9 +503,7 @@ class LateFile(unittest.TestCase):
 
 class RegularTape(unittest.TestCase):
     def setUp(self):
-        self.f = f = cta.CTAReview()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, cta.CTAReview())
         f.plan.missing.discard(cta.WI)
         f.client.consolidated.return_value = cta.file(
             regular("EX.A", "NYSE"), "Tue Dec 29 20:45:22 EDT 2026 prod")

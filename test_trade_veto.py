@@ -12,6 +12,7 @@ import gap_reasons
 import point_in_time
 import screen_data
 import session_evidence
+from test_support import start_case
 import test_close_sequence as sequence
 from test_close_sequence import quote
 import test_empty_rollover as rollover
@@ -27,14 +28,8 @@ def partial(**changes):
 
 
 class TradeVeto(unittest.TestCase):
-    def case(self, cls=sequence.PrimarySequence):
-        case = cls()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
-        return case
-
     def test_partial_quantity_cannot_certify_zero_in_either_order(self):
-        case = self.case()
+        case = start_case(self, sequence.PrimarySequence())
         f = case.f
         zero = quote(partial=True, volume=0)
         for row in (partial(), partial(**{"3": b"null"}), partial(**{"6": b""}),
@@ -51,7 +46,7 @@ class TradeVeto(unittest.TestCase):
         self.assertFalse(store.read_rows(f.key, path=f.path))
 
     def test_recheck_reopens_a_dated_zero_and_a_newer_real_bar_can_resolve_it(self):
-        case = self.case()
+        case = start_case(self, sequence.PrimarySequence())
         f = case.f
         f.write_close(volume=0)
         plan, feed, archived = case.receive(partial())
@@ -64,7 +59,7 @@ class TradeVeto(unittest.TestCase):
         self.assertEqual(actual["volume"], 12345)
 
     def test_a_later_zero_cannot_replace_an_archived_positive_in_either_route(self):
-        case = self.case()
+        case = start_case(self, sequence.PrimarySequence())
         f = case.f
         f.write_close()
         zero = quote(partial=True, volume=0, at="16:00:04")
@@ -80,7 +75,7 @@ class TradeVeto(unittest.TestCase):
         self.assertEqual(saved["AAPL"], original)
 
     def test_same_day_objection_survives_the_live_feed_rolling_forward(self):
-        case = self.case(rollover.EmptyRollover)
+        case = start_case(self, rollover.EmptyRollover())
         body = b"\n".join((quote(partial=True, volume=0), partial())).replace(NEXT.encode(), rollover.DAY.encode())
         state = case.run_at("13:30", body=body)
         self.assertEqual((state["emptySymbols"], state["missingSymbols"]), ([], [case.f.key]))
@@ -90,7 +85,7 @@ class TradeVeto(unittest.TestCase):
         self.assertFalse(store.read_rows(case.f.key, path=case.f.path))
 
     def test_former_zero_reopens_and_retries_until_an_actual_bar_arrives(self):
-        case = self.case(rollover.EmptyRollover)
+        case = start_case(self, rollover.EmptyRollover())
         f = case.f
         state = case.run_at("13:30", body=partial().replace(NEXT.encode(), rollover.DAY.encode()))
         self.assertEqual((state["emptySymbols"], state["missingSymbols"]), ([], [f.key]))
@@ -104,7 +99,7 @@ class TradeVeto(unittest.TestCase):
                                       (rollover.DAY, f.key)).fetchone())
 
     def test_unrelated_evidence_preserves_real_zeros_and_complete_trades(self):
-        case = self.case()
+        case = start_case(self, sequence.PrimarySequence())
         f = case.f
         zero = quote(partial=True, volume=0, price="")
         f.write_close(securityId="retired")
@@ -120,7 +115,7 @@ class TradeVeto(unittest.TestCase):
         zero = quote(partial=True, volume=0)
         for first in ((partial(),), (zero, partial()), (partial(**{"6": b""}),)):
             with self.subTest(first=first):
-                case = self.case()
+                case = start_case(self, sequence.PrimarySequence())
                 f = case.f
                 plan, _, saved = case.receive(*first)
                 self.assertIn(f.key, plan.missing)
@@ -137,7 +132,7 @@ class TradeVeto(unittest.TestCase):
                                               (NEXT, f.key)).fetchone())
 
     def test_old_issue_other_session_or_unrelated_mismatch_does_not_veto_zero(self):
-        case = self.case()
+        case = start_case(self, sequence.PrimarySequence())
         f = case.f
         plan, _, _ = case.receive(partial().replace(b"AAPL.OQ", b"AAPL.N"))
         self.assertEqual(plan.checked[f.key, "quote"][0], "mismatch")
@@ -150,7 +145,7 @@ class TradeVeto(unittest.TestCase):
         self.assertEqual(session_evidence.no_trade(f.db, NEXT, f.job.identities)[0], {f.key})
 
     def test_partial_quantity_vetoes_promotion_of_a_halt_and_preserves_the_gap(self):
-        case = self.case()
+        case = start_case(self, sequence.PrimarySequence())
         f = case.f
         f.now = halts.NOW
         plan, feed, _ = case.receive(partial(), quote(other=True))
@@ -171,7 +166,7 @@ class TradeVeto(unittest.TestCase):
         self.assertFalse(store.read_rows(f.key, path=f.path))
 
     def test_archived_halt_needs_the_same_day_and_issue_to_be_challenged(self):
-        f = self.case(halts.GapTests)
+        f = start_case(self, halts.GapTests())
         session_evidence.reconcile(f.plan, f.feed)
         day, key, book = NEXT, f.key, f.book
         sid = book[key].sid

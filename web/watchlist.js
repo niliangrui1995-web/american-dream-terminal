@@ -5,7 +5,7 @@
 // Missing issues stay in storage but cannot follow a reused symbol.
 function createLocalLists({get,put,locks,changed,notify}){
   const key='localLists';
-  let catalog,base,data,attached,edits=[],scheduled=false,persistent=true;
+  let catalog,canAdd,base,data,attached,edits=[],scheduled=false,persistent=true;
   const pair=id=>[id,catalog.get(id)?.securityId||null];
   const same=([a,x],[b,y])=>a===b&&x===y;
   const visible=([id,sid])=>catalog.has(id)&&(id.startsWith('i:')||!!sid&&catalog.get(id).securityId===sid);
@@ -21,7 +21,7 @@ function createLocalLists({get,put,locks,changed,notify}){
     const saved=get('savedIssues',{}),old=get('watch',null);
     const migrate=ids=>[...new Set(Array.isArray(ids)?ids:[])].filter(id=>typeof id==='string')
       .map(id=>[id,typeof saved?.[id]==='string'?saved[id]:null]);
-    return {version:1,revision:0,watch:old===null?defaults.filter(id=>catalog.has(id)).map(pair):migrate(old),
+    return {version:1,revision:0,watch:old===null?defaults.filter(canAdd).map(pair):migrate(old),
       recent:migrate(get('recent',[]))};
   }
   const project=prior=>edits.reduce((value,edit)=>edit(value),prior);
@@ -51,8 +51,11 @@ function createLocalLists({get,put,locks,changed,notify}){
     if(locks?.request)locks.request('atlas.'+key,commit).catch(()=>{if(scheduled)commit()});
     else commit();
   }
-  function attach(items,defaults){
+  function attach(items,defaults,directoryStatus){
     catalog=items;
+    // The initial profile script can predate the deferred terminal scripts.
+    canAdd=id=>typeof canListIssue==='function'?canListIssue(id,catalog.get(id),directoryStatus):
+      visible(pair(id))&&!catalog.get(id).identityIssue;
     base=read()||legacy(defaults);
     // Only an explicit action against the binding seen when this catalog
     // arrived may replace it. Storage events do not refresh the catalog.
@@ -69,10 +72,12 @@ function createLocalLists({get,put,locks,changed,notify}){
   }
   function promote(name,id){
     const row=pair(id),known=attached[name].find(r=>r[0]===id);
-    if(!visible(row))return;
+    if(!canAdd(id))return;
     edit(value=>{
+      if(catalog.has(id)&&(!visible(row)||!canAdd(id)))return value;
       const prior=value[name].find(r=>r[0]===id);
-      if(prior&&!same(row,prior)&&(!known||!same(known,prior)))return value;
+      if(prior&&!same(row,prior)&&(name==='recent'||catalog.get(id)?.identityIssue||
+          !known||!same(known,prior)))return value;
       const rows=[row,...value[name].filter(r=>r[0]!==id)];
       return {...value,[name]:name==='recent'?rows.slice(0,30):rows};
     });

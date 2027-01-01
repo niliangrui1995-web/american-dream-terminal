@@ -156,7 +156,7 @@
   const capFormat=new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
   const capText=v=>v==null?'—':v<1e6?'&lt;0.01':capFormat.format(v/1e8);
   const capTip=v=>(v==null?'':view.capInYi(v)+' 亿美元 · ')+view.capTitle(v,report.day,report.meta.capAsOf,capSource());
-  let range, rangedRows=[], missingCaps=[], missingCount=0;
+  let range, rangedRows=[], missingCaps=[], missingCount=0, groupStats;
   const pick=(r,k)=>k==='close'?dayClose(r):k==='marketCap'?amount(r):k==='hits'?pathLabels(r).join(' · ')||names[r.status]:r[k];
   const cmp=(a,b)=>{
     const x=pick(a,key),y=pick(b,key);
@@ -199,13 +199,35 @@
     if(!tips.length)tips.push('更新后重新核对，计算窗口内的缺口不会用前收价填充。');
     return '<div class="reviewGuide"><b>暂不入选</b>　'+tips.map(esc).join(' ')+'</div>';
   }
+  // The selected group, search term and sort order never change these totals.
+  // Count each matching reason independently, since a row can have several.
+  function summarizeGroups(){
+    const counts=new Map(), byReason=new Map(), departed=priorOnly();
+    const add=(map,id)=>map.set(id,(map.get(id)||0)+1);
+    const paths=Object.keys(report.meta.branches).map(k=>'path:'+k);
+    const changes=report===primary&&report.review?.comparable?
+      [...reviewGroups.keys()].filter(key=>key!=='pass'):[];
+    counts.set('exit',departed.length);
+    for(const row of rangedRows){
+      add(counts,row.status);
+      if(different.has(row.symbol))add(counts,'difference');
+      if(row.status==='pass'){
+        if(both(row))add(counts,'both');
+        for(const id of paths)if(matches(row,id))add(counts,id);
+      }else if(row.status==='review'){
+        for(const [id,,pattern] of reasons)if(hasReason(row,pattern))add(byReason,id);
+      }
+      for(const id of changes)if(reviewMatch(report,row,id))add(counts,id);
+    }
+    return {counts,byReason,departed};
+  }
   function refreshReasons(){
     const el=$('screenReason'),saved=el.value;
     el.hidden=group!=='review';
     if(el.hidden){el.value='';return}
     el.replaceChildren(new Option('全部待核查原因',''));
-    for(const [id,label,pattern] of reasons){
-      const n=rangedRows.filter(r=>r.status==='review'&&hasReason(r,pattern)).length;
+    for(const [id,label] of reasons){
+      const n=groupStats.byReason.get(id)||0;
       if(n||id===saved)el.add(new Option(label+' · '+qty(n),id));
     }
     el.value=saved;
@@ -227,8 +249,7 @@
     host.innerHTML='<div><strong>'+header+'</strong><small>'+note+'</small></div>'+
       [...reviewGroups].map(([key,label])=>{
         const enabled=key==='pass'||audit.comparable;
-        const n=enabled?rangedRows.filter(row=>reviewMatch(report,row,key)).length+
-          (key==='exit'?priorOnly().length:0):0;
+        const n=groupStats.counts.get(key)||0;
         const title=key==='exit'?'上期入选，本期未入选、转入待核查或已离池':
           key==='upgraded'?'本期双强，上期未入选或仅单强':label;
         return '<button data-change="'+key+'" title="'+title+'" aria-pressed="'+(group===key)+'"'+
@@ -239,7 +260,7 @@
   function refreshGroups(){
     const branches=Object.keys(report.meta.branches);
     const paired=branches.includes('MRGC')&&branches.includes('SXHCG');
-    const count=id=>rangedRows.filter(r=>matches(r,id)).length;
+    const count=id=>groupStats.counts.get(id)||0;
     const sets=[['pass','全部入选',count('pass')],
       ...branches.map(k=>['path:'+k,pathName(k),count('path:'+k),
         paired&&pathNames.has(k)?(onlySingle.checked?'仅单强，已排除双强股':'包含双强股'):'']),
@@ -257,6 +278,7 @@
   // Apply market cap after the full-market ranks and signals are published.
   // Keep the list used by chart navigation in the same range as the dialog.
   function updateUniverse(){
+    groupStats=null;
     const source=report?.rows||[];
     missingCaps=[];
     rangedRows=range.error?[]:!range.active?source:source.filter(r=>{
@@ -307,8 +329,12 @@
   function filterList(reset=true){
     if(reset)endScreenSequence();
     if(!report)return;
-    refreshGroups();
-    refreshReasons();
+    if(!groupStats)groupStats=summarizeGroups();
+    if(groupStats.active!==group){
+      refreshGroups();
+      refreshReasons();
+      groupStats.active=group;
+    }
     const pattern=reasons.find(r=>r[0]===$('screenReason').value)?.[2];
     const term=normal($('screenFind').value.trim());
     const include=r=>{
@@ -318,7 +344,7 @@
       const t=chartItem(r);
       return normal(r.symbol).includes(term)||t?.en.includes(term)||t?.labels.some(x=>x.includes(term));
     };
-    rows=(group==='exit'?rangedRows.concat(priorOnly()):rangedRows).filter(include).sort(cmp);
+    rows=(group==='exit'?rangedRows.concat(groupStats.departed):rangedRows).filter(include).sort(cmp);
     missingCount=missingCaps.filter(include).length;
     if(reset)page=0;
     else if(screenSequence?.ids.includes(selected)||tab==='screen'&&current===selected.slice(2)){
@@ -330,7 +356,8 @@
   }
   function drawPage(){
     const part=rows.slice(page*pageSize,(page+1)*pageSize);
-    const candidates=report===primary&&fresh&&group!=='all'?rows.filter(r=>r.status==='pass').map(r=>'s:'+r.symbol):[];
+    const candidates=report===primary&&fresh&&group!=='all'&&group!=='review'?
+      rows.filter(r=>r.status==='pass').map(r=>'s:'+r.symbol):[];
     $('screenReview').hidden=!candidates.length;
     if(candidates.length){
       $('screenReview').textContent=reviewUI.text(candidates);
@@ -520,6 +547,7 @@
     filterList(false);
   }
   function invalidate(){
+    groupStats=null;
     endScreenSequence();fresh=false;screenLists.clear();screenBadges.clear();
     showDailyGaps(null);
     pickNotice='等待最新选股结果';
@@ -670,7 +698,10 @@
   };
   $('screenCols').onclick=e=>{
     const field=e.target.closest('button')?.dataset.sort;
-    if(field){order=field===key?-order:field==='symbol'?1:-1;key=field;filterList()}
+    if(!field||!report)return;
+    endScreenSequence();
+    order=field===key?-order:field==='symbol'?1:-1;key=field;
+    rows.sort(cmp);page=0;drawPage();
   };
   $('screenReason').onchange=()=>filterList();
   $('screenFind').oninput=()=>{

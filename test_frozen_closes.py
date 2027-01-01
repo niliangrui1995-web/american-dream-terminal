@@ -7,6 +7,7 @@ import daily_store as store
 from daily_update import DailyUpdater
 from market_snapshot import Snapshot
 from read_daily import bars
+from test_support import start_case
 import test_missing_trade_dates as gaps
 from test_screen_data import feed_line, save_events
 import volume_review
@@ -14,9 +15,7 @@ import volume_review
 
 class FrozenCloses(unittest.TestCase):
     def setUp(self):
-        f = self.case = gaps.MissingTradeDates()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = self.case = start_case(self, gaps.MissingTradeDates())
         f.archive()
         save_events(f.home, end=gaps.WED)
         with f.db:

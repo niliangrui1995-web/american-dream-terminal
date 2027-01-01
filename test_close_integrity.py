@@ -20,6 +20,7 @@ import screen_data
 import screen_inputs
 import security_master as identities
 import session_evidence
+from test_support import start_case
 import test_close_review as close_cases
 import test_session_evidence as gap_cases
 from test_market_cap import feed as nasdaq, quote
@@ -43,12 +44,6 @@ class EvidenceCases(unittest.TestCase):
                 self.assertEqual(screen_inputs.quote_conflicts(print_, 10, local, BASE),
                                  screen_inputs.FIELDS["v"] if conflict else 0)
 
-    def fixture(self, cls):
-        case = cls()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
-        return case
-
     def receive(self, case, raw):
         feed = Feeds(threading.Event(), case.root)
         self.addCleanup(feed.close)
@@ -63,7 +58,7 @@ class EvidenceCases(unittest.TestCase):
                              ("OQ", "Apple Inc. Class B")):
             for volume in (113, 0):
                 with self.subTest(suffix=suffix, name=name, volume=volume):
-                    f = self.fixture(gap_cases.GapTests)
+                    f = start_case(self, gap_cases.GapTests())
                     data = {"1": name, "2": "AAPL." + suffix}
                     if not volume:
                         data.update({"5": 0, "33": 0, "34": 0})
@@ -80,7 +75,7 @@ class EvidenceCases(unittest.TestCase):
 
     def test_matching_positive_and_zero_prints_and_invalid_recheck(self):
         for volume in (113, 0):
-            f = self.fixture(gap_cases.GapTests)
+            f = start_case(self, gap_cases.GapTests())
             data = {"1": "Apple Inc."}
             if not volume:
                 data.update({"5": 0, "33": 0, "34": 0})
@@ -99,7 +94,7 @@ class EvidenceCases(unittest.TestCase):
     def test_explicit_nonstock_type_is_neither_a_trade_nor_a_no_trade_receipt(self):
         for volume in (113, 0):
             with self.subTest(volume=volume):
-                f = self.fixture(gap_cases.GapTests)
+                f = start_case(self, gap_cases.GapTests())
                 data = {"1": "Apple Inc.", "56": "ETF"}
                 if not volume:
                     data.update({"5": 0, "33": 0, "34": 0})
@@ -110,7 +105,7 @@ class EvidenceCases(unittest.TestCase):
                     (NEXT, f.key)).fetchone()[0], "mismatch")
 
     def test_ineligible_issue_or_invalid_exchange_cannot_receive_a_closing_print(self):
-        f = self.fixture(gap_cases.GapTests)
+        f = start_case(self, gap_cases.GapTests())
         original = f.snap.items[f.key]
         for change in (dict(identityIssue="待核"), dict(issueStart="2026-12-29"),
                        dict(exchange="unknown"), dict(id="s:OTHER")):
@@ -120,7 +115,7 @@ class EvidenceCases(unittest.TestCase):
                     f.root, NEXT, names, None, str, [observation(113, **{"1": "Apple Inc."})]))
 
     def test_vendor_collision_outside_pool_and_reissued_sid_cannot_bind(self):
-        f = self.fixture(gap_cases.GapTests)
+        f = start_case(self, gap_cases.GapTests())
         raw = observation(113, **{"1": "Apple Inc."})
         pool = screen_data.stocks(f.snap, f.root)
         f.snap.issues[f.key] = replace(f.book[f.key], sid="retired")
@@ -136,7 +131,7 @@ class EvidenceCases(unittest.TestCase):
             f.root, NEXT, pool, None, str, [raw], snapshot=f.snap))
 
     def test_disputed_empty_is_a_gap_until_recovered_even_after_restart(self):
-        f = self.fixture(gap_cases.GapTests)
+        f = start_case(self, gap_cases.GapTests())
         p = f.new_plan()
         p.record([f.key], "quote", "empty", 10000)
         f.prices.return_value = {f.key: (11., 113)}
@@ -165,13 +160,13 @@ class EvidenceCases(unittest.TestCase):
             snapshot, NEXT, screen_data.stocks(snapshot, f.root)), 0)
 
     def test_conflicting_halt_and_ipo_receipts_cannot_authorize_publication(self):
-        f = self.fixture(gap_cases.GapTests)
+        f = start_case(self, gap_cases.GapTests())
         session_evidence.reconcile(f.plan, f.feed)
         self.assertIn(f.key, session_evidence.confirmed(f.db, NEXT, f.book))
         close_review.save(f.db, NEXT, {"zeroPending": {f.key: {"securityId": f.book[f.key].sid}}})
         self.assertEqual(point_in_time.check_membership(
             f.snap, NEXT, screen_data.stocks(f.snap, f.root), preview=True), 1)
-        f = self.fixture(close_cases.StagedScreen)
+        f = start_case(self, close_cases.StagedScreen())
         f.snap.issues["s:IPO"] = SimpleNamespace(status="", sid="IPO", category="equity_candidate", name="New Corp")
         f.stage(4, market="ready", empty=["s:IPO"],
                 zeroPending={"s:IPO": {"securityId": "IPO", "nasdaq": [11, 113]}})
@@ -188,7 +183,7 @@ class EvidenceCases(unittest.TestCase):
         self.assertTrue((f.root / "selected.csv").exists())
 
     def staged_market(self):
-        f = self.fixture(close_cases.StagedJob)
+        f = start_case(self, close_cases.StagedJob())
         with (f.folder / "reports/stocks.csv").open("a", encoding="utf-8") as stream:
             stream.write("BETA,equity_candidate,Beta Inc.,Q\n")
         names = {"s:AAPL": dict(name="Apple Inc.", category="equity_candidate", exchange_code="Q"),

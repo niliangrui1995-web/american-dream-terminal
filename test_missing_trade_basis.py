@@ -9,6 +9,7 @@ from corporate_actions import Actions
 import daily_store as store
 from market_snapshot import Snapshot
 from price_basis import QuoteBasis, checked_rows, held_days, last_pair
+from test_support import start_case
 import test_cloud_ledger as cloud
 from test_screen_data import save_events
 from test_updates import BASE, NEXT, fixture, make_bar
@@ -133,9 +134,7 @@ class MissingQuoteTests(unittest.TestCase):
 
 class MissingLedgerTests(unittest.TestCase):
     def test_retype_append_recovery_and_backfill_match_full_replay(self):
-        f = cloud.IncrementalLedgerTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, cloud.IncrementalLedgerTests())
         key, gap = "s:A", "2026-04-01"
         item = f.snap.items[key]
         item["priorCloseDays"] = [gap]

@@ -345,6 +345,19 @@ class TestUpdates(unittest.TestCase):
 
 
 class TestSources(unittest.TestCase):
+    def test_history_symbols_preserve_legacy_rights_and_daily_mappings(self):
+        import cboe
+        from market_symbols import history_symbol, history_url
+
+        self.assertEqual(len(cboe.OHLC), 26)
+        self.assertEqual(set(cboe.OHLC), src.CBOE)
+        for symbol, vendor in (("NE.A", "NE.WSA"), ("ABC.W", "ABC.WS"), ("ABC.U", "ABC.U"),
+                               ("ABC$D", "ABC.PRD"), ("ABC.R", "ABC.RT"), ("BRK.B", "BRK.B")):
+            self.assertEqual(src.mh_code("s:" + symbol), vendor)
+            self.assertEqual(history_symbol(symbol, legacy_preview=True),
+                             symbol if symbol.endswith(".R") else vendor)
+        self.assertTrue(history_url("A/B").endswith("/A%2FB/1d"))
+
     def test_bootstrap_is_independent_and_will_not_overwrite(self):
         from init_data import bootstrap
 

@@ -15,6 +15,7 @@ from daily_sources import Feeds
 from daily_update import DailyUpdater, metadata, remember
 from market_sessions import session_close
 import security_master as ids
+from test_support import start_case
 from test_close_review import DelayedFeed
 import test_daily_recovery as recovery
 import test_feed_budget as budget
@@ -28,9 +29,7 @@ class FeedFairness(unittest.TestCase):
         self.addCleanup(self.case.doCleanups)
 
     def fixture(self, size, *, unsupported=False):
-        f = recovery.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, recovery.RecoveryTests())
         company = [f"s:Z{i:04}" for i in range(size)]
         other = [f"s:A{i:04}" for i in range(size)]
         directory = {key: dict(name="Test " + key[2:], exchange_code="Q", category="preferred")

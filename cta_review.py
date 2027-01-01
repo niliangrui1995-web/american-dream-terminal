@@ -376,7 +376,7 @@ def check(plan, client, review, step, *, dated_only=False, need_regular=False):
             regular[key] = dict(proof, market=symbols[cqs], high=str(record.high), low=str(record.low),
                                 close=str(record.close), volume=str(record.volume))
             continue
-        if (dated_only or key not in WI or key not in plan.missing or key in plan.halted or key in plan.disputed_empty
+        if (dated_only or key not in plan.missing or key in plan.halted or key in plan.disputed_empty
                 or plan.checked.get((key, "quote"), ("",))[0] == "empty" or owner.blocked(key, day)):
             continue
         try:

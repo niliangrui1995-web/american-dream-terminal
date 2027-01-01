@@ -10,6 +10,7 @@ from market_sessions import session_close
 from market_snapshot import Snapshot
 import security_master as ids
 import session_evidence
+from test_support import start_case
 import test_daily_recovery as recovery
 from test_session_evidence import NOW, rss
 from test_updates import NEXT, make_bar, utc
@@ -21,9 +22,7 @@ ROLL = utc("2026-12-29T21:35")
 
 class MarketReceipts(unittest.TestCase):
     def setUp(self):
-        self.f = f = recovery.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, recovery.RecoveryTests())
         f.now = NOW
         f.stamp = int(NOW.timestamp())
         p = f.plan()
@@ -129,25 +128,59 @@ class MarketReceipts(unittest.TestCase):
         self.f.write_close()
         self.read_twice([(NEXT, 10, 15, 9, 11, 12345, "marketparquet")], latest=NEXT)
 
-    def skipped(self):
+    def skipped(self, gap=LATER, day="2026-12-30"):
         f = self.f
-        day = "2026-12-30"
         ids.observe(f.path, day, self.names)
         f.feed.market_ready = True
         job = DailyUpdater(Snapshot(f.path, data_dir=f.root), lambda: None)
-        plan = SessionPlan(job, f.db, LATER, session_close(LATER), utc(day + "T21:35"), None)
+        plan = SessionPlan(job, f.db, gap, session_close(gap), utc(day + "T21:35"), None)
         plan.stocks(f.feed, day)
-        self.assertEqual(ids.directory(f.path, LATER, exact=True)[0], "")
-        return {r[0] for r in f.db.execute("SELECT ticker FROM bars WHERE day=?", (LATER,))}
+        self.assertEqual(ids.directory(f.path, gap, exact=True)[0], "")
+        return {r[0] for r in f.db.execute("SELECT ticker FROM bars WHERE day=?", (gap,))}
 
     def test_skipped_session_can_use_a_single_file_between_matching_editions(self):
         self.assertEqual(self.skipped(), set(self.names))
         self.assertEqual([c[0] for c in self.f.feed.calls], ["market"])
+        self.assertEqual(self.f.feed.calls[0][2], set(self.names))
         self.assertFalse(close_review.read(self.f.db, LATER))
+
+    def test_skipped_session_checks_both_directories_even_for_one_requested_spelling(self):
+        # The alternate spelling is first seen after the missed session. It is
+        # outside the candidate set, but still makes the market row ambiguous.
+        self.names["s:ABR.D"] = dict(name="Other Inc.", exchange_code="Q", category="equity_candidate")
+        self.assertEqual(self.skipped(), {self.f.key})
+        self.assertEqual(self.f.feed.calls, [("market", LATER, {self.f.key})])
+
+    def test_skipped_session_cannot_ignore_an_alias_that_has_since_disappeared(self):
+        prior = dict(self.names)
+        prior["s:ABR.D"] = dict(name="Other Inc.", exchange_code="Q", category="equity_candidate")
+        ids.observe(self.f.path, LATER, prior)
+        self.names["s:NEW"] = dict(name="New Inc.", exchange_code="Q", category="equity_candidate")
+        self.assertEqual(self.skipped("2026-12-30", "2026-12-31"), {self.f.key})
+        self.assertEqual(self.f.feed.calls, [("market", "2026-12-30", {self.f.key})])
+
+    def test_skipped_session_rechecks_aliases_before_saving_a_returned_row(self):
+        self.names["s:ABR.D"] = dict(name="Other Inc.", exchange_code="Q", category="equity_candidate")
+        fetch = self.f.feed.stocks
+        self.f.feed.stocks = lambda day, keys: fetch(day, keys | {self.f.pref})
+        self.assertEqual(self.skipped(), {self.f.key})
 
     def test_missing_directory_for_a_reviewed_day_is_not_a_skipped_session(self):
         close_review.save(self.f.db, LATER, {"step": 3})
         self.assertFalse(self.skipped())
+        self.assertFalse(any(self.f.pref in keys for _, _, keys in self.f.feed.calls))
+
+    def test_review_during_download_stops_the_skipped_session_fallback(self):
+        fetch = self.f.feed.stocks
+
+        def reviewed(day, keys):
+            result = fetch(day, keys)
+            close_review.save(self.f.db, day, {"step": 3})
+            return result
+
+        self.f.feed.stocks = reviewed
+        self.assertFalse(self.skipped())
+        self.assertEqual(close_review.read(self.f.db, LATER)["step"], 3)
 
     def test_no_fallback_to_todays_venue_on_skipped_day(self):
         self.names[self.f.key]["exchange_code"] = "N"

@@ -11,6 +11,7 @@ import cloud_once as once
 import market_cap
 import preview_nasdaq
 from screen_data import read_json, save_json
+from test_support import start_case
 from test_market_cap import feed, quote
 from test_preview_pairs import DAY, FIRST, KEY, NAME, PEER, PRIOR
 import test_preview_pairs as pairs
@@ -19,9 +20,7 @@ from test_preview_rebuild import packet
 
 class PreviousCloseTests(unittest.TestCase):
     def setUp(self):
-        self.c = c = pairs.IndependentPairs()
-        self.addCleanup(c.doCleanups)
-        c.setUp()
+        self.c = c = start_case(self, pairs.IndependentPairs())
         self.f = f = c.f
         self.folder = f.path.parent / "market_caps"
         self.source = self.folder / "source.json"

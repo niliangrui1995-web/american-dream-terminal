@@ -13,6 +13,7 @@ import screen_data
 import screen_publication
 import screen_review
 import screener
+from test_support import start_case
 import test_close_review as fixtures
 import test_historical_qa as historical
 import security_master as ids
@@ -21,9 +22,7 @@ import verify_screen
 
 class PublicationTests(unittest.TestCase):
     def setUp(self):
-        self.stage = fixtures.StagedScreen()
-        self.addCleanup(self.stage.doCleanups)
-        self.stage.setUp()
+        self.stage = start_case(self, fixtures.StagedScreen())
         self.case = self.stage.case
         self.root = self.stage.root
         self.day = self.stage.day
@@ -219,9 +218,7 @@ class PublicationTests(unittest.TestCase):
 
 class HistoricalEligibilityTests(unittest.TestCase):
     def setUp(self):
-        self.fixture = historical.HistoricalIssueTests()
-        self.addCleanup(self.fixture.doCleanups)
-        self.fixture.setUp()
+        self.fixture = start_case(self, historical.HistoricalIssueTests())
 
     def test_same_day_category_correction_is_mandatory(self):
         f = self.fixture

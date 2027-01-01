@@ -4,14 +4,13 @@ import unittest
 
 import market_cap
 from screen_data import save_json
+from test_support import start_case
 import test_market_cap as fixtures
 
 
 class CorruptEntryTests(unittest.TestCase):
     def test_structurally_damaged_publication_rebuilds_from_verified_local_source(self):
-        f=fixtures.MarketCapTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f=start_case(self, fixtures.MarketCapTests())
         self.assertEqual(market_cap.refresh(f.snap),1)
         path=market_cap.cache_path(f.snap,fixtures.DAY)
         data=json.loads(path.read_bytes())

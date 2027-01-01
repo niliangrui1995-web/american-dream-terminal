@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import daily_store as store
 from daily_sources import Feeds
 import screen_data
+from test_support import start_case
 import test_daily_recovery as recovery
 from test_tencent_daily import packet
 from test_updates import NEXT
@@ -23,9 +24,7 @@ def quote(*, at="16:00:02", price=11, volume=12345, partial=False, other=False):
 
 class PrimarySequence(unittest.TestCase):
     def setUp(self):
-        self.f = f = recovery.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, recovery.RecoveryTests())
         self.sid = f.job.identities[f.key].sid
 
     def receive(self, *lines):

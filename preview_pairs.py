@@ -25,10 +25,8 @@ from universe import source_symbol
 _INVALID = (ArithmeticError, AttributeError, IndexError, KeyError, OSError, RecursionError, TypeError, ValueError)
 
 
-def _records(db, root, day, review, keys):
-    path = close_review.late_path(root, day)
-    entries = (close_review.late_entries(close_review.read_late(path), day, review.get("screenReceipts", {}))
-               if path.is_file() else {})
+def _records(db, root, day, review, keys, inputs):
+    entries = inputs.late(root, day, review.get("screenReceipts", {}))
     checks = {}
     for key, field, value in db.execute("""
             SELECT ticker,source,result FROM checked WHERE day=?
@@ -151,7 +149,7 @@ class VerifiedClose(NamedTuple):
     source: str = "paired_close"
 
 
-def _previous_prints(snapshot, root, days, keys, prior, checked, records, prints, refs, now):
+def _previous_prints(snapshot, root, days, keys, prior, checked, records, prints, refs, now, inputs):
     """A historical missing candle may have a separately verified, reproducible price."""
     day = days[-2]
     entries, checks = records
@@ -163,7 +161,7 @@ def _previous_prints(snapshot, root, days, keys, prior, checked, records, prints
         candidates.difference_update(close_review.prior_only(checked, book=prior))
         if not candidates:
             return {}, None
-        batch = preview_nasdaq.previous_closes(snapshot, days, checked)
+        batch = preview_nasdaq.previous_closes(snapshot, days, checked, inputs=inputs)
         if not batch or not batch.captured or batch.captured > now.timestamp():
             return {}, None
         unique = preview_precision._unique(prior, candidates) & preview_precision._unique(snapshot.issues, candidates)
@@ -190,12 +188,12 @@ def _previous_prints(snapshot, root, days, keys, prior, checked, records, prints
     return matched, batch
 
 
-def _supplement_prior(db, snapshot, day, prior, keys, refs, cutoff, *, observations=None):
+def _supplement_prior(db, snapshot, day, prior, keys, refs, cutoff, *, inputs=None, observations=None):
     """Corroborate a saved Nasdaq price on a volume-only hold, never replace an original row."""
     missing = keys - refs.keys()
     if not missing:
         return
-    checked = close_review.read(db, day)
+    checked = inputs.review(day, db) if inputs else close_review.read(db, day)
     candidates = missing & checked.get("nasdaqDisputes", {}).keys() & checked.get("conflicts", {}).keys()
     unique = preview_precision._unique(prior, missing) & preview_precision._unique(snapshot.issues, missing)
     prices = {}
@@ -219,7 +217,8 @@ def _supplement_prior(db, snapshot, day, prior, keys, refs, cutoff, *, observati
             refs[key] = bar
 
 
-def collect(snapshot, days, packet, today, prior, status, review, book, batch, now, *, supplements=True):
+def collect(snapshot, days, packet, today, prior, status, review, book, batch, now, *, supplements=True,
+            inputs=None):
     """Return only display evidence for two real post-publication sessions."""
     if len(days) < 3 or not book or not book.through:
         return {}
@@ -240,17 +239,18 @@ def collect(snapshot, days, packet, today, prior, status, review, book, batch, n
         if not keys:
             return {}
         root = market_cap._root(snapshot)
-        refs = preview_trail._references(snapshot, anchor, prior, keys)
+        inputs = inputs or preview_trail.Inputs(snapshot)
+        refs = preview_trail._references(snapshot, anchor, prior, keys, inputs)
         previous_prices, current_prices = {}, {}
         with store.connect(snapshot.dbfile) as db:
             db.execute("BEGIN")
             if supplements:
                 _supplement_prior(db, snapshot, anchor, prior, keys, refs, review["checked"],
-                                  observations=previous_prices)
+                                  observations=previous_prices, inputs=inputs)
             dated, checked, veto = preview_trail._edition(
                 db, snapshot, root, anchor, review["checked"], price_only=True, market=refs,
-                directory=(anchor, prior))
-            prints = preview_trail._quotes(db, snapshot, root, anchor, veto)
+                directory=(anchor, prior), inputs=inputs)
+            prints = preview_trail._quotes(db, snapshot, root, anchor, veto, inputs=inputs)
             keys.difference_update(veto)
             for when, directory in ((anchor, dated), (day, snapshot.issues)):
                 keys.difference_update(session_evidence.confirmed(db, when, directory, strict=True))
@@ -261,21 +261,21 @@ def collect(snapshot, days, packet, today, prior, status, review, book, batch, n
                 SELECT seq,ticker,day,open,high,low,close,volume,source FROM {table}
                 WHERE day=? AND seq>? AND seq<=?""", (anchor, packet["baseVersion"], snapshot.version))
                     if r[1] in keys}
-            old_records = _records(db, root, anchor, checked, keys)
-            records = _records(db, root, day, review, keys)
-            current_refs = preview_trail._references(snapshot, day, snapshot.issues, keys)
+            old_records = _records(db, root, anchor, checked, keys, inputs)
+            records = _records(db, root, day, review, keys, inputs)
+            current_refs = preview_trail._references(snapshot, day, snapshot.issues, keys, inputs)
             if supplements:
                 missing = preview_precision._unique(snapshot.issues, keys - current_refs.keys())
                 preview_precision._add_missing(db, snapshot.dbfile.parent / "incoming", day, missing, {},
                                                review["checked"], observations=current_prices)
         # A rotating cache may already contain today's book. A missing older
         # batch cannot replace a signed dispute or establish yesterday's close.
-        earlier = preview_nasdaq.read_batch(snapshot, anchor, days[-3])
+        earlier = preview_nasdaq.read_batch(snapshot, anchor, days[-3], inputs=inputs)
         conflicts = close_review.conflicts(checked, book=dated)
         paired, original = ({}, None)
         if supplements and keys - bars.keys():
             paired, original = _previous_prints(snapshot, root, days, keys - bars.keys(), dated, checked,
-                                                old_records, prints, refs, now)
+                                                old_records, prints, refs, now, inputs)
     except (*_INVALID, sqlite3.Error) as exc:
         logging.getLogger("daily").warning("独立收盘比较依据不可用，保留单日价格 (%s)", type(exc).__name__)
         return {}

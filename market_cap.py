@@ -463,7 +463,7 @@ def revision(snapshot, *, allow_cached=False):
     return current
 
 
-def _source_record(folder, day, *, raw=None):
+def _source_record(folder, day, *, raw=None, publication=None):
     try:
         batch = json.loads(raw) if raw is not None else screen_data.read_json(folder / "source.json", {})
         if batch.get("day") != day:
@@ -477,7 +477,8 @@ def _source_record(folder, day, *, raw=None):
         # Older caches did not mark a batch verified. Only reuse one if a
         # validated publication exists for the very same response.
         if "verified" not in batch:
-            prior = screen_data.read_json(folder / f"{day}.json", {})
+            prior = (json.loads(publication) if publication is not None
+                     else screen_data.read_json(folder / f"{day}.json", {}))
             if prior.get("sourceSHA256") != batch["sha256"]:
                 return None
         elif batch["verified"] is not True:
@@ -492,11 +493,13 @@ def _stored_batch(folder, day, *, raw=None):
     return record[0] if record else None
 
 
-def _prior_original(folder):
-    path = folder / "prior-closing.json"
-    if not path.is_file():
-        return {}
-    record = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+def _prior_original(folder, *, raw=None):
+    if raw is None:
+        path = folder / "prior-closing.json"
+        if not path.is_file():
+            return {}
+        raw = path.read_bytes()
+    record = json.loads(raw, object_pairs_hook=unique_fields)
     digest = record.pop("digest")
     if close_review.evidence_digest(record) != digest:
         raise ValueError("上一交易日收盘原件摘要不符")
@@ -609,9 +612,14 @@ def _save_source(snapshot, batch, validated):
     _write_close_source(path, batch)
 
 
+class _ClosingPrices(dict):
+    """Carry the verified capture time without adding a symbol or changing JSON."""
+    captured: float | None = None
+
+
 def _listed_closes(payload, day, directory, *, exact=False):
     _, rows = _feed(payload, day, exact=exact)
-    prices = {}
+    prices = _ClosingPrices()
     for symbol, row in rows.items():
         key = "s:" + symbol
         name = directory.get(key, {}).get("name")
@@ -630,21 +638,25 @@ def _listed_closes(payload, day, directory, *, exact=False):
     return prices
 
 
-def cached_closes(folder, day, directory, *, raw=None, strict=False):
+def cached_closes(folder, day, directory, *, raw=None, publication=None, strict=False):
     """Read corroborating close and volume from an already validated Nasdaq response."""
     try:
-        payload = _stored_batch(folder, day, raw=raw)
-        if payload is None:
+        record = _source_record(folder, day, raw=raw, publication=publication)
+        if record is None:
             # A later session normally replaces this file. A broken original
             # for the requested session must not erase a potential objection.
             if strict and raw and json.loads(raw)["day"] == day:
                 raise ValueError("原始收盘批次核验失败")
-            return {}
-        return _listed_closes(payload, day, directory)
+            return _ClosingPrices()
+        payload, captured = record
+        prices = _listed_closes(payload, day, directory)
+        if prices:
+            prices.captured = datetime.fromisoformat(captured).timestamp()
+        return prices
     except (KeyError, ValueError, TypeError, AttributeError, OSError):
         if strict:
             raise
-        return {}
+        return _ClosingPrices()
 
 
 def screen_closes(snapshot, day):
@@ -659,13 +671,18 @@ def screen_closes(snapshot, day):
     path = cache_path(snapshot, day)
     try:
         raw = path.with_name("source.json").read_bytes()
-        # The dated publication is evidence for batches predating 'verified'.
+        # Old batches rely on the dated publication. Hash and verify the very
+        # same bytes, even when the file is replaced between the two steps.
+        try:
+            publication = path.read_bytes()
+        except FileNotFoundError:
+            publication = b"{}"
         token = (day, getattr(snapshot, "issue_stamp", 0), hashlib.sha256(raw).digest(),
-                 _json_hash(path))
+                 hashlib.sha256(publication).digest())
     except OSError:
         return {}
     prior = getattr(snapshot, "_screen_closes", None)
-    if prior and prior[0] == token:
+    if prior and prior[0] == token and isinstance(prior[1], _ClosingPrices):
         return prior[1]
     directory = {}
     items = getattr(snapshot, "items", {})
@@ -679,7 +696,7 @@ def screen_closes(snapshot, day):
         name = getattr(issue, "name", None) or (item or {}).get("name")
         if name:
             directory[key] = {"name": name}
-    matches = cached_closes(path.parent, day, directory, raw=raw)
+    matches = cached_closes(path.parent, day, directory, raw=raw, publication=publication)
     snapshot._screen_closes = token, matches
     return matches
 
@@ -983,18 +1000,10 @@ def screen_data_source(snapshot, day, *, live=False):
         return {}, None, None
 
 
-def screen_batch(snapshot, day, *, live=False):
-    return screen_data_source(snapshot, day, live=live)[:2]
-
-
 def cap_basis(meta):
     if meta.get("capSource") == "Tencent":
         return "腾讯美股收盘"
     return "Nasdaq 标注" if meta["capAsOf"] else "收盘价量匹配"
-
-
-def screen_caps(snapshot, day):
-    return screen_batch(snapshot, day)[0]
 
 
 def previous_logo_ids(snapshot, day, minimum):

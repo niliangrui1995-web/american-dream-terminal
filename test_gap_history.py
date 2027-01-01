@@ -4,15 +4,14 @@ import unittest
 
 import close_review
 import daily_store as store
+from test_support import start_case
 import test_historical_daily as historical
 from test_updates import NEXT, make_bar
 
 
 class GapHistory(unittest.TestCase):
     def setUp(self):
-        self.case = case = historical.HistoricalDaily()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
+        self.case = case = start_case(self, historical.HistoricalDaily())
         self.f = f = case.f
         # No successful day response yet. Only the bound closing print and
         # the absence of a full quote are known.

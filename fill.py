@@ -4,15 +4,7 @@ import csv, json, time, requests, duckdb
 from universe import REPORT, TMP
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from urllib.parse import quote
-
-
-def code(t):
-    if t == "NE.A":
-        return "NE.WSA"
-    if t.endswith(".W"):
-        return t[:-2] + ".WS"
-    return t.replace("$", ".PR")
+from market_symbols import history_symbol, history_url
 
 
 def main():
@@ -40,8 +32,8 @@ def main():
             t = row["symbol"]
             if t in completed:
                 continue
-            vendor = code(t)
-            url = f"https://getmarkethistory.com/api/v1/bars/stocks/us/{quote(vendor)}/1d"
+            vendor = history_symbol(t, legacy_preview=True)
+            url = history_url(vendor)
             time.sleep(2.1)
             try:
                 r = session.get(url, timeout=(8, 20))

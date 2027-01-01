@@ -7,6 +7,7 @@ import close_review
 import cloud_once as once
 import preview_source
 from screen_data import save_json
+from test_support import start_case
 import test_continuous_preview as continuous
 from test_market_cap import feed, quote
 import test_preview_rebuild as rebuild
@@ -20,9 +21,7 @@ K = "s:AAPL"
 
 class SourceComparisons(unittest.TestCase):
     def setUp(self):
-        self.edge = f = rebuild.PreviewRebuild()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.edge = f = start_case(self, rebuild.PreviewRebuild())
         self.sid = f.f.first[K].sid
         self.home = f.f.home
         self.raw = [self.sid, FIRST, 12, DAY, 14]
@@ -218,9 +217,7 @@ class SourceComparisons(unittest.TestCase):
 
 class RollingSource(unittest.TestCase):
     def test_roll_uses_immediate_prior_and_preserves_every_existing_field(self):
-        edge = continuous.ContinuousPreview()
-        self.addCleanup(edge.doCleanups)
-        edge.setUp()
+        edge = start_case(self, continuous.ContinuousPreview())
         f = edge.f
         f.screen.mkdir(exist_ok=True)
         save_events(f.screen, cash=[("AAPL", trail.MIDDLE, .1)], end=trail.BASE)

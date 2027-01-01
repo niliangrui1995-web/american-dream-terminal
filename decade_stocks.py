@@ -14,6 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 import csv
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
+import hashlib
+import io
 import json
 from math import isfinite, prod
 from pathlib import Path
@@ -411,23 +413,43 @@ def zero_checks(db, folder, splits):
     output(db, "SELECT * FROM zero_review ORDER BY symbol,start_day", folder / "zero_review.csv")
 
 
-def sina_bar(path, day):
+def _verified_response(path, digest, error):
+    """Parse only the same response bytes whose digest the manifest pins."""
+    body = path.read_bytes()
+    if hashlib.sha256(body).hexdigest() != digest:
+        raise ValueError(error)
+    return body
+
+
+def _sina_bar(body, day):
     """Read a single date from Sina's unadjusted JSON array without executing JSONP."""
-    data = json.loads(path.read_text(encoding="utf-8").split("usdaily=(", 1)[1].split(");", 1)[0])
+    data = json.loads(body.decode("utf-8").split("usdaily=(", 1)[1].split(");", 1)[0])
     quotes = [tuple(float(q[k]) for k in ("o", "h", "l", "c", "v")) for q in data if q["d"] == day]
     if len(quotes) != 1:
         raise ValueError("Missing or duplicate secondary historical quote")
     return quotes[0]
 
 
-def read_gap_manifest(path, listed, *, reviewed_aliases=False):
-    """Read only reviewed observations from pinned, local, unadjusted day payloads."""
+class _ReviewManifest:
+    """Pin each short review CSV together with the location of its evidence."""
+
+    def __init__(self, path):
+        self.parent = path.parent.resolve()
+        self.body = path.read_bytes()
+
+    def digest(self):
+        return hashlib.sha256(self.body).hexdigest()
+
+
+def _checked_rows(path, listed, *, reviewed_aliases=False):
+    """Keep a validated observation and its review fields from the same CSV record."""
     suffix = {"Q": "OQ", "N": "N", "A": "AM", "F": "AM"}
     # The May 2021 source used the two companies' exchange tickers at that time.
     aliases = {("SHEL", "2021-05-05"): "RDS.A", ("WLY", "2021-05-05"): "JW.A"}
-    folder = path.parent.resolve()
+    manifest = path if isinstance(path, _ReviewManifest) else _ReviewManifest(path)
+    folder = manifest.parent
     cache = {}
-    with path.open(encoding="utf-8-sig", newline="") as f:
+    with io.StringIO(manifest.body.decode("utf-8-sig"), newline="") as f:
         for row in csv.DictReader(f):
             symbol, day, source = row["symbol"], row["date_et"], row["source"]
             ticker, digest, response = row["ticker"], row["sha256"], row["path"]
@@ -435,13 +457,14 @@ def read_gap_manifest(path, listed, *, reviewed_aliases=False):
             if not payload.is_relative_to(folder):
                 raise ValueError("A gap response must be stored with its manifest")
             if reviewed_aliases and source == "sina" and row["alias"] == symbol:
-                if ticker != symbol or payload.name != symbol + "_sina.txt" or sha256(payload) != digest:
+                if ticker != symbol or payload.name != symbol + "_sina.txt":
                     raise ValueError("Unverified full-history quote")
-                prices = sina_bar(payload, day)
+                body = _verified_response(payload, digest, "Unverified full-history quote")
+                prices = _sina_bar(body, day)
                 if prices != tuple(float(row[k]) for k in ("open", "high", "low", "close", "volume")):
                     raise ValueError("Full-history quote does not match the manifest")
                 yield (symbol, date.fromisoformat(day), *prices, source, ticker, response, digest,
-                       row["url"], row["note"])
+                       row["url"], row["note"]), row
                 continue
             if reviewed_aliases:
                 # Preferred shares may have moved from Nasdaq to NYSE. Do
@@ -455,7 +478,8 @@ def read_gap_manifest(path, listed, *, reviewed_aliases=False):
             if payload.suffix != ".json":
                 raise ValueError("A gap response must be stored with its manifest")
             if payload not in cache:
-                cache[payload] = sha256(payload), json.loads(payload.read_bytes())
+                content = payload.read_bytes()
+                cache[payload] = hashlib.sha256(content).hexdigest(), json.loads(content)
             actual, raw = cache[payload]
             if digest != actual or raw.get("code") != 0:
                 raise ValueError(f"Unverified quote response for {ticker}")
@@ -468,7 +492,13 @@ def read_gap_manifest(path, listed, *, reviewed_aliases=False):
             if prices != tuple(float(row[k]) for k in ("open", "high", "low", "close", "volume")):
                 raise ValueError(f"Gap manifest disagrees with payload for {ticker} {day}")
             yield (symbol, date.fromisoformat(day), *prices, source, ticker, response, digest,
-                   row["url"], row["note"])
+                   row["url"], row["note"]), row
+
+
+def read_gap_manifest(path, listed, *, reviewed_aliases=False):
+    """Yield just the bar columns expected by the additions table."""
+    for bar, _ in _checked_rows(path, listed, reviewed_aliases=reviewed_aliases):
+        yield bar
 
 
 def gap_checks(db, folder, fills):
@@ -516,9 +546,7 @@ def revise_early_history(db, folder, corrections):
     if corrections is not None:
         listings = dict(db.execute("SELECT symbol,exchange_code FROM listed").fetchall())
         root = corrections.parent.resolve()
-        with corrections.open(encoding="utf-8-sig", newline="") as f:
-            meta = list(csv.DictReader(f))
-        for bar, details in zip(read_gap_manifest(corrections, listings), meta, strict=True):
+        for bar, details in _checked_rows(corrections, listings):
             symbol, day = bar[:2]
             # The quote is always raw in the manifest. Only BCTX uses an existing
             # 10x vendor price basis here, independent of its separate 1:15 action.
@@ -529,10 +557,11 @@ def revise_early_history(db, folder, corrections):
             else:
                 raise ValueError(f"Unsupported historical replacement {symbol} {day}")
             second_path = (root / details["second_path"]).resolve()
-            if (not second_path.is_relative_to(root) or second_path.name != prior + "_sina.txt"
-                    or sha256(second_path) != details["second_sha256"]):
+            if not second_path.is_relative_to(root) or second_path.name != prior + "_sina.txt":
                 raise ValueError("Invalid secondary source for historical correction")
-            if sina_bar(second_path, day.isoformat()) != bar[2:7]:
+            body = _verified_response(second_path, details["second_sha256"],
+                                      "Invalid secondary source for historical correction")
+            if _sina_bar(body, day.isoformat()) != bar[2:7]:
                 raise ValueError("Historical sources disagree on OHLCV")
             old = [float(details["old_" + k]) for k in ("open", "high", "low", "close", "volume")]
             db.execute("INSERT INTO checked_bars VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -582,10 +611,7 @@ def revise_aliases(db, folder, manifest):
         url VARCHAR, note VARCHAR, alias VARCHAR, old_close DOUBLE, basis DOUBLE,
         PRIMARY KEY(symbol,date_et))""")
     if manifest is not None:
-        with manifest.open(encoding="utf-8-sig", newline="") as f:
-            meta = list(csv.DictReader(f))
-        quotes = read_gap_manifest(manifest, {}, reviewed_aliases=True)
-        for bar, details in zip(quotes, meta, strict=True):
+        for bar, details in _checked_rows(manifest, {}, reviewed_aliases=True):
             prefix = ("https://stock.finance.sina.com.cn/usstock/" if details["source"] == "sina"
                       else "https://www.sec.gov/Archives/")
             if not details["url"].startswith(prefix) or not details["note"].strip():
@@ -649,9 +675,9 @@ def revise_aliases(db, folder, manifest):
                  ORDER BY h.symbol,h.date_et""", folder / "superseded_alias_bars.parquet")
 
 
-def stockanalysis_bar(path, symbol, day):
+def _stockanalysis_bar(body, symbol, day):
     """Read unadjusted quotes from a saved public history table, without executing scripts."""
-    html = path.read_text(encoding="utf-8")
+    html = body.decode("utf-8")
     title = re.search(r"<title>([^<]*)</title>", html)
     # The optional adjusted-close column is deliberately ignored.
     headers = re.split(r'cols:\["t","o","h","l","c",(?:"a",)?"v"\],v:', html)
@@ -665,9 +691,9 @@ def stockanalysis_bar(path, symbol, day):
     return tuple(float(rows[0][i]) for i in (1, 2, 3, 4, -1))
 
 
-def nasdaq_bar(path, symbol, day):
+def _nasdaq_bar(body, symbol, day):
     """Parse a dated Nasdaq historical quote, including the exact share-class code."""
-    reply = json.loads(path.read_bytes())
+    reply = json.loads(body)
     data = reply["data"]
     if (reply["status"]["rCode"] != 200 or not data
             or data["symbol"] not in (symbol, symbol.replace(".", "/"))):
@@ -691,25 +717,24 @@ def revise_partials(db, folder, manifest):
     if manifest is not None:
         listings = dict(db.execute("SELECT symbol,exchange_code FROM listed").fetchall())
         root = manifest.parent.resolve()
-        with manifest.open(encoding="utf-8-sig", newline="") as f:
-            meta = list(csv.DictReader(f))
-        for bar, details in zip(read_gap_manifest(manifest, listings), meta, strict=True):
+        for bar, details in _checked_rows(manifest, listings):
             symbol, day = bar[:2]
             other = (root / details["second_path"]).resolve()
-            if (bar[7] != "tencent" or not other.is_relative_to(root)
-                    or sha256(other) != details["second_sha256"] or not bar[-1].strip()):
+            if bar[7] != "tencent" or not other.is_relative_to(root) or not bar[-1].strip():
                 raise ValueError("Unverified secondary source for incomplete bar")
+            body = _verified_response(other, details["second_sha256"],
+                                      "Unverified secondary source for incomplete bar")
             url = details["second_url"]
             if (other.name == symbol + "_stockanalysis.html"
                     and url == f"https://stockanalysis.com/stocks/{symbol.lower()}/history/"):
-                secondary, quote = "stockanalysis", stockanalysis_bar(other, symbol, day)
+                secondary, quote = "stockanalysis", _stockanalysis_bar(body, symbol, day)
             elif (other.name == symbol + "_sina.txt" and url ==
                   "https://stock.finance.sina.com.cn/usstock/api/jsonp.php/var%20usdaily=/"
                   f"US_MinKService.getDailyK?symbol={symbol}"):
-                secondary, quote = "sina", sina_bar(other, day.isoformat())
+                secondary, quote = "sina", _sina_bar(body, day.isoformat())
             elif (other.name.startswith(symbol + "_") and other.name.endswith("_nasdaq_history.json")
                     and url.startswith(f"https://api.nasdaq.com/api/quote/{symbol}/historical?")):
-                secondary, quote = "nasdaq", nasdaq_bar(other, symbol, day)
+                secondary, quote = "nasdaq", _nasdaq_bar(body, symbol, day)
             else:
                 raise ValueError("Unverified secondary source for incomplete bar")
             # Tencent reports cents above $1 and mills below. Keep the finer quote
@@ -928,20 +953,21 @@ def build_snapshot(baseline, folder, *, download=False, holds=None, fills=None, 
         prices = normalize(db, ayush, paths["backup.parquet"], folder)
         source_checks(db, prices, folder)
         candidate(db, folder)
-        dest = release(db, folder, holds, paths["stock_split_events.parquet"], fills, corrections, aliases, partials)
+        # Use the original bytes for validation.json even if the caller replaces a
+        # manifest while the resulting historical snapshot is being verified.
+        reviews = {key: _ReviewManifest(path) for key, path in (
+            ("fills", fills), ("corrections", corrections), ("aliases", aliases), ("partials", partials)
+        ) if path is not None}
+        dest = release(db, folder, holds, paths["stock_split_events.parquet"], **reviews)
         summary = verify(db)
     summary["sha256"] = sha256(dest)
     summary["catalog_sha256"] = sha256(folder / "stocks.csv")
     summary["baseline_sha256"] = sha256(baseline)
     summary["source_sha256"] = {name: spec[2] for name, spec in manifests.items()}
-    if fills is not None:
-        summary["source_sha256"]["gap_manifest"] = sha256(fills)
-    if corrections is not None:
-        summary["source_sha256"]["correction_manifest"] = sha256(corrections)
-    if aliases is not None:
-        summary["source_sha256"]["alias_manifest"] = sha256(aliases)
-    if partials is not None:
-        summary["source_sha256"]["partial_manifest"] = sha256(partials)
+    for key, label in (("fills", "gap"), ("corrections", "correction"), ("aliases", "alias"),
+                       ("partials", "partial")):
+        if key in reviews:
+            summary["source_sha256"][label + "_manifest"] = reviews[key].digest()
     (folder / "validation.json").write_text(
         json.dumps(summary, indent=2, default=str, ensure_ascii=False), encoding="utf-8"
     )

@@ -1460,12 +1460,7 @@ function frame(fields) {
   return Buffer.concat([count,header,...data]);
 }
 
-test("a one-day close preview is private, immutable against the base, expires and retires atomically",async t=>{
-  const app=setup(t), day="2026-12-28", base="2026-12-24";
-  const due=Date.parse(day+"T21:30:00Z")/1000, tomorrow=due+86400;
-  let clock=due+7200;
-  t.mock.method(Date,"now",()=>clock*1000);
-  const cookie=await signIn(app), read=path=>app.get(path,{cookie});
+function seedPreview(app,base,count,schedule) {
   const active={}, quote=gzipSync('{"version":1}');
   const seed=(slot,keys,n=0)=>{
     const bytes=frame(keys), off=4+bytes.readUInt32BE(0);
@@ -1476,13 +1471,29 @@ test("a one-day close preview is private, immutable against the base, expires an
   seed("site",{"index.html":quote});
   seed("api",{instruments:quote,screen:quote});
   for(let i=0;i<256;i++)seed("h"+i,{});
-  for(let i=0;i<16;i++)seed("d"+i,{},i===0?2:0);
-  const info={asof:base,count:2,version:1,source:"a".repeat(40),layout:2,hasCaps:true,
+  for(let i=0;i<16;i++)seed("d"+i,{},i===0?count:0);
+  const info={asof:base,count,version:1,source:"a".repeat(40),layout:2,hasCaps:true,
     basis:"b",identity:"i",ledgerThrough:base,
-    update:{day:base,version:1,basisRevision:"b",identityRevision:"i",deadlines:[[day,due],["2026-12-29",tomorrow]]},
+    update:{day:base,version:1,basisRevision:"b",identityRevision:"i",...schedule},
     screen:{day:base,version:1,reportVersion:1,generated:1,ready:true,preliminary:false,step:4}};
-  let revision=crypto.randomUUID();
-  assert.equal(app.store.publish({revision,previous:"",info,active}),200);
+  let revision="";
+  function publish(data,slots){
+    const next=crypto.randomUUID(), code=app.store.publish({revision:next,previous:revision,info:data,active:slots});
+    if(code===200)revision=next;
+    return code;
+  }
+  assert.equal(publish(info,active),200);
+  return {active,quote,info,publish,get revision(){return revision}};
+}
+
+test("a one-day close preview is private, immutable against the base, expires and retires atomically",async t=>{
+  const app=setup(t), day="2026-12-28", base="2026-12-24";
+  const due=Date.parse(day+"T21:30:00Z")/1000, tomorrow=due+86400;
+  let clock=due+7200;
+  t.mock.method(Date,"now",()=>clock*1000);
+  const cookie=await signIn(app), read=path=>app.get(path,{cookie});
+  const seed=seedPreview(app,base,2,{deadlines:[[day,due],["2026-12-29",tomorrow]]});
+  const {active,quote,info,publish}=seed;
   const path="/api/close-preview";
   assert.equal((await read(path)).status,404);
   const post=async (fields)=>{
@@ -1499,11 +1510,6 @@ test("a one-day close preview is private, immutable against the base, expires an
     stages:[0,5400,30600,57600].map(d=>({name:"test",at:due+d})),checked:clock,
     version:3,stocks:1,indices:1,digest};
   const preview={...info,source:"b".repeat(40),closing}, blocks={...active,closing:digest};
-  function publish(data,slots){
-    const next=crypto.randomUUID(), code=app.store.publish({revision:next,previous:revision,info:data,active:slots});
-    if(code===200)revision=next;
-    return code;
-  }
   assert.equal(publish(preview,active),409);
   assert.equal(publish(info,blocks),409);
   assert.equal(publish(preview,{...blocks,api:sha("wrong")}),409);
@@ -1523,7 +1529,7 @@ test("a one-day close preview is private, immutable against the base, expires an
   assert.equal(catalog.headers.get("X-Dream-Preview"),day);
   assert.deepEqual(Buffer.from(await catalog.arrayBuffer()),quote);
   const bars=await read(path);
-  assert.equal(bars.headers.get("X-Dream-Revision"),revision);
+  assert.equal(bars.headers.get("X-Dream-Revision"),seed.revision);
   assert.deepEqual(Buffer.from(await bars.arrayBuffer()),payload);
   const update=await (await read("/api/update/status")).json();
   assert.equal(update.preview.day,day);
@@ -1548,28 +1554,7 @@ test("successive unadjusted closes require the full published calendar and never
   let now=deadlines[0][1]+57600;
   t.mock.method(Date,"now",()=>now*1000);
   const cookie=await signIn(app), read=path=>app.get(path,{cookie});
-  const active={},data=gzipSync('{"version":1}');
-  const seed=(slot,fields,entries=0)=>{
-    const bytes=frame(fields),off=4+bytes.readUInt32BE(0);
-    active[slot]=sha(bytes);
-    app.db.prepare("INSERT INTO blocks VALUES(?,?,?,?,?,?)").run(slot,active[slot],
-      slot.startsWith("d")?"{}":"",entries,bytes.toString("utf8",4,off),bytes.subarray(off));
-  };
-  seed("site",{"index.html":data});seed("api",{instruments:data,screen:data});
-  for(let i=0;i<256;i++)seed("h"+i,{});
-  for(let i=0;i<16;i++)seed("d"+i,{},Number(i===0));
-  const info={asof:base,count:1,version:1,source:"a".repeat(40),layout:2,hasCaps:true,
-    basis:"b",identity:"i",ledgerThrough:base,
-    update:{day:base,version:1,basisRevision:"b",identityRevision:"i",deadlines,next:deadlines[0][1]},
-    screen:{day:base,version:1,reportVersion:1,generated:1,ready:true,preliminary:false,step:4}};
-  let previous="";
-  function publish(value,blocks){
-    const revision=crypto.randomUUID();
-    const status=app.store.publish({previous,revision,active:blocks,info:value});
-    if(status===200)previous=revision;
-    return status;
-  }
-  assert.equal(publish(info,active),200);
+  const {active,info,publish}=seedPreview(app,base,1,{deadlines,next:deadlines[0][1]});
   const close=async (i,step)=>{
     const [day,due]=deadlines[i],trail=days.slice(0,i);
     const packet={day,baseDay:base,rows:{"s:ABC":["id",base,i+1,10+i,11+i,11+i,11+i,11+i,9,"tencent"]}};
@@ -1621,6 +1606,25 @@ test("successive unadjusted closes require the full published calendar and never
   assert.equal(app.store.state().inventory.some(x=>x.slot==="closing"),false);
 });
 
+async function repairActive(app,slot,alternate,retry) {
+  const {active,revision}=app.store.state(), sum=active[slot];
+  const {idx,body}=app.db.prepare("SELECT idx,body FROM blocks WHERE slot=? AND digest=?").get(slot,sum);
+  const original=frame(Object.fromEntries(Object.entries(JSON.parse(idx))
+    .map(([key,[pos,n]])=>[key,body.subarray(pos,pos+n)])));
+  assert.equal(sha(original),sum);
+  const put=async bytes=>assert.equal((await app.bridge("block",bytes,{"X-Block":slot,"X-Digest":sha(bytes)})).status,200);
+  await put(alternate);
+  app.db.prepare("DELETE FROM blocks WHERE slot=? AND digest=?").run(slot,sum);
+  assert.equal((await retry()).status,422);
+  await put(original);
+  await put(original);
+  const state=app.store.state();
+  assert.equal(state.revision,revision);
+  assert.deepEqual(state.active,active);
+  assert.deepEqual(state.inventory.filter(r=>r.slot===slot).map(r=>r.digest).sort(),[sha(alternate),sum].sort());
+  assert.equal((await retry()).status,200);
+}
+
 test("publication verifies complete slots and version, allows only signed-in reads and keeps history before new rows",async t=>{
   const app=setup(t), {get,bridge}=app;
   const active={};
@@ -1668,6 +1672,7 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal((await publish({info:{...info,screen:{...info.screen,generated:2}}})).status,409);
   assert.deepEqual(app.store.state().info,info);
   assert.deepEqual(app.store.state().active,active);
+  await repairActive(app,"d"+bucket("s:SPCX",16),frame({"@parts":Buffer.from("{}")}),publish);
   assert.equal((await publish({revision:crypto.randomUUID()})).status,409);
   assert.equal((await publish({previous:change.revision,revision:crypto.randomUUID(),
     info:{...info,hasCaps:false}})).status,409);
@@ -1847,6 +1852,8 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal(ledger.headers.get("X-Dream-Revision"),revision);
   assert.deepEqual(await ledger.json(),{id:target,securityId:"current-"+target,version:8,through:asof,
     revision:info.basis,identityRevision:info.identity,events:[],issues:[]});
+  await repairActive(app,"q20262-"+part,frame({[target]:gzipSync(JSON.stringify(today))}),()=>publish(migration));
+  assert.deepEqual((await (await read("/api/bars?id=s:SPCX")).json()).rows,[row,last,today]);
   assert.equal((await publish({previous:revision,revision:crypto.randomUUID(),info:{
     ...updated,screen:{...updated.screen,preliminary:true,step:3}}})).status,409);
   // Even a valid staged blob cannot replace the one pinned by this directory.

@@ -13,8 +13,8 @@ const getElementById = (id) => {
     setPointerCapture(){},setAttribute(k,v){this[k]=String(v)} });
   return parts.get(id);
 };
-const {Chart,groupSessions,periodKey,adjustedDaily,onlyClose,average,volume,volumeInWan} = vm.runInNewContext(
-  code + '\n({Chart:DailyChart,groupSessions,periodKey,adjustedDaily,onlyClose,average,volume,volumeInWan});', {
+const {Chart,groupSessions,periodKey,adjustedDaily,series,onlyClose,average,volume,volumeInWan} = vm.runInNewContext(
+  code + '\n({Chart:DailyChart,groupSessions,periodKey,adjustedDaily,series:window.quoteView.series,onlyClose,average,volume,volumeInWan});', {
   document: { getElementById, querySelectorAll: () => [], createElement:getElementById },
   window: { asof:'2026-02-01', devicePixelRatio:1.25, addEventListener:(k,fn)=>windowListeners[k]=fn }, icon: ()=>'',
   getComputedStyle: element => element.style,
@@ -234,13 +234,28 @@ test('split and cash events apply to earlier daily prices before weekly aggregat
   assert.equal(week[3],3.2);
   assert.equal(week[4],10);
   assert.equal(week[5],900);
-  const back=adjustedDaily(stock,ledger,'backward');
-  assert.equal(back[0][1],stock[0][1]);
-  assert.equal(back[2][4],25);
+  const back=series(stock,ledger,'backward');
+  assert.ok(Math.abs(back[0][1]-stock[0][1])<1e-12);
+  assert.ok(Math.abs(back[2][4]-25)<1e-12);
   assert.equal(back[1][5],rows[1][5]);
   assert.equal(stock[1][5],200);
   assert.equal(adjustedDaily(stock,ledger,'source'),stock);
   assert.equal(adjustedDaily(stock,{events:[]},'forward'),stock);
+});
+test('后复权以第一根可用成交为基准，连续拆合股和分红仍按原序列定位',()=>{
+  const ledger={events:[[1,.5,2,'split'],[2,2,.5,'split'],[3,.8,1,'cash']]};
+  const zero=stock.map((bar,i)=>i?bar:[...bar.slice(0,5),0,...bar.slice(6)]);
+  const full=series(stock,ledger,'backward');
+  const trimmed=series(stock,{...ledger,usableFrom:stock[1][0]},'backward');
+  const held=series(stock,{...ledger,blocked:[[stock[1][0],'核实中']]},'backward');
+  assert.equal(full[0][4],stock[0][4]);
+  assert.equal(trimmed[0][4],stock[1][4]);
+  assert.equal(trimmed[1][4],5);
+  assert.equal(trimmed[2][4],5.625);
+  assert.deepEqual(held,trimmed);
+  assert.deepEqual(series(zero,ledger,'backward').slice(1),trimmed);
+  assert.deepEqual(series(stock,ledger,'source'),stock);
+  assert.throws(()=>adjustedDaily(stock,ledger,'backward'),/前复权/);
 });
 test('invalid adjustment offsets and nonfinite factors cannot produce candles', () => {
   for(const args of [[0,1,1],[6,1,1],[1,Infinity,1],[2,-1,1],[1,1,0],[1.2,1,1]]){

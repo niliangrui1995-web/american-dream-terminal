@@ -1,6 +1,6 @@
 // Read-only regular-hours stream. The browser never gets a provider connection,
 // a publishing capability, or access to arbitrary symbols or upstream URLs.
-import { listed, loadBytes } from "./quote-feed.mjs";
+import { listed, loadBytes, valueCache } from "./quote-feed.mjs";
 import { readAuthJson } from "./google.mjs";
 
 const streamURL="https://streamer.finance.yahoo.com/?version=2";
@@ -132,22 +132,15 @@ export function chartTrade(id,doc,hours,at=now()) {
 
 // Public market fields only. Bound the cache and scope it to a publication and
 // instrument identity. An illiquid ticker must retain the original trade time.
-const snapshots=new Map();
-async function snapshot([id,sid],catalog) {
+const snapshots=valueCache(128);
+function snapshot([id,sid],catalog) {
   const key=JSON.stringify([catalog.revision,catalog.hours[0],id,sid]);
-  const last=snapshots.get(key);
-  if (last?.expires>Date.now()) return last.value;
-  const url="https://query1.finance.yahoo.com/v8/finance/chart/"+encodeURIComponent(alias(id))+
-    "?interval=1d&range=1d&includePrePost=false";
-  let value=null;
-  try {
+  return snapshots(key,5000,18000,async()=>{
+    const url="https://query1.finance.yahoo.com/v8/finance/chart/"+encodeURIComponent(alias(id))+
+      "?interval=1d&range=1d&includePrePost=false";
     const data=await loadBytes(url,agent,65536,4100);
-    value=chartTrade(id,JSON.parse(utf8.decode(data)),catalog.hours);
-  } catch { /* A missing vendor quote cannot substitute another security. */ }
-  snapshots.delete(key);
-  if (snapshots.size>=128) snapshots.delete(snapshots.keys().next().value);
-  snapshots.set(key,{value,expires:Date.now()+(value?5000:18000)});
-  return value;
+    return chartTrade(id,JSON.parse(utf8.decode(data)),catalog.hours);
+  });
 }
 
 function packet({hours,items,revision,version}) {

@@ -15,6 +15,7 @@ from daily_update import remember
 from market_sessions import session_close
 from market_snapshot import Snapshot
 import screen_data
+from test_support import start_case
 import test_cta_review as cta
 import test_daily_recovery as recovery
 from test_market_cap import feed as nasdaq, quote
@@ -25,9 +26,7 @@ import volume_review
 
 class LatePrint(unittest.TestCase):
     def prepare(self, *, carried=False, status="mismatch"):
-        f = cta.CTAReview() if carried else recovery.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, cta.CTAReview() if carried else recovery.RecoveryTests())
         self.job, self.db = f.job, f.db
         if carried:
             f.prepare_carried()

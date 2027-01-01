@@ -1,5 +1,4 @@
 """Recheck a dated market file without changing the original comparison set."""
-from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime
 import json
@@ -89,28 +88,57 @@ def exact_closes(owner, day, keys, *, captured=None):
         return {}
 
 
+def _recovery_directory(plan, *, allow_skipped):
+    """A prior directory cannot certify a review, an expansion or a current session."""
+    owner, day = plan.owner, plan.day
+    edition, book = ids.directory(owner.path, day, exact=not allow_skipped)
+    if edition == day:
+        return book, True
+    if (not allow_skipped or not edition or not edition < day < owner.identity_day
+            or close_review.read(plan.db, day)):
+        return {}, False
+    return book, False
+
+
+def _same_issue(owner, day, key, book, *, exact):
+    old, current = book.get(key), owner.identities.get(key)
+    if not old or not current or not old.sid:
+        return False
+    return (old.sid == current.sid
+            and not ids.blocked(book, key, day) and not owner.blocked(key, day)
+            and (exact or old.exchange_code == current.exchange_code)
+            and ids.same_market(old, current, day))
+
+
+def primary_references(plan, client, eligible, latest, *, download):
+    """Only an unreviewed skipped session may use two matching dated editions."""
+    owner, day = plan.owner, plan.day
+    directory = None
+    if day < latest and owner.full_directory and day < owner.identity_day:
+        dotted = {k for k in eligible if "." in k or "$" in k}
+        if dotted:
+            directory, exact = _recovery_directory(plan, allow_skipped=True)
+            if not exact:
+                eligible = (eligible - dotted) | {
+                    k for k in dotted if _same_issue(owner, day, k, directory, exact=False)
+                }
+                # A conflicting spelling may not itself be eligible on this day.
+                directory = directory.keys() | owner.identities.keys()
+    return close_review.references(owner, client, day, eligible, download=download, directory=directory)
+
+
 def _admit(plan, candidates, *, extension=False):
     owner, day, db = plan.owner, plan.day, plan.db
-    edition, book = ids.directory(owner.path, day, exact=True)
-    if edition != day:
-        # Offline between two editions, with no prior closing review. Require the
-        # same security and venue on both sides, never backdate today's directory.
-        if extension or day >= owner.identity_day or close_review.read(db, day):
-            return {}
-        edition, book = ids.directory(owner.path, day)
-        if not edition or edition >= day:
-            return {}
+    book, exact = _recovery_directory(plan, allow_skipped=not extension)
+    if not book:
+        return {}
     denied = _excluded(plan, book)
-    aliases = Counter(k[2:].replace("$", ".") for k in book)
+    catalog = daily_sources.unique_market_keys(book, () if exact else owner.identities)
     rows = {}
     for row in candidates:
         k = row.ticker
-        old, current = book.get(k), owner.identities.get(k)
-        if (k in denied or k not in plan.missing or not old or not current or not old.sid
-                or ids.blocked(book, k, day) or owner.blocked(k, day)
-                or old.sid != current.sid or not ids.same_market(old, current, day)
-                or (edition != day and old.exchange_code != current.exchange_code)
-                or aliases[k[2:].replace("$", ".")] != 1 or k in cta_review.WI
+        if (k in denied or k not in plan.missing or k not in catalog or k in cta_review.WI
+                or not _same_issue(owner, day, k, book, exact=exact)
                 or row.day != day or row.source != "marketparquet" or not row.valid() or row.high > market_cap.MAX_USD
                 or not 0 < row.volume < 2**53 or int(row.volume) != row.volume):
             continue
@@ -120,7 +148,7 @@ def _admit(plan, candidates, *, extension=False):
     # This is also required on an ordinary cache hit. A retained contradiction
     # must not be deleted by appending an unchecked row after a rollover.
     checks = owner.past_checks(db, day, rows)
-    exact = exact_closes(owner, day, rows) if extension else {}
+    prices = exact_closes(owner, day, rows) if extension else {}
     receipt = close_review.read(db, day).get("cta", {})
     accepted = {}
     for k, (trade, ref) in checks.items():
@@ -131,7 +159,7 @@ def _admit(plan, candidates, *, extension=False):
             if book[k].exchange_code in cta_review.MARKETS:
                 if not cta_review.market_match(receipt, row, book[k]):
                     continue
-            elif not ref or tuple(ref) != exact.get(k):
+            elif not ref or tuple(ref) != prices.get(k):
                 continue
         accepted[k] = (row, list(ref) if ref else None)
     return accepted
@@ -284,7 +312,7 @@ def reserve(db, client, records):
     before = client.attempts
     try:
         yield
-    except (daily_sources.BatchDeferred, daily_sources.MarketCacheError, OSError) as exc:
+    except (daily_sources.BatchDeferred, daily_sources.MarketCacheError, daily_sources.MarketAliasError, OSError) as exc:
         # A sibling worker can receive Retry-After during request spacing.
         # Never erase the first attempt when rolling back a deferred second.
         if client.attempts == before:
@@ -296,7 +324,7 @@ def reserve(db, client, records):
                     else:
                         db.execute("DELETE FROM metadata WHERE name=? AND value=?", (name, value))
             if not isinstance(exc, daily_sources.BatchDeferred):
-                # The original could not be read or validated locally.
+                # Local preflight failed before contacting the provider.
                 raise daily_sources.BatchDeferred("MarketParquet") from exc
         raise
 
@@ -338,8 +366,7 @@ def historical_file(plan, client, latest, slot):
     dated, book = ids.directory(owner.path, day, exact=True)
     if dated != day or not book:
         return
-    aliases = Counter(k[2:].replace("$", ".") for k in book)
-    catalog = {k for k in book if aliases[k[2:].replace("$", ".")] == 1}
+    catalog = daily_sources.unique_market_keys(book)
     pending = (plan.missing & catalog & owner.universe["s"]) - _excluded(plan, book)
     targets = {k for k in pending.difference(review.get("empty", ()), cta_review.WI)
                if not ids.blocked(book, k, day) and not owner.blocked(k, day)
@@ -350,7 +377,7 @@ def historical_file(plan, client, latest, slot):
         return
     # A broken local file is not authority to replace it or charge a download.
     if cached:
-        refs = close_review.references(owner, client, day, catalog, download=False)
+        refs = close_review.references(owner, client, day, catalog, download=False, directory=book)
     else:
         attempts += 1
         record = json.dumps(dict(at=plan.stamp, attempt=attempts))

@@ -169,7 +169,7 @@ def _events(snapshot, key, days, packets, editions, book, notice, *, earlier=Fal
     return [list(event) for event in sorted(events)]
 
 
-def pending(snapshot, before, days, rows, trail, book=None, *, history=None):
+def pending(snapshot, before, days, rows, trail, book=None, *, history=None, inputs=None):
     """Return only dated, SID-bound actions beyond the frozen market's last bar."""
     if (len(days) < 2 or days[0] != before["asof"] or days[-1] != snapshot.asof
             or days[-1] != snapshot.directory_day or any(a >= b for a, b in zip(days, days[1:]))
@@ -191,7 +191,7 @@ def pending(snapshot, before, days, rows, trail, book=None, *, history=None):
         elif history:
             directory = history.editions.get(day, {})
         else:
-            dated, directory = ids.directory(snapshot.dbfile, day, exact=True)
+            dated, directory = inputs.directory(day) if inputs else ids.directory(snapshot.dbfile, day, exact=True)
             if dated != day:
                 return {}
             directory = _unique(directory, candidates)

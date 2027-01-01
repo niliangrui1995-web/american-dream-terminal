@@ -3,6 +3,7 @@ from copy import deepcopy
 from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import json
+import os
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -12,7 +13,11 @@ import duckdb
 import close_preview
 import close_review
 import cloud_once as once
+import preview_nasdaq
+import preview_trail
 from screen_data import save_json
+import security_master as ids
+from test_support import start_case
 import test_preview_nasdaq as nasdaq
 from test_preview_nasdaq import AWP, DAY, KEY, OTHER, PRIOR, tick
 from test_preview_rebuild import packet
@@ -22,9 +27,7 @@ from test_updates import utc
 
 class PriceMoves(unittest.TestCase):
     def pair(self, base=.235, close=.247, source="tencent_close"):
-        f = self.f = nasdaq.PreviewNasdaq()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = self.f = start_case(self, nasdaq.PreviewNasdaq())
         # Four real SQLite series, including a directly confirmed return and
         # a cent-rounded one whose volumes already meet the older, stricter rule.
         f.rows[KEY][3:] = [base, close, close, close, close, 2500, source]
@@ -245,6 +248,206 @@ class PriceMoves(unittest.TestCase):
         save_json(close_review.late_path(self.f.home, day), dict(
             day=day, entries=entries, digest=close_review.evidence_digest([day, entries])))
         return close_review.evidence_digest([day, KEY, entry])
+
+    def test_each_preview_reads_originals_once_but_rechecks_the_next_build(self):
+        self.pair()
+        for day, stamp, price, volume in ((PRIOR, 1798599600, .2345, 905), (DAY, 1798686000, .2465, 2491)):
+            proof = self.late(day, stamp - 1, c=[price, .34])
+            receipt = dict(securityId=self.sid, proof=proof, captured=stamp,
+                           quote=close_review.evidence_digest((price, volume)))
+            self.review(day, screenReceipts={KEY: receipt})
+        save_json(self.f.home / "closing_quotes" / (PRIOR + ".json"), {})
+        with (patch.object(ids, "directory", wraps=ids.directory) as directory,
+              patch.object(duckdb, "connect", wraps=duckdb.connect) as market,
+              patch.object(close_review, "read_late", wraps=close_review.read_late) as late,
+              patch.object(preview_trail, "loads", wraps=preview_trail.loads) as quotes):
+            packet = self.check(True)
+        self.assertEqual(set(packet["moves"]), {AWP})
+        self.assertEqual(set(packet["preciseMoves"]), {OTHER})
+        self.assertEqual((directory.call_count, market.call_count, late.call_count, quotes.call_count),
+                         (1, 2, 2, 1))
+        self.assertCountEqual([call.args[0].stem for call in late.call_args_list], [PRIOR, DAY])
+        self.late(PRIOR, 1798599601, c=[.2345, .34])
+        self.assertEqual(self.check(False)["rows"], packet["rows"])
+
+    def test_rotation_during_preview_restarts_with_one_consistent_edition(self):
+        self.pair()
+        self.late(PRIOR, 1798599500, v=[850, 1200])
+        read = close_review.read_late
+
+        def rotate(path, **kwargs):
+            saved = read(path, **kwargs)
+            if "v" in saved["entries"][KEY]:
+                self.late(PRIOR, 1798599601, c=[.2345, .34])
+            return saved
+
+        with patch.object(close_review, "read_late", side_effect=rotate) as reads:
+            packet = self.check(False)
+        self.assertEqual(reads.call_count, 2)
+        self.assertEqual(packet, self.read())
+
+    def test_restored_price_objection_cannot_be_parsed_as_a_volume_objection(self):
+        self.pair()
+        self.late(PRIOR, 1798599601, c=[.2345, .34])
+        read = close_review.read_late
+        replaced = []
+
+        def replace_during_parse(path, **kwargs):
+            if replaced:
+                return read(path, **kwargs)
+            replaced.append(path.stem)
+            original = path.read_bytes()
+            try:
+                self.late(PRIOR, 1798599600, v=[850, 1200])
+                return read(path, **kwargs)
+            finally:
+                path.write_bytes(original)
+
+        with patch.object(close_review, "read_late", side_effect=replace_during_parse):
+            packet = self.check(False)
+        self.assertEqual(replaced, [PRIOR])
+        self.assertEqual(packet, self.read())
+
+    def test_retry_after_a_failed_parse_cannot_mix_two_editions(self):
+        self.pair()
+        self.late(PRIOR, 1798599601, c=[.2345, .34])
+        inputs = preview_trail.Inputs(self.f.snap, self.f.db)
+        path = close_review.late_path(self.f.home, PRIOR)
+        original = path.read_bytes()
+        with (patch.object(close_review, "read_late", side_effect=OSError("busy")),
+              self.assertRaises(OSError)):
+            inputs.late(self.f.home, PRIOR, {})
+        self.late(PRIOR, 1798599600, v=[850, 1200])
+        self.assertIn("v", inputs.late(self.f.home, PRIOR, {})[KEY])
+        path.write_bytes(original)
+        self.assertFalse(inputs.stable(self.f.db))
+
+    def test_rotating_live_or_new_pending_nasdaq_batch_restarts_preview(self):
+        self.pair()
+        read = preview_nasdaq.read_batch
+
+        def scenario(pending):
+            self.publish()
+            self.f.path.with_name("pending-volume.json").unlink(missing_ok=True)
+            self.check(True)
+            seen = []
+
+            def rotate(*args, **kwargs):
+                batch = read(*args, **kwargs)
+                if not seen:
+                    self.publish(pending=pending, lastsale="$0.2466")
+                seen.append(batch)
+                return batch
+
+            with self.subTest(pending=pending):
+                with patch.object(preview_nasdaq, "read_batch", side_effect=rotate):
+                    packet = self.check(False)
+                self.assertEqual(len(seen), 2)
+                self.assertEqual(packet, self.read())
+
+        for pending in (False, True):
+            scenario(pending)
+
+    def test_temporary_parquet_replacement_is_not_cached_under_restored_file(self):
+        self.pair()
+        self.market(PRIOR, .2325, 905)
+        read = preview_trail.market_rows
+        replaced = []
+
+        def rotate(path, day):
+            if day == PRIOR and not replaced:
+                replaced.append(day)
+                source = self.folder / path.name
+                original = source.read_bytes()
+                info = source.stat()
+                try:
+                    self.market(day, .2345, 905)
+                    return read(path, day)
+                finally:
+                    source.write_bytes(original)
+                    os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))
+            return read(path, day)
+
+        with patch.object(preview_trail, "market_rows", side_effect=rotate):
+            packet = self.check(False)
+        self.assertEqual(replaced, [PRIOR])
+        self.assertEqual(packet, self.read())
+
+    def test_unavailable_file_identity_uses_and_cleans_a_private_parquet_copy(self):
+        self.pair()
+        read = preview_trail.market_rows
+        copies = []
+
+        def parse(path, day):
+            copies.append(path)
+            self.assertNotEqual(path.parent, self.folder)
+            self.assertEqual(path.read_bytes(), (self.folder / path.name).read_bytes())
+            return read(path, day)
+
+        with (patch.object(preview_trail.store, "file_identity", return_value=None),
+              patch.object(preview_trail, "market_rows", side_effect=parse)):
+            self.check(True)
+        self.assertCountEqual([path.stem for path in copies], [PRIOR, DAY])
+        self.assertTrue(all(not path.parent.exists() for path in copies))
+
+    def test_repeated_batch_rotation_cannot_publish_an_outdated_return(self):
+        self.pair()
+        read = preview_nasdaq.read_batch
+        prices = iter(("$0.2466", "$0.2465"))
+
+        def rotate(*args, **kwargs):
+            batch = read(*args, **kwargs)
+            self.publish(lastsale=next(prices))
+            return batch
+
+        with (patch.object(preview_nasdaq, "read_batch", side_effect=rotate),
+              self.assertRaisesRegex(ValueError, "持续变化")):
+            self.read()
+        self.check(True)
+
+    def test_market_read_failure_cannot_poison_an_independent_price_check(self):
+        self.pair()
+        reader = preview_trail.market_rows
+        attempts = []
+
+        def retry(path, day):
+            attempts.append(day)
+            if len(attempts) == 1:
+                raise OSError("temporarily unavailable")
+            return reader(path, day)
+
+        with patch.object(preview_trail, "market_rows", side_effect=retry):
+            packet = self.check(True)
+        self.assertEqual(attempts, [PRIOR, PRIOR, DAY])
+        self.assertEqual(set(packet["moves"]), {AWP})
+        self.assertNotIn("preciseMoves", packet)
+        self.assertEqual(set(self.read()["preciseMoves"]), {OTHER})
+
+    def test_concurrent_market_or_review_edit_discards_earlier_comparisons(self):
+        self.pair()
+        reader = preview_trail.market_rows
+
+        def scenario(source):
+            self.market(PRIOR, .2345, 905)
+            changed = []
+
+            def rotate(path, day):
+                original = reader(path, day)
+                if day == DAY and not changed:
+                    changed.append(day)
+                    if source == "parquet":
+                        self.market(PRIOR, .2325, 905)
+                    else:
+                        self.review(PRIOR, zeroPending={KEY: dict(securityId=self.sid)})
+                return original
+
+            with self.subTest(source=source), patch.object(preview_trail, "market_rows", side_effect=rotate):
+                packet = self.check(False)
+                self.assertEqual(changed, [DAY])
+            self.assertEqual(packet, self.read())
+
+        for source in ("parquet", "review"):
+            scenario(source)
 
     def test_exact_price_receipt_can_settle_only_its_own_issue_and_observation(self):
         self.pair()

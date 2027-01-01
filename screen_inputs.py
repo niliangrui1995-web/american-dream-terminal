@@ -20,7 +20,7 @@ import market_cap
 from market_sessions import sessions
 import point_in_time as history
 from price_basis import held_days
-from screen_data import HOME, closing_reference, market_close, read_closing_archive, read_json, save_json
+from screen_data import HOME, closing_reference, market_close, read_closing_archive, save_json
 import security_master as identities
 import session_evidence
 import volume_review
@@ -72,12 +72,9 @@ def check_cutoff(snapshot):
 def current_prints(snapshot, day, entries, receipts):
     """An older restored market batch cannot withdraw a newer observation."""
     fresh = market_cap.screen_closes(snapshot, day)
-    if not fresh:
+    captured = getattr(fresh, "captured", None)
+    if not fresh or captured is None:
         return {}, None
-    batch = market_cap._source_record(market_cap.cache_path(snapshot, day).parent, day)
-    if not batch:
-        return {}, None
-    captured = datetime.fromisoformat(batch[1]).timestamp()
     fresh = close_review.current_observations(
         fresh, captured, entries or {}, receipts or {}, lambda k: snapshot.items.get(k, {}).get("securityId"))
     return fresh, captured
@@ -125,7 +122,10 @@ def _prior_late(root, day):
 @lru_cache(maxsize=4096)
 def _late_digest(path, content_hash):
     # Cache only the canonical checksum, never a whole market batch.
-    return close_review.evidence_digest(close_review.read_late(path))
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != content_hash:
+        raise ValueError(path.stem + " 补充收盘证据已变化，等待重新核验")
+    return close_review.evidence_digest(close_review.read_late(path, raw=raw))
 
 
 def _dated_reviews(snapshot, day, acknowledgements, *, prior_days=None):
@@ -355,25 +355,26 @@ def screen_identity(snapshot, root=HOME, source=INPUT):
         if missing != snapshot.missing_trade_dates or any(
                 item.get("missingTradeDays", []) != missing.get(key, []) for key, item in snapshot.items.items()):
             raise ValueError("历史成交缺口证据已变化，等待重新载入行情")
+    caps = market_cap.cache_path(snapshot, day)
     files = [source, root / "strategy.tdx", root / "strategy.json", root / "closing_quotes" / (day + ".json"),
-             root / "sources" / "funds.csv", *ledger_files(root), market_cap.cache_path(snapshot, day),
-             market_cap.cache_path(snapshot, day).with_name("source.json"),
-             market_cap.cache_path(snapshot, day).with_name("base-source.json")]
+             root / "sources" / "funds.csv", *ledger_files(root), caps,
+             caps.with_name("source.json"), caps.with_name("base-source.json")]
     files.append(market_cap.backup_path(snapshot, day))
     base_day = getattr(snapshot, "baseline", {}).get("s")
     if base_day and base_day != day:
         files.append(market_cap.cache_path(snapshot, base_day))
     files += [Path(__file__).with_name(n + ".py") for n in (
         "screener", "screen_inputs", "daily_store", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
-        "tencent_caps", "daily_sources", "event_source",
+        "tencent_caps", "daily_sources", "market_symbols", "event_source",
         "security_master", "listing_continuity", "price_basis", "point_in_time", "close_review", "volume_review", "closing_proof",
         "late_print", "market_late", "verify_screen", "universe",
         "market_sessions", "session_evidence", "cta_review", "cta_summary", "screen_publication", "screen_review",
         "zero_review", "strategy_modes",
         "quote_identity", "verify_rules")]
-    # A Git checkout resets mtimes even on a UI-only release. Read editable
-    # rules afresh, including equal-length edits that preserve their timestamps.
-    data = [(f.name, store.file_hash(f) if f.suffix == ".parquet" else hashlib.sha256(f.read_bytes()).hexdigest())
+    # Reuse code and base-file digests by file identity, never by mtime alone.
+    # Always read editable rules and current market evidence afresh.
+    data = [(f.name, store.file_hash(f) if f.suffix in (".parquet", ".py")
+             else hashlib.sha256(f.read_bytes()).hexdigest())
             for f in files if f.is_file()]
     key = (SCHEMA, MIN_MARKET_CAP_USD, day, snapshot.version, getattr(snapshot, "issue_stamp", 0),
            getattr(snapshot, "directory_day", ""), getattr(snapshot, "volume_revision", 0),

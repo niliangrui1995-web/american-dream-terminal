@@ -14,6 +14,7 @@ import daily_store as store
 from market_sessions import DELAY, session_close
 import preview_nasdaq
 import security_master as ids
+from test_support import start_case
 from test_listing_continuity import BASE, MON, TUE, WED, SLBT, SHARES, RECLASSIFIED, record
 from test_preview_rebuild import packet
 from test_screen_data import save_events
@@ -32,9 +33,7 @@ def framed(body):
 
 class PreviewListingChanges(unittest.TestCase):
     def prepare(self, base=TUE, end=THU, *, late_name=False, gaps=False):
-        self.f = f = trail.PreviewTrailTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, trail.PreviewTrailTests())
         self.enterContext(patch.object(once.requests.Session, "request", side_effect=AssertionError("network")))
         self.days = [day for day in DAYS if base <= day <= end]
         refs = {("SLBT", "Nasdaq"): 2070534, ("SLGL", "Nasdaq"): solgel.CIK}

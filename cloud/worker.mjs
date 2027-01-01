@@ -385,19 +385,27 @@ export class TerminalStore extends DurableObject {
     let parts;
     try { parts=split(slot, bytes); } catch { return 422; }
     const current=this.#currentMarket()?.snapshot.active[slot]||"";
-    if (current===sum) return 200;
     this.ctx.storage.transactionSync(()=>{
-      this.db.exec("DELETE FROM blocks WHERE slot=? AND digest<>?",slot,current);
-      this.db.exec("INSERT INTO blocks VALUES(?,?,?,?,?,?)",
+      // An active digest can outlive its row. Restore only that row on retry,
+      // leaving any independently staged replacement in this slot intact.
+      if (current!==sum) this.db.exec("DELETE FROM blocks WHERE slot=? AND digest<>?",slot,current);
+      this.db.exec("INSERT INTO blocks VALUES(?,?,?,?,?,?) ON CONFLICT(slot,digest) DO NOTHING",
         slot,sum,parts.stamp||stamp,parts.keys,parts.header,bytes.slice(parts.offset));
     });
     return 200;
   }
+  #storedBlocks(active) {
+    const inventory=this.db.exec("SELECT slot,digest,entries,stamp FROM blocks").toArray();
+    const found=inventory.filter(row=>active[row.slot]===row.digest);
+    return found.length===Object.keys(active).length ? {inventory,found} : null;
+  }
   publish(payload) {
     const {previous,revision,active,info}=payload;
     const old=this.#value("snapshot");
-    if (old && old.revision===revision)
-      return sameJSON(old.active,active) && sameJSON(old.info,info) ? 200 : 409;
+    if (old && old.revision===revision) {
+      if (!sameJSON(old.active,active)||!sameJSON(old.info,info)) return 409;
+      return this.#storedBlocks(active) ? 200 : 422;
+    }
     if (!validInfo(info)||!active||!manifestKey.test(revision)||
         Object.keys(active).some(k=>!allowedSlot(k)||!hashPattern.test(active[k])))
       return 422;
@@ -409,10 +417,10 @@ export class TerminalStore extends DurableObject {
         info.screen.preliminary!==false) return 409;
     if (old&&(info.asof<old.info.asof||info.version<old.info.version||
         info.screen.generated<old.info.screen.generated)) return 409;
-    const inventory=this.db.exec("SELECT slot,digest,entries,stamp FROM blocks").toArray();
-    const found=inventory.filter(row=>active[row.slot]===row.digest);
-    if (found.length!==Object.keys(active).length||slots.some(key=>!hashPattern.test(active[key]))||
-        found.reduce((n,row)=>n+(row.slot[0]==="d"?row.entries:0),0)!==info.count) return 422;
+    const stored=this.#storedBlocks(active);
+    if (!stored||slots.some(key=>!hashPattern.test(active[key]))) return 422;
+    const {inventory,found}=stored;
+    if (found.reduce((n,row)=>n+(row.slot[0]==="d"?row.entries:0),0)!==info.count) return 422;
     let linked=0;
     for (const row of found) if (row.slot[0]==="d") {
       if (info.layout!==2) {

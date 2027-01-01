@@ -3,6 +3,7 @@ from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
+from test_support import start_case
 import test_preview_pairs as pairs
 from test_preview_pairs import DAY, KEY, PEER, PRIOR
 from test_preview_rebuild import packet
@@ -11,9 +12,7 @@ import test_previous_closes as previous
 
 class PairSupplementObjections(unittest.TestCase):
     def fixture(self, *, missing=False):
-        case = previous.PreviousCloseTests() if missing else pairs.IndependentPairs()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
+        case = start_case(self, previous.PreviousCloseTests() if missing else pairs.IndependentPairs())
         return case
 
     def today(self, case, price):

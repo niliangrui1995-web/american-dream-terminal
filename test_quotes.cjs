@@ -461,7 +461,7 @@ test('仅 SLBT 指定的连续交易日可用合股后比较价，原始 K 线�
     assert.equal(t.pair[2],null);assert.equal(t.pair[3],null);
     assert.match(view.title(t,'source'),/20 股合 1 股.*3\.198/);
     assert.match(view.title(t,'source'),/2026-12-30 拆合股待复权/);
-    for(const patch of [{id:'s:OTHER'},{day:'2026-12-31'},{baseDay:'2026-12-28'}]){
+    for(const patch of [{id:'s:OTHER'},{day:'2026-12-31'},{day:'2026-12-29',baseDay:'2026-12-28'},{baseDay:'2026-12-28'}]){
       assert.equal(closePreview({id,prior,close:3.36,...patch}).read(move).pct,null);
     }
     assert.equal(read(['issue-A',prior,3.2,3.36,.16,5,20]).pct,null);
@@ -856,10 +856,6 @@ test('美元市值按万、亿与万亿显示，精确金额和日期可核对',
   assert.match(view.capTitle(123456789,'2025-04-02'),/2025-04-02.*Nasdaq.*123,456,789 美元/);
   assert.match(view.capTitle(null,'2025-04-02'),/暂无/);
 });
-function adjust(bars,book,mode) {
-  if(scope.adjustedDaily)return scope.adjustedDaily(bars,book,mode);
-  return bars.map((r,i)=>r.map((v,j)=>i===0&&j>0&&j<5&&mode!=='source'?v*book.events[0][1]:v));
-}
 
 test('市值上下限单位为亿美元，空白不限，单边和双边均含边界',()=>{
   const all=view.capRange('', '  ');
@@ -969,7 +965,7 @@ test('十进制订正价与相同的单精度前收平盘，复权校验仍用�
       const t=item();
       view.apply(t,q,mode);
       assert.equal(t.pct,0);
-      const bars=view.series(source,ledger,mode,adjust);
+      const bars=view.series(source,ledger,mode);
       view.compare(t,bars,mode);
       const chart=Object.assign(Object.create(Chart.prototype),{item:t,rows:bars,cycle:'day'});
       const pct=change(bars[2][4],chart.previousClose(2));
@@ -996,7 +992,7 @@ test('除息日的源行情与复权允许异号，每种口径的列表和图�
     assert.equal(t.quoteDay,'2025-04-02');
     assert.match(view.title(t,mode),/跳过零成交/);
     assert.equal(t.pct.toFixed(2),mode==='source'?'-0.48':'1.54');
-    const bars=view.series(rows,ledger,mode,adjust);
+    const bars=view.series(rows,ledger,mode);
     view.compare(t,bars,mode);
     assert.equal(rows[0][4],6.28);
     assert.equal(bars[0][5],80);
@@ -1014,8 +1010,21 @@ test('禁止将旧证券、过期复权数据或不同交易区间的响应混�
   assert.equal(view.verify(t,payload,{...ledger,identityRevision:'previous'},'b','now'),false);
   assert.equal(view.verify(t,payload,{...ledger,identityRevision:'now'},'b','now'),true);
   assert.equal(view.verify({...t,first:'2025-03-31'},payload,ledger,'b'),false);
-  assert.deepEqual(view.sameIssue(['s:X'],{'s:X':'old'},new Map([['s:X',t]])),[]);
-  assert.deepEqual(view.sameIssue(['s:X'],{'s:X':'issue-A'},new Map([['s:X',t]])),['s:X']);
+});
+
+test('只逆向查找最近两笔成交，跳过零量和指数，不修改原行情',()=>{
+  for(const [tail,expected] of [[0,2],[150,152],[2499,2500],[2500,2500]]){
+    const raw=Array.from({length:2500},(_,i)=>[String(i),0,0,0,i+1,i<2500-tail?1:0]);
+    let reads=0;
+    const list=new Proxy(raw,{get(data,key){if(/^\d+$/.test(String(key)))reads++;return data[key]}});
+    view.compare({id:'i:SPX'},list,'source');
+    assert.equal(reads,0);
+    const t=item();
+    view.compare(t,list,'source');
+    assert.equal(reads,expected);
+    assert.equal(t.close,tail===2500?undefined:2500-tail);
+    if(tail>=2499)assert.equal(t.pct??null,null);
+  }
 });
 
 test('不对存疑期间显示日涨跌或以占位记录为后复权基准',()=>{
@@ -1024,10 +1033,10 @@ test('不对存疑期间显示日涨跌或以占位记录为后复权基准',()=
   assert.equal(t.pct,null);
   const zero=[[...rows[0]],rows[1],rows[2]];
   zero[0][5]=0;
-  assert.equal(view.series(zero,ledger,'backward',adjust)[1][4],6.25);
-  const cut=view.series(rows,{...ledger,blocked:[['2025-04-02','核实中']]},'forward',adjust);
+  assert.equal(view.series(zero,ledger,'backward')[1][4],6.25);
+  const cut=view.series(rows,{...ledger,blocked:[['2025-04-02','核实中']]},'forward');
   assert.equal(cut[0][0],'2025-04-02');
-  assert.equal(view.series(rows,{...ledger,usableFrom:'9999-12-31'},'forward',adjust).length,0);
+  assert.equal(view.series(rows,{...ledger,usableFrom:'9999-12-31'},'forward').length,0);
   assert.throws(()=>view.apply(t,['2025-04-04',6,5,5,''],'source'));
   view.apply(t,pair,'forward');
   assert.throws(()=>view.compare(t,rows,'forward'),/复权基准/);

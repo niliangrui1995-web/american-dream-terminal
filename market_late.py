@@ -314,7 +314,7 @@ def _record(plan, keys, step, *, unavailable=False):
 
 def reconcile(plan, client, refs, step, limit):
     """Bounded recovery at an online checkpoint. No new timers or changes to ordinary cooldowns."""
-    owner, day, db = plan.owner, plan.day, plan.db
+    owner, day = plan.owner, plan.day
     if (step not in (3, 4) or limit < 2 or not isinstance(client, src.Feeds)
             or owner.identity_day != day or day <= owner.baseline["s"]
             or owner.identity_missing or owner.directory_error
@@ -352,13 +352,9 @@ def reconcile(plan, client, refs, step, limit):
             code = src.qq_code(key) + "." + src.market_suffix(issue.exchange_code, day)
             try:
                 payload, _ = client.get("腾讯日线", src.kline_url(code, day, raw=True, stock=True))
+                verified = _bar(payload, issue, proof, quote)
             except src.BatchDeferred:
                 break
-            except _BAD:
-                _record(plan, [key], step, unavailable=True)
-                continue
-            try:
-                verified = _bar(payload, issue, proof, quote)
             except _BAD:
                 _record(plan, [key], step, unavailable=True)
                 continue

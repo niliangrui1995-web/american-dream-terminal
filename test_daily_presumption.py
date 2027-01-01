@@ -9,6 +9,7 @@ import close_review
 from daily_sources import Feeds
 import daily_store as store
 import session_evidence
+from test_support import start_case
 import test_daily_recovery as samples
 from test_close_sequence import quote
 from test_session_evidence import NOW, rss
@@ -18,9 +19,7 @@ from test_updates import NEXT, make_bar
 
 class DailyEvidence(unittest.TestCase):
     def setUp(self):
-        self.f = f = samples.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, samples.RecoveryTests())
         self.sid = f.job.identities[f.key].sid
         self.plan = f.plan(checkpoint=True)
         self.plan.save(make_bar(k, NEXT) for k in self.plan.missing if k != f.key)

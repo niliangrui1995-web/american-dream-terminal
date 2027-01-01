@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import close_review
 import market_cap
+from test_support import start_case
 import test_daily_recovery as recovery
 import test_preview_listing_changes as preview
 import test_volume_review as volume
@@ -14,9 +15,7 @@ from test_updates import make_bar
 
 class RetainedReviewTests(TestCase):
     def setUp(self):
-        f = self.f = recovery.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = self.f = start_case(self, recovery.RecoveryTests())
         k = self.key = f.key
         self.sid = f.job.identities[k].sid
         self.prior = dict(step=2, conflicts={k: "Nasdaq 与本地收盘价不符"},
@@ -135,9 +134,7 @@ class PerSymbolChecks(TestCase):
         self.assertEqual(after["skipped"][k], "missing_or_invalid_session")
 
     def test_unreadable_candle_is_not_a_volume_correction_or_comparison(self):
-        f = volume.VolumeReviewTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        f = start_case(self, volume.VolumeReviewTests())
         original = dict(conflicts={f.key: "日文件与本地成交量不符"}, conflictFields={f.key: ["v"]},
                         conflictIds={f.key: f.book[f.key].sid})
         # SQLite may order text above numbers. Keep the original range

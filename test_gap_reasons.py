@@ -14,6 +14,7 @@ import gap_reasons
 from market_snapshot import Snapshot
 import screen_data
 import screener
+from test_support import start_case
 import test_close_preview as previews
 import test_daily_recovery as daily
 import test_historical_daily as history
@@ -23,9 +24,7 @@ from test_updates import make_bar
 
 class GapReasons(unittest.TestCase):
     def setUp(self):
-        self.f = f = daily.RecoveryTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, daily.RecoveryTests())
         self.snapshot = Snapshot(f.path, data_dir=f.root)
         self.root = f.root / "screening"
 
@@ -98,9 +97,7 @@ class GapReasons(unittest.TestCase):
         self.assertIn("市场日文件", self.status()["error"])
 
     def test_historical_outage_stays_in_backlog_and_expires_without_erasing_evidence(self):
-        h = history.HistoricalDaily()
-        self.addCleanup(h.doCleanups)
-        h.setUp()
+        h = start_case(self, history.HistoricalDaily())
         f = h.f
         with f.db:
             f.db.execute("DELETE FROM checked WHERE source IN ('daily','history')")
@@ -173,7 +170,7 @@ class GapReasons(unittest.TestCase):
         bad = self.root / "closing_quotes" / (f.day + ".json")
         bad.write_text("!", encoding="utf-8")
         with self.assertLogs("daily", "WARNING"):
-            self.assertFalse(gap_reasons.positive_prints(self.root, f.day, self.snapshot.issues, keys))
+            self.assertEqual(gap_reasons.dated_receipts(self.root, f.day, self.snapshot.issues, keys), {})
 
     def test_denial_does_not_prove_conflicting_trades_or_a_day_without_a_trade(self):
         f = self.f
@@ -270,9 +267,7 @@ class GapReasons(unittest.TestCase):
 
 class PreviewIndependence(unittest.TestCase):
     def setUp(self):
-        self.f = f = previews.ClosePreviewTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = start_case(self, previews.ClosePreviewTests())
 
     def test_missing_optional_source_preserves_rows_and_diagnostics_only_for_the_new_packet(self):
         f = self.f

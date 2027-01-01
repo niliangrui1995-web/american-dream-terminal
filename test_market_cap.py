@@ -149,7 +149,7 @@ class MarketCapTests(unittest.TestCase):
         directory.assert_called_once_with(self.snap.dbfile, DAY, exact=True)
         self.assertFalse(marks(10**10 + 1)[1])
         self.assertFalse(self.caps())
-        self.assertEqual(market.screen_caps(self.snap, today), {})
+        self.assertEqual(market.screen_data_source(self.snap, today)[0], {})
         for change in (dict(securityId="reused"), dict(identityIssue=True), dict(first=today),
                        dict(issueStart=today), dict(name="New Company Inc. Common Stock"), dict(last=DAY)):
             self.snap.items["s:ABC"] = dict(item, **change)
@@ -240,7 +240,7 @@ class MarketCapTests(unittest.TestCase):
         market.refresh(self.snap)
         batch = market.catalog(self.snap)
         self.assertEqual(set(batch["caps"]), {"s:ABC"})
-        self.assertNotIn("s:SMDS", market.screen_caps(self.snap, DAY))
+        self.assertNotIn("s:SMDS", market.screen_data_source(self.snap, DAY)[0])
         self.assertEqual(batch["capReview"]["s:SMDS"][0], item["securityId"])
         self.assertIn("存托股", batch["capReview"]["s:SMDS"][1])
         self.assertIsNone(market.basis_review(dict(item, issuerCik=9191), DAY))
@@ -397,11 +397,11 @@ class MarketCapTests(unittest.TestCase):
                 data["entries"][field][2] = amount
                 market.screen_data.save_json(path, data)
                 self.assertEqual(self.caps(), {})
-                self.assertEqual(market.screen_caps(self.snap, DAY), {})
+                self.assertEqual(market.screen_data_source(self.snap, DAY)[0], {})
                 self.assertEqual(market.refresh(self.snap), 2)
                 self.assertEqual(self.caps(), expected)
                 rows = [dict(symbol=s, status="pass", issues=[]) for s in ("ABC", "DEF")]
-                apply_market_cap(rows, market.screen_caps(self.snap, DAY))
+                apply_market_cap(rows, market.screen_data_source(self.snap, DAY)[0])
                 self.assertEqual([r["status"] for r in rows], ["fail", "pass"])
         self.request.assert_called_once()
 
@@ -441,13 +441,13 @@ class MarketCapTests(unittest.TestCase):
         data = json.loads(path.read_bytes())
         self.assertEqual(data.pop("volumeRevision"), 0)
         market.screen_data.save_json(path, data)
-        self.assertEqual(market.screen_caps(self.snap, DAY), {"s:ABC": 45679})
+        self.assertEqual(market.screen_data_source(self.snap, DAY)[0], {"s:ABC": 45679})
         self.snap.volume_revision = 1
-        self.assertEqual(market.screen_caps(self.snap, DAY), {})
+        self.assertEqual(market.screen_data_source(self.snap, DAY)[0], {})
         self.snap.volume_revision = 0
         data["entries"]["s:ABC"][2] += 1
         market.screen_data.save_json(path, data)
-        self.assertEqual(market.screen_caps(self.snap, DAY), {})
+        self.assertEqual(market.screen_data_source(self.snap, DAY)[0], {})
         self.request.assert_called_once()
 
     def test_regular_session_does_not_fetch_a_live_quote_for_prior_close(self):
@@ -537,7 +537,7 @@ class MarketCapTests(unittest.TestCase):
                 self.assertEqual(result["volumeRevision"], 1)
                 self.assertEqual(result["counts"]["matched"], result["checked"])
                 self.snap.volume_revision = 2
-                self.assertEqual(market.screen_caps(self.snap, DAY), {})
+                self.assertEqual(market.screen_data_source(self.snap, DAY)[0], {})
         self.request.assert_called_once()
 
     def test_bad_price_and_wrong_day_do_not_become_volume_candidates(self):

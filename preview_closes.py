@@ -235,7 +235,7 @@ def _unopposed(key, sid, pair, batch, entries, review, ref):
 
 
 def collect(snapshot, days, today, rows, prior, qualified, review, quotes, batch, now, *, coverage=None,
-            original_pricing=False):
+            original_pricing=False, inputs=None):
     """A single day's price is independent of the chart and the previous close."""
     day = days[-1]
     paired = _paired(snapshot, day, coverage, quotes, batch, now)
@@ -243,6 +243,7 @@ def collect(snapshot, days, today, rows, prior, qualified, review, quotes, batch
     if not keys:
         return {}
     try:
+        inputs = inputs or preview_trail.Inputs(snapshot)
         checked = review.get("checked")
         if type(checked) is not int or not (session_close(day) + DELAY).timestamp() <= checked <= now.timestamp():
             return {}
@@ -251,7 +252,7 @@ def collect(snapshot, days, today, rows, prior, qualified, review, quotes, batch
         # No intervening bar is needed. Check the same issue and its market
         # on every date, including an approved transfer across a chart gap.
         for when in days[:-1]:
-            dated, book = (when, prior) if when == days[-2] else ids.directory(snapshot.dbfile, when, exact=True)
+            dated, book = (when, prior) if when == days[-2] else inputs.directory(when)
             if dated != when:
                 return {}
             keys = {k for k in keys if k in book and k in snapshot.issues and not ids.blocked(book, k, when)
@@ -260,13 +261,11 @@ def collect(snapshot, days, today, rows, prior, qualified, review, quotes, batch
                     and book[k].category == snapshot.issues[k].category}
             if not keys:
                 return {}
-        path = close_review.late_path(market_cap._root(snapshot), day)
-        entries = (close_review.late_entries(close_review.read_late(path), day, review.get("screenReceipts", {}))
-                   if path.is_file() else {})
+        entries = inputs.late(market_cap._root(snapshot), day, review.get("screenReceipts", {}))
         conflicts = close_review.conflicts(review, items=snapshot.items)
         fields = review.get("conflictFields", {})
         volumes = {k for k in keys & conflicts.keys() if isinstance(fields.get(k), list) and "v" in fields[k]}
-        refs = preview_trail._references(snapshot, day, snapshot.issues, volumes | (keys & paired.keys()))
+        refs = preview_trail._references(snapshot, day, snapshot.issues, volumes | (keys & paired.keys()), inputs)
     except _INVALID:
         return {}
     result = {}

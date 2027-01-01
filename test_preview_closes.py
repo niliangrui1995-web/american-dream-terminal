@@ -16,6 +16,7 @@ from market_sessions import DELAY, session_close
 import preview_precision
 from screen_data import save_json
 import security_master as ids
+from test_support import start_case
 from test_market_cap import feed, quote
 from test_preview_rebuild import packet
 import test_preview_trail as trail
@@ -30,9 +31,7 @@ NAME = "Example Trust Series 250 Units Representing Limited Partnership Interest
 class IsolatedCloses(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(trail.BOOK, {K: dict(name=NAME, category="other", exchange_code="P")}))
-        self.f = f = trail.PreviewTrailTests()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+        self.f = f = start_case(self, trail.PreviewTrailTests())
         f.screen.mkdir()
         save_events(f.screen, end=BASE)
         self.book = once.Actions(f.screen)

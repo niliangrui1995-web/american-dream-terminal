@@ -1,5 +1,6 @@
 """Resolve missing regular sessions without inventing a bar from a previous price."""
 from collections import Counter
+from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -391,19 +392,28 @@ def _independent_history(owner, db, day, keys):
                 or not ids.same_market(old, current, day)
                 or objections.get(key, pair) != pair
                 or not close_review.current_observations({key: pair}, captured[key], entries, receipts,
-                                                         lambda _: old.sid)
+                                                         lambda _, sid=old.sid: sid)
                 or trade and (trade["price"], trade["volume"]) != pair):
             continue
         available[key] = pair
     return available
 
 
-def no_trade(db, day, book, review=None, *, root=None):
+@dataclass(frozen=True)
+class Absences:
+    bound_empty: set
+    empty: set
+    halted: set
+    prior_only: set
+
+
+def absences(db, day, book, review=None, *, root=None):
     """Keep the original receipts for audit and retry, but never certify a disputed absence."""
     if review is None:
         review = close_review.read(db, day)
     disputed = close_review.zero_pending(review, book=book)
-    disputed.update(close_review.prior_only(review, book=book))
+    prior_only = close_review.prior_only(review, book=book)
+    disputed.update(prior_only)
     empty = confirmed_empty(db, day, book)
     halted = confirmed(db, day, book)
     if (empty or halted) and book:
@@ -419,7 +429,12 @@ def no_trade(db, day, book, review=None, *, root=None):
         if root is not None:
             prints = dated_prints(root, day, book, empty | halted)
             disputed.update(k for k, r in prints.items() if r["volume"] > 0)
-    return empty - disputed, halted - disputed
+    return Absences(empty, empty - disputed, halted - disputed, prior_only)
+
+
+def no_trade(db, day, book, review=None, *, root=None):
+    result = absences(db, day, book, review, root=root)
+    return result.empty, result.halted
 
 
 def refused_prints(client, key, issue, day):
@@ -588,7 +603,7 @@ def recovery_closes(owner, db, day, book, directory, *, require_current=False, s
             raise
         raw = b""
     fresh = market_cap.cached_closes(folder, day, directory, raw=raw, strict=strict)
-    captured = datetime.fromisoformat(json.loads(raw)["captured"]).timestamp() if fresh and raw else None
+    captured = getattr(fresh, "captured", None)
     refs = {}
     with db:
         for key in directory:
