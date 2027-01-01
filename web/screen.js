@@ -717,7 +717,8 @@
     const p=t&&typeof isolatedClose==='function'&&isolatedClose(t);
     const session=t&&typeof previewSession==='function'&&previewSession(t);
     const detail=p&&typeof isolatedNote==='function'&&isolatedNote(p);
-    const single=p?'<p>'+esc(p.day)+' · 仅收盘 '+price(p.close)+' · 暂不比较涨跌'+
+    const single=p?'<p>'+esc(p.day)+(p.move?' · 独立收盘 ':' · 仅收盘 ')+price(p.close)+
+      (p.move?'<br>'+esc(p.move.note):' · 暂不比较涨跌')+
       (detail?'<br>'+esc(detail):'')+'</p>':session?'<p>'+esc(session.title)+'</p>':'';
     const label=later&&window.quoteView?.missingDay?.(t,later)?'末次日线 ':p||session?'末次成交 ':'最近成交 ';
     const comparison=pair&&pair[0]?'<p>'+(p||session?(prior?'历史':'正式行情'):'')+(prior?

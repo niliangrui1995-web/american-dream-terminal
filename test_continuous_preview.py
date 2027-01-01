@@ -75,7 +75,11 @@ class ContinuousPreview(unittest.TestCase):
             data = read()
             self.assertLessEqual(lookup.call_count, reads)
         self.assertNotIn("pendingAdjustments", previous)
-        self.assertEqual(data, dict(previous, pendingAdjustments={trail.A: [sid, [[trail.MIDDLE, "cash"]]]}))
+        # The range remains disputed. Only the already verified earlier
+        # distribution and the separate pair of source prices may be added.
+        self.assertEqual(data, dict(previous,
+            pendingAdjustments={trail.A: [sid, [[trail.MIDDLE, "cash"]]]},
+            isolatedMoves={trail.A: [sid, trail.MIDDLE, 13, "tencent_close", trail.END, 14, "tencent_close"]}))
         self.assertEqual(data["isolatedCloses"][trail.A], [sid, trail.END, 14, "tencent_close"])
         for group in ("rows", "moves", "preciseMoves", "sourceMoves", "priceMoves"):
             self.assertNotIn(trail.A, data.get(group, {}))
@@ -97,7 +101,7 @@ class ContinuousPreview(unittest.TestCase):
         self.assertEqual(data.get("pendingAdjustments"),
                          {trail.A: [f.book[trail.A].sid, [[trail.MIDDLE, "split"]]]})
         self.assertNotIn(trail.A, data["trail"][0]["rows"])
-        for group in ("rows", "moves", "preciseMoves", "sourceMoves", "priceMoves", "isolatedCloses"):
+        for group in ("rows", "moves", "preciseMoves", "sourceMoves", "priceMoves", "isolatedCloses", "isolatedMoves"):
             self.assertNotIn(trail.A, data.get(group, {}))
 
     def test_earlier_action_cannot_cross_a_disputed_or_wrong_listing(self):

@@ -262,6 +262,58 @@ class PreviewRebuild(unittest.TestCase):
                 self.publish()
         self.sender.block.assert_not_called()
 
+    def test_isolated_comparison_upgrade_preserves_each_published_close_and_every_old_move(self):
+        anchor, day = "2026-11-30", "2026-12-01"
+
+        def stage(packet):
+            payload = once.blocks.frame({"bars": once.blocks.pack(once.encode(packet))})
+            summary = dict(day=day, trail=[anchor], stocks=len(packet["rows"]), checked=123,
+                           digest=once.blocks.digest(payload))
+            return summary, payload, {}
+
+        data = dict(day=day, rows={"s:A": ["sid-A", 13.2]},
+                    trail=[dict(day=anchor, rows={"s:A": ["sid-A", 12.0]})],
+                    sourceMoves={"s:A": ["sid-A", anchor, 12.0, day, 13.2]},
+                    listingChanges={"s:A": ["sid-A", day, "A", "NYSE", "A", "Nasdaq"]},
+                    isolatedCloses={"s:B": ["sid-B", day, 6.25, "tencent_close"]})
+        old = stage(data)
+        pair = ["sid-B", anchor, 6.50, "marketparquet", day, 6.25, "tencent_close"]
+        amended = dict(data, isolatedMoves={"s:B": pair})
+        current = stage(amended)
+
+        def matches(packet, active):
+            summary, payload, _ = stage(packet)
+            return once._same_original_moves(self.f.old, self.f.home, summary, active, payload, {})
+
+        self.assertTrue(matches(amended, old[0]))
+        self.assertFalse(matches(data, current[0]))
+        self.assertFalse(matches(amended, dict(old[0], checked=124)))
+        for field in ("sourceMoves", "rows", "trail", "isolatedCloses", "listingChanges"):
+            with self.subTest(field=field):
+                changed = deepcopy(amended)
+                if field == "trail":
+                    changed[field][0]["rows"]["s:A"][-1] = 12
+                else:
+                    changed[field][next(iter(changed[field]))][-1] = "changed"
+                self.assertFalse(matches(changed, old[0]))
+        revised = deepcopy(amended)
+        revised["isolatedMoves"]["s:B"][2] = 6.51
+        self.assertFalse(matches(revised, current[0]))
+        self.assertFalse(once._only_display_additions(*stage(revised)[:2], current[0], current))
+
+        strict = deepcopy(data)
+        strict["isolatedCloses"]["s:C"] = ["sid-C", day, 4.0, "tencent"]
+        original = stage(strict)
+        restored = deepcopy(amended)
+        restored["trail"][0]["rows"]["s:C"] = ["sid-C", anchor, 3, 2.0, 3, 3, 3, 3, 20, "tencent"]
+        restored["rows"]["s:C"] = ["sid-C", anchor, 4, 3, 4.0, 4.0, 4.0, 4.0, 25, "tencent"]
+        self.assertTrue(once._only_restored_chains(*stage(restored)[:2], original[0], original))
+        for index, value in ((0, "different"), (1, "2026-11-27"), (4, anchor), (5, 6.26), (6, "tencent")):
+            with self.subTest(index=index):
+                wrong = deepcopy(restored)
+                wrong["isolatedMoves"]["s:B"][index] = value
+                self.assertFalse(once._only_restored_chains(*stage(wrong)[:2], original[0], original))
+
     def test_additions_reproduce_every_existing_field_and_both_digests(self):
         def stage(packet):
             data = once.blocks.frame({"bars": once.blocks.pack(once.encode(packet))})

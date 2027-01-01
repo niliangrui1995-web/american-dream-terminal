@@ -446,6 +446,7 @@ def _preview_quotes(root, snapshot, day):
 def _without_price_checks(payload):
     """Reconstruct the generation that already published per-stock moves and actions."""
     packet = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    packet.pop("isolatedMoves", None)
     packet.pop("listingChanges", None)
     packet.pop("sessionNotes", None)
     packet.pop("isolatedCloses", None)
@@ -473,7 +474,8 @@ def _only_display_additions(preview, payload, active, original):
         return False
     before = json.loads(gzip.decompress(blocks.extract(previous, "bars")))
     current = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
-    for name in ("priceMoves", "isolatedCloses", "pendingAdjustments", "sessionNotes", "listingChanges"):
+    for name in ("priceMoves", "isolatedCloses", "pendingAdjustments", "sessionNotes", "listingChanges",
+                 "isolatedMoves"):
         old, new = before.get(name, {}), current.get(name, {})
         if not isinstance(old, dict) or not isinstance(new, dict) or old.keys() - new.keys():
             return False
@@ -510,6 +512,15 @@ def _only_restored_chains(preview, payload, active, original):
             if not prior or prior[0] != row[0] or prior[7] != row[3]:
                 return False
             row = prior
+    if "isolatedMoves" in current and "isolatedMoves" not in before:
+        # When upgrading across both changes, an independent comparison
+        # still needs the identical isolated price in both packets.
+        for key, pair in current["isolatedMoves"].items():
+            if (not isinstance(pair, list) or len(pair) != 7 or not current.get("trail")
+                    or pair[1] != current["trail"][-1]["day"]
+                    or encode(before["isolatedCloses"].get(key)) != encode([pair[0], *pair[4:]])):
+                return False
+        del current["isolatedMoves"]
     if not before["isolatedCloses"]:
         del before["isolatedCloses"]
     for name in ("moves", "preciseMoves", "sourceMoves", "priceMoves", "pendingAdjustments"):
@@ -551,7 +562,7 @@ def _same_original_moves(snapshot, root, preview, active, payload, status):
 
     # Reproduce preceding layouts in reverse release order. Keep all old
     # listing annotations, explanations, closes and moves byte-for-byte.
-    for name in ("listingChanges", "sessionNotes"):
+    for name in ("isolatedMoves", "listingChanges", "sessionNotes"):
         if name in packet:
             packet.pop(name)
             if matches():

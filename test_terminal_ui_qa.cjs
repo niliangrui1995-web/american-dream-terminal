@@ -1392,6 +1392,64 @@ function trailFixture({liveQuotes,days=['2026-11-25','2026-11-27','2026-11-30','
   return {...app,cycle,hover,minutes};
 }
 
+test('独立收盘的两日涨跌用于搜索、自选和当日报价，图表、分时和历史保持原样',async()=>{
+  const {state,ready,run,el,hover,cycle,minutes,errors}=trailFixture(),p=state.preview,a='s:QA000',b='s:QA001';
+  const sid='IDQA000',base=p.trail[0].day;
+  p.trail[0].rows[b]=[...p.trail[0].rows[a]];p.trail[0].rows[b][0]='IDQA001';
+  delete p.trail[0].rows[a];delete p.rows[a];delete p.moves[a];
+  p.isolatedCloses={[a]:[sid,p.day,6.25,'tencent_close']};
+  p.isolatedMoves={[a]:[sid,base,6.50,'marketparquet',p.day,6.25,'tencent_close']};
+  p.coverage={day:p.day,review:{conflicts:[a]}};
+  run("account.list=k=>k==='watch'?['s:QA000','s:QA001']:[]");
+  await ready();
+  const check=()=>{
+    assert.equal(run('window.closingCoverage.isolatedCloses'),1);
+    assert.equal(run('window.closingCoverage.isolatedMoves'),1);
+    assert.equal(run('window.closingCoverage.moves'),1);
+    assert.equal(run('window.closingCoverage.sourceMoves'),0);
+    assert.match(el('syncNote').textContent,/另有 1 只按相邻两日独立收盘价计算涨跌，不补画日 K/);
+    assert.doesNotMatch(el('syncNote').textContent,/仅收盘/);
+    assert.equal(el('barStamp').textContent,'12/01 独立收盘');
+    assert.match(el('quote').innerHTML,/<strong>6\.25<\/strong>.*源价 -3\.85%.*图至 11\/27/);
+    assert.match(el('quote').title,/独立收盘.*日线其他字段有分歧.*源价涨跌.*2026-11-30 收盘 6\.50.*2026-12-01 收盘 6\.25.*图表截至 2026-11-27/);
+    assert.doesNotMatch(el('quote').innerHTML,/12\.00|成交量|开盘|市值|待复权/);
+    assert.equal(run('chart.rows.length'),2);
+    assert.equal(run('chart.item.pair[1]'),12);
+    assert.equal(run('chart.item.pct'),20);
+    assert.equal(run('chart.item.previewRow'),undefined);
+    assert.equal(run('chart.previousClose(1)'),10);
+  };
+  check();
+  el('eventsOpen').click();
+  assert.match(el('actionBody').innerHTML,/2026-12-01 · 独立收盘 6\.25.*源价涨跌.*2026-11-30 收盘 6\.50.*-3\.85%.*日线其他字段有分歧/);
+  assert.doesNotMatch(el('actionBody').innerHTML,/暂不比较涨跌|仅收盘|待复权/);
+  run("sortBy='pct';direction=1;drawList()");
+  assert.equal(run('visibleIds[0]'),a);
+  assert.match(el('instruments').innerHTML,/QA000.*独立收盘.*6\.25.*data-feed="源价".*-3\.85%/);
+  run("query.value='QA000';renderResults();$('dropdown').hidden=false");
+  assert.match(el('results').innerHTML,/独立收盘.*6\.25.*-3\.85%/);
+  hover(1);
+  assert.match(el('hover').innerHTML,/\+20\.00%/);
+  assert.doesNotMatch(el('hover').innerHTML,/6\.25|-3\.85/);
+  await cycle('week');
+  assert.doesNotMatch(el('quote').innerHTML,/6\.25|-3\.85/);
+  await cycle('day');check();
+  minutes.header=()=>'<span>分时</span>';
+  run('drawQuote(chart.item)');
+  assert.match(el('quote').innerHTML,/分时/);
+  assert.doesNotMatch(el('quote').innerHTML,/6\.25|-3\.85/);
+  minutes.header=()=>null;
+  delete p.isolatedMoves;state.revision='price-only';
+  await run('marketSync.check()');
+  assert.equal(el('barStamp').textContent,'12/01 仅收盘');
+  assert.match(el('quote').innerHTML,/6\.25.*涨跌 —/);
+  assert.doesNotMatch(el('instruments').innerHTML,/-3\.85%/);
+  assert.equal(run('window.closingCoverage.isolatedMoves'),undefined);
+  assert.match(el('actionBody').innerHTML,/2026-12-01 · 仅收盘 6\.25 · 暂不比较涨跌/);
+  assert.doesNotMatch(el('actionBody').innerHTML,/独立收盘|源价涨跌|-3\.85%/);
+  assert.deepEqual(errors,[]);
+});
+
 function transferredListing({state,run}){
   const id='s:QA000',p=state.preview,day=p.trail?.[0].day||p.day;
   const oldName='History Co. Common Stock',name='Future & Many "Holdings" - Common Stock';

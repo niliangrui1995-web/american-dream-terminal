@@ -20,6 +20,7 @@ import preview_adjustments
 import preview_closes
 import preview_nasdaq
 import preview_notes
+import preview_pairs
 import preview_source
 import preview_trail
 from quote_identity import valid_print
@@ -292,12 +293,17 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
                                                 supplements=not original_pricing)
             if prices:
                 packet["priceMoves"] = prices
-            # Keep today's independent close out of all historical and return paths.
+            # Neither an independent close nor its optional adjacent comparison
+            # can supplement the candles, screening inputs or action ledger.
             isolated = preview_closes.collect(snapshot, days, today, rows, prior, qualified,
                                                review, pending.quotes, batch, now, coverage=coverage,
                                                original_pricing=original_pricing)
             if isolated:
                 packet["isolatedCloses"] = isolated
+                if len(days) >= 3 and not original_pricing and not strict_anchor_volume:
+                    pairs = preview_pairs.collect(snapshot, days, packet, today, prior, status, review, book, batch, now)
+                    if pairs:
+                        packet["isolatedMoves"] = pairs
         if coverage and not original_pricing:
             notes = preview_notes.collect(snapshot, days, rows, coverage)
             for key in packet.get("isolatedCloses", ()):

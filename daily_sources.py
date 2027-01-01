@@ -228,6 +228,13 @@ def _issuer_name(value):
 
 
 _DESIGNATION = re.compile(r"\b(class|series) ([a-z]\d*|\d+)\b")
+_QUOTE_CLASS = re.compile(r"\b(class|cl|series|ser)\.?(?: +['’]?|['’])([a-z]\d*(?:-\d+)?|\d+)\b")
+_RECEIPT = re.compile(r"\b(?:[ag]d[rs]s?|deposit[oa]ry|dep sh[rs]?|(?:ea|each) (?:representing|repr|rep))\b")
+_UNITS = r"units(?: representing limited (?:partner|liability company) interests)?"
+_INSTRUMENT_END = re.compile(
+    r"\b(?:(?P<share>common stock|common shares|ordinary shares)|(?P<warrant>warrants?|wts)|"
+    rf"(?P<right>rights)|(?P<unit>unit|{_UNITS})|(?P<preferred>(?:preferred|preference) (?:stock|shares))|"
+    r"(?P<debt>notes|bonds|debentures))$")
 _GENERIC_WORDS = frozenset("the inc corp corporation ltd limited co company group plc sa common class "
                            "shares holding holdings stock acquisition acquisitions".split())
 _SLBT_NAMES = (_issuer_name(SLBT.before), _issuer_name(SLBT.after))
@@ -266,6 +273,28 @@ def _slbt_label(issue, day, label):
     return None
 
 
+def _instrument_conflict(issue, value):
+    """A localized or truncated name cannot override a comparable issue description."""
+    local, remote = _issuer_name(issue.name), _issuer_name(value)
+    if not remote or local == remote:
+        return False
+    # A receipt may name the underlying shares or a basket of several series.
+    if _RECEIPT.search(local) or _RECEIPT.search(remote):
+        return False
+    left, right = _INSTRUMENT_END.search(local), _INSTRUMENT_END.search(remote)
+    if left and right and left.lastgroup != right.lastgroup and not local.startswith(remote + " "):
+        return True
+    # Preserve A-1 as distinct from A. A separate number may be a par value.
+    for kind, code in _QUOTE_CLASS.findall(clean(value)):
+        expected = {v for k, v in _QUOTE_CLASS.findall(clean(issue.name)) if k[:2] == kind[:2]}
+        if (not expected and kind.startswith("cl") and issue.exchange_code == "N"
+                and issue.ticker.endswith((".A", ".B"))):
+            expected.add(issue.ticker[-1].lower())
+        if len(expected) == 1 and code not in expected:
+            return True
+    return False
+
+
 def _english_conflict(issue, label, english):
     """A second label can veto a close. It cannot authorize an unmatched display name."""
     if not english.strip() or english == label:
@@ -293,7 +322,7 @@ def _english_conflict(issue, label, english):
 
 
 _SHARE_END = re.compile(r" (?:class a )?(?:common stock|common shares|ordinary shares)$")
-_UNIT_END = re.compile(r" common units(?: representing limited (?:partner|liability company) interests)?$")
+_UNIT_END = re.compile(r" common " + _UNITS + "$")
 _AMBIGUOUS = re.compile(r"\b(class|series|warrants?|wts?|rights?|units?|preferred|preference|pfd|"
                         r"ad[rs]s?|depositary|certificates?|notes?|bonds?|debentures?)\b")
 
@@ -357,6 +386,8 @@ def quote_matches(issue, day, key, code, suffix, label, *, english=""):
             return False
     elif key in (IPXX.ticker, SLGL.ticker, LGCY.ticker) and any(
             listing_class_conflict(issue.name, value) for value in (label, english)):
+        return False
+    if any(_instrument_conflict(issue, s) for s in (label, english) if s.strip()):
         return False
     if _issuer_pair(issue, label, english):
         return True

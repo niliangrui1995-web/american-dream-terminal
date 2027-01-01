@@ -122,6 +122,9 @@ window.quoteView = (() => {
     const [sid,base,prior,day,close]=pair;
     if(!sid||sid!==t.securityId||base!==anchor||day!==packet.day||day!==t.last||
        prior!==t.prev||close!==t.close||![prior,close].every(p=>Number.isFinite(p)&&p>0))return null;
+    return sourceComparison(base,prior,day,close);
+  }
+  function sourceComparison(base,prior,day,close){
     const amount=priceDelta(close,prior),pct=change(close,prior);
     if(!Number.isFinite(pct))return null;
     const value=movePrice.format(prior),net=(amount>0?'+':'')+movePrice.format(amount);
@@ -204,6 +207,22 @@ window.quoteView = (() => {
       return {day,close,source,securityId,barDispute:true};
     return {day,close,source,securityId};
   }
+  // Only the calendar-checked multi-session reader can bind a second
+  // independent close. Never attach its pair to a chart or a live feed.
+  function isolatedMove(t,p,packet,sessions,events){
+    const pair=packet.isolatedMoves?.[t.id];
+    if(sessions.length<2||!Array.isArray(pair)||pair.length!==7||!marketSources.has(p.source)||
+       !consistentIdentity(t.id,packet.coverage,packet.day)||
+       (t.id==='s:SLBT'&&packet.day==='2026-12-30')||
+       events.some(([d,k])=>d===packet.day&&k==='split')||
+       (Object.hasOwn(packet.pendingAdjustments??{},t.id)&&!events.length)||
+       packet.trail.some(part=>Object.hasOwn(part.rows,t.id)))return null;
+    const [sid,base,prior,previousSource,day,close,source]=pair;
+    if(!sid||sid!==t.securityId||base!==sessions.at(-2)||!dated(t,base)||!marketSources.has(previousSource)||
+       day!==p.day||close!==p.close||source!==p.source||!Number.isFinite(prior)||prior<=0||
+       prior>Number.MAX_SAFE_INTEGER||comparisonDay(t,base,day))return null;
+    return sourceComparison(base,prior,day,close);
+  }
   // A preview verdict describes this session only. Never merge it into the
   // frozen issue's price pair, history or action ledger.
   function sessionNoteFor(t,packet){
@@ -237,7 +256,11 @@ window.quoteView = (() => {
       const sessionNote=isolatedClose?null:sessionNoteFor(t,packet);
       if(!isolatedClose&&!sessionNote&&!events.length&&!listingChange)return t;
       const item={...t};
-      if(isolatedClose)item.isolatedClose=isolatedClose;
+      if(isolatedClose){
+        const move=isolatedMove(t,isolatedClose,packet,sessions,events);
+        if(move)isolatedClose.move=move;
+        item.isolatedClose=isolatedClose;
+      }
       if(sessionNote)item.sessionNote=sessionNote;
       if(events.length)item.pendingAdjustments=events;
       if(listingChange)item.listingChange=listingChange;

@@ -180,16 +180,20 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
   function recount(){
     if(!previewStatus)return;
     const {preview,day,error}=previewStatus;
-    const {moves,sourceMoves,priceMoves=0,isolatedCloses}=coverage(previewStatus)||{};
+    const {moves,sourceMoves,priceMoves=0,isolatedCloses,isolatedMoves=0}=coverage(previewStatus)||{};
     const count=Number.isSafeInteger(moves)&&moves>0&&moves<=preview.stocks?
       qty(moves)+' 只股票已核对 Nasdaq 涨跌。':'';
     const raw=Number.isSafeInteger(sourceMoves)&&sourceMoves>0&&moves+sourceMoves<=preview.stocks?
       qty(sourceMoves)+' 只按相邻两日源价计算涨跌。':'';
     const prices=Number.isSafeInteger(priceMoves)&&priceMoves>0&&moves+sourceMoves+priceMoves<=preview.stocks?
       qty(priceMoves)+' 只按两日市场原价核对 Nasdaq 涨跌，成交量沿用源日线。':'';
-    const single=Number.isSafeInteger(isolatedCloses)&&isolatedCloses>0?
-      '另有 '+qty(isolatedCloses)+' 只标为「仅收盘」，不计算涨跌，也不补画日 K。':'';
-    const note=count+prices+raw+single+'股票日 K 预览使用源行情。复权及更长周期截至 '+day;
+    const validSingles=Number.isSafeInteger(isolatedCloses)&&isolatedCloses>0&&
+      Number.isSafeInteger(isolatedMoves)&&isolatedMoves>=0&&isolatedMoves<=isolatedCloses;
+    const separate=validSingles&&isolatedMoves?
+      '另有 '+qty(isolatedMoves)+' 只按相邻两日独立收盘价计算涨跌，不补画日 K。':'';
+    const single=validSingles&&isolatedCloses>isolatedMoves?
+      '另有 '+qty(isolatedCloses-isolatedMoves)+' 只标为「仅收盘」，不计算涨跌，也不补画日 K。':'';
+    const note=count+prices+raw+separate+single+'股票日 K 预览使用源行情。复权及更长周期截至 '+day;
     $('syncNote').textContent=[error,note].filter(Boolean).join(' · ');
   }
   function renderUpdate(u){

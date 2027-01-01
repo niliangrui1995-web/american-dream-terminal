@@ -85,8 +85,10 @@ def tape_agrees(review, day, key, sid, price):
         return False
 
 
-def _edition(db, snapshot, root, day, cutoff, *, base=False, price_only=False, market=None, frozen_prices=None):
-    dated, book = ids.directory(snapshot.dbfile, day, exact=True)
+def _edition(db, snapshot, root, day, cutoff, *, base=False, price_only=False, market=None, frozen_prices=None,
+             directory=None):
+    # The multi-day builder already read the exact directory for its comparison day.
+    dated, book = ids.directory(snapshot.dbfile, day, exact=True) if directory is None else directory
     if dated != day or not book:
         raise ValueError(day + " 缺少当日证券目录")
     review = close_review.read(db, day)

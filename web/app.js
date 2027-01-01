@@ -131,8 +131,12 @@ function priorQuote(t){
   const note=later?' · '+(view.gapText?.(t,later)??later+' CTA 仅有前收，缺少该日 K 线'):'';
   const pending=t.pendingAdjustments?.length?' · '+view.adjustmentNote(t):'';
   const p=isolatedClose(t);
-  if(p)return {close:p.close,pct:null,name:quoteDate(p.day)+' 仅收盘 · '+t.short,
-    title:[t.name,p.day+' 美东','仅收盘',isolatedNote(p),'图表保留历史日线，暂不比较涨跌'+note+pending].filter(Boolean).join(' · ')};
+  if(p){
+    const mode=p.move?'独立收盘':'仅收盘';
+    return {close:p.close,pct:p.move?.pct??null,label:p.move?.feed,name:quoteDate(p.day)+' '+mode+' · '+t.short,
+      title:[t.name,p.day+' 美东',mode,isolatedNote(p),p.move?.note,
+        '图表保留历史日线'+(p.move?'':'，暂不比较涨跌')+note+pending].filter(Boolean).join(' · ')};
+  }
   const session=previewSession(t);
   if(session){
     const held=priorCloseOnly(t),history=t.quoteDay&&quoteDate(t.quoteDay)+(held?' 源记录':' 历史');
@@ -402,7 +406,7 @@ function stampQuote(notice){
   if(!stamp||!day)return;
   if(single){
     stamp.dateTime=day;
-    stamp.textContent=quoteDate(day)+' 仅收盘'+(barNotice?' · '+barNotice:'');
+    stamp.textContent=quoteDate(day)+(single.move?' 独立收盘':' 仅收盘')+(barNotice?' · '+barNotice:'');
     stamp.classList.toggle('pending',!!barNotice);
     stamp.title=$('quote').title;
     return;
@@ -538,8 +542,10 @@ function drawQuote(t){
   if(q||single){
     if(single){
       const history=r?'图至 '+quoteDate(r[0]):'暂无历史日线';
-      $('quote').innerHTML=identity+'<div class="value flat"><div class="barPrice"><strong>'+
-        price(single.close)+'</strong><time id="barStamp"></time></div><span>涨跌 —<br><small class="quoteUnit">'+
+      const move=single.move;
+      const delta=move?'源价 '+percent(move.pct):'涨跌 —';
+      $('quote').innerHTML=identity+'<div class="value '+(move?trend(move.pct):'flat')+'"><div class="barPrice"><strong>'+
+        price(single.close)+'</strong><time id="barStamp"></time></div><span>'+delta+'<br><small class="quoteUnit">'+
         history+'</small></span></div>';
       $('quote').title=listingTitle(t,priorQuote(t).title)+(r?' · 图表截至 '+r[0]:'');
       stampQuote();
@@ -796,7 +802,7 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     if(!chart.rows.length){
       const pending=(view.laterGap??view.laterPrior)?.(shown,window.asof);
       const session=previewSession(shown);
-      $('notice').textContent=isolatedClose(shown)?'当日仅显示收盘价，暂无可绘制的历史日线。':
+      $('notice').textContent=isolatedClose(shown)?'当日收盘价已核实，暂无可绘制的历史日线。':
         session?session.title+'，暂无可绘制的历史日线。':
         pending&&view.missingDay?.(shown,pending)?view.gapText(shown,pending)+'。':
         pending?pending+' 有成交量，CTA 仅有前收，暂无可核实的 K 线。':
@@ -1233,7 +1239,7 @@ async function refreshCatalog(initial=false,options,update){
       if(!preview)return t;
       return listingLabels(extend?extend(t):view.closingItem(t,preview),directory);
     };
-    let moves=0,sourceMoves=0,priceMoves=0,isolatedCloses=0;
+    let moves=0,sourceMoves=0,priceMoves=0,isolatedCloses=0,isolatedMoves=0;
     for(const t of payload.items){
       if(!t||typeof t.symbol!=='string'||!t.symbol||typeof t.name!=='string'||next.has(t.id)||
          t.id!==(isIndex(t)?'i:':'s:')+t.symbol||!catalogDay(t.last)||t.last>payload.asof||
@@ -1246,11 +1252,13 @@ async function refreshCatalog(initial=false,options,update){
       else if(display.previewMove?.priceOnly)priceMoves++;
       else if(display.previewMove)moves++;
       if(display.isolatedClose)isolatedCloses++;
+      if(display.isolatedClose?.move)isolatedMoves++;
       next.set(t.id,display);
     }
     const coverage=preview?{day:preview.day,stats:preview.coverage,moves,sourceMoves,revision:payload.cloudRevision||''}:null;
     if(priceMoves)coverage.priceMoves=priceMoves;
     if(isolatedCloses)coverage.isolatedCloses=isolatedCloses;
+    if(isolatedMoves)coverage.isolatedMoves=isolatedMoves;
     // A symbol switch can discover the correction before the pending status
     // request returns. The market-ready event will request a matching status.
     if(!publishedTerminal&&!update&&catalogVersion>=0&&volumeRevision!==nextVolumeRevision)marketSync.stop();

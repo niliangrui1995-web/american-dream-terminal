@@ -303,22 +303,51 @@ class SessionPlan:
                 del self.checked[key, marker]
 
     def request_order(self, keys, source):
-        # HTTP backoff applies to the whole endpoint. A failed mark in one
-        # venue can be overwritten by a deferral in another on the next pass.
-        order = sorted(keys, key=lambda k: (source == "daily" and not self.equity_candidate(k), k))
-        blocked = [k for k in order if self.checked.get((k, source + "_problem"), ("",))[0] == "blocked"]
-        if not blocked:
+        order = sorted(keys)
+        problems = {k: self.checked.get((k, source + "_problem"), ("",))[0] for k in order}
+        if source == "quote" and not any(p in ("failed", "blocked") for p in problems.values()):
+            # Leave the original full-market batches intact.
             return order
-        resume = metadata(self.db, f"resume:{source}:{self.day}")
-        start = order.index(resume if resume in blocked else blocked[0])
-        return order[start:] + order[:start]
+        company, other = [], []
+        for key in order:
+            (company if self.equity_candidate(key) else other).append(key)
+        # Never rotate one class of security behind an entire unrelated class.
+        # An older installation has only the first cursor. Ignore stale hints
+        # when a receipt is cooling down, a different source filled the gap, or
+        # the request was actually sent.
+        name = f"resume:{source}:{self.day}"
+        if "blocked" in problems.values():
+            hints = metadata(self.db, name), metadata(self.db, name + ":second")
+            for group in (company, other):
+                blocked = [k for k in group if problems[k] == "blocked"]
+                if blocked:
+                    first = next((k for k in hints if k in blocked), blocked[0])
+                    start = group.index(first)
+                    group[:] = group[start:] + group[:start]
+        if (company and other and not self.checkpoint
+                and any(p in ("failed", "blocked") for p in problems.values())
+                and metadata(self.db, name + ":turn") == "other"):
+            return other + company
+        return company + other
 
-    def defer(self, keys, source):
+    def defer(self, keys, source, *, first, limited):
+        # A checkpoint starts with companies. On regular retries a persistently
+        # bad prefix must not monopolize the first available request. A provider
+        # cooldown or a local skip is not a turn, even across restarts.
+        if first and (keys or limited):
+            name = f"resume:{source}:{self.day}"
+            head = keys[0] if keys else ""
+            second = ""
+            if head:
+                priority = self.equity_candidate(head)
+                second = next((k for k in keys if self.equity_candidate(k) != priority), "")
+            with self.db:
+                self.db.executemany("INSERT OR REPLACE INTO metadata VALUES(?,?)", [
+                    (name, head), (name + ":second", second),
+                    (name + ":turn", "other" if self.equity_candidate(first) else "company"),
+                ])
         if keys:
-            # A cursor is a scheduling hint only, never a substitute for a
-            # dated receipt. It only applies while that key is still deferred.
             self.feed_problem(keys, source, "blocked")
-            remember(self.db, f"resume:{source}:{self.day}", keys[0])
             self.issues.add("收盘报价" if source == "quote" else "个股日线")
 
     def stocks(self, client, latest, *, audit=False, next_check=None):
@@ -361,6 +390,8 @@ class SessionPlan:
             options["archived"] = session_evidence.dated_prints(
                 self.owner.data_root / "screening", self.day, book, pending)
         deferred, problems = [], []
+        first = None
+        initial = client.attempts if isinstance(client, Feeds) else None
 
         def record_problem(start, keys, batch=None):
             if not isinstance(client, Feeds):
@@ -448,7 +479,10 @@ class SessionPlan:
                 record_problem(i, keys, batch)
                 self.feed_problem(keys, "quote", "failed" if isinstance(exc, Unavailable) else "invalid")
                 self.failed("收盘报价", exc)
-        self.defer(deferred, "quote")
+            finally:
+                if first is None and initial is not None and client.attempts > initial:
+                    first = next((key for key in batch if qq_code(key)), None)
+        self.defer(deferred, "quote", first=first, limited="腾讯收盘" in client.blocked)
         if problems:
             summary = dict(stamp=self.stamp, targets=len(pending), failures=problems)
             remember(self.db, "quote_problems:" + self.day, json.dumps(summary, separators=(",", ":")))
@@ -534,6 +568,8 @@ class SessionPlan:
         deferred = []
         stamp = identities.stamp(self.owner.path)
         codes = Counter(qq_code(k) for k in self.universe["s"] | self.owner.identities.keys())
+        first = None
+        initial = client.attempts if isinstance(client, Feeds) else None
         for pos, key in enumerate(eligible):
             if "腾讯日线" in client.blocked:
                 deferred.extend(eligible[pos:])
@@ -585,7 +621,10 @@ class SessionPlan:
                     # or let frequent background ticks repeatedly hit the source.
                     self.record([key], "late_daily", "failed", DAILY_BACKOFF)
                 self.failed("个股日线", exc)
-        self.defer(deferred, "daily")
+            finally:
+                if first is None and initial is not None and client.attempts > initial:
+                    first = key
+        self.defer(deferred, "daily", first=first, limited="腾讯日线" in client.blocked)
         if pending_rows:
             # Recheck once per batch, not once per symbol. An ordinary active
             # sweep may lack an archived print, so compare the actual bar too.

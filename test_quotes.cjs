@@ -459,6 +459,50 @@ function trailFixture(){
   return {stock,other,index,packet,hours};
 }
 
+test('相邻两个独立收盘价只影响报价，不改变历史日线和累计涨跌',()=>{
+  const {stock:t,other,packet:p,hours}=trailFixture(),id=t.id,sid=t.securityId;
+  const last=p.trail.at(-1).day;
+  for(const part of [p,...p.trail])delete part.rows[id];
+  delete p.moves[id];
+  p.isolatedCloses={[id]:[sid,p.day,12.1,'tencent_close']};
+  const pair=[sid,last,11,'marketparquet',p.day,12.1,'tencent_close'];
+  p.isolatedMoves={[id]:pair};
+  p.coverage={day:p.day,review:{conflicts:[id]}};
+  const before=JSON.stringify([t,p]);
+  const read=(args={},stock=t)=>view.closingSeries({...p,...args},hours)(stock);
+  const shown=read(),{isolatedClose,...historical}=shown;
+  assert.equal(isolatedClose.barDispute,true);
+  assert.equal(isolatedClose.move.reference,11);
+  assert.ok(Math.abs(isolatedClose.move.pct-10)<1e-9);
+  assert.match(isolatedClose.move.note,/源价涨跌.*2026-12-28 收盘 11.00.*2026-12-29 收盘 12.10/);
+  assert.deepEqual(historical,t);
+  assert.equal(shown.previewMove,undefined);
+  assert.equal(shown.previewRow,undefined);
+  assert.equal(read({},other).previewRow.at(0),p.day);
+  assert.equal(JSON.stringify([t,p]),before);
+  for(const [slot,bad] of [[0,'wrong'],[1,p.baseDay],[1,p.trail[0].day],[2,0],[2,-3],[2,'11'],[2,Infinity],
+      [2,2**53],[3,'unknown'],[3,'cta_nyse'],[4,last],[5,12.09],[6,'market_history']]){
+    const row=pair.slice();row[slot]=bad;
+    const close=read({isolatedMoves:{[id]:row}}).isolatedClose;
+    assert.equal(close.close,12.1);
+    assert.equal(close.move,undefined);
+  }
+  for(const entry of [undefined,null,[],pair.slice(1),[...pair,0]])
+    assert.equal(read({isolatedMoves:{[id]:entry}}).isolatedClose.move,undefined);
+  for(const patch of [{priorCloseDays:[last]},{missingTradeDays:[last]}])
+    assert.equal(read({},{...t,...patch}).isolatedClose.move,undefined);
+  const actions=(day,kind)=>({pendingAdjustments:{[id]:[sid,[[day,kind]]]}});
+  assert.equal(read(actions(p.day,'split')).isolatedClose.move,undefined);
+  assert.equal(read(actions(p.day,'cash')).isolatedClose.move.reference,11);
+  assert.equal(read(actions(last,'split')).isolatedClose.move.reference,11);
+  assert.equal(read({coverage:{identityHolds:[id]}}).isolatedClose.move,undefined);
+  assert.equal(read({coverage:{haltedSymbols:[id]}}).isolatedClose,undefined);
+  assert.equal(read({coverage:{emptySymbols:[id]}}).isolatedClose,undefined);
+  assert.equal(read({isolatedCloses:undefined}),t);
+  p.trail[0].rows[id]=[sid,t.first,t.count,10,9,9,9,9,100,'tencent'];
+  assert.equal(read().isolatedClose.move,undefined);
+});
+
 test('多日原价预览按交易所日历衔接，使用正式目录核历史，只核最后相邻两日的涨跌',()=>{
   const {stock,index,packet,hours}=trailFixture();
   const before=JSON.stringify([stock,packet]);

@@ -36,14 +36,15 @@ def _listed(snapshot, days, key):
             and item["first"] <= days[0])
 
 
-def _traded(snapshot, days, bar, qualified, quotes):
-    key, day = bar.ticker, days[-1]
+def _traded(snapshot, days, bar, qualified, quotes, *, previous=False):
+    position = -2 if previous else -1
+    key, day = bar.ticker, days[position]
     item, sid = snapshot.items[key], snapshot.issues[key].sid
-    if (bar.day != day or item["last"] != day
+    if (bar.day != day or item["last"] != days[-1] or previous and not store.bar_number(item.get("prev"))
             or any(day in item.get(field, ()) for field in ("priorCloseDays", "missingTradeDays"))
             or not bar.valid() or not 0 < bar.volume < 2**53 or int(bar.volume) != bar.volume
-            or item["close"] != bar.close or bar.close > market_cap.MAX_USD
-            or snapshot.trades[key][-1][:2] != (day, bar.close)):
+            or item["prev" if previous else "close"] != bar.close or bar.close > market_cap.MAX_USD
+            or snapshot.trades[key][position][:2] != (day, bar.close)):
         return False
     if key in cta_review.WI or bar.source == "cta_nyse":
         if bar.source != "cta_nyse" or key not in qualified:
