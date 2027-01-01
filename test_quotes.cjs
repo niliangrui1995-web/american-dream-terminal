@@ -926,6 +926,36 @@ test('旧报价列出末次实际成交日，零量占位不推定无成交，�
   assert.match(view.subtitle({...t,identityIssue:'变更'},'2025-04-03'),/^身份待核/);
 });
 
+test('目录暂缺不是发行人变更，不把历史收盘、零量占位或 CTA 前收当成今日行情',()=>{
+  for(const [reason,label]of [['当期交易所目录未列出','目录未列'],['交易所目录未就绪，暂停合并新日线','目录未就绪']]){
+    const t={...item(),short:'样例',identityIssue:reason};
+    view.apply(t,pair,'source');
+    assert.equal(view.directoryStatus(t),label);
+    assert.match(view.subtitle(t,'2025-04-03'),/2025-04-02 历史/);
+    assert.match(view.title(t,'source'),/2025-04-02 历史收盘/);
+    assert.doesNotMatch(view.title(t,'source'),/日涨跌|身份待核|待复权/);
+    assert.equal(t.pct,null);
+    assert.equal(t.identityIssue,reason);
+    t.priorCloseDays=[pair[0]];
+    view.apply(t,pair,'source');
+    assert.equal(t.close,null);
+    assert.match(view.title(t,'source'),/CTA 仅有前收/);
+    assert.doesNotMatch(view.title(t,'source'),/历史收盘/);
+    view.apply(t,[null,null,null,null,'暂无有效成交记录'],'forward');
+    assert.match(view.title(t,'forward'),/暂无有效成交记录/);
+    assert.doesNotMatch(view.subtitle(t,t.last),/身份待核|2025-04-03/);
+    assert.equal(view.directoryStatus({...t,id:'i:TEST'}),'');
+  }
+  for(const identityIssue of ['代码重新出现，证券身份待核实','同代码的发行人 CIK 改变，待核实',
+      '同代码的证券名称、股类或交易所变更，待核实','当期交易所目录未列出，另有身份冲突']){
+    const t={...item(),short:'样例',identityIssue};
+    view.apply(t,pair,'forward');
+    assert.equal(view.directoryStatus(t),'');
+    assert.match(view.subtitle(t,t.last),/^身份待核/);
+    assert.equal(t.pct,null);
+  }
+});
+
 test('十进制订正价与相同的单精度前收平盘，复权校验仍用原始比值',()=>{
   const {Chart,change,percent,trend}=vm.runInNewContext('({Chart:DailyChart,change,percent,trend})',scope);
   for(const price of [10.06,2.69,9.99,1.2,.01911]){

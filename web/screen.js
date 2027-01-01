@@ -726,7 +726,11 @@
       (detail?'<br>'+esc(detail):'')+'</p>':session?'<p>'+esc(session.title)+'</p>':'';
     const label=later&&window.quoteView?.missingDay?.(t,later)?'末次日线 ':p||session?'末次成交 ':'最近成交 ';
     // The preview has its own comparison evidence. Its official pair fields stay empty.
-    const comparison=t?.officialMove&&!prior&&!later&&!session&&!p&&t.officialMove.day===window.asof?
+    const directory=window.quoteView?.directoryStatus?.(t);
+    const comparison=directory?'<p>'+esc(t.identityIssue)+
+      (prior?'<br>'+esc(pair[0])+' CTA 仅有前收，不能当作当日成交价':
+        t.quoteDay&&t.close>0?'<br>历史收盘 '+esc(t.quoteDay)+' · '+price(t.close):'<br>'+esc(t.quoteGap||'暂无有效成交记录'))+'</p>':
+      t?.officialMove&&!prior&&!later&&!session&&!p&&t.officialMove.day===window.asof?
       '<p>独立前收 · '+esc(t.officialMove.note)+'</p>':
       t?.previewRow&&pair?.[0]&&!prior?
       '<p>收盘预览 '+esc(pair[0])+' · 源行情收盘 '+price(pair[1])+'<br>'+esc(t.previewMove?.note||'暂不比较涨跌')+'</p>':
@@ -737,7 +741,7 @@
       (t.quoteNote&&(!prior||t.identityIssue)?'<br>'+esc(t.quoteNote):'')+'</p>':'';
     const missing=later?'<p>'+esc(window.quoteView?.gapText?.(t,later)??later+' CTA 仅有前收，缺少该日 K 线')+'</p>':'';
     $('actionTitle').textContent=selected.slice(2)+' · 除权与核验';
-    const issues=ledger?.issues||[],blocked=ledger?.blocked??issues;
+    const issues=window.quoteView?.actionNotes?.(t,ledger)??ledger?.issues??[],blocked=ledger?.blocked??issues;
     const notes=issues.filter(([day,text])=>!blocked.some(([d,n])=>d===day&&n===text));
     const records=rows=>rows.map(([d,n])=>esc(d+' · '+n)).join('<br>');
     const steps=[...(ledger?.events||[])].reverse();

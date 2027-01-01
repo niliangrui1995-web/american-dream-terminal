@@ -51,7 +51,27 @@ window.quoteView = (() => {
     return events.filter(([d])=>!day||day===d)
       .map(([d,kind])=>d+' '+(kind==='split'?'拆合股':'现金分配')+'待复权').join(' · ');
   }
+  // These two catalog states restrict new data but do not establish an issuer change.
+  // Keep identityIssue intact for every quote, account and trading-session check.
+  function directoryStatus(t){
+    if(!t?.id?.startsWith('s:'))return '';
+    if(t.identityIssue==='当期交易所目录未列出')return '目录未列';
+    if(t.identityIssue==='交易所目录未就绪，暂停合并新日线')return '目录未就绪';
+    return '';
+  }
+  function actionNotes(t,ledger){
+    const issues=ledger?.issues||[];
+    // The server attaches the directory notice to the last bar for transport.
+    // That date is not the effective date of a corporate action.
+    return directoryStatus(t)?issues.filter(([d,text])=>d!==t.last||text!==t.identityIssue):issues;
+  }
   function title(t, mode) {
+    if(directoryStatus(t)){
+      const day=t.quoteDay;
+      const history=day&&priorDay(t,day)?day+' CTA 仅有前收':
+        day&&t.close>0?day+' 历史收盘':t.quoteGap||'暂无有效成交记录';
+      return [t.identityIssue,history].join(' · ');
+    }
     if(t.previewRow)return [t.last,'收盘预览','源行情',t.previewMove?.note||
       (t.pair?'暂不比较涨跌':''),adjustmentNote(t)].filter(Boolean).join(' · ');
     if (!t.pair) return t.last;
@@ -386,6 +406,10 @@ window.quoteView = (() => {
     };
   }
   function subtitle(t, asof) {
+    if(directoryStatus(t)){
+      const day=t.quoteDay;
+      return (day?day+(priorDay(t,day)?' 源记录':' 历史'):t.quoteGap||'暂无有效成交记录')+' · '+t.short;
+    }
     if (!t.pair) return t.short;
     if (t.identityIssue) return '身份待核 · ' + t.short;
     if (!t.quoteDay) return (t.quoteGap||(laterGap(t,asof)?'暂无有效日线':'暂无有效成交记录'))+' · '+t.short;
@@ -574,6 +598,6 @@ window.quoteView = (() => {
     });
   }
   return {apply, title, subtitle, officialMove, matchesOfficial, adjustmentNote, closingItem, closingSeries, verify, series, compare, priorDay, missingDay, comparisonDay, laterPrior, laterGap, gapText,
-    sameIssue, marketCap, priorLogoDay, verifiedVolume, capText, capTitle, capBasis,
+    directoryStatus, actionNotes, sameIssue, marketCap, priorLogoDay, verifiedVolume, capText, capTitle, capBasis,
     capRange, inCapRange, capInYi};
 })();

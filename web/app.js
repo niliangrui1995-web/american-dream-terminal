@@ -143,7 +143,9 @@ function sessionTag(day,kind){
   return {date,label,card:date+'<br>'+(kind==='prior'?'CTA ':'')+label,title:day+' 美东 · '+text+' · 暂不比较涨跌'};
 }
 function heldReturn(t){
-  return t.close>0&&t.pct==null&&t.quoteNote&&(t.quoteNote.includes('CTA')||t.missingTradeDays?.length);
+  // A gap years ago does not explain an unavailable comparison today.
+  return !t.identityIssue&&t.close>0&&t.pct==null&&t.quoteNote&&
+    (t.quoteNote.includes('CTA')||t.missingTradeDays?.length&&t.quoteNote.includes('涨跌待核'));
 }
 function dailySession(t){
   if(previewDay)return previewSession(t);
@@ -163,6 +165,11 @@ function dailySession(t){
 function priorQuote(t){
   if(lateIndex(t))return {close:t.close,pct:null,note:'末次',name:t.last+' 末次 · '+t.short,
     title:t.name+' · '+t.last+' 末次收盘 · '+window.asof+' 暂无指数日线'};
+  const directory=view.directoryStatus?.(t);
+  if(directory){
+    const close=t.quoteDay&&!priorCloseOnly(t)&&t.close>0?t.close:null;
+    return {close,pct:null,note:directory,stamp:close?'历史价':'',title:t.name+' · '+view.title(t,quoteMode())};
+  }
   const day=t.quoteDay||t.last,later=(view.laterGap??view.laterPrior)?.(t,window.asof);
   const note=later?' · '+(view.gapText?.(t,later)??later+' CTA 仅有前收，缺少该日 K 线'):'';
   const action=view.adjustmentNote?.(t),pending=action?' · '+action:'';
@@ -284,8 +291,10 @@ function addOrRemove(id){
   const t=byId.get(id),remove=watch.includes(id);
   if(!t)return;
   watch=lists.pin(id,remove);
-  if(watch.includes(id)===remove)notify(account?.problem?.()||'自选未更新，请先核对证券身份');
-  else notify(t.symbol+(remove?' 已移出自选':' 已加入自选')+(!account&&!lists.persistent()?' · 仅本次有效':''));
+  if(watch.includes(id)===remove){
+    const directory=!remove&&view.directoryStatus?.(t);
+    notify(account?.problem?.()||(directory?directory+'，未加入自选':'自选未更新，请先核对证券身份'));
+  }else notify(t.symbol+(remove?' 已移出自选':' 已加入自选')+(!account&&!lists.persistent()?' · 仅本次有效':''));
   drawList();if(chart.item?.id===id)drawQuote(chart.item);
   if($('searchWrap').classList.contains('open'))renderResults(false);
 }
@@ -459,12 +468,14 @@ function stampQuote(notice){
   const prior=chart.hasPriorCloseOnly?.(day);
   const session=chart.cycle==='day'&&dailySession(chart.item);
   const pending=preview&&view.adjustmentNote?.(chart.item);
-  const status=barNotice||(prior?'源记录':session?'历史':pending?'待复权':preview?'预览':behind?'末次':'');
+  const directory=view.directoryStatus?.(chart.item);
+  const status=barNotice||(prior?'源记录':directory)||(session?'历史':pending?'待复权':preview?'预览':behind?'末次':'');
   const caption=quoteDate(day)+' '+(status||unit);
   stamp.dateTime=day;
   stamp.textContent=caption;
-  stamp.classList.toggle('pending',!!status&&status!=='预览'&&status!=='历史');
-  stamp.title=unit+(prior?' 源记录 · CTA 仅有前收 ':session?' 历史价量 ':' 最新有效交易日 ')+day+' 美东'+
+  stamp.classList.toggle('pending',!!status&&status!==directory&&status!=='预览'&&status!=='历史');
+  stamp.title=unit+(prior?' 源记录 · CTA 仅有前收 ':session||directory?' 历史价量 ':' 最新有效交易日 ')+day+' 美东'+
+    (directory?' · '+chart.item.identityIssue:'')+
     (session?' · '+session.title:behind?' · 行情截至 '+window.asof:'')+
     (preview?' · '+view.title(chart.item,'source'):'')+
     (barNotice?' · '+barNotice:'');
@@ -608,10 +619,11 @@ function drawQuote(t){
     return;
   }
   const session=chart.cycle==='day'&&dailySession(t);
+  const directory=view.directoryStatus?.(t);
   if(!r){
-    $('quote').title=session?session.title:'暂无有效 K 线';
+    $('quote').title=directory?view.title(t,quoteMode()):session?session.title:'暂无有效 K 线';
     $('quote').innerHTML=identity+
-      (session?'<div class="value flat"><strong>—</strong><span>'+session.card+'</span></div>':'');
+      (session||directory?'<div class="value flat"><strong>—</strong><span>'+(directory||session.card)+'</span></div>':'');
     document.title=t.symbol+' '+label.short+' · 美国梦';
     return;
   }
@@ -621,9 +633,10 @@ function drawQuote(t){
   const verified=t===chart.item&&chart.dailyMove?.(i);
   // Mask only the current card, not a historical hover or a deliberate
   // switch to verified history for a stock that has a preview.
-  const missingDaily=chart.cycle==='day'&&(lateIndex(t)||missingStocks.has(t)||r[0]<previewDay&&!byId.get(t.id)?.previewRow);
+  const missingDaily=!directory&&chart.cycle==='day'&&(lateIndex(t)||missingStocks.has(t)||r[0]<previewDay&&!byId.get(t.id)?.previewRow);
   const later=chart.laterPrior?.(i),held=prior||later;
-  const warning=[missingDaily&&!session?window.asof+(previewDay?' 暂无收盘预览':isIndex(t)?' 暂无指数日线':' 日线待补')+'，显示末次日线':'',
+  const warning=[directory&&t.identityIssue,
+    missingDaily&&!session?window.asof+(previewDay?' 暂无收盘预览':isIndex(t)?' 暂无指数日线':' 日线待补')+'，显示末次日线':'',
     held?chart.dailyNote(i):t.previewRow?view.title(t,quoteMode()):'',
     later&&later===session?.receiptDay?'':session?.title,
     session||!held&&!t.previewRow?view.adjustmentNote?.(t):'',t.quoteGap].filter(Boolean).join(' · ');
@@ -662,7 +675,7 @@ function drawQuote(t){
       metric(cycle.previous,price(pc),'','前一根'+cycle.unit+'K收盘价'))+
     metric(session?'历史量':verified?.priceOnly?'源成交量':prefix+'成交量',volume(v),'',
       v==null?'指数不提供成交量':volume(v)+'股'+volumeNote+(verified?.priceOnly?' · 成交量沿用源日线':''))+cap+'</div>';
-  $('quote').title=(session?'历史':'最新')+cycle.unit+'线 '+barDates(r)+(isIndex(t)?'':' · 美元')+(warning?' · '+warning:'');
+  $('quote').title=(session||directory?'历史':'最新')+cycle.unit+'线 '+barDates(r)+(isIndex(t)?'':' · 美元')+(warning?' · '+warning:'');
   stampQuote();
   document.title=t.symbol+' '+label.short+' · 美国梦';
 }
@@ -829,11 +842,13 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     const pendingActions=view.adjustmentNote?.(t);
     chart.actionThrough=!isIndex(t)&&ledger&&!available&&priceMode!=='source'?ledger.through||'':null;
     // Older ledgers did not distinguish informational notes from blocks.
-    const blocked=!!(t.identityIssue||(ledger?.blocked??ledger?.issues)?.length);
+    const identityWarning=view.directoryStatus?.(t)?'':t.identityIssue;
+    const notes=view.actionNotes?.(t,ledger)??ledger?.issues;
+    const blocked=!!(identityWarning||(ledger?.blocked??notes)?.length);
     $('eventsOpen').classList.toggle('warn',!!pendingActions||blocked);
     $('eventsOpen').setAttribute('aria-label',pendingActions?'除权记录，'+pendingActions:
-      blocked?'除权记录，含待核事项':ledger?.issues?.length?'除权记录，含备注':'除权记录');
-    chart.actionWarning=isIndex(t)?'':preview?'收盘预览 · 源行情':t.identityIssue||(!available?'复权数据未就绪':
+      blocked?'除权记录，含待核事项':notes?.length?'除权记录，含备注':'除权记录');
+    chart.actionWarning=isIndex(t)?'':preview?'收盘预览 · 源行情':identityWarning||(!available?'复权数据未就绪':
       rows.length&&rows.length<raw.length?'已隔离存疑区间 · 自 '+rows[0][0]+' 起':blocked?'含待核记录':'');
     if(remember){
       recent=lists.visit(id);

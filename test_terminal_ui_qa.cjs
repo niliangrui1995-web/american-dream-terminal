@@ -3105,6 +3105,66 @@ test('identity holds suppress an unverified return also in the chart tooltip',as
  assert.doesNotMatch(el('hover').innerHTML,/20.00%/);
 });
 
+test('已不在目录的代码只列历史价，真实的复权异议和同代码重现仍独立处理',async()=>{
+  const old='2026-12-28',absent='当期交易所目录未列出';
+  const {run,el,ready,state,errors}=publishedFixture({day:'2026-12-31',first:'2026-12-24'});
+  state.listings={QA000:{last:old,identityIssue:absent,missingTradeDays:['2026-12-23']}};
+  state.actionIssues=[[old,absent]];state.actionBlocked=[];
+  run(`const original=fetch;
+    let saved=true;
+    account.list=k=>k==='watch'&&saved?['s:QA000']:[];
+    account.pin=(id,remove)=>{if(remove)saved=false;return account.list('watch')};
+    fetch=async url=>{
+      const reply=await original(url);
+      return {...reply,json:async()=>{
+        const x=await reply.json();
+        if(url==='/api/quotes')x.quotes['s:QA000']=['2026-12-28',12,null,null,'当期交易所目录未列出'];
+        if(x.id==='s:QA000'){
+          if(x.rows)x.rows[1][0]='2026-12-28';
+          else x.missingTradeDays=['2026-12-23'];
+        }
+        return x;
+      }};
+    }`);
+  await ready();
+  run("query.value='QA000';$('dropdown').hidden=false;renderResults();tab='watch';drawList()");
+  for(const key of ['results','instruments']){
+    assert.match(el(key).innerHTML,/2026-12-28 历史.*12\.00.*目录未列/);
+    assert.doesNotMatch(el(key).innerHTML,/身份待核|涨跌待核|待复权|20\.00%|2026-12-31/);
+  }
+  assert.equal(run('chart.item.pct'),null);
+  assert.equal(run('chart.item.identityIssue'),absent);
+  assert.equal(el('barStamp').textContent,'12/28 目录未列');
+  assert.equal(el('barStamp').classList.contains('pending'),false);
+  assert.match(el('quote').title,/历史日线.*2026-12-28.*目录未列出/);
+  assert.equal(el('eventsOpen').classList.contains('warn'),false);
+  assert.equal(run('chart.actionWarning'),'');
+  el('eventsOpen').click();
+  const body=el('actionBody');
+  assert.equal(body.innerHTML.split(absent).length,2);
+  assert.match(body.innerHTML,/历史收盘.*2026-12-28.*12\.00/);
+  assert.doesNotMatch(body.innerHTML,/screenWarnings|复权比较基准|最近成交|2026-12-28 · 当期交易所目录/);
+  run("addOrRemove('s:QA000')");
+  assert.equal(run("watch.includes('s:QA000')"),false);
+  run("addOrRemove('s:QA000')");
+  assert.match(el('toast').textContent,/目录未列.*未加入自选/);
+  assert.equal(run("heldReturn({close:12,pct:null,missingTradeDays:['2019-01-02'],quoteNote:'公司行动未就绪'})"),false);
+  assert.equal(run("heldReturn({close:12,pct:null,missingTradeDays:['2026-12-23'],quoteNote:'比较区间含缺失日线，涨跌待核'})"),true);
+  state.version++;
+  const block=[old,'实际股数变化待核实'];
+  state.actionIssues=[[old,absent],block];state.actionBlocked=[block];
+  await run('marketSync.check()');
+  assert.equal(el('eventsOpen').classList.contains('warn'),true);
+  assert.match(body.innerHTML,/screenWarnings.*实际股数变化待核实/);
+  state.version++;state.actionIssues=[];state.actionBlocked=[];
+  state.listings.QA000.identityIssue='代码重新出现，证券身份待核实';
+  await run("marketSync.check()");run("renderResults()");
+  assert.match(el('results').innerHTML,/身份待核/);
+  assert.doesNotMatch(el('results').innerHTML,/目录未列|涨跌待核/);
+  assert.equal(el('eventsOpen').classList.contains('warn'),true);
+  assert.deepEqual(errors,[]);
+});
+
 test('after a temporary bars error the reload button gets the correct symbol',async()=>{
  const {el,run,state,ready,settle}=fixture(2);await ready();
  state.failBars=true;await run('select("s:QA001")');assert.equal(el('notice').hidden,false);
