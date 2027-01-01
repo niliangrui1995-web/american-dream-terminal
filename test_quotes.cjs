@@ -491,6 +491,27 @@ function trailFixture(){
   return {stock,other,index,packet,hours};
 }
 
+test('连续日线和独立收盘显示同一涨跌，保留供应商已核准的原百分数',()=>{
+  for(const [prior,close,expected,label] of [[.8,.827,3.375,'+3.38%'],[.48,.453,-5.625,'-5.63%']]){
+    const {stock,packet,read}=closePreview({prior,close}),{id,securityId:sid}=stock;
+    const raw=[sid,packet.baseDay,prior,packet.day,close];
+    const direct=view.closingItem(stock,{...packet,sourceMoves:{[id]:raw}}).previewMove;
+    const {stock:t,packet:p,hours}=trailFixture();
+    for(const part of [p,...p.trail])delete part.rows[id];
+    delete p.moves[id];
+    p.isolatedCloses={[id]:[sid,p.day,close,'tencent_close']};
+    p.isolatedMoves={[id]:[sid,p.trail.at(-1).day,prior,'tencent',p.day,close,'tencent_close']};
+    const isolated=view.closingSeries(p,hours)(t).isolatedClose.move;
+    for(const q of [direct,isolated]){
+      assert.equal(q.pct,expected);
+      assert.ok(q.note.includes(label));
+    }
+    const nasdaq=read([sid,prior,prior,close,close-prior,expected,1]);
+    assert.equal(nasdaq.previewMove.pct,expected);
+    assert.equal(nasdaq.previewMove.feed,'Nasdaq');
+  }
+});
+
 test('相邻两个独立收盘价只影响报价，不改变历史日线和累计涨跌',()=>{
   const {stock:t,other,packet:p,hours}=trailFixture(),id=t.id,sid=t.securityId;
   const last=p.trail.at(-1).day;

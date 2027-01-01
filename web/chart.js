@@ -134,15 +134,23 @@ const signed=(x,d=2)=>x==null?'—':(x>0?'+':'')+price(x,d);
 const trend=x=>x>0?'up':x<0?'down':'flat';
 // A verified decimal close may follow the same quote stored as float32.
 // Require an exact round trip, not a blanket tolerance on small returns.
-function priceDelta(a,b){
+function priceChange(a,b,relative){
   const d=a-b;
   if(d===0)return 0;
   if(Math.abs(d)<.00005&&(
     Math.fround(a)===b&&Number(a.toFixed(a<1?6:4))===a||
     Math.fround(b)===a&&Number(b.toFixed(b<1?6:4))===b))return 0;
-  return d;
+  // Source prices use up to six decimals. Subtract exact integer units
+  // first, so e.g. (0.827 - 0.800) / 0.800 is exactly 3.375% at display.
+  // A finer or adjusted price must round-trip unchanged to use this path.
+  const scale=1e6,x=Math.round(a*scale),y=Math.round(b*scale);
+  const amount=(x-y)*(relative?100:1);
+  if(Number.isSafeInteger(x)&&Number.isSafeInteger(y)&&Number.isSafeInteger(amount)&&
+     x/scale===a&&y/scale===b)return amount/(relative?Math.abs(y):scale);
+  return relative?d/Math.abs(b)*100:d;
 }
-const change=(c,p)=>p?priceDelta(c,p)/Math.abs(p)*100:null;
+const priceDelta=(a,b)=>priceChange(a,b,false);
+const change=(c,p)=>p?priceChange(c,p,true):null;
 const percent=v=>v==null?'—':v&&Math.abs(v)<.005?
   (Math.abs(v)<.00005?(v<0?'微跌':'微涨'):signed(v,4)+'%'):signed(v)+'%';
 const volumeInWan=x=>Number.isFinite(x)&&x>=0?x/10000:null;

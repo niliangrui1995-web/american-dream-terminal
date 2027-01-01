@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const {readFileSync}=require('node:fs');
 const {join}=require('node:path');
 const vm=require('node:vm');
-const source=readFileSync(join(__dirname,'web','sessions.js'),'utf8');
+const source=['chart','sessions'].map(name=>readFileSync(join(__dirname,'web',name+'.js'),'utf8')).join('\n');
 const requests=readFileSync(join(__dirname,'web','market-sync.js'),'utf8');
 const model=vm.runInNewContext(source+'\nwindow.marketSessions',{window:{}});
 const seconds=s=>Date.parse(s+'Z')/1000;
@@ -779,6 +779,15 @@ test('an identified split without a daily bar blocks only that issue and ex-date
   assert.equal(decode(current,settled,day,daily).base.previous,3.16);
   assert.equal(decode(next,settled,later,daily).base.previous,3.17);
 });
+test('minute summaries and chart comparisons agree on exact decimal changes',()=>{
+  for(const [ref,value,expected] of [[.8,.827,3.375],[.48,.453,-5.625],[1.6,1.77,10.625],[2.56,2.80,9.375]]){
+    const stock={...t,close:ref,pair:[s.day,ref,ref,ref,'']};
+    const row=reply([[s.open+1,value],[s.close+60,value]],{regular:ref,regularTime:s.close,previous:ref});
+    const out=decode(row,stock);
+    assert.equal(out.summaries.post.pct,expected);
+  }
+});
+
 test('penny price discrepancies and binary rounding are not reported as real price moves',()=>{
   const row=reply([[s.close+60,.02]],{regular:.02,regularTime:s.close,previous:.02});
   assert.throws(()=>decode(row,{...t,close:.01}),/收盘价/);

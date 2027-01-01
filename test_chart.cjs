@@ -33,6 +33,28 @@ function sample(count, isIndex = false) {
   return chart;
 }
 
+test('display percentage rounds the exact decimal ratio without moving either side of a tie',()=>{
+  const {change,percent,priceDelta}=vm.runInNewContext(code+'\n({change,percent,priceDelta})',{window:{}});
+  for(const [before,after,pct,text]of [
+    [.8,.827,3.375,'+3.38%'],[.48,.453,-5.625,'-5.63%'],[1.6,1.77,10.625,'+10.63%'],
+    [2.56,2.8,9.375,'+9.38%'],[.672,.693,3.125,'+3.13%'],[8,7.89,-1.375,'-1.38%'],
+    [1.6,1.61,.625,'+0.63%'],[4.8,4.77,-.625,'-0.63%'],[1.6,1.57,-1.875,'-1.88%'],
+    [20,20.001,.005,'+0.01%'],[20,19.999,-.005,'-0.01%'],
+    [2,2.000001,.00005,'+0.0001%'],[-2,-1.999999,.00005,'+0.0001%']
+  ]){
+    assert.equal(change(after,before),pct);
+    assert.equal(percent(pct),text);
+  }
+  for(const [after,text] of [[.826999,'+3.37%'],[.827001,'+3.38%'],[.82699999,'+3.37%']])
+    assert.equal(percent(change(after,.8)),text);
+  assert.equal(priceDelta(2.8,2.56),.24);
+  assert.equal(priceDelta(1.6,1.605),-.005);
+  assert.equal(priceDelta(.00000011,.00000012),.00000011-.00000012);
+  assert.equal(change(0,0),null);
+  assert.equal(change(Math.fround(10.06),10.06),0);
+  assert.equal(priceDelta(1e16,1e16-2),2);
+});
+
 test('成交量和导出数值统一用万股，低量保持精度，缺数不当成零', () => {
   for(const [shares,display] of [[null,'—'],[NaN,'—'],[0,'0万'],[1,'0.0001万'],[.1,'0.00001万'],
       [9999,'0.9999万'],[10000,'1.00万'],[100000000,'10,000.00万'],[14500000000,'1,450,000.00万']])

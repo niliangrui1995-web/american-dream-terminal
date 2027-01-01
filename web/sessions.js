@@ -174,7 +174,7 @@ window.marketSessions=(()=>{
     const summaries={};
     for(const name of phases){
       const last=points[name].at(-1),ref=name==='post'?base.close:base.previous;
-      summaries[name]={last,ref,pct:last&&ref?(last.value-ref)/ref*100:null};
+      summaries[name]={last,ref,pct:last&&ref?change(last.value,ref):null};
     }
     return summaries;
   }
