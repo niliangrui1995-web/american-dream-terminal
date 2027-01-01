@@ -763,7 +763,7 @@ class DailyChart{
     if(i!==this.rows.length-1||!this.priorBound())return '';
     return (window.quoteView?.laterGap??window.quoteView?.laterPrior)?.(this.item,window.asof)||'';
   }
-  dailyNote(i){
+  dailyNote(i,displayedMove=null){
     const r=this.rows[i],held=this.priorSpan(i),later=this.laterPrior(i);
     const notes=[];
     const missing=held&&window.quoteView?.missingDay?.(this.item,held);
@@ -771,8 +771,9 @@ class DailyChart{
       const reason=missing?window.quoteView.gapText(this.item,held):held+' CTA 仅有前收';
       notes.push(reason+'，上期收盘待核，暂不比较涨跌');
     }else if(missing){
-      const move=this.item.officialMove&&this.dailyMove(i);
-      notes.push(move?.official?move.note:
+      // The legend and tooltip already show the move. Standalone titles need the full comparison.
+      const move=displayedMove||this.item.officialMove&&this.dailyMove(i);
+      notes.push(move?.official?(displayedMove?move.evidence:move.note):
         window.quoteView.gapText(this.item,held)+(this.cycle==='day'?'，暂不比较涨跌':'，本期价量不完整'));
     }else if(held===r[0])notes.push(this.cycle==='day'?'CTA 仅有前收，不能当作当日成交价':'本期含 CTA 仅前收的源日线，价格待核');
     else if(held)notes.push(held+' CTA 仅有前收，'+(this.cycle==='day'?'暂不比较涨跌':'本期价格待核'));
@@ -808,10 +809,11 @@ class DailyChart{
     const unit=CYCLES[this.cycle].unit;
     $('dateWindow').innerHTML=icon('calendar',14)+firstDate(this.rows[this.start])+' — '+end+'<span>·　'+this.n+' 根'+unit+'K</span>';
     const msg=[];
-    const note=this.dailyNote(active);
+    const note=this.dailyNote(active,move);
+    const comparison=move?(move.official?'独立前收 · ':'收盘预览 · ')+move.label:'';
     if(this.index&&this.rows.slice(this.start,this.start+this.n).some(onlyClose))msg.push('含仅收盘点位');
     if(!this.index&&this.conflictWarning)msg.push(this.conflictWarning);
-    if(move)msg.push((move.official?'独立前收 · ':'收盘预览 · ')+move.label);
+    if(move)msg.push(comparison);
     else if(!this.index&&this.actionWarning)msg.push(this.actionWarning);
     const tip=$('hover');
     tip.hidden=!cursor||!this.prefs.tooltip;
@@ -823,7 +825,7 @@ class DailyChart{
     else if(this.item.count<100)msg.push('历史 '+this.item.count+' 日');
     const flags=$('flags');
     flags.title=flags.textContent=msg.join(' · ');
-    flags.classList.toggle('warn',msg.some(s=>!s.startsWith('收盘预览 · ')));
+    flags.classList.toggle('warn',msg.some(s=>s!==comparison&&s!==move?.evidence&&!s.startsWith('收盘预览 · ')));
     if(!tip.hidden){
       const pair=(k,v,cls='')=>'<p><span>'+k+'</span><b class="'+cls+'">'+v+'</b></p>';
       const warning=onlyClose(r)?'仅收盘点位，缺完整四价':r[7]?(this.index?'收盘点位待复核':'零成交量记录'):

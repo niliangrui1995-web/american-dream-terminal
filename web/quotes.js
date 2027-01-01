@@ -156,8 +156,8 @@ window.quoteView = (() => {
     }catch{return null}
     const move=sourceComparison(base,prior,day,close,tencent(source)||source==='market_history');
     if(!move)return null;
-    move.note+=' · 前收由腾讯和 Nasdaq 分别核实，'+base+' 缺少日线';
-    return {...move,official:true,base,day,close,source,securityId:sid};
+    const evidence='前收由腾讯和 Nasdaq 分别核实，'+base+' 缺少日线';
+    return {...move,official:true,base,day,close,source,securityId:sid,evidence,note:move.note+' · '+evidence};
   }
   function matchesOfficial(t,rows,ledger){
     const m=t.officialMove,last=rows.at(-1);

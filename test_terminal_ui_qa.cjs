@@ -3519,6 +3519,35 @@ test('independent preceding sale survives a formal roll without adding a candle 
   assert.deepEqual(errors,[]);
 });
 
+test('独立前收只说明一次，已核实的涨跌不触发警告，也不掩盖其他异议',async()=>{
+  const {ready,run,el,errors}=formalPairFixture();
+  await ready();
+  // Keep the separate short-history reminder out of this comparison.
+  run('chart.item.count=150');
+  const describe=(cursor,tooltip=true)=>{
+    run(`chart.legendKey='';chart.prefs.tooltip=${tooltip};
+      chart.describe({active:1,enabled:[],hasVol:true,split:300,x:60,H:460,W:320,cursor:${cursor},fmt:String})`);
+    const flags=el('flags');
+    assert.equal(flags.textContent,flags.title);
+    assert.equal(flags.textContent.match(/源价涨跌/g)?.length,1);
+    assert.match(flags.textContent,/独立前收 · 源价涨跌/);
+    const detail=el('hover').hidden?flags.title:el('hover').innerHTML;
+    assert.equal(detail.match(/源价涨跌/g)?.length,1);
+    assert.equal(detail.match(/Nasdaq/g)?.length,1);
+    assert.match(detail,/2026-12-30 缺少日线/);
+    if(!el('hover').hidden)assert.equal(detail.match(/\+9\.09%/g)?.length,1);
+    return flags.classList.contains('warn');
+  };
+  assert.equal(describe(false),false);
+  assert.equal(describe(true),false);
+  assert.equal(describe(true,false),false);
+  assert.match(el('quote').title,/2026-12-30 收盘 11.00.*2026-12-31 收盘 12.00.*\+9\.09%/);
+  run("chart.conflictWarning='成交量有异议'");
+  assert.equal(describe(false),true);
+  assert.match(el('flags').title,/成交量有异议/);
+  assert.deepEqual(errors,[]);
+});
+
 test('a formal move cannot replace a price, issuer, exchange session, source row or action decision',async()=>{
   for(const fault of ['sid','date','price','zero','source','action']){
     const {ready,run,el,errors}=formalPairFixture(fault);
