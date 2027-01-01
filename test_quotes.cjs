@@ -512,6 +512,61 @@ test('连续日线和独立收盘显示同一涨跌，保留供应商已核准�
   }
 });
 
+test('仅凭上日两份经核实的收盘可比较源价，不能替代日线或覆盖前收异议',()=>{
+  for(const [prior,close,pct] of [[23.83,23.31,-2.18],[11.09,11.09,0]]){
+    const {stock:t,packet:p,hours}=trailFixture(),id=t.id,sid=t.securityId;
+    const anchor=p.trail.at(-1).day;
+    for(const part of [p,...p.trail])delete part.rows[id];
+    delete p.moves[id];
+    p.isolatedCloses={[id]:[sid,p.day,close,'tencent_close']};
+    const pair=[sid,anchor,prior,'paired_close',p.day,close,'tencent_close'];
+    p.isolatedMoves={[id]:pair};
+    const read=(fields={},record=pair,changes={})=>view.closingSeries(
+      {...p,isolatedMoves:{[id]:record},...changes},hours)({...t,...fields});
+    const before=JSON.stringify([t,p]),shown=read(),{isolatedClose,...historical}=shown;
+    assert.equal(Number(isolatedClose.move.pct.toFixed(2)),pct);
+    assert.equal(isolatedClose.move.reference,prior);
+    assert.match(isolatedClose.move.note,/上个交易日收盘由腾讯和 Nasdaq 分别核实，缺少日线/);
+    assert.deepEqual(t,historical);
+    assert.equal(read({missingTradeDays:[anchor]}).isolatedClose.move.reference,prior);
+    assert.equal(read({priorCloseDays:[anchor]}).isolatedClose.move,undefined);
+    assert.equal(read({missingTradeDays:[p.day]}).isolatedClose,undefined);
+    assert.equal(read({},pair,{pendingAdjustments:{[id]:[sid,[[p.day,'split']]]}}).isolatedClose.move,undefined);
+    for(const [index,bad] of [[0,'old'],[1,p.baseDay],[3,'unknown'],[5,close+1],[6,'paired_close']]){
+      const row=pair.slice();row[index]=bad;
+      assert.equal(read({},row).isolatedClose.move,undefined);
+    }
+    assert.equal(JSON.stringify([t,p]),before);
+  }
+});
+
+test('上日双源十进制收盘与当日原价恰好可互转为 float32 时仍保留真实微幅涨跌',()=>{
+  const {stock,packet:p,hours}=trailFixture(),{id,securityId:sid}=stock,base=p.trail.at(-1).day;
+  for(const step of [p,...p.trail])delete step.rows[id];
+  delete p.moves[id];
+  const move=(prior,close,source='tencent_close',previous='paired_close')=>view.closingSeries({...p,
+    isolatedCloses:{[id]:[sid,p.day,close,source]},
+    isolatedMoves:{[id]:[sid,base,prior,previous,p.day,close,source]}},hours)(stock).isolatedClose.move;
+  for(const whole of [512,1000]){
+    const low=whole+.0156,high=whole+.015625;
+    assert.equal(Math.fround(low),high);
+    for(const source of ['tencent_close','tencent','market_history']){
+      const down=move(high,low,source),up=move(low,high,source);
+      assert.equal(down.amount,-.000025);
+      assert.equal(up.amount,.000025);
+      assert.match(down.note,/-0\.000025 美元（微跌）/);
+      assert.match(up.note,/\+0\.000025 美元（微涨）/);
+      assert.equal(move(low,low,source).pct,0);
+    }
+    assert.equal(move(low,high,'marketparquet').pct,0);
+    assert.equal(move(high,low,'tencent_close','marketparquet').pct,0);
+    const normal=closePreview({prior:high,close:low});
+    normal.packet.sourceMoves={[id]:[sid,normal.packet.baseDay,high,normal.packet.day,low]};
+    assert.equal(view.closingItem(normal.stock,normal.packet).pct,0);
+  }
+  assert.equal(move(10.06,Math.fround(10.06)).pct,0);
+});
+
 test('相邻两个独立收盘价只影响报价，不改变历史日线和累计涨跌',()=>{
   const {stock:t,other,packet:p,hours}=trailFixture(),id=t.id,sid=t.securityId;
   const last=p.trail.at(-1).day;

@@ -560,6 +560,17 @@ def _same_original_moves(snapshot, root, preview, active, payload, status):
         original = blocks.frame({"bars": blocks.pack(encode(packet))})
         return dict(preview, digest=blocks.digest(original)) == active
 
+    # The earlier independent comparisons required a full bar on both
+    # days. A new prior dual-source price may only add entire comparisons.
+    pairs = packet.get("isolatedMoves")
+    if preview.get("trail") and pairs:
+        previous = {key: pair for key, pair in pairs.items()
+                    if not (isinstance(pair, list) and len(pair) == 7 and pair[3] == "paired_close")}
+        if previous and len(previous) < len(pairs):
+            packet["isolatedMoves"] = previous
+            if matches():
+                return True
+            packet["isolatedMoves"] = pairs
     # Reproduce preceding layouts in reverse release order. Keep all old
     # listing annotations, explanations, closes and moves byte-for-byte.
     for name in ("isolatedMoves", "listingChanges", "sessionNotes"):

@@ -39,7 +39,12 @@ def _supported(local, exact, source, *, subdollars=False, original_pricing=False
     return source in ("tencent_close", "tencent") and observed == value.quantize(quantum, rounding=ROUND_HALF_UP)
 
 
-def _add_missing(db, folder, day, keys, market, cutoff):
+_SUPPLEMENT_ERRORS = (ValueError, ArithmeticError, OSError, KeyError, AttributeError, TypeError,
+                      RecursionError, sqlite3.Error, duckdb.Error)
+
+
+def _add_missing(db, folder, day, keys, market, cutoff, *, observations=None):
+    """Optionally retain each authenticated close for vetoes, independently of confirmation."""
     missing = keys - market.keys()
     if not missing or type(cutoff) is not int:
         return
@@ -53,7 +58,7 @@ def _add_missing(db, folder, day, keys, market, cutoff):
         if (type(at) is not int or at < earliest
                 or type(record["attempt"]) is not int or record["attempt"] not in (1, 2)):
             return
-        selected = {}
+        editions = []
         if "previous" in record:
             prior = record["previous"]
             if (record["attempt"] != 2 or type(prior["attempt"]) is not int or prior["attempt"] != 1
@@ -61,9 +66,24 @@ def _add_missing(db, folder, day, keys, market, cutoff):
                     or prior["base"] != record["base"] or "previous" in prior):
                 return
             if prior["at"] <= cutoff:
-                selected = {r.ticker: r for r in recorded_additions(folder, day, missing, prior)}
+                editions.append(prior)
         if at <= cutoff:
-            for bar in recorded_additions(folder, day, missing, record):
+            editions.append(record)
+        selected = {}
+        complete = True
+        for edition in editions:
+            try:
+                additions = recorded_additions(folder, day, missing, edition)
+            except _SUPPLEMENT_ERRORS:
+                # A damaged file cannot grant a new comparison or erase a
+                # separately authenticated price from the other edition.
+                if observations is None:
+                    return
+                complete = False
+                continue
+            for bar in additions:
+                if observations is not None:
+                    observations.setdefault(bar.ticker, set()).add(bar.close)
                 # A different high/low is not a different closing print.
                 # Never choose between two distinct, authenticated closes.
                 if bar.ticker in selected and bar.close != selected[bar.ticker].close:
@@ -72,9 +92,9 @@ def _add_missing(db, folder, day, keys, market, cutoff):
                     selected[bar.ticker] = bar
         # Only supply an independent price observation. It must still pass
         # the same issue, volume, tape, receipt and Nasdaq tests as an original.
-        market.update(selected)
-    except (ValueError, ArithmeticError, OSError, KeyError, AttributeError, TypeError, RecursionError,
-            sqlite3.Error, duckdb.Error):
+        if complete:
+            market.update(selected)
+    except _SUPPLEMENT_ERRORS:
         # An unusable supplement has no bearing on the original comparison set.
         return
 

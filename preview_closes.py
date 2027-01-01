@@ -126,6 +126,43 @@ def _nasdaq(bar, issue, receipt, dispute, batch, *, original_pricing=False):
     return settled
 
 
+def _matched_print(day, issue, record, print_, quote, codes, batch, now):
+    """Two original sources and the retained check must all identify the same print."""
+    key = issue.ticker
+    row = batch.verified[key]
+    if key in batch.pending and (not batch.pending[key] or not row or any(
+            row.get(f) != batch.pending[key].get(f) for f in ("name", "lastsale", "volume"))):
+        return None
+    if (key in cta_review.WI or not qq_code(key) or codes[qq_code(key)] != 1
+            or record.get("daily") == "mismatch" or record.get("quote") == "empty"
+            or quote != print_ or not valid_print(print_, day)
+            or not 0 < print_["volume"] < 2**53
+            or datetime.fromisoformat(print_["time"]).replace(tzinfo=ET) > now
+            or not row or not preview_source._same(issue.name, row)
+            or not re.fullmatch(r"\$[0-9]{1,10}(?:\.[0-9]{1,6})?", row["lastsale"])
+            or not re.fullmatch(r"[1-9][0-9]{0,15}", row["volume"])):
+        return None
+    price, volume = print_["price"], int(row["volume"])
+    # No inferred OHLC or tolerance. The retained check must corroborate
+    # this very quote. A generic conflict is safe only if traced to size.
+    saved = record["history_close"]
+    objections = session_evidence.rejected_conflicts(record.get("quote_rejection"), issue.sid)
+    differences = session_evidence.quote_differences(record.get("quote_difference"), issue.sid)
+    if "zero_conflict" in objections:
+        return None
+    if "price_or_size" in objections or differences:
+        # A rejected print cannot establish a price. Only an expressly
+        # volume-only dispute with the exact same dated receipt is safe.
+        if (not differences or not differences <= {"archive_volume", "batch_volume"}
+                or record.get("history_exact") != saved):
+            return None
+    observed = session_evidence.retained_trade(key, day, issue, saved)
+    if (not observed or observed != [price, volume] or json.loads(saved)[1] > batch.captured
+            or volume >= 2**53 or Decimal(str(price)) != Decimal(row["lastsale"][1:])):
+        return None
+    return price, volume
+
+
 def _paired(snapshot, day, coverage, quotes, batch, now):
     """A missing candle can still have two independently authenticated closing prints."""
     try:
@@ -162,38 +199,13 @@ def _paired(snapshot, day, coverage, quotes, batch, now):
     matches = {}
     for key, print_ in local.items():
         try:
-            issue, record, row = snapshot.issues[key], checks[key], nasdaq[key]
-            if key in batch.pending and (not batch.pending[key] or not row or any(
-                    row.get(f) != batch.pending[key].get(f) for f in ("name", "lastsale", "volume"))):
+            item = snapshot.items[key]
+            if item["last"] >= day or day in item.get("priorCloseDays", ()):
                 continue
-            if (key in cta_review.WI or not qq_code(key) or codes[qq_code(key)] != 1
-                    or snapshot.items[key]["last"] >= day or day in snapshot.items[key].get("priorCloseDays", ())
-                    or record.get("daily") == "mismatch" or record.get("quote") == "empty"
-                    or quotes[key[2:]] != print_ or not valid_print(print_, day)
-                    or not 0 < print_["volume"] < 2**53
-                    or datetime.fromisoformat(print_["time"]).replace(tzinfo=ET) > now
-                    or not row or not preview_source._same(issue.name, row)
-                    or not re.fullmatch(r"\$[0-9]{1,10}(?:\.[0-9]{1,6})?", row["lastsale"])
-                    or not re.fullmatch(r"[1-9][0-9]{0,15}", row["volume"])):
+            match = _matched_print(day, snapshot.issues[key], checks[key], print_, quotes[key[2:]], codes, batch, now)
+            if not match:
                 continue
-            price, volume = print_["price"], int(row["volume"])
-            # No inferred OHLC or tolerance. The retained check must corroborate
-            # this very quote. A generic conflict is safe only if traced to size.
-            saved = record["history_close"]
-            objections = session_evidence.rejected_conflicts(record.get("quote_rejection"), issue.sid)
-            differences = session_evidence.quote_differences(record.get("quote_difference"), issue.sid)
-            if "zero_conflict" in objections:
-                continue
-            if "price_or_size" in objections or differences:
-                # A rejected print cannot establish a price. Only an expressly
-                # volume-only dispute with the exact same dated receipt is safe.
-                if (not differences or not differences <= {"archive_volume", "batch_volume"}
-                        or record.get("history_exact") != saved):
-                    continue
-            observed = session_evidence.retained_trade(key, day, issue, saved)
-            if (not observed or observed != [price, volume] or json.loads(saved)[1] > batch.captured
-                    or volume >= 2**53 or Decimal(str(price)) != Decimal(row["lastsale"][1:])):
-                continue
+            price, volume = match
             expected = "positive" if volume in (print_["volume"], print_["volume"] + 1) else "conflict"
             if [name for name in ("positive", "conflict") if key in reasons.get(name, ())] != [expected]:
                 continue

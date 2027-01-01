@@ -94,6 +94,9 @@ class MarketCapTests(unittest.TestCase):
         self.assertFalse(market._folder(self.snap).exists())
         self.assertEqual(market.refresh(self.snap), 1)
         published = market.revision(self.snap)
+        original = market.screen_data.read_json(market._folder(self.snap) / "source.json")
+        self.assertEqual(original["identityRevision"], str(self.snap.issue_stamp))
+        self.assertEqual(original["volumeRevision"], getattr(self.snap, "volume_revision", 0))
         self.assertNotEqual(published, empty)
         self.assertEqual(market.catalog(self.snap), dict(day=DAY, version=0, identityRevision="0",
                                                         source="Nasdaq", asOf=DAY, caps={"s:ABC": 45679}))

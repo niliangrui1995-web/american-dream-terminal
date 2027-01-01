@@ -124,8 +124,8 @@ window.quoteView = (() => {
        prior!==t.prev||close!==t.close||![prior,close].every(p=>Number.isFinite(p)&&p>0))return null;
     return sourceComparison(base,prior,day,close);
   }
-  function sourceComparison(base,prior,day,close){
-    const amount=priceDelta(close,prior),pct=change(close,prior);
+  function sourceComparison(base,prior,day,close,decimalPair=false){
+    const amount=priceDelta(close,prior,decimalPair),pct=change(close,prior,decimalPair);
     if(!Number.isFinite(pct))return null;
     const value=movePrice.format(prior),net=(amount>0?'+':'')+movePrice.format(amount);
     const label='源价涨跌',note=label+' · 相邻两日未复权收盘价 · '+base+' 收盘 '+value+
@@ -218,10 +218,14 @@ window.quoteView = (() => {
        (Object.hasOwn(packet.pendingAdjustments??{},t.id)&&!events.length)||
        packet.trail.some(part=>Object.hasOwn(part.rows,t.id)))return null;
     const [sid,base,prior,previousSource,day,close,source]=pair;
-    if(!sid||sid!==t.securityId||base!==sessions.at(-2)||!dated(t,base)||!marketSources.has(previousSource)||
+    const paired=previousSource==='paired_close';
+    if(!sid||sid!==t.securityId||base!==sessions.at(-2)||!dated(t,base)||(!paired&&!marketSources.has(previousSource))||
        day!==p.day||close!==p.close||source!==p.source||!Number.isFinite(prior)||prior<=0||
-       prior>Number.MAX_SAFE_INTEGER||comparisonDay(t,base,day))return null;
-    return sourceComparison(base,prior,day,close);
+       prior>Number.MAX_SAFE_INTEGER||priorDay(t,base,day)||missingDay(t,paired?day:base,day))return null;
+    // A parquet price may itself be a float32; preserve the normal check there.
+    const move=sourceComparison(base,prior,day,close,paired&&(tencent(source)||source==='market_history'));
+    if(move&&paired)move.note+=' · 上个交易日收盘由腾讯和 Nasdaq 分别核实，缺少日线';
+    return move;
   }
   // A preview verdict describes this session only. Never merge it into the
   // frozen issue's price pair, history or action ledger.

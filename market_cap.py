@@ -492,6 +492,94 @@ def _stored_batch(folder, day, *, raw=None):
     return record[0] if record else None
 
 
+def _prior_original(folder):
+    path = folder / "prior-closing.json"
+    if not path.is_file():
+        return {}
+    record = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    digest = record.pop("digest")
+    if close_review.evidence_digest(record) != digest:
+        raise ValueError("上一交易日收盘原件摘要不符")
+    return dict(record, digest=digest)
+
+
+def _closing_objections(folder, source, pending):
+    """Preserve distinct, integrity-checked objections when the one-slot caches rotate."""
+    saved = {}
+    for name, current in (("source", source), ("pending-volume", pending)):
+        path = folder / "preview-evidence" / (name + ".json")
+        if not path.is_file():
+            continue
+        try:
+            record = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+            receipt = record.pop("previewDigest")
+            if (record["day"] != source["day"] or record["identityRevision"] != source["identityRevision"]
+                    or receipt != close_review.evidence_digest(record)):
+                continue
+            if (not record.get("previewVetoes") and record["sha256"] == current.get("sha256")
+                    and record["captured"] == current.get("captured")):
+                continue
+            saved[name] = dict(record, previewDigest=receipt)
+        except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
+            continue
+    return saved
+
+
+def _preserve_previous_closes(folder, day):
+    """Bind one preceding original and any objections before either file rolls."""
+    try:
+        path = folder / "source.json"
+        if not path.is_file():
+            return None
+        raw = path.read_bytes()
+        source = json.loads(raw, object_pairs_hook=unique_fields)
+        previous = source["day"]
+        if previous > day or source.get("verified") is not True or not _source_record(folder, previous, raw=raw):
+            return None
+        if previous == day:
+            # A later download of the same day inherits only an existing
+            # rollover link, never an arbitrary file found on disk.
+            return source.get("priorClosing")
+        try:
+            prior = _prior_original(folder)
+        except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
+            # Do not trust this rollover. Expire a broken archive at the
+            # day boundary so it cannot disable all future comparisons.
+            invalid = dict(day=previous, next=day, source=None, pending={})
+            screen_data.save_json(folder / "prior-closing.json",
+                                  dict(invalid, digest=close_review.evidence_digest(invalid)))
+            return None
+        candidate = folder / "pending-volume.json"
+        pending = json.loads(candidate.read_bytes(), object_pairs_hook=unique_fields) if candidate.is_file() else {}
+        if prior.get("day") == previous:
+            # A lost or restored proposal cannot erase a retained objection.
+            if (prior["source"] != source or prior["next"] != day
+                    or pending.get("day") == day and pending.get("priorClosing") != prior["digest"]
+                    or pending.get("day") == previous and pending != prior["pending"]):
+                return None
+            return prior["digest"]
+        if pending and pending["day"] > previous:
+            return None
+        record = dict(day=previous, next=day, source=source, pending=pending if pending.get("day") == previous else {},
+                      objections=_closing_objections(folder, source, pending))
+        digest = close_review.evidence_digest(record)
+        screen_data.save_json(folder / "prior-closing.json", dict(record, digest=digest))
+        return digest
+    except (ArithmeticError, AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError) as exc:
+        # Optional historical comparisons can never prevent today's fetch.
+        LOG.warning("未留存相邻交易日收盘原件 (%s)", type(exc).__name__)
+        return None
+
+
+def _write_close_source(path, batch):
+    digest = _preserve_previous_closes(path.parent, batch["day"])
+    value = dict(batch)
+    value.pop("priorClosing", None)
+    if digest:
+        value["priorClosing"] = digest
+    screen_data.save_json(path, value)
+
+
 def _save_source(snapshot, batch, validated):
     """Keep one extra original for the immutable base, including on a legacy upgrade."""
     folder = _folder(snapshot)
@@ -518,7 +606,7 @@ def _save_source(snapshot, batch, validated):
                 except (ValueError, TypeError, AttributeError, OSError):
                     LOG.warning("%s 旧成交量校验记录不可用，仍保留原始批次", baseline)
             screen_data.save_json(retained, prior)
-    screen_data.save_json(path, batch)
+    _write_close_source(path, batch)
 
 
 def _listed_closes(payload, day, directory, *, exact=False):
@@ -619,12 +707,13 @@ def _retry_allowed(day, stamp, previous, count, retry_at, final):
             and close < retry_at <= close + LATE_WINDOW)
 
 
-def _pending_batch(folder, day, identity, revision):
+def _pending_batch(folder, day, identity, revision, *, batch=None):
     """Return only the original payload eligible for a full check at this revision."""
     if not revision:
         return None
     try:
-        batch = screen_data.read_json(folder / "pending-volume.json", {})
+        if batch is None:
+            batch = screen_data.read_json(folder / "pending-volume.json", {})
         if (batch.get("day") != day or batch.get("verified") is not False
                 or batch.get("transport") not in ("direct", "worker")
                 or type(batch["volumeRevision"]) is not int or not 0 <= batch["volumeRevision"] < revision
@@ -715,7 +804,7 @@ def _fetch_validated(snapshot, day, folder, secondary=None, *, checkpoint=None):
             result = _validate(snapshot, day, payload, captured=captured.isoformat())
         except PendingVolume:
             if _current(snapshot, day):
-                screen_data.save_json(folder / "pending-volume.json", dict(
+                _write_close_source(folder / "pending-volume.json", dict(
                     day=day, captured=captured.isoformat(), sha256=hashlib.sha256(payload).hexdigest(),
                     identityRevision=str(snapshot.issue_stamp), volumeRevision=getattr(snapshot, "volume_revision", 0),
                     verified=False, transport=transport, payload=payload.decode("utf-8")))
@@ -724,6 +813,7 @@ def _fetch_validated(snapshot, day, folder, secondary=None, *, checkpoint=None):
             raise ValueError("证券目录或交易日已变更")
         _save_source(snapshot, dict(
             day=day, captured=captured.isoformat(), sha256=result["sourceSHA256"],
+            identityRevision=str(snapshot.issue_stamp), volumeRevision=getattr(snapshot, "volume_revision", 0),
             verified=True, transport=transport, payload=payload.decode("utf-8")), result)
         return result
     except Exception:

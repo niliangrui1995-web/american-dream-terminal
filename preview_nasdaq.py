@@ -42,16 +42,17 @@ def _quotes(payload, day):
     return quotes
 
 
-def _verified(snapshot, day, base, folder):
-    if not (folder / "source.json").is_file():
-        return None
-    raw = (folder / "source.json").read_bytes()
+def _verified(snapshot, day, base, folder, *, raw=None, identity=None):
+    if raw is None:
+        if not (folder / "source.json").is_file():
+            return None
+        raw = (folder / "source.json").read_bytes()
     batch = json.loads(raw, object_pairs_hook=unique_fields)
-    # Direct downloads omit the revisions. A pending batch promoted after
-    # a volume check carries the identity and cutoff of that check.
+    # Legacy direct downloads may omit revision stamps. Only a bound
+    # original can establish a previous price after a directory change.
     revision = getattr(snapshot, "volume_revision", 0)
     cutoff = batch.get("volumeRevision", 0)
-    identity = str(snapshot.issue_stamp)
+    identity = str(snapshot.issue_stamp) if identity is None else identity
     if (batch.get("verified") is not True or batch.get("transport", "direct") not in ("worker", "direct")
             or batch.get("identityRevision", identity) != identity
             or type(cutoff) is not int or not 0 <= cutoff <= revision):
@@ -103,75 +104,211 @@ class Batch:
         return ((self.verified, self.captured), (self.pending, self.pending_at), *self.retained)
 
     def eligible(self):
-        # An unapproved response can veto a provider return but never supply one.
-        if not self.pending:
-            return self.verified
-        keys = ("name", "lastsale", "volume", "netchange", "pctchange")
-        return {key: row for key, row in self.verified.items() if key not in self.pending or
-                (row and self.pending[key] and all(row.get(f) == self.pending[key].get(f) for f in keys))}
+        # Retained rows can veto a return. Only the active original can supply it.
+        return _compatible(self.verified, ((self.pending, self.pending_at), *self.retained), _FIELDS)
+
+
+_FIELDS = ("name", "lastsale", "volume", "netchange", "pctchange")
+
+
+def _compatible(rows, observations, fields):
+    for other, _ in observations:
+        if other:
+            rows = {k: r for k, r in rows.items() if k not in other or
+                    (r and other[k] and all(r.get(f) == other[k].get(f) for f in fields))}
+    return rows
+
+
+def _reading(snapshot, day, base, folder, identity, *, pending, retained, archived=None):
+    try:
+        if pending:
+            result = market_cap._pending_batch(folder, day, identity, getattr(snapshot, "volume_revision", 0)+1,
+                                               batch=archived)
+            if not result:
+                return None
+            batch, raw = result
+            stamp = datetime.fromisoformat(batch["captured"])
+            if list(calendar(base, stamp)[0]) != [base, day]:
+                return None
+            quotes, captured = _quotes(raw, day), stamp.timestamp()
+        else:
+            raw = json.dumps(archived, allow_nan=False).encode() if archived is not None else None
+            result = _verified(snapshot, day, base, folder, identity=str(identity), raw=raw)
+            if not result:
+                return None
+            batch, quotes, captured = result
+        tied = {}
+        if retained:
+            receipt = batch.pop("previewDigest", None)
+            if (batch.get("identityRevision") != str(identity)
+                    or receipt != close_review.evidence_digest(batch)):
+                return None
+            tied = batch.pop("previewVetoes", {})
+            if not isinstance(tied, dict) or any(r is not None and not isinstance(r, dict) for r in tied.values()):
+                return None
+        return batch, quotes, captured, tied
+    except _ERRORS:
+        return None
+
+
+def _vetoes(reading):
+    if not reading:
+        return ()
+    _, quotes, stamp, tied = reading
+    return ((quotes, stamp), (tied, stamp)) if tied else ((quotes, stamp),)
+
+
+def retained_objections(snapshot, day, base, identity, since, *, archived=None):
+    """Read only dated, integrity-checked objections for the specified directory revision."""
+    folder = market_cap.cache_path(snapshot, day).parent / "preview-evidence"
+    found = []
+    for pending, name in ((False, "source"), (True, "pending-volume")):
+        saved = [None]
+        if archived and name in archived:
+            saved.append(archived[name])
+        for entry in saved:
+            reading = _reading(snapshot, day, base, folder, identity, pending=pending, retained=True, archived=entry)
+            found.extend((rows, at) for rows, at in _vetoes(reading) if at >= since)
+    return tuple(found)
+
+
+def _tie(first, other, tied):
+    # Keep the first original intact. One extra veto per symbol is sufficient.
+    # Retaining actual fields lets a conflicting return leave the sale alone.
+    for key, row in other.items():
+        original = first.get(key)
+        if key in first and (row == original or row and original and all(
+                row.get(f) == original.get(f) for f in _FIELDS)):
+            continue
+        extra = {f: row.get(f) for f in _FIELDS} if row else None
+        if extra and any(v is not None and not isinstance(v, str) for v in extra.values()):
+            extra = None
+        if tied.setdefault(key, extra) != extra:
+            tied[key] = None  # More than two versions at one instant remain ambiguous.
 
 
 def _observed(snapshot, day, base, *, pending, remember):
-    """A retained response may contradict a comparison, but never supply it."""
     folder = market_cap.cache_path(snapshot, day).parent
     saved = folder / "preview-evidence"
     name = "pending-volume.json" if pending else "source.json"
-    for location in (folder, saved):
-        retained = location == saved
+    identity = snapshot.issue_stamp
+    live = _reading(snapshot, day, base, folder, identity, pending=pending, retained=False)
+    old = _reading(snapshot, day, base, saved, identity, pending=pending, retained=True)
+    if not live or old and live[2] < old[2]:
+        return live, _vetoes(old)
+    same = old and live[2] == old[2]
+    if same and old[0]["sha256"] == live[0]["sha256"]:
+        return live, _vetoes(old) if old[3] else ()
+    batch, rows, _, tied = old if same else live
+    if same:
+        _tie(rows, live[1], tied)
+    if remember:
         try:
-            if pending:
-                result = market_cap._pending_batch(location, day, snapshot.issue_stamp,
-                                                   getattr(snapshot, "volume_revision", 0) + 1)
-                if not result:
-                    continue
-                batch, raw = result
-                stamp = datetime.fromisoformat(batch["captured"])
-                if list(calendar(base, stamp)[0]) != [base, day]:
-                    continue
-                quotes, captured = _quotes(raw, day), stamp.timestamp()
-            else:
-                result = _verified(snapshot, day, base, location)
-                if not result:
-                    continue
-                batch, quotes, captured = result
-            if retained:
-                receipt = batch.pop("previewDigest", None)
-                if (batch.get("identityRevision") != str(snapshot.issue_stamp)
-                        or receipt != close_review.evidence_digest(batch)):
-                    continue
-        except _ERRORS:
-            continue
-        if remember and not retained:
-            # Keep one copy per role in the private rotating cache. A malformed
-            # response must not displace it or prevent publication of other rows.
-            try:
-                record = {field: batch[field] for field in
-                          ("day", "captured", "verified", "transport", "payload", "sha256", "volumeRevision")
-                          if field in batch}
-                record["identityRevision"] = str(snapshot.issue_stamp)
-                record["previewDigest"] = close_review.evidence_digest(record)
-                path = saved / name
-                encoded = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
-                if not path.is_file() or path.read_bytes() != encoded:
-                    screen_data.atomic(path, encoded)
-            except _ERRORS as exc:
-                logging.getLogger("daily").warning("预览收盘凭据暂未留存 (%s)", type(exc).__name__)
-        return quotes, captured, retained
-    return {}, None, False
+            record = {field: batch[field] for field in
+                      ("day", "captured", "verified", "transport", "payload", "sha256", "volumeRevision")
+                      if field in batch}
+            record["identityRevision"] = str(identity)
+            if tied:
+                record["previewVetoes"] = tied
+            record["previewDigest"] = close_review.evidence_digest(record)
+            path = saved / name
+            encoded = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+            if not path.is_file() or path.read_bytes() != encoded:
+                screen_data.atomic(path, encoded)
+        except _ERRORS as exc:
+            logging.getLogger("daily").warning("预览收盘凭据暂未留存 (%s)", type(exc).__name__)
+    return live, _vetoes(old) if same else ()
 
 
 def read_batch(snapshot, day, base, *, remember=False):
     """Only live, authenticated bytes can grant a return or establish a print."""
     try:
-        verified, stamp, retained = _observed(snapshot, day, base, pending=False, remember=remember)
-        pending, when, _ = _observed(snapshot, day, base, pending=True, remember=remember)
+        live, held = _observed(snapshot, day, base, pending=False, remember=remember)
+        proposal, objections = _observed(snapshot, day, base, pending=True, remember=remember)
     except _ERRORS:
         return Batch({}, None, {}, None)
-    if stamp is not None and when is not None and when < stamp:
-        pending, when = {}, None
-    if retained:
-        return Batch({}, None, pending, when, ((verified, stamp),))
-    return Batch(verified, stamp, pending, when)
+    verified, stamp = live[1:3] if live else ({}, None)
+    pending, when = objections[0] if objections else proposal[1:3] if proposal else ({}, None)
+    latest = held[0][1] if held else stamp
+    if latest is not None and when is not None and when < latest:
+        pending, when, objections = {}, None, ()
+    # Price, name and shares can still match even when the reported
+    # return differs. Batch.eligible checks the change fields separately.
+    retained = held + objections[1:]
+    return Batch(_compatible(verified, retained, _FIELDS[:3]), stamp, pending, when, retained)
+
+
+def _preceding_source(snapshot, folder, day, latest):
+    """An archive supplies a price only after a validated, explicitly linked rollover."""
+    raw = (folder / "source.json").read_bytes()
+    active = json.loads(raw, object_pairs_hook=unique_fields)
+    path = folder / "pending-volume.json"
+    pending = json.loads(path.read_bytes(), object_pairs_hook=unique_fields) if path.is_file() else {}
+    record = market_cap._prior_original(folder)
+    if active["day"] == latest:
+        if not _verified(snapshot, latest, day, folder, raw=raw):
+            return None
+        if not record or active.get("priorClosing") != record["digest"]:
+            return None
+    elif active["day"] != day:
+        return None
+    if pending.get("day") == latest:
+        proposed = market_cap._pending_batch(folder, latest, snapshot.issue_stamp,
+                                              getattr(snapshot, "volume_revision", 0) + 1, batch=pending)
+        if not proposed or not record or pending.get("priorClosing") != record["digest"]:
+            return None
+        _quotes(proposed[1], latest)
+    elif pending and pending["day"] > day:
+        return None
+    if record.get("day") == day:
+        # Same-day observations can veto even if a later proposal was lost.
+        if (record["next"] != latest or active["day"] == day and active != record["source"]
+                or pending.get("day") == day and pending != record["pending"]):
+            return None
+        if active["day"] == latest:
+            active = record["source"]
+            raw = json.dumps(active, allow_nan=False).encode()
+        pending = record["pending"]
+    elif active["day"] == latest or pending.get("day") == latest:
+        return None
+    return active, raw, pending, record.get("objections") if record.get("day") == day else None
+
+
+def previous_closes(snapshot, days, review):
+    """Verify the original batch against its own review, not today's directory revision."""
+    base, day, latest = days[-3:]
+    try:
+        identity = review["identity"]
+        if type(identity) is not int or identity <= 0:
+            return None
+        folder = market_cap.cache_path(snapshot, day).parent
+        original = _preceding_source(snapshot, folder, day, latest)
+        if not original:
+            return None
+        source, raw, pending, saved = original
+        if source.get("identityRevision") != str(identity) or source["day"] != day:
+            return None
+        verified = _verified(snapshot, day, base, folder, raw=raw, identity=str(identity))
+        if not verified or verified[2] > review["checked"]:
+            return None
+        _, rows, captured = verified
+        objections, stamp = {}, None
+        if pending.get("day") == day:
+            # Only a strictly older, authenticated proposal can expire.
+            revision = getattr(snapshot, "volume_revision", 0) + 1
+            proposal = market_cap._pending_batch(folder, day, pending["identityRevision"], revision, batch=pending)
+            if not proposal:
+                return None
+            stamp = datetime.fromisoformat(pending["captured"]).timestamp()
+            observed = _quotes(proposal[1], day)
+            if stamp >= captured:
+                if pending["identityRevision"] != str(identity):
+                    return None
+                objections = observed
+        held = retained_objections(snapshot, day, base, identity, captured, archived=saved)
+        return Batch(_compatible(rows, held, _FIELDS[:3]), captured, objections, stamp, held)
+    except _ERRORS:
+        return None
 
 
 def checked_change(quote, close, volume):
