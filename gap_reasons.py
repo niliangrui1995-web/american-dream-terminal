@@ -1,8 +1,8 @@
 """Explain missing daily bars without using absence as evidence of no trading."""
 from collections import defaultdict
-from decimal import Decimal, ROUND_HALF_UP
 import logging
 
+from closing_proof import tencent_price_matches
 from daily_sources import qq_code, SUFFIX
 import session_evidence
 
@@ -23,7 +23,7 @@ def positive_prints(root, day, book, keys):
     return {key for key, row in dated_receipts(root, day, book, keys).items() if row["volume"] > 0}
 
 
-def _reason(key, day, issue, record, local):
+def _reason(key, day, issue, record, local, *, legacy_cents=False):
     # close_conflict may mean that a vendor code or name was rejected. It
     # cannot by itself prove a price or volume disagreement between feeds.
     other = session_evidence.retained_trade(key, day, issue, record.pop("history_close", None))
@@ -31,9 +31,8 @@ def _reason(key, day, issue, record, local):
     if other and record.get("quote") == "empty":
         return "conflict"
     if other and local:
-        exact = Decimal(str(other[0]))
         if (not local["volume"] or other[1] not in (local["volume"], local["volume"] + 1) or
-                Decimal(str(local["price"])) not in (exact, exact.quantize(Decimal(".01"), rounding=ROUND_HALF_UP))):
+                not tencent_price_matches(local["price"], other[0], cents=legacy_cents)):
             return "conflict"
     if other or local and local["volume"] > 0:
         return "positive"
@@ -57,7 +56,8 @@ def _reason(key, day, issue, record, local):
     return "pending"
 
 
-def classify(db, day, book, root, missing, held, prior, disputed, *, legacy=False, prints=None):
+def classify(db, day, book, root, missing, held, prior, disputed, *, legacy=False, prints=None,
+             legacy_cents=False):
     """Give each open symbol one reason. Never change eligibility or a retry."""
     if not missing:
         return {}
@@ -82,7 +82,7 @@ def classify(db, day, book, root, missing, held, prior, disputed, *, legacy=Fals
         elif key in disputed or record.get("daily") == "mismatch":
             reason = "conflict"
         elif not legacy:
-            reason = _reason(key, day, book.get(key), record, prints.get(key))
+            reason = _reason(key, day, book.get(key), record, prints.get(key), legacy_cents=legacy_cents)
         # Reproduce older diagnostic bytes only when verifying an offline
         # upgrade. The source bars, old moves and their evidence must match.
         elif record.get("daily") == "close_conflict":
@@ -101,12 +101,12 @@ def classify(db, day, book, root, missing, held, prior, disputed, *, legacy=Fals
     return dict(groups)
 
 
-def from_status(db, status, book, root, *, legacy=False, prints=None):
+def from_status(db, status, book, root, *, legacy=False, prints=None, legacy_cents=False):
     review = status.get("review") or {}
     return classify(db, status["day"], book, root, set(status["missingSymbols"]),
                     status.get("identityHolds", ()), set(review.get("priorCloseOnly", ())),
                     set(review.get("zeroPending", ())) | set(review.get("conflicts", ())),
-                    legacy=legacy, prints=prints)
+                    legacy=legacy, prints=prints, legacy_cents=legacy_cents)
 
 
 def refresh(groups, missing, traded):

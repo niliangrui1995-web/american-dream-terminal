@@ -871,6 +871,27 @@ test('preview displays only an anchored raw daily close, preserving verified his
   assert.deepEqual(errors,[]);
 });
 
+test('除权记录区分收盘预览和正式行情，撤回比较依据后不再显示旧涨跌',async()=>{
+  const {ready,el,run,state,errors}=previewFixture(),p=state.preview,id='s:QA000';
+  p.sourceMoves={[id]:['IDQA000',p.baseDay,12,p.day,14]};
+  await ready();
+  el('eventsOpen').click();
+  const body=()=>el('actionBody').innerHTML;
+  assert.match(body(),/收盘预览.*2026-11-30.*收盘 14\.00.*源价涨跌.*2026-11-27 收盘 12\.00.*\+16\.67%/);
+  assert.doesNotMatch(body(),/源行情前收|复权比较基准|暂不比较涨跌|待复权/);
+  assert.equal(run('chart.item.pair[2]'),null);
+  assert.equal(run('chart.item.pair[3]'),null);
+  delete p.sourceMoves;state.revision='no-move';
+  await run('marketSync.check()');
+  assert.match(body(),/收盘预览.*2026-11-30.*收盘 14\.00.*暂不比较涨跌/);
+  assert.doesNotMatch(body(),/源价涨跌|16\.67%|源行情前收|复权比较基准|待复权/);
+  state.preview=null;state.revision='no-preview';
+  await run('marketSync.check()');
+  assert.match(body(),/最近成交 2026-11-27.*源行情前收 10\.00.*复权比较基准 10\.0000/);
+  assert.doesNotMatch(body(),/收盘预览|暂不比较涨跌|待复权/);
+  assert.deepEqual(errors,[]);
+});
+
 test('only an outstanding event can mark one stock, even with the same preview on every row',async()=>{
   const {ready,el,run,state,errors}=previewFixture(),p=state.preview;
   const a='s:QA000',b='s:QA001';
@@ -889,7 +910,8 @@ test('only an outstanding event can mark one stock, even with the same preview o
   assert.match(el('quote').innerHTML,/Nasdaq<\/small>\+16\.67%/);
   el('eventsOpen').click();
   assert.match(el('actionBody').innerHTML,/2026-11-30 现金分配待复权/);
-  assert.doesNotMatch(el('actionBody').innerHTML,/没有可展示的记录/);
+  assert.match(el('actionBody').innerHTML,/收盘预览.*2026-11-30.*Nasdaq 涨跌.*上日比较价 12\.00/);
+  assert.doesNotMatch(el('actionBody').innerHTML,/没有可展示的记录|源行情前收|复权比较基准/);
   assert.doesNotMatch(el('updateState').textContent,/待复权/);
   assert.match(el('syncNote').textContent,/1 只股票已核对 Nasdaq 涨跌。1 只按相邻两日源价计算涨跌/);
   assert.equal(run('window.closingCoverage.sourceMoves'),1);

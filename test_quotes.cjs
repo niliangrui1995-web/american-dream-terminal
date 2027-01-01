@@ -323,7 +323,7 @@ test('精确价按十进制进位，源日线、低价股、涨跌和真实零�
     [10,10,9.999,9.999,0,0],
     [.16,.1599,.15989,.1599,.00001,.006],
     [.1599,.16,.1599,.160001,.000101,.063],
-    [.01,.01,.005,.014999,.009999,199.98]
+    [.01,.01,.0095,.010499,.000999,10.516]
   ]){
     const {stock,precise}=closePreview({prior,close});
     const t=precise([stock.securityId,prior,reference,exact,amount,pct,1]);
@@ -341,6 +341,23 @@ test('精确价按十进制进位，源日线、低价股、涨跌和真实零�
     assert.match(note,/Nasdaq 精确涨跌.*源日线.*精度不同.*上日精确比较价.*当日精确收盘/);
     assert.doesNotMatch(note,/待复权|复权尚未完成/);
     assert.ok(note.includes(t.previewMove.value)&&note.includes(t.previewMove.preciseClose));
+  }
+});
+
+test('低价股价量核验不能用美分精度抹去分歧或倒转涨跌方向',()=>{
+  for(const [prior,close,a,b] of [
+    [.1,.101,.1049,.101],[.099,.1,.099,.0951],[.01,.01,.005,.014999],
+    [.08,.081,.0828,.081],[.1,1,.1,.9951],[.396,.4,.3955,.3999]
+  ]){
+    const {stock,precise}=closePreview({prior,close});
+    const pct=Number(((b-a)*100/a).toFixed(3));
+    const t=precise([stock.securityId,prior,a,b,b-a,pct,1]);
+    assert.equal(t.pct,null);
+    assert.equal(t.close,close);
+    assert.equal(t.previewRow[4],close);
+    view.compare(t,[[stock.last,prior,prior,prior,prior,50,'tencent_close'],t.previewRow],'source');
+    assert.equal(t.pct,null);
+    assert.equal(t.previewMove,null);
   }
 });
 
@@ -380,6 +397,7 @@ test('两日价格核对按每个原价单独确定小数位，保留旧精确�
   for(const [base,prior,close,exact,ok] of [
     [.396,.3955,.397,.3965,true],[.396,.3955,.396,.3955,true],
     [.396,.3955,.395,.395499,true],[1,.9995,1.01,1.005,true],
+    [.97,.97,1.022,1.0219,true],[.97,.97,1.021,1.0219,false],
     [.395,.3955,.397,.3965,false],[.396,.3955,.395,.3955,false],
     [.4,.3955,.397,.3965,false],[.396,.3955,1,1.005,false],
     [.396,.3955001,.397,.3965,false],[.396,.396,.397,.397,false]

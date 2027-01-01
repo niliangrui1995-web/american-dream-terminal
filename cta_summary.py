@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from functools import lru_cache
 from io import BytesIO
+import logging
 from itertools import islice
 import re
 
@@ -80,8 +81,8 @@ def _groups(stream):
     records = _records(stream)
     prior_symbol, prior_seq = "", 0
     for line, row in records:
-        if row[0] != _SUMMARY or row[10] or row[5] != row[13]:
-            raise ValueError(f"CTA 第 {line} 行汇总或上市市场错误")
+        if row[0] != _SUMMARY or row[10]:
+            raise ValueError(f"CTA 第 {line} 行汇总记录错误")
         participants = {}
         seq = int(row[2][1:])
         if not seq or (row[3] == prior_symbol and seq <= prior_seq):
@@ -196,9 +197,15 @@ def parse(data: bytes, day: str, symbols: dict[str, str], *,
         if (symbol <= prior or len(times) != 4 or times != sorted(set(times))
                 or times[0] <= end or not post_end <= times[-1] <= stamp[3][:5]
                 or (schedule and times != schedule)
-                or any(r[3:6] != row[3:6] for _, r, _ in batches)):
+                or any(r[3:5] != row[3:5] for _, r, _ in batches)):
             raise ValueError(f"CTA 第 {line} 行证券重复、批次缺失或顺序异常")
         prior, schedule = symbol, times
+        # All four batches, sequences and participant totals must be intact.
+        # A venue disagreement is local to the security (e.g. NTEST on
+        # 2026-12-31). Never pick a venue or infer a close from other batches.
+        if any(r[5] != row[5] or r[13] != row[5] for _, r, _ in batches):
+            logging.getLogger("daily").info("CTA 第 %d 行起 %s 上市市场不一致，跳过该代码", line, symbol)
+            continue
         if symbols.get(symbol) == row[5]:
             if record := _qualify(day, batches, history_symbols, regular_symbols):
                 result[symbol] = record

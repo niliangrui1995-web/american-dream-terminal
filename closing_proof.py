@@ -1,5 +1,6 @@
 """Evidence for a wider regular-session range reported with a larger closing volume."""
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 from math import isfinite
 
@@ -9,6 +10,26 @@ from market_sessions import ET, session_close
 SUFFIX = {"Q": "OQ", "N": "N", "A": "AM", "P": "AM", "Z": "AM", "F": "N"}
 TXSE_REVIEWED = "2026-12-31"
 PRICES = ("open", "high", "low", "close")
+
+
+def tencent_price_matches(observed, exact, *, cents=False):
+    """Compare a Tencent print with an independent price at the latter's scale."""
+    if any(type(x) not in (int, float, Decimal) for x in (observed, exact)):
+        return False
+    price, value = Decimal(str(observed)), Decimal(str(exact))
+    if not price.is_finite() or not value.is_finite() or price <= 0 or value <= 0:
+        return False
+    if price == value:
+        return True
+    # A stored 0.100 can become 0.1, so use the precise price at the
+    # dollar boundary. A quote crossing above a dollar can still carry
+    # an explicit third digit. A cent value cannot prove a finer scale.
+    try:
+        finer = value < 1 or price != price.quantize(Decimal(".01"))
+        tick = Decimal(".001") if finer and not cents else Decimal(".01")
+        return price == value.quantize(tick, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return False
 
 
 def market_suffix(venue, day):

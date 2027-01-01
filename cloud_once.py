@@ -608,6 +608,38 @@ def _same_original_moves(snapshot, root, preview, active, payload, status):
     return matches()
 
 
+def _same_cent_preview(snapshot, root, preview, active, payload, status, build):
+    """Replay the last cent-only check, preserving every price, receipt and bar."""
+    if (dict(preview, digest=active.get("digest")) != active or blocks.digest(payload) != preview.get("digest")):
+        return False
+    older = status
+    if "gapReasons" in status:
+        with store.connect(snapshot.dbfile) as db:
+            current = gap_reasons.from_status(db, status, snapshot.issues, root)
+            if encode(current) != encode(status["gapReasons"]):
+                return False
+            groups = gap_reasons.from_status(db, status, snapshot.issues, root, legacy_cents=True)
+        older = dict(status, gapReasons=groups)
+    summary, previous, _ = build(report=older, legacy_cents=True)
+    if summary != active or blocks.digest(previous) != active.get("digest"):
+        return False
+    before = json.loads(gzip.decompress(blocks.extract(previous, "bars")))
+    after = json.loads(gzip.decompress(blocks.extract(payload, "bars")))
+    if "gapReasons" in status:
+        if (encode(before.get("coverage", {}).get("gapReasons")) != encode(older["gapReasons"])
+                or encode(after.get("coverage", {}).get("gapReasons")) != encode(current)):
+            return False
+        before["coverage"]["gapReasons"] = current
+    # An unsupported precise comparison can be withdrawn, never replaced with a
+    # different price, comparison, or move from an unrelated source.
+    old = before.get("preciseMoves", {})
+    for key in old.keys() - after.get("preciseMoves", {}).keys():
+        del old[key]
+    if not old:
+        before.pop("preciseMoves", None)
+    return blocks.frame({"bars": blocks.pack(encode(before))}) == payload
+
+
 def publish_preview(sender, snapshot, status, pending, source, now):
     """Keep every official data block and screen frozen until a full run succeeds."""
     root = DATA / "screening"
@@ -632,10 +664,12 @@ def publish_preview(sender, snapshot, status, pending, source, now):
         if any(saved.get(k) != v for k, v in pending.quotes.items()):
             raise ValueError("本轮收盘凭据与存档不一致")
         pending = screener.ActionsPending(pending.day, pending.through, saved)
-    def build(*, original_pricing=False, strict_anchor_volume=False, remember_quotes=False, pair_supplements=True):
-        return close_preview.build(snapshot, status, pending, before, now, book=book if book.through else None,
+    def build(*, original_pricing=False, strict_anchor_volume=False, remember_quotes=False,
+              pair_supplements=True, legacy_cents=False, report=status):
+        return close_preview.build(snapshot, report, pending, before, now, book=book if book.through else None,
                                    original_pricing=original_pricing, strict_anchor_volume=strict_anchor_volume,
-                                   remember_quotes=remember_quotes, pair_supplements=pair_supplements)
+                                   remember_quotes=remember_quotes, pair_supplements=pair_supplements,
+                                   legacy_cents=legacy_cents)
 
     preview, payload, review = build(remember_quotes=not replay)
     if (replay and preview != active
@@ -646,7 +680,8 @@ def publish_preview(sender, snapshot, status, pending, source, now):
                      and _only_display_additions(preview, payload, active, build(pair_supplements=False)))
             and not (preview.get("trail") and preview["stocks"] != active.get("stocks")
                      and _only_restored_chains(preview, payload, active, build(strict_anchor_volume=True)))
-            and not _only_display_additions(preview, payload, active, build(original_pricing=True))):
+            and not _only_display_additions(preview, payload, active, build(original_pricing=True))
+            and not _same_cent_preview(snapshot, root, preview, active, payload, status, build)):
         # Reconstruct the exact old bytes, including the release before the
         # two authenticated when-issued listings entered the preview.
         when_issued = preview["stocks"] == active.get("stocks")

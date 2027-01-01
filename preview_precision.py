@@ -1,12 +1,13 @@
 """Check two independent daily market files behind rounded preview closes."""
 from collections import Counter
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 import json
 import sqlite3
 
 import duckdb
 
 import close_review
+from closing_proof import tencent_price_matches
 from daily_sources import _market_digest, market_file, recorded_additions, unique_fields
 import daily_store as store
 from listing_continuity import SLBT
@@ -20,7 +21,7 @@ def _unique(book, keys):
     return {key for key in keys if counts[key[2:].replace("$", ".")] == 1}
 
 
-def _supported(local, exact, source, *, subdollars=False, original_pricing=False):
+def _supported(local, exact, source, *, subdollars=False, original_pricing=False, legacy_cents=False):
     if any(type(n) not in (int, float, Decimal) for n in (local, exact)):
         return False
     observed, value = Decimal(str(local)), Decimal(str(exact))
@@ -33,10 +34,13 @@ def _supported(local, exact, source, *, subdollars=False, original_pricing=False
     same = local == exact if original_pricing else observed == value
     if same:
         return True
-    # Keep the older, share-confirmed path reproducible. The additional
-    # price check uses three decimal places for sub-dollar Tencent quotes.
-    quantum = Decimal("0.001") if subdollars and value < 1 else Decimal("0.01")
-    return source in ("tencent_close", "tencent") and observed == value.quantize(quantum, rounding=ROUND_HALF_UP)
+    if source not in ("tencent_close", "tencent"):
+        return False
+    # Keep the original share-confirmed path a subset of its old approvals.
+    # Thousandths alone require the separate price-only evidence and checks.
+    if not subdollars and not tencent_price_matches(observed, value, cents=True):
+        return False
+    return (legacy_cents and not subdollars) or tencent_price_matches(observed, value)
 
 
 _SUPPLEMENT_ERRORS = (ValueError, ArithmeticError, OSError, KeyError, AttributeError, TypeError,
@@ -135,13 +139,14 @@ def _prior_observations(db, folder, base, day, review, rows, keys, market):
         return
 
 
-def _eligible(key, row, raw, previous, current, quote, *, price_only=False):
+def _eligible(key, row, raw, previous, current, quote, *, price_only=False, legacy_cents=False):
     if not raw or not previous or not current:
         return False
     prior_price, prior_volume, prior_source = raw
     if (prior_price != row[3] or (prior_price, row[7]) == (previous.close, current.close)
-            or not _supported(prior_price, previous.close, prior_source, subdollars=price_only)
-            or not _supported(row[7], current.close, row[9], subdollars=price_only)):
+            or not _supported(prior_price, previous.close, prior_source, subdollars=price_only,
+                              legacy_cents=legacy_cents)
+            or not _supported(row[7], current.close, row[9], subdollars=price_only, legacy_cents=legacy_cents)):
         return False
     # Each source must describe a trade. On the latest day Nasdaq must
     # independently corroborate the market file's share count in both paths.
@@ -210,7 +215,7 @@ def _anchors(db, snapshot, base, frozen):
 
 
 def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen, price_only=False,
-            supplements=False):
+            supplements=False, legacy_cents=False):
     """Return exact prices for independent final validation. Never edit a bar."""
     if review.get("step") not in (3, 4) or review.get("market") != "ready" or not keys:
         return {}
@@ -232,7 +237,7 @@ def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen, pr
             prior, checked, denied = preview_trail._edition(db, snapshot, root, base, review.get("checked", 0),
                                                           base=True, price_only=price_only,
                                                           market=previous if price_only else None)
-            if price_only:
+            if price_only or not legacy_cents:
                 prints = preview_trail._quotes(db, snapshot, root, base, denied)
             raw = _anchors(db, snapshot, base, frozen)
             selected = _unique(prior, (previous.keys() - denied) & raw.keys())
@@ -247,15 +252,17 @@ def matched(snapshot, day, base, rows, review, quotes, keys, *, root, frozen, pr
                 if (key == SLBT.ticker and day == SLBT.effective or key not in prior
                         or ids.blocked(prior, key, base) or prior[key].sid != rows[key][0]
                         or not _eligible(key, rows[key], raw.get(key), previous.get(key),
-                                         current.get(key), quotes[key], price_only=price_only)):
+                                         current.get(key), quotes[key], price_only=price_only,
+                                         legacy_cents=legacy_cents)):
                     continue
                 prices = previous[key].close, current[key].close
-                if price_only:
+                if price_only or not legacy_cents:
                     sid = rows[key][0]
                     if (not _prior_price(key, rows[key], raw[key], previous[key], checked, prints)
                             or not _tape_agrees(checked, previous[key], sid)
                             or not _tape_agrees(review, current[key], sid)):
                         continue
+                if price_only:
                     result[key] = (*prices, current[key].volume, raw[key][2])
                 else:
                     result[key] = prices

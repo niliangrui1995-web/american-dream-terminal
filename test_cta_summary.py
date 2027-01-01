@@ -100,13 +100,33 @@ class SummaryTests(unittest.TestCase):
 
     def test_wrong_columns_missing_participant_and_inconsistent_market_totals(self):
         rows = group()
-        for i, col, bad in ((0, 13, "ARCA"), (0, 15, "1"), (0, 10, "8.000000"),
+        for i, col, bad in ((0, 15, "1"), (0, 10, "8.000000"),
                             (0, 11, "3.593500"), (1, 11, "NaN"), (2, 11, "-2.000000"),
                             (1, 1, "_17:05:00.01"), (1, 2, "_999"), (1, 3, "EX.B"),
                             (2, 4, "Bond"), (2, 5, "FINRA"), (3, 3, "EX.B"), (2, 12, "9"),
                             (3, 6, "_02/30/2026"), (9, 7, "9,0"), (10, 11, "4.5935011")):
             with self.subTest(i=i, col=col, bad=bad), self.assertRaises(ValueError):
                 parse(file(changed(rows, i, col, bad)), DAY, {"EX.A": "NYSE"})
+
+    def test_disputed_venue_is_local_even_when_the_symbol_is_not_requested(self):
+        rows = group("NTEST")
+        both = changed(changed(rows, 0, 5, "ARCA"), 3, 5, "ARCA")
+        moved = changed(changed(rows, 9, 13, "ARCA"), 9, 5, "ARCA")
+        peers = {"AA": "NYSE", "OK": "NYSE"}
+        for bad in (both, moved, changed(rows, 0, 13, "ARCA"), changed(rows, 9, 13, "ARCA")):
+            data = file(group("AA") + bad + group("OK"))
+            for requested in (peers, dict(peers, NTEST="ARCA"), dict(peers, NTEST="NYSE")):
+                self.assertEqual(set(parse(data, DAY, requested)), set(peers))
+            self.assertEqual(parse(file(bad), DAY, {"NTEST": "NYSE"}), {})
+
+    def test_venue_disagreement_cannot_hide_a_broken_file(self):
+        mixed = changed(group("NTEST"), 0, 5, "ARCA")
+        for bad in (mixed[:-3], changed(mixed, 3, 3, "OTHER"), changed(mixed, 0, 11, "1.000000"),
+                    changed(mixed, 1, 2, "_999"), changed(mixed, 6, 1, "_17:05:00.01")):
+            with self.assertRaises(ValueError):
+                parse(file(bad + group("OK")), DAY, {"OK": "NYSE"})
+        with self.assertRaises(ValueError):
+            parse(file(mixed + group("OK")).replace(b"total 24", b"total 23"), DAY, {"OK": "NYSE"})
 
     def test_previous_price_must_be_positive_old_and_unchanged(self):
         self.assertEqual(parse(file(group()).replace(b"Equity", b"Bond"), DAY, {"EX.A": "NYSE"}), {})

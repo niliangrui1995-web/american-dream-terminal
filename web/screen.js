@@ -721,7 +721,10 @@
       (p.move?'<br>'+esc(p.move.note):' · 暂不比较涨跌')+
       (detail?'<br>'+esc(detail):'')+'</p>':session?'<p>'+esc(session.title)+'</p>':'';
     const label=later&&window.quoteView?.missingDay?.(t,later)?'末次日线 ':p||session?'末次成交 ':'最近成交 ';
-    const comparison=pair&&pair[0]?'<p>'+(p||session?(prior?'历史':'正式行情'):'')+(prior?
+    // The preview has its own comparison evidence. Its official pair fields stay empty.
+    const comparison=t?.previewRow&&pair?.[0]&&!prior?
+      '<p>收盘预览 '+esc(pair[0])+' · 源行情收盘 '+price(pair[1])+'<br>'+esc(t.previewMove?.note||'暂不比较涨跌')+'</p>':
+      pair&&pair[0]?'<p>'+(p||session?(prior?'历史':'正式行情'):'')+(prior?
       '源行情记录 '+esc(pair[0])+'<br>CTA 仅有前收，不能当作当日成交价':
       label+esc(pair[0])+' · 收盘 '+price(pair[1])+
       (p||session?'':'<br>源行情前收 '+price(pair[2])+' · 复权比较基准 '+price(pair[3],4)))+

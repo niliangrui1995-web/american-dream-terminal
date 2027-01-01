@@ -67,16 +67,19 @@ window.quoteView = (() => {
   const marketSources=new Set(['tencent','tencent_close','marketparquet','market_history']);
   const stockSources=new Set([...marketSources,'cta_nyse']);
   function exactOrRounded(exact,raw,source,priceOnly=false){
-    // Use decimal HALF_UP. Only the newer price check allows three
-    // decimal places for sub-dollar prices. Older packets use cents.
+    // Check each raw price independently. A legacy cent-rounded packet
+    // must also reproduce the Tencent quote at its sub-dollar precision.
     const text=String(exact);
     if(!/^\d+(?:\.\d{1,6})?$/.test(text))return false;
     if(exact===raw)return true;
     if(source!=null&&!tencent(source))return false;
-    const places=priceOnly&&exact<1?3:2;
-    const [whole,part='']=text.split('.'),digits=part.padEnd(places+1,'0');
-    const units=Number(whole+digits.slice(0,places))+Number(digits[places]>='5');
-    return Number.isSafeInteger(units)&&units/10**places===raw;
+    const [whole,part='']=text.split('.'),digits=part.padEnd(4,'0');
+    const matches=places=>{
+      const units=Number(whole+digits.slice(0,places))+Number(digits[places]>='5');
+      return Number.isSafeInteger(units)&&units/10**places===raw;
+    };
+    const finer=exact<1||/^\d+\.\d{3}$/.test(String(raw));
+    return finer?matches(3)&&(priceOnly||matches(2)):matches(2);
   }
   function checkedMove(t,packet,c,source){
     const precise=!Object.hasOwn(packet.moves??{},t.id);

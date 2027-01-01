@@ -187,7 +187,8 @@ def _listing_changes(snapshot, days, prior):
 
 
 def build(snapshot, status, pending, before, now, *, moves=True, when_issued=True, book=None,
-          original_pricing=False, strict_anchor_volume=False, remember_quotes=False, pair_supplements=True):
+          original_pricing=False, strict_anchor_volume=False, remember_quotes=False, pair_supplements=True,
+          legacy_cents=False):
     """No skipping missing sessions or silently advancing the adjusted market."""
     base, day = before.get("asof"), pending.day
     previous = before.get("closing", {})
@@ -263,7 +264,8 @@ def build(snapshot, status, pending, before, now, *, moves=True, when_issued=Tru
             # Only a single-day comparison uses the frozen publication itself.
             # An intermediate anchor is already projected in this packet's trail.
             verified = preview_nasdaq.moves(snapshot, day, anchor, rows, review, split=_split, precise=precise,
-                                            frozen=before if anchor == base else None, batch=batch)
+                                            frozen=before if anchor == base else None, batch=batch,
+                                            legacy_cents=legacy_cents, prints=pending.quotes)
         except (OSError, ArithmeticError, ValueError, KeyError, TypeError, sqlite3.Error, duckdb.Error) as exc:
             logging.getLogger("daily").warning("收盘涨跌证据不可用，保留逐股日线 (%s)", type(exc).__name__)
         else:

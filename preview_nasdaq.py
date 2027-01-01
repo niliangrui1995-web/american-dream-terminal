@@ -424,7 +424,8 @@ def _prior_holds(snapshot, root, base, moves):
     return held
 
 
-def moves(snapshot, day, base, rows, review, *, split=None, precise=None, frozen=None, batch=None):
+def moves(snapshot, day, base, rows, review, *, split=None, precise=None, frozen=None, batch=None,
+          legacy_cents=False, prints=None):
     """Return corroborated changes only. Missing evidence never suppresses a source bar."""
     try:
         if (snapshot.asof != day or snapshot.directory_day != day or review.get("identity") != snapshot.issue_stamp
@@ -458,13 +459,18 @@ def moves(snapshot, day, base, rows, review, *, split=None, precise=None, frozen
         if precise is not None:
             unresolved = (rows.keys() & quotes.keys()) - result.keys()
             exact = preview_precision.matched(snapshot, day, base, rows, review, quotes, unresolved,
-                                              root=root, frozen=frozen)
+                                              root=root, frozen=frozen, legacy_cents=legacy_cents)
             extra = {}
             for key, (prior, price) in exact.items():
                 try:
                     # Both independent exact closes must match the Nasdaq
                     # amount and percent. Only the original close is the UI anchor.
                     candidate = list(rows[key])
+                    if (not legacy_cents and prints
+                            and not any(preview_trail._agrees(prints, day, key, candidate[0], p,
+                                                             candidate[8], price_only=True)
+                                        for p in (candidate[7], price))):
+                        continue
                     candidate[3], candidate[7] = prior, price
                     move = _move(snapshot, day, base, key, candidate, review, quotes[key], None)
                     if move:

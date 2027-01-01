@@ -2,7 +2,6 @@
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import logging
 import sqlite3
@@ -10,6 +9,7 @@ import sqlite3
 import duckdb
 
 import close_review
+from closing_proof import tencent_price_matches
 import cta_review
 import daily_sources
 import daily_store
@@ -39,12 +39,13 @@ def _excluded(plan, book):
 
 def _match(row, trade, reference, *, extension):
     if trade:
-        try:
-            exact = Decimal(str(row.close))
-            if (row.volume != trade["volume"] or Decimal(str(trade["price"])) not in
-                    (exact, exact.quantize(Decimal(".01"), rounding=ROUND_HALF_UP))):
-                return False
-        except InvalidOperation:
+        if row.volume != trade["volume"] or not tencent_price_matches(trade["price"], row.close):
+            return False
+        # Newly recognized thousandths require exact independent support.
+        # A broad price tolerance or the absence of a dispute cannot admit
+        # a new bar. Supplements additionally need their share-class witness.
+        if (not tencent_price_matches(trade["price"], row.close, cents=True)
+                and (not reference or tuple(reference) != (row.close, row.volume))):
             return False
     if reference == []:
         return False
