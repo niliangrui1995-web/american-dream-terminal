@@ -62,7 +62,26 @@ class VerifiedOpen(NamedTuple):
     participant: str
 
 
-def confirm_nyse(raw, key, day, record) -> VerifiedOpen | None:
+class VerifiedSession(NamedTuple):
+    price: Decimal
+    basis: str
+    participant: str
+    shares: int
+
+
+def _cross_market_size(key, day, total, shares):
+    """The two NYSE records supply whole shares. CTA can only corroborate them."""
+    if (day != "2026-12-31" or key not in WI or type(shares) is not int or not 0 < shares < 10**14
+            or type(total) is not Decimal or not total.is_finite() or not 0 < total < 10**14
+            or total.as_tuple().exponent != -6):
+        return False
+    if key == "s:KBR.V":
+        return total == shares
+    return (key == "s:TZIC.V" and total > shares and int(total) == shares
+            and total.to_integral_value(rounding=ROUND_HALF_UP) == shares)
+
+
+def confirm_nyse(raw, key, day, record) -> VerifiedOpen | VerifiedSession | None:
     """Check the exchange page against the tape. A zero quote size is never the daily total."""
     if record.previous or record.high is None or record.low is None:
         return None
@@ -111,6 +130,16 @@ def confirm_nyse(raw, key, day, record) -> VerifiedOpen | None:
             or _price(quote, "volume") not in (0, record.volume)):
         return None
 
+    # Only the two reviewed final when-issued sessions can use an opening
+    # witnessed outside the listing market with a separate volume receipt.
+    total = getattr(record, "consolidated_volume", None)
+    if total is not None:
+        shares = _price(quote, "volume")
+        if (record.open is not None or historical_open is None or shares != record.volume
+                or shares != int(shares) or not _cross_market_size(key, day, total, int(shares))
+                or record.opening_witnesses != (("FINRA", historical_open),)):
+            return None
+
     # A page with three explicit nulls needs both the listing participant
     # and the exact historical bar. Do not combine the two exceptions.
     fields = ("open", "high", "low")
@@ -131,6 +160,12 @@ def confirm_nyse(raw, key, day, record) -> VerifiedOpen | None:
     # A different venue only corroborates the open when both NYSE
     # sections give the same OHLC and the daily total matches the tape.
     for venue, witnessed in record.opening_witnesses:
+        if total is not None:
+            # Both the exchange quote and the unique dated history row
+            # agreed on the complete OHLC and identical positive integer size.
+            if venue != "FINRA" or witnessed != historical_open:
+                return None
+            return VerifiedSession(historical_open, "quote_and_history", venue, int(shares))
         if historical_open == witnessed:
             return VerifiedOpen(historical_open, "quote_and_history", venue)
     return None
@@ -145,7 +180,7 @@ def _targets(plan):
     return {code: key for key in keys if (code := symbol(key, book.get(key), plan.day))}
 
 
-def confirmed_when_issued(receipt, day, key, issue):
+def confirmed_when_issued(receipt, day, key, issue, *, shares=None):
     """Check the evidence committed with one temporary listing's source bar."""
     code = symbol(key, issue, day) if key in WI else None
     if not code or not isinstance(receipt, dict) or receipt.get("day") != day:
@@ -162,6 +197,20 @@ def confirmed_when_issued(receipt, day, key, issue):
         if day == "2026-12-29" and "openingBasis" not in proof and "openingParticipant" not in proof:
             return True
         basis, venue = proof["openingBasis"], proof["openingParticipant"]
+        volume = proof.get("volumeProof")
+        if "volumeProof" in proof or (day == "2026-12-31" and basis == "quote_and_history"):
+            if (basis != "quote_and_history" or venue != "FINRA" or not isinstance(volume, dict)
+                    or volume.get("source") != "nyse_quote_and_history"
+                    or not isinstance(volume.get("consolidated"), str)
+                    or not re.fullmatch(r"[0-9]{1,14}\.\d{6}", volume["consolidated"])
+                    or not _cross_market_size(key, day, Decimal(volume["consolidated"]), volume.get("shares"))
+                    or shares is not None and (type(shares) not in (int, float) or volume["shares"] != shares)):
+                return False
+            stamp = dict(proof)
+            stamp.pop("receiptDigest", None)
+            return proof.get("receiptDigest") == close_review.evidence_digest([day, key, receipt["sha256"], stamp])
+        if "receiptDigest" in proof:
+            return False
         if basis in ("quote", "history"):
             return venue == "NYSE"
         return (basis == "quote_and_history" and venue != "NYSE"
@@ -219,6 +268,25 @@ def market_match(receipt, bar, issue):
         return False
 
 
+_FINAL_WI = "2026-12-31"
+_UPGRADE_TAG = "cta_wi_cross:" + _FINAL_WI
+
+
+def upgrade_due(db, day, review, step, stamp):
+    """One retry of the superseded parser, without advancing the checkpoint."""
+    if (day != _FINAL_WI or step != 3 or review.get("step") != 3
+            or type(review.get("checked")) is not int or not 0 < review["checked"] <= stamp - 61):
+        return False
+    marks = dict(db.execute("SELECT name,value FROM metadata WHERE name IN (?,?)",
+                            ("cta_attempt:" + day, _UPGRADE_TAG)))
+    return marks == {"cta_attempt:" + day: "3"}
+
+
+def _response_status(client):
+    status = getattr(client, "last_status", None)
+    return str(status) if type(status) is int and 100 <= status <= 599 else "未知"
+
+
 def check(plan, client, review, step, *, dated_only=False, need_regular=False):
     """Keep one dated decision. A network miss never certifies a price or an absence."""
     owner, db, day = plan.owner, plan.db, plan.day
@@ -226,7 +294,8 @@ def check(plan, client, review, step, *, dated_only=False, need_regular=False):
             or day <= owner.baseline["s"] or not hasattr(client, "consolidated")):
         return
     done = review.get("cta")
-    if done and not done.get("retry"):
+    upgrade = not dated_only and upgrade_due(db, day, review, step, plan.stamp)
+    if done and not upgrade and not done.get("retry"):
         # Early receipts were sufficient to withhold a price, but did not
         # store the market. Revalidate the identical file once at the final
         # checkpoint before accepting an independently supplied raw row.
@@ -240,30 +309,49 @@ def check(plan, client, review, step, *, dated_only=False, need_regular=False):
         if step < 4 or not (legacy or unresolved or (need_regular and "regular" not in done)):
             return
     targets = _targets(plan)
+    if upgrade and done:
+        # Existing receipts are immutable. Without a receipt the old parser
+        # may have rejected the entire file, so recheck all normal targets.
+        targets = {s: k for s, k in targets.items() if k in WI and k in plan.missing
+                   and k not in done["whenIssued"] and k not in done["previous"]}
     if not targets:
         return
     # At most one transfer per checkpoint, including across restarts.
     tag = "cta_attempt:" + day
     last = db.execute("SELECT value FROM metadata WHERE name=?", (tag,)).fetchone()
-    if last and int(last[0]) >= step:
+    if last and int(last[0]) >= step and not upgrade:
         return
     identity = ids.stamp(owner.path)
     edition, book = ids.directory(owner.path, day, exact=True)
     if edition != day or any(book.get(k) != owner.identities[k] for k in targets.values()):
         raise ValueError("CTA 复核前证券目录不一致")
     with db:
-        db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (tag, str(step)))
+        if not upgrade:
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (tag, str(step)))
+        if day == _FINAL_WI and step == 3:
+            # Mark both fresh runs and upgrades, even if the transfer fails.
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (_UPGRADE_TAG, str(step)))
     symbols = {s: MARKETS[book[k].exchange_code] for s, k in targets.items()}
     try:
         payload = client.consolidated(day)
-        if not payload:
-            return
+    except (Unavailable, ValueError, InvalidOperation):
+        LOG.info("%s CTA 日结获取失败，响应状态 %s", day, _response_status(client))
+        return
+    if not payload:
+        LOG.info("%s CTA 日结未返回文件，响应状态 %s", day, _response_status(client))
+        return
+    try:
         history_symbols = {s for s, k in targets.items() if not dated_only and k in WI and k in plan.missing}
         regular = {s for s, k in targets.items() if k in plan.missing and k not in WI}
         results = cta_summary.parse(payload, day, symbols, history_symbols=history_symbols,
                                     regular_symbols=regular)
-    except (Unavailable, ValueError, InvalidOperation):
-        LOG.info("%s CTA 日结文件暂不可核验", day)
+    except (ValueError, InvalidOperation) as exc:
+        # Log only the parser's own diagnostic, never arbitrary response text.
+        reason = str(exc)
+        if not re.fullmatch(r"CTA [\u4e00-\u9fff0-9 、]{1,64}", reason):
+            reason = "格式或数值异常"
+        size = len(payload) if isinstance(payload, bytes) else 0
+        LOG.info("%s CTA 日结解析失败，%d 字节，%s", day, size, reason)
         return
     digest = hashlib.sha256(payload).hexdigest()
     del payload
@@ -273,7 +361,7 @@ def check(plan, client, review, step, *, dated_only=False, need_regular=False):
     previous = dict(done["previous"]) if done else {}
     accepted = dict(done["whenIssued"]) if done else {}
     regular = dict(done.get("regular", {})) if done else {}
-    retry = False
+    retry = bool(upgrade and done and done.get("retry"))
     bars = []
     for cqs, record in results.items():
         key = targets[cqs]
@@ -297,7 +385,8 @@ def check(plan, client, review, step, *, dated_only=False, need_regular=False):
             if not opening:
                 retry = True
                 continue
-            bar = make_bar(key, day, opening.price, record.high, record.low, record.close, record.volume, "cta_nyse")
+            shares = opening.shares if isinstance(opening, VerifiedSession) else record.volume
+            bar = make_bar(key, day, opening.price, record.high, record.low, record.close, shares, "cta_nyse")
             if not bar or not owner.history_matches(db, client, key, day, [bar]):
                 retry = True
                 continue
@@ -308,7 +397,16 @@ def check(plan, client, review, step, *, dated_only=False, need_regular=False):
         bars.append(bar)
         accepted[key] = dict(proof, nyseSHA256=hashlib.sha256(raw).hexdigest(),
                              openingBasis=opening.basis, openingParticipant=opening.participant)
+        if isinstance(opening, VerifiedSession):
+            entry = accepted[key]
+            entry["volumeProof"] = dict(source="nyse_quote_and_history", shares=opening.shares,
+                                        consolidated=str(record.consolidated_volume))
+            entry["receiptDigest"] = close_review.evidence_digest([day, key, digest, entry])
     receipt = dict(day=day, sha256=digest, previous=previous, whenIssued=accepted, retry=retry, regular=regular)
+    if upgrade and done:
+        # An old receipt lacking regular-market proofs still needs the full
+        # file at the final checkpoint. Do not turn missing into an empty set.
+        receipt = dict(done, whenIssued=accepted, retry=retry)
 
     def commit(conn, count):
         if identity != ids.stamp(owner.path):

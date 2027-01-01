@@ -32,8 +32,14 @@ def _when_issued(db, snapshot, prior, base, version, day, review):
     # Both sessions must have an approved receipt for this exact listing.
     if review.get("step") not in (3, 4):
         return set()
+    def confirmed(key, date, limit, details, issue, expected=None):
+        stored = db.execute("""SELECT close,volume FROM bars WHERE day=? AND ticker=? AND seq<=?
+                               AND source='cta_nyse' AND volume>0""", (date, key, limit)).fetchone()
+        return (stored is not None and (expected is None or stored[0] == expected)
+                and cta_review.confirmed_when_issued(details.get("cta"), date, key, issue, shares=stored[1]))
+
     keys = {key for key in cta_review.WI.keys() & prior.keys() & snapshot.issues.keys()
-            if cta_review.confirmed_when_issued(review.get("cta"), day, key, snapshot.issues[key])}
+            if confirmed(key, day, snapshot.version, review, snapshot.issues[key])}
     if not keys:
         return set()
     anchor = close_review.read(db, base)
@@ -41,10 +47,8 @@ def _when_issued(db, snapshot, prior, base, version, day, review):
         return set()
     keys.difference_update(close_review.conflicts(anchor, book=prior), anchor.get("empty", ()))
     return {key for key in keys
-            if cta_review.confirmed_when_issued(anchor.get("cta"), base, key, prior[key])
-            and db.execute("""SELECT 1 FROM bars WHERE day=? AND ticker=? AND seq<=?
-                              AND source='cta_nyse' AND volume>0 AND close=?""",
-                           (base, key, version, snapshot.items.get(key, {}).get("prev"))).fetchone()}
+            if snapshot.items.get(key, {}).get("prev") is not None
+            and confirmed(key, base, version, anchor, prior[key], snapshot.items[key]["prev"])}
 
 
 def _row(snapshot, bar, prior, base, quotes, when_issued):

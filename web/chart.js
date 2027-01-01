@@ -775,7 +775,7 @@ class DailyChart{
       if(this.isPreviewBar(i)&&r[0]!==this.item.last)notes.push('收盘预览 · 源行情，暂不比较涨跌');
       const action=window.quoteView?.adjustmentNote?.(this.item,r[0]);
       if(action)notes.push(action);
-      if(r[6]==='cta_nyse')notes.push('纽交所行情开盘价，CTA 综合高低收及全天成交量');
+      if(r[6]==='cta_nyse')notes.push('纽交所行情开盘价，CTA 综合高低收，全天成交量按整股显示');
       else if(!held&&i>0&&this.unchanged?.get(r[0])===this.rows[i-1][0])notes.push('源日线四价同前收，逐笔成交价可能不同');
     }
     return notes.join(' · ');

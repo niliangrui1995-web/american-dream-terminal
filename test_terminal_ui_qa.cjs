@@ -1898,6 +1898,108 @@ test('only a matched outstanding daily gap masks the last stock return until rec
   }
 });
 
+test('a disputed zero at the catalog tail keeps the previous return out of the current ranking',async()=>{
+  const minutes={reset(){},list(){},watch(){},header(){},loading(){},install(){},paint(){}};
+  const {ready,el,run,state,errors}=publishedFixture({first:'2026-12-29',day:'2026-12-31',createMinuteView:()=>minutes});
+  state.listings={QA000:{count:3}};
+  run(`const original=fetch;
+    account.list=key=>key==='watch'?['s:QA000','s:QA001']:[];
+    let repaired=false;
+    fetch=async url=>{
+      const response=await original(url);
+      return {...response,json:async()=>{
+        const body=await response.json(),held=repaired?[]:['s:QA000'];
+        if(url==='/api/update/status')Object.assign(body,{identityRevision:'issuer',missingSymbols:held,
+          review:{zeroPending:held,conflicts:held}});
+        if(url==='/api/quotes')body.quotes['s:QA000']=repaired?
+          ['2026-12-31',12,12,12,'']:['2026-12-30',12,10,10,''];
+        if(body.id==='s:QA000'){
+          if(body.rows){
+            body.rows.splice(1,0,['2026-12-30',12,12,12,12,100,'mock',false]);
+            if(!repaired)body.rows[2][5]=0;
+          }else body.count=3;
+        }
+        return body;
+      }};
+    }`);
+  await ready();
+  run("query.value='QA000';$('dropdown').hidden=false;renderResults();tab='watch';sortBy='pct';direction=1;drawList()");
+  assert.equal(el('barStamp').textContent,'12/30 末次');
+  assert.match(el('quote').title,/2026-12-31 日线待补/);
+  for(const key of ['quote','results'])assert.doesNotMatch(el(key).innerHTML,/20\.00%/);
+  assert.match(el('instruments').innerHTML,/QA001.*\+20\.00%.*QA000.*2026-12-30.*末次/);
+  run('chart.describe({active:1,enabled:[],hasVol:true,split:300,x:60,H:460,W:320,cursor:true,fmt:String})');
+  assert.match(el('hover').innerHTML,/\+20\.00%/);
+  minutes.header=()=>'12/30 分时 +20.00%';
+  run('drawQuote(chart.item)');
+  assert.match(el('quote').innerHTML,/12\/30 分时 \+20\.00%/);
+  minutes.header=()=>null;
+  state.revision='zero-repaired';
+  await run('repaired=true;marketSync.check()');
+  assert.equal(el('barStamp').textContent,'12/31 日K');
+  assert.equal(run('visibleIds.join()'),'s:QA000,s:QA001');
+  for(const key of ['quote','results'])assert.match(el(key).innerHTML,/[^\d]0\.00%/);
+  assert.deepEqual(errors,[]);
+});
+
+test('a new formal gap and a later CTA receipt take precedence over the historical comparison status',async()=>{
+  for(const history of ['prior','missing','comparison']){
+    const {ready,run,el,state,errors}=publishedFixture({first:'2026-12-28',day:'2026-12-31'});
+    run(`const original=fetch,day='2026-12-31',previous='2026-12-30',id='s:QA000',historyKind='${history}';
+      account.list=key=>key==='watch'?[id]:[];
+      let receipt=false,bar=false;
+      fetch=async url=>{
+        const response=await original(url);
+        return {...response,json:async()=>{
+          const x=await response.json(),last=bar?day:previous,held=receipt?[id]:[];
+          const dates={priorCloseDays:historyKind==='prior'?[previous]:historyKind==='comparison'?['2026-12-29']:[],
+            missingTradeDays:historyKind==='missing'?['2026-12-29']:[]};
+          if(receipt)dates.priorCloseDays.push(day);
+          x.priorRevision=receipt?'two':'one';
+          if(url==='/api/update/status')Object.assign(x,{identityRevision:'issuer',missingSymbols:bar?[]:[id],
+            review:{priorCloseOnly:held,conflicts:held}});
+          if(url==='/api/instruments')Object.assign(x.items[0],dates,{last,count:bar?3:2});
+          if(url==='/api/quotes')x.quotes[id]=bar||historyKind==='prior'?[last,null,null,null,'CTA 仅有前收']:
+            [previous,12,null,null,historyKind==='missing'?'比较区间含缺失日线，涨跌待核':'比较区间含 CTA 仅前收，涨跌待核'];
+          if(x.id===id){
+            if(x.rows){
+              x.rows[1][0]=previous;
+              if(bar)x.rows.push([day,12,12,12,12,200,'mock',false]);
+            }else Object.assign(x,dates,{count:bar?3:2});
+          }
+          return x;
+        }};
+      }`);
+    await ready();
+    run("tab='watch';drawList();query.value='QA000';$('dropdown').hidden=false;renderResults()");
+    const source=history==='prior',stamp=source?'12/30 源记录':'12/30 历史';
+    for(const phase of ['initial','cta','withdrawn']){
+      const receipt=phase==='cta';
+      if(phase!=='initial'){
+        state.revision=phase;
+        await run('receipt='+receipt+';marketSync.check()');
+      }
+      assert.equal(el('barStamp').textContent,stamp);
+      assert.match(el('quote').innerHTML,receipt?/12\/31<br>CTA 仅有前收.*历史量/:/12\/31<br>日线待补.*历史量/);
+      assert.equal(el('quote').title.split('2026-12-31').length,2);
+      for(const key of ['instruments','results']){
+        assert.match(el(key).innerHTML,receipt?/12\/31.*仅有前收/:/12\/31.*日线待补/);
+        assert.doesNotMatch(el(key).innerHTML,/20\.00%|待复权|无成交/);
+        if(source)assert.doesNotMatch(el(key).innerHTML,/12\.00/);
+        else assert.match(el(key).innerHTML,/12\.00/);
+      }
+      assert.equal(run('chart.item.quoteDay'),'2026-12-30');
+      assert.equal(run('chart.rows.length'),2);
+    }
+    state.revision='source';
+    await run('receipt=bar=true;marketSync.check()');
+    assert.equal(el('barStamp').textContent,'12/31 源记录');
+    assert.match(el('quote').innerHTML,/有成交量<br>CTA 仅有前收.*成交量.*0\.02万/);
+    assert.doesNotMatch(el('quote').innerHTML,/日线待补|历史量|12\.00/);
+    assert.deepEqual(errors,[]);
+  }
+});
+
 test('a confirmed but lagging index keeps its history and only regains a current return after a matched update',async()=>{
   const {ready,el,run,hover,state,errors}=trailFixture({days:yearEnd});
   Object.assign(state,{preview:null,overdue:null,stale:false,status:true});
@@ -2808,7 +2910,9 @@ test('CTA-only prior close is blank on screen and in CSV while preserving traded
   assert.doesNotMatch(el('screenList').innerHTML,/987\.00/);
   assert.match(el('screenList').innerHTML,/CTA.*45\.00/);
   assert.match(el('screenDetail').innerHTML,/收盘价<\/small><strong>—<\/strong>.*成交量<\/small><strong>0\.0194万/);
-  el('screenReason').value='conflict';el('screenReason').onchange();
+  assert.match(el('screenDetail').innerHTML,/CTA 仅有前收，当日收盘价不参与选股/);
+  el('screenReason').value='prior';el('screenReason').onchange();
+  assert.match(el('screenSave').title,/仅有前收 · 1 只/);
   assert.match(el('screenList').innerHTML,/QA000/);
   assert.doesNotMatch(el('screenList').innerHTML,/QA001/);
   el('screenReason').value='';el('screenReason').onchange();
@@ -2824,6 +2928,37 @@ test('CTA-only prior close is blank on screen and in CSV while preserving traded
   el('screenSave').click();
   const lines=run('output').split('\r\n').slice(1).map(line=>line.slice(1,-1).split('","'));
   assert.deepEqual(lines.map(r=>[r[1],r[4],r[10]]),[['QA001','45','0.0402'],['QA000','','0.0194']]);
+});
+
+test('the prior-close filter never invents a conflict or hides independent price, volume or history issues',async()=>{
+  const {el,state,ready,run,settle}=fixture(5);
+  run('Option=class{constructor(text,value){this.text=text;this.value=value}}');
+  state.preliminary=true;
+  state.history={priorDays:0,priorCloseOnly:['QA000','QA001','QA002','QA003'],missingDaily:['QA003']};
+  const pending={status:'review',hits:[],marketCap:null};
+  const note='CTA 有成交量，综合收盘价沿用 2026-11-25，无当日综合高低价';
+  state.changes={
+    QA000:{...pending,issues:[note,'有效成交历史不足 279 根']},
+    QA001:{...pending,issues:['日文件与本地最高价不符 / '+note]},
+    QA002:{...pending,issues:[note,'Nasdaq 与本地成交量不符']},
+    QA003:{...pending,last:'2026-11-25',issues:['缺当日日线',note]},
+    QA004:{...pending,issues:['两源收盘价不符']}
+  };
+  await ready();el('screenOpen').click();await settle();
+  el('screenGroups').onclick({target:{closest:()=>({dataset:{group:'review'}})}});
+  const choice=el('screenReason');
+  const label=id=>choice.children.find(option=>option.value===id)?.text;
+  assert.equal(label('prior'),'仅有前收 · 2');
+  assert.equal(label('conflict'),'价量冲突 · 3');
+  const filter=id=>{
+    choice.value=id;choice.onchange();
+    return [...new Set(el('screenList').innerHTML.match(/QA\d{3}/g))].sort();
+  };
+  assert.deepEqual(filter('prior'),['QA000','QA003']);
+  assert.deepEqual(filter('conflict'),['QA001','QA002','QA004']);
+  assert.match(el('screenDetail').innerHTML,/再核对收盘价和成交量/);
+  assert.deepEqual(filter('history'),['QA000']);
+  assert.deepEqual(filter('gaps'),['QA003']);
 });
 
 test('CTA without a source bar keeps current price, volume and dependent outputs empty in preview and CSV',async()=>{

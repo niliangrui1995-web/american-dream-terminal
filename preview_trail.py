@@ -273,7 +273,8 @@ def _anchors(db, snapshot, before, days, rows, root, cutoff, *, price_only=False
             if key in cta_review.WI or bar.source == "cta_nyse":
                 if (not stock or bar.source != "cta_nyse" or not row or row[-1] != "cta_nyse"
                         or review.get("step") not in (3, 4)
-                        or not cta_review.confirmed_when_issued(review.get("cta"), day, key, book[key])):
+                        or not cta_review.confirmed_when_issued(review.get("cta"), day, key, book[key],
+                                                               shares=bar.volume)):
                     continue
             prices[key] = bar.close
         elif original.get("last") == day and key not in cta_review.WI:
@@ -380,7 +381,8 @@ def _session(db, table, snapshot, root, day, version, rows, prior, remaining, cu
                 continue
             if key in cta_review.WI or bar.source == "cta_nyse":
                 if (bar.source != "cta_nyse" or review["step"] not in (3, 4)
-                        or not cta_review.confirmed_when_issued(review.get("cta"), day, key, book[key])):
+                        or not cta_review.confirmed_when_issued(review.get("cta"), day, key, book[key],
+                                                               shares=volume)):
                     continue
             if key in late and not _corroborated(bar, quote, refs.get(key)):
                 continue

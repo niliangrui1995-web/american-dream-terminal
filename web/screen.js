@@ -168,9 +168,12 @@
   const badge=v=>'<span class="ruleFlag '+dot(v)+'">'+(v===1?'通过':v===0?'未过':'缺数')+'</span>';
   const pendingZero=/零成交记录与同日成交证据不符/;
   const conflict=/收盘价不符|成交量不符|日文件与本地|同日成交证据不符/;
+  const hasReason=(row,pattern)=>typeof pattern==='function'?pattern(row):row.issues.some(text=>pattern.test(text));
+  const onlyPrior=row=>priorSymbols.has(row.symbol)&&!hasReason(row,conflict);
   const reasons=[
     ['history','历史过短',/历史不足/],
     ['gaps','缺交易日或成交量',/缺当日日线|缺 .*交易日|无有效成交量|含零成交|累计 COUNT/],
+    ['prior','仅有前收',onlyPrior],
     ['conflict','价量冲突',conflict],
     ['zero','零成交待核',pendingZero],
     ['identity','证券身份',/证券身份|发行人|股类或交易所|身份不一致/],
@@ -178,8 +181,6 @@
     ['action','公司行动与行情',/^\d{4}-\d\d-\d\d |证券或公司行动|复权|经核实的连续/],
     ['missing','指标缺数',/规则中|规则所需/]
   ];
-  const hasReason=(row,pattern)=>(pattern===conflict&&priorSymbols.has(row.symbol))||
-    row.issues.some(text=>pattern.test(text));
   function reviewGuide(row,meta){
     if(row.status!=='review')return '';
     const tips=[];
@@ -190,7 +191,9 @@
     if(hasReason(row,/身份|归属|复权|分拆|分派|除息|合股|并购|跨源分歧/)){
       tips.push('跨越存疑日期的涨幅暂不参与排名。核实后重新计算。');
     }
-    if(!dayBar(row)||hasReason(row,conflict)){
+    if(onlyPrior(row)){
+      tips.push('CTA 仅有前收，当日收盘价不参与选股。');
+    }else if(!dayBar(row)||hasReason(row,conflict)){
       tips.push('等待当日收盘数据补齐或更正，再核对收盘价和成交量。');
     }
     if(!tips.length)tips.push('更新后重新核对，计算窗口内的缺口不会用前收价填充。');

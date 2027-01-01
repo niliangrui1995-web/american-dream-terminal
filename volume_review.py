@@ -2,6 +2,7 @@
 from collections import Counter
 import json
 import logging
+from math import ceil
 import re
 
 import close_review
@@ -12,7 +13,7 @@ import late_print
 import market_cap
 from market_sessions import session_close
 from quote_identity import valid_print
-from screen_data import parse_closing_quotes, read_json
+from screen_data import parse_closing_quotes, read_closing_archive, read_json
 import security_master as identities
 
 
@@ -89,6 +90,8 @@ class PendingRanges:
         self.review = review
         self.before = None
         self.rows = []
+        self.resume_from = ""
+        self.interrupted = ""
 
     def confirm(self, owner, db, day):
         if not self.rows:
@@ -103,7 +106,7 @@ class PendingRanges:
             pending = {} if batch else market_cap.pending_objections(
                 owner.path.parent / "market_caps", day, owner.directory, self.before, store.volume_version(db))
             proofs = []
-            for issue, ref, proof in self.rows:
+            for issue, ref, proof, printed in self.rows:
                 key = issue.ticker
                 expected = (float(ref.close), int(ref.volume))
                 if key in pending and pending[key] != expected:
@@ -121,11 +124,11 @@ class PendingRanges:
                         continue
                 elif close_review.unresolved(self.review, key, issue).get("nasdaq"):
                     continue
-                proofs.append(proof)
+                proofs.append((proof, printed))
         except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, RecursionError):
             logging.getLogger("feeds").warning("%s 补充收盘凭据不可读，暂不订正最高最低价", day)
             return 0
-        return _save(owner, db, self.before, proofs)
+        return _save(owner, db, self.before, _ordered_volumes(owner, day, proofs))
 
 
 def _receipt(row, issue, ref, bar, result, candidates):
@@ -146,6 +149,37 @@ def _receipt(row, issue, ref, bar, result, candidates):
     return None
 
 
+def checkpoint(owner, db, day, refs, client, stamp, ranges, step, scheduled):
+    """Resume an interrupted third-stage sweep once on a normal later run."""
+    tag = "volume_tail:" + day
+    row = db.execute("SELECT value FROM metadata WHERE name=?", (tag,)).fetchone()
+    if not scheduled:
+        if step != 3 or not row:
+            return None
+        match = re.fullmatch(r"([0-9]{1,12}) ([A-Z0-9.-]{1,32})", row[0])
+        if (not match or stamp < int(match[1]) or owner.identity_day != day or owner.directory_error
+                or owner.identity_missing or not owner.identities or day <= owner.baseline["s"]
+                or "腾讯收盘" in client.blocked or "腾讯收盘复核" in client.blocked):
+            return None
+        ranges.resume_from = match[2]
+    if row:
+        # Consume before I/O so a restart cannot create an endless retry.
+        # The pre-open check always uses its full, freshly computed target set.
+        with db:
+            db.execute("DELETE FROM metadata WHERE name=?", (tag,))
+    count = reconcile(owner, db, day, refs, client, stamp, ranges=ranges)
+    if scheduled and step == 3 and ranges.interrupted:
+        not_before = stamp + 3600
+        until = getattr(client, "retry_at", None)
+        if type(until) in (int, float) and not_before < until < 10**12:
+            not_before = ceil(until)
+        with db:
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)",
+                       (tag, f"{not_before} {ranges.interrupted}"))
+        logging.getLogger("feeds").info("%s 成交量复核请求中断，保留已核结果，下次从中断批次续查", day)
+    return count
+
+
 def reconcile(owner, db, day, refs, client, stamp, *, ranges=None):
     """Only request rechecks for disputed, unconfirmed volumes on this session."""
     if (day <= owner.baseline["s"] or owner.identity_day != day or not owner.identities
@@ -160,8 +194,9 @@ def reconcile(owner, db, day, refs, client, stamp, *, ranges=None):
     if dated != day or any(book.get(issue.ticker) != issue for _, issue, _ in targets.values()):
         raise ValueError("复核成交量时缺少对应交易日的证券身份")
     candidates = _range_candidates(owner, day, targets, ranges.review) if ranges is not None else {}
+    lower = ranges.resume_from if ranges is not None else ""
     codes = sorted(code for code, (row, issue, ref) in targets.items()
-                   if _near(row, ref) or issue.ticker in candidates)
+                   if code >= lower and (_near(row, ref) or issue.ticker in candidates))
     close = session_close(day)
     proofs = []
     for start in range(0, len(codes), 75):
@@ -170,6 +205,8 @@ def reconcile(owner, db, day, refs, client, stamp, *, ranges=None):
             body, _ = client.get("腾讯收盘复核", "https://qt.gtimg.cn/q=" +
                                  ",".join("us" + c for c in batch), delay=.55)
         except Unavailable:
+            if ranges is not None:
+                ranges.interrupted = codes[start]
             break
         prints = parse_closing_quotes(body, day, batch, with_listing=True)
         rows, empty = parse_quotes(body, close, batch, issues=book)
@@ -190,10 +227,32 @@ def reconcile(owner, db, day, refs, client, stamp, *, ranges=None):
                      int(bar.volume), int(ref.volume), stamp, proof)
             if row["high"] != bar.high or row["low"] != bar.low:
                 ranges.before = before
-                ranges.rows.append((issue, ref, entry))
+                ranges.rows.append((issue, ref, entry, result["time"]))
             else:
-                proofs.append(entry)
-    return _save(owner, db, before, proofs)
+                proofs.append((entry, result["time"]))
+    return _save(owner, db, before, _ordered_volumes(owner, day, proofs))
+
+
+def _ordered_volumes(owner, day, proofs):
+    """A later fetch can carry an older print. Same-time size corrections are valid."""
+    if not proofs:
+        return []
+    # Read once after all network calls. Compare the vendor's regular-session
+    # timestamps, never the time the response reached this machine.
+    try:
+        archive = read_closing_archive(owner.data_root / "screening/closing_quotes" / (day + ".json"))
+    except (OSError, ValueError, RecursionError):
+        logging.getLogger("feeds").warning("%s 收盘记录不可读，成交量仅按双源核验", day)
+        archive = {}
+    accepted = []
+    for entry, printed in proofs:
+        _, key, _, sid, _, _, shares, *_ = entry
+        prior = archive.get(key[2:])
+        if (valid_print(prior, day) and prior.get("securityId") == sid
+                and prior["time"] > printed and prior["volume"] != shares):
+            continue
+        accepted.append(entry)
+    return accepted
 
 
 def _save(owner, db, before, proofs):

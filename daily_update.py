@@ -1144,6 +1144,11 @@ class DailyUpdater:
                         if resume_stocks and review.get("market") == "waiting":
                             audit = True
                         cta_review.check(current_plan, client, review, step)
+                    elif cta_review.upgrade_due(db, latest, review, step, stamp):
+                        # A parser upgrade can revisit the dated tape while
+                        # every ordinary vendor and session remains on cooldown.
+                        probe = SessionPlan(self, db, latest, schedule[latest], now, runs.get(latest))
+                        cta_review.check(probe, client, review, step)
                     if step == 4:
                         attempt = market_recovery.due(self, db, client, latest, review, stamp)
                         if attempt:
@@ -1605,13 +1610,14 @@ class DailyUpdater:
                 refs = close_review.references(self, client, day, self.universe["s"], download=False)
         if live:
             ranges = volume_review.PendingRanges(review)
-            if refs and step >= 3 and (audit or final):
-                confirmed = volume_review.reconcile(self, db, day, refs, client, stamp, ranges=ranges)
+            if refs and step >= 3:
+                confirmed = volume_review.checkpoint(self, db, day, refs, client, stamp, ranges, step, audit or final)
                 if confirmed:
                     LOG.info("%s 复核了 %d 条收盘后补报成交量，原始快照已保留", day, confirmed)
                     self.refresh(True)
-                review["volumeConfirmed"] = db.execute(
-                    "SELECT count(*) FROM volume_proofs WHERE day=?", (day,)).fetchone()[0]
+                if confirmed is not None:
+                    review["volumeConfirmed"] = db.execute(
+                        "SELECT count(*) FROM volume_proofs WHERE day=?", (day,)).fetchone()[0]
             # The cap feed has a reserved final attempt. Give it this pass's
             # stage and volume verdict without publishing a premature final.
             self.checkpoint = dict(day=day, step=step, market="ready" if refs else review.get("market"),

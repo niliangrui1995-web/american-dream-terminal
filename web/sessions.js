@@ -111,15 +111,29 @@ window.marketSessions=(()=>{
        !(day>t.last)||day<(t.issueStart||'')||day<(t.first||'')||held(t,day))return null;
     return positive(p.close)?p.close:null;
   }
+  // quoteView checked the precise close against the raw preview. Use it
+  // only when this feed independently echoes it, including float32 quotes.
+  function previewReference(t,day,raw,observed){
+    const row=t.previewRow,move=t.previewMove,base=t.confirmed;
+    if(!usable(t)||!base||!positive(raw)||!positive(observed)||move?.feed!=='Nasdaq'||!move.preciseClose||move.factor!==1||
+       !positive(move.exactClose)||move.pct!==t.pct||t.isolatedClose||t.quoteGap||
+       base.id!==t.id||base.securityId!==t.securityId||base.identityIssue||
+       !Array.isArray(row)||row[0]!==day||t.last!==day||t.quoteDay!==day||
+       row[4]!==raw||t.close!==raw||t.pair?.[0]!==day||t.pair[1]!==raw||
+       !Number.isSafeInteger(row[5])||row[5]<=0||
+       (row[6]!=='tencent'&&row[6]!=='tencent_close'))return raw;
+    const exact=move.exactClose;
+    return observed===exact||observed===Math.fround(exact)?exact:raw;
+  }
   function bases(t,s,series,feed,received,daily,ledger){
     // Keep timestamped trades, never append a carried close or use it as a
     // reference, even when a second feed repeats the same number.
     if(held(t,s.day))return {close:null,previous:null,conflict:false,confirmedPrevious:false};
     const last=t.quoteDay||(!t.pair?t.last:null);
     const at=d=>daily?.get(d)??(last===d?t.close:null);
-    const published=s.close<=received?at(s.day):null;
     const official=Number.isInteger(series.regularTime)&&series.regularTime>=s.close&&
       series.regularTime<=Math.min(s.close+1800,received)&&positive(series.regular)?series.regular:null;
+    const published=s.close<=received?previewReference(t,s.day,at(s.day),official):null;
     if(positive(published)&&official&&!agree(published,official))throw Error('两份收盘价不符');
     const close=cleanPrice(published)??cleanPrice(official);
     if(t.isolatedClose?.day===s.day){
@@ -153,7 +167,8 @@ window.marketSessions=(()=>{
       const ok=compared&&(feedPrev===value||Math.fround(value)===feedPrev);
       return {close,previous:ok?value:null,conflict:compared&&!ok,confirmedPrevious:ok};
     }
-    const previous=cleanPrice(at(s.previous)??(last===s.day&&!t.quoteNote?(t.pair?t.pair[2]:t.prev):null));
+    const raw=at(s.previous)??(last===s.day&&!t.quoteNote?(t.pair?t.pair[2]:t.prev):null);
+    const previous=cleanPrice(previewReference(t,s.previous,raw,feedPrev));
     const compared=positive(previous)&&positive(feedPrev);
     const conflict=compared&&!agree(previous,feedPrev);
     // During pre-market an undated "previousClose" may describe the day

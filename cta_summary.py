@@ -26,6 +26,8 @@ class Summary:
     line: int
     # Optional witnesses for a NYSE history check, never a consolidated open.
     opening_witnesses: tuple[tuple[str, Decimal], ...] = ()
+    # These candidates still require the NYSE quote and history to agree on volume.
+    consolidated_volume: Decimal | None = None
 
 
 _HEADER = ("Msg Cat/Type,TransTime,SeqNum,Symbol,instrumentType,partiId,prevClosePriceDate,"
@@ -117,6 +119,37 @@ def _opening_witnesses(batches, low, high):
     return tuple(result)
 
 
+def _cross_market(batches, close, high, low, volume):
+    """Only the two Dec 31 when-issued listings can use this additional evidence."""
+    line, last, venues = batches[-1]
+    if any(group.keys() != venues.keys() or any(group[v][6:12] != part[6:12] for v, part in venues.items())
+           for _, _, group in batches):
+        return None
+    witnesses = dict(_opening_witnesses(batches, low, high))
+    opening = witnesses.get("FINRA")
+    if opening is None:
+        return None
+    # Truncating and rounding half up must agree. Preserve the original
+    # millionths even for an integral total. Only FINRA reported a fraction.
+    whole, fraction = divmod(_units(last), 1_000_000)
+    if (not 0 < whole < 2**53 or fraction >= 500_000
+            or any(_units(part) % 1_000_000 for v, part in venues.items() if v != "FINRA")):
+        return None
+    top, bottom, primary_open = map(Decimal, venues["NYSE"][8:11])
+    if last[3] == "KBRw":
+        # NYSE traded in a narrower range. Both consolidated extrema need
+        # a current, stable participant that actually reported that price.
+        if (fraction or not low < bottom <= close <= top == primary_open < opening <= high
+                or Decimal(venues["FINRA"][8]) != high or "BATS_BYX" not in witnesses
+                or Decimal(venues["BATS_BYX"][9]) != low):
+            return None
+    elif (last[3] != "TZICw" or not fraction
+          or not opening == bottom == low < primary_open < top == high == close):
+        return None
+    return Summary("", close, Decimal(whole), None, high, low, line,
+                   opening_witnesses=(("FINRA", opening),), consolidated_volume=volume)
+
+
 def _qualify(day, batches, history_symbols, regular_symbols):
     line, last, venues = batches[-1]
     primary = venues.get(last[5])
@@ -142,11 +175,17 @@ def _qualify(day, batches, history_symbols, regular_symbols):
         return Summary("", close, volume, None, high, low, line)
     # A when-issued candidate needs four stable consolidated and listing
     # batches. Retain the strict primary-open path for existing callers.
-    if (last[5] != "NYSE" or not last[3].endswith("w") or volume != int(volume)
+    if (last[5] != "NYSE" or not last[3].endswith("w")
             or not 0 < low <= close <= high
-            or not primary or primary[6:9] != last[6:9] or not _units(primary)
+            or not primary or primary[6:8] != last[6:8] or not _units(primary)
             or any(row[11] != last[11] or last[5] not in group or group[last[5]][6:12] != primary[6:12]
                    for _, row, group in batches)):
+        return None
+    if day == "2026-12-31" and last[3] in ("KBRw", "TZICw"):
+        scope = (history_symbols,) if isinstance(history_symbols, str) else history_symbols
+        if scope and last[3] in scope:
+            return _cross_market(batches, close, high, low, volume)
+    if volume != int(volume) or primary[8] != last[8]:
         return None
     opening = Decimal(primary[10])
     if primary[9] == last[9] and low <= opening <= high:

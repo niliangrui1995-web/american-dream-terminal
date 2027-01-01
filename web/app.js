@@ -94,7 +94,8 @@ function updateMissingStocks(u){
   const next=new Set();
   for(const id of u.missingSymbols){
     const t=byId.get(id);
-    if(t?.securityId&&!t.identityIssue&&id.startsWith('s:')&&t.last<u.day&&!excluded.has(id))next.add(t);
+    // A disputed zero can be dated today even though the last trade was earlier.
+    if(t?.securityId&&!t.identityIssue&&id.startsWith('s:')&&(t.quoteDay||t.last)<u.day&&!excluded.has(id))next.add(t);
   }
   if(next.size===missingStocks.size&&[...next].every(t=>missingStocks.has(t)))return false;
   missingStocks=next;
@@ -119,9 +120,26 @@ function previewSession(t){
   const n=t?.sessionNote;
   if(!n||!Object.hasOwn(sessionLabels,n.kind)||n.day!==previewDay||n.day!==window.asof||n.securityId!==t.securityId||
      t.previewRow||t.isolatedClose||t.identityIssue||byId.get(t.id)!==t)return null;
-  const [label,text]=sessionLabels[n.kind];
-  const date=quoteDate(n.day);
-  return {date,label,card:date+'<br>'+(n.kind==='prior'?'CTA ':'')+label,title:n.day+' 美东 · '+text+' · 暂不比较涨跌'};
+  return sessionTag(n.day,n.kind);
+}
+function sessionTag(day,kind){
+  const [label,text]=sessionLabels[kind],date=quoteDate(day);
+  return {date,label,card:date+'<br>'+(kind==='prior'?'CTA ':'')+label,title:day+' 美东 · '+text+' · 暂不比较涨跌'};
+}
+function heldReturn(t){
+  return t.close>0&&t.pct==null&&t.quoteNote&&(t.quoteNote.includes('CTA')||t.missingTradeDays?.length);
+}
+function dailySession(t){
+  if(previewDay)return previewSession(t);
+  const day=window.asof;
+  if(!t?.securityId||t.identityIssue||byId.get(t.id)!==t||!(t.last<day))return null;
+  // Today's dated receipt takes precedence over a warning on the last historical bar.
+  if(view.priorDay?.(t,day))return {...sessionTag(day,'prior'),receiptDay:day};
+  if(missingStocks.has(t)&&(priorCloseOnly(t)||heldReturn(t))){
+    const date=quoteDate(day),label='日线待补';
+    return {date,label,card:date+'<br>'+label,title:day+' 日线待补 · 暂不比较涨跌'};
+  }
+  return null;
 }
 // Mask only the daily readout. The source bar and its volume remain available for inspection.
 function priorQuote(t){
@@ -137,18 +155,20 @@ function priorQuote(t){
       title:[t.name,p.day+' 美东',mode,isolatedNote(p),p.move?.note,
         '图表保留历史日线'+(p.move?'':'，暂不比较涨跌')+note+pending].filter(Boolean).join(' · ')};
   }
-  const session=previewSession(t);
+  const session=dailySession(t);
   if(session){
     const held=priorCloseOnly(t),history=t.quoteDay&&quoteDate(t.quoteDay)+(held?' 源记录':' 历史');
+    const comparison=!previewDay&&heldReturn(t)?' · '+t.quoteNote:'';
     return {close:held||!history?null:t.close,pct:null,note:session.label,sessionDate:session.date,
       stamp:history&&!held&&!pending?'历史价':'',
       name:history?history+' · '+t.short:t.short,
-      title:t.name+' · '+session.title+(history?' · '+t.quoteDay+(held?' 源记录，CTA 仅有前收':' 历史收盘'):'')+note+pending};
+      title:t.name+' · '+session.title+(history?' · '+t.quoteDay+(held?' 源记录，CTA 仅有前收':' 历史收盘'):'')+
+        comparison+(later===session.receiptDay?'':note)+pending};
   }
   if(later&&t.pair&&!t.quoteDay)return {close:null,pct:null,note:view.missingDay?.(t,later)?'缺日线':'仅有前收',title:t.name+note+pending};
   if(priorCloseOnly(t))return {close:null,pct:null,note:'仅有前收',title:t.name+' · '+day+' · 有成交量，CTA 仅有前收'+note+pending};
   if(later)return {close:t.close,pct:null,note:'末次',title:t.name+' · '+view.title(t,quoteMode())+note};
-  if(t.close>0&&t.pct==null&&t.quoteNote&&(t.quoteNote.includes('CTA')||t.missingTradeDays?.length))
+  if(heldReturn(t))
     return {close:t.close,pct:null,note:'涨跌待核',title:t.name+' · '+view.title(t,quoteMode())};
   // Leave the historical return on the chart, outside today's sorting.
   if((missingStocks.has(t)||previewDay&&day<previewDay)&&t.id.startsWith('s:')&&!t.previewRow&&t.close>0&&!t.identityIssue)
@@ -414,7 +434,7 @@ function stampQuote(notice){
   const behind=day<window.asof,unit=CYCLES[chart.cycle].unit+'K';
   const preview=chart.item?.previewRow&&day===chart.item.last;
   const prior=chart.hasPriorCloseOnly?.(day);
-  const session=chart.cycle==='day'&&previewSession(chart.item);
+  const session=chart.cycle==='day'&&dailySession(chart.item);
   const pending=preview&&view.adjustmentNote?.(chart.item);
   const status=barNotice||(prior?'源记录':session?'历史':pending?'待复权':preview?'预览':behind?'末次':'');
   const caption=quoteDate(day)+' '+(status||unit);
@@ -564,7 +584,7 @@ function drawQuote(t){
     document.title=t.symbol+' '+label.short+' · 分时 · 美国梦';
     return;
   }
-  const session=chart.cycle==='day'&&previewSession(t);
+  const session=chart.cycle==='day'&&dailySession(t);
   if(!r){
     $('quote').title=session?session.title:'暂无有效 K 线';
     $('quote').innerHTML=identity+
@@ -579,11 +599,12 @@ function drawQuote(t){
   // Mask only the current card, not a historical hover or a deliberate
   // switch to verified history for a stock that has a preview.
   const missingDaily=chart.cycle==='day'&&(lateIndex(t)||missingStocks.has(t)||r[0]<previewDay&&!byId.get(t.id)?.previewRow);
-  const held=prior||chart.laterPrior?.(i);
+  const later=chart.laterPrior?.(i),held=prior||later;
   const warning=[missingDaily&&!session?window.asof+(previewDay?' 暂无收盘预览':isIndex(t)?' 暂无指数日线':' 日线待补')+'，显示末次日线':'',
     held?chart.dailyNote(i):t.previewRow?view.title(t,quoteMode()):'',
-    session?.title,session||!held&&!t.previewRow?view.adjustmentNote?.(t):'',t.quoteGap].filter(Boolean).join(' · ');
-  const pc=unverified||prior||missingDaily?null:chart.previousClose(i),diff=verified?.pct??change(c,pc),cl=trend(diff);
+    later&&later===session?.receiptDay?'':session?.title,
+    session||!held&&!t.previewRow?view.adjustmentNote?.(t):'',t.quoteGap].filter(Boolean).join(' · ');
+  const pc=unverified||prior||missingDaily||session?null:chart.previousClose(i),diff=verified?.pct??change(c,pc),cl=trend(diff);
   const field=value=>dailyPrior||onlyClose(r)?'—':price(value);
   const move=session?session.card:
     prior?(dailyPrior?'有成交量<br>CTA 仅有前收':chart.cycle==='day'?'前收待核<br>暂不比较':cycle.unit+'线<br>价格待核'):
@@ -801,7 +822,7 @@ async function select(id,remember=true,refresh=false,sequence=false,options){
     minutes?.install(t,t.previewRow?[...raw,...extension]:raw,ledger);
     if(!chart.rows.length){
       const pending=(view.laterGap??view.laterPrior)?.(shown,window.asof);
-      const session=previewSession(shown);
+      const session=dailySession(shown);
       $('notice').textContent=isolatedClose(shown)?'当日收盘价已核实，暂无可绘制的历史日线。':
         session?session.title+'，暂无可绘制的历史日线。':
         pending&&view.missingDay?.(shown,pending)?view.gapText(shown,pending)+'。':

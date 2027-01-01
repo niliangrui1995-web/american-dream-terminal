@@ -719,6 +719,76 @@ test('every day of a preview chain blocks prior-close inference, not post-market
   assert.equal(decode(next,stock,future,bars,ledger).base.previous,3.696);
 });
 
+function verifiedPreview(close,exact,priceOnly=true,chain=false){
+  const scope={window:{}};
+  vm.runInNewContext(source+'\n'+readFileSync(join(__dirname,'web','quotes.js'),'utf8'),scope);
+  const {quoteView:view,marketSessions:api}=scope.window;
+  const stock={...t,last:s.previous,quoteDay:s.previous,count:3,close:.4,pair:[s.previous,.4,.39,.39,'']};
+  const raw=[s.previous,.4,.4,.4,.4,100,'tencent'];
+  const diff=exact-.4,move=[t.securityId,.4,.4,exact,diff,Number((diff/.4*100).toFixed(3)),1];
+  if(priceOnly)move.push(s.previous,'tencent');
+  const row=[t.securityId,t.first,3,.4,close,close,close,close,25,'tencent_close'];
+  const packet={baseDay:s.previous,day:s.day,rows:{[t.id]:row},
+    [priceOnly?'priceMoves':'preciseMoves']:{[t.id]:move}};
+  if(chain){
+    stock.last=stock.quoteDay=stock.pair[0]=packet.baseDay='2026-12-22';
+    stock.count--;
+    packet.trail=[{day:s.previous,rows:{[t.id]:[t.securityId,t.first,stock.count,.4,...raw.slice(1)]}}];
+  }
+  const shown=chain?view.closingSeries(packet,[hours(stock.last),hours(s.previous),[s.day,s.open,s.close]])(stock):
+    view.closingItem(stock,packet);
+  const bars=[raw,shown.previewRow];
+  view.compare(shown,bars,'source');
+  assert.equal(shown.previewMove.exactClose,exact);
+  return {shown,bars,read:(r,d,issue=shown,rows=bars,ledger)=>api.decode(r,issue,d,7,rows,ledger)};
+}
+test('a dated matching minute feed can corroborate the precise preview close without changing the bar',()=>{
+  for(const [sourceClose,exact,only,chain] of [[.397,.3965,true],[.396,.3959,true,true],[.4,.3999,false]]){
+    const {shown,bars,read}=verifiedPreview(sourceClose,exact,only,chain);
+    for(const value of [exact,Math.fround(exact)]){
+      const post=read(reply([[s.open,sourceClose],[s.close+60,exact]],{regular:value,regularTime:s.close}),s);
+      assert.equal(post.summaries.post.ref,exact);
+      assert.equal(post.summaries.post.pct,0);
+      assert.equal(post.summaries.regular.pct,null);
+      const pre=reply([[next.open-60,exact]],{regular:value,regularTime:s.close},'yahoo',next.open-59);
+      const regular=reply([[next.open,value]],{previous:value,regularTime:next.open},'yahoo',next.open+1);
+      assert.equal(read(pre,next).summaries.pre.pct,0);
+      assert.equal(read(regular,next).summaries.regular.pct,0);
+      const nasdaq=reply([[(next.wall+34200)*1000,'9:30 AM ET',exact]],{previous:'$'+value},'nasdaq',next.open+1);
+      assert.equal(read(nasdaq,next,shown,null).base.previous,exact);
+    }
+    if(chain){
+      const day=dates[0];
+      const history=reply([[day.close+60,exact]],{regularTime:s.close,regular:exact},'recent',s.end);
+      assert.equal(read(history,day).summaries.post.ref,.4);
+    }
+    assert.equal(shown.close,sourceClose);
+    assert.equal(bars[1][4],sourceClose);
+    assert.equal(bars[1][5],25);
+  }
+});
+test('precision does not excuse a conflicting close, another identity, a missing bar or a split',()=>{
+  const {shown,bars,read}=verifiedPreview(.397,.3965);
+  const post=value=>reply([[s.close+60,.4]],{regular:value,regularTime:s.close});
+  const nextPrint=value=>reply([[next.open,.4]],{previous:value,regularTime:next.open},'yahoo',next.open+1);
+  assert.throws(()=>read(post(.3964),s),/收盘价/);
+  assert.equal(read(nextPrint(.3964),next).base.conflict,true);
+  assert.equal(read(post(.397),s).base.close,.397);
+  assert.equal(read(reply([[s.close+60,.4]]),s).base.close,.397);
+  assert.equal(read(reply([[next.open,.4]],{previous:.3965},'recent',next.end),next).base.previous,null);
+  assert.equal(read(nextPrint(.3965),next,shown,bars,{blocked:[[next.day,'review']]}).base.previous,null);
+  assert.equal(read(nextPrint(.3965),next,shown,[bars[0],[s.day,1,1,1,1,25]]).base.conflict,true);
+  for(const change of [
+    {confirmed:{...shown.confirmed,securityId:'former'}},{confirmed:{...shown.confirmed,id:'s:OLD'}},
+    {previewRow:[s.previous,.397,.397,.397,.397,25,'tencent_close']},
+    {previewRow:[s.day,.398,.398,.398,.398,25,'tencent_close']},
+    {previewRow:[s.day,.397,.397,.397,.397,0,'tencent_close']},
+    {quoteDay:s.previous},{previewMove:null},{previewMove:{...shown.previewMove,feed:'other'}}
+  ])assert.equal(read(nextPrint(.3965),next,{...shown,...change}).base.conflict,true);
+  for(const change of [{pendingAdjustments:[[next.day,'split']]},{priorCloseDays:[s.day]},{missingTradeDays:[s.day]}])
+    assert.equal(read(nextPrint(.3965),next,{...shown,...change}).base.previous,null);
+});
+
 test('a preview cannot compare across a split even when the live feed repeats the old close',()=>{
   const [base,day]=model.calendar([hours('2026-12-29'),hours('2026-12-30')]);
   const previewRow=[day.day,3.29,3.29,3.17,3.17,1000,'tencent',false];

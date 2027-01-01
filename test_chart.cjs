@@ -136,7 +136,7 @@ test('日线同前收提示只跟随当前原始连续正量记录，切周期�
 });
 
 test('CTA 与纽交所日线区分开盘、高低收及全天量，不把来源带到其他日期或周期',()=>{
-  const chart=sample(2),source='纽交所行情开盘价，CTA 综合高低收及全天成交量';
+  const chart=sample(2),source='纽交所行情开盘价，CTA 综合高低收，全天成交量按整股显示';
   const bars=[chart.dailyRows[0],['2026-01-02',20,23,20,23,2008,'cta_nyse',false]];
   const describe=(active,cursor)=>{
     chart.describe({active,enabled:[],hasVol:true,split:300,x:140,H:450,W:320,cursor,fmt:String});
