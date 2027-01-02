@@ -957,12 +957,13 @@ function minuteView(load,start,live,legacyLoader=false){
   const el=id=>{
     if(!nodes.has(id))nodes.set(id,{id,children:[],dataset:{},classList:{toggle(){},contains(){return false}},
       querySelector:q=>el(id+q),querySelectorAll:()=>[],addEventListener(name,fn){this['on'+name]=fn},setAttribute(){},
-      replaceChildren(){},append(){},getContext:()=>null,getBoundingClientRect:()=>({width:0,height:0})});
+      replaceChildren(){this.innerHTML=''},append(){},getContext:()=>null,getBoundingClientRect:()=>({width:0,height:0})});
     return nodes.get(id);
   };
   el('sessionStrip').querySelectorAll=q=>q==='.sessionQuote'?['pre','regular','post'].map(phase=>{
     const button=el(phase);button.dataset.phase=phase;return button;
   }):[];
+  el('sessionStrip').querySelector=()=>el('regular');
   let time=start;
   const document={getElementById:el,createElement:el,querySelector:el,querySelectorAll:()=>[],hidden:false,
     addEventListener:(key,fn)=>events[key]=fn};
@@ -980,6 +981,7 @@ function minuteView(load,start,live,legacyLoader=false){
   return {el,view,regular,open(stock,rows=[],ledger){view.loading(stock);view.install(stock,rows,ledger);el('minuteTab').onclick()},
     timeout(ms){for(const [fn,delay] of [...timers])if(delay===ms){timers.delete(fn);fn()}},
     range(phase){el('minuteRanges').onclick({target:{closest:()=>({dataset:{phase}})}})},
+    key(key){el('minutePlot').onkeydown({key,preventDefault(){}});for(const draw of frames.splice(0))draw()},
     theme(){events.dreamthemechange();for(const draw of frames.splice(0))draw()},
     date(d){el('minuteDate').value=d.day;el('minuteDate').onchange()},
     tick(stamp,hidden=false){time=stamp;document.hidden=hidden;events.visibilitychange()}};
@@ -1098,11 +1100,10 @@ test('a missing RVX chart exposes only a manual Cboe link and never borrows anot
 });
 
 test('the latest index quote updates the strip only on the matching day and never reaches stock valuation',async()=>{
-  const live={quote:()=>({day:next.day,ts:next.open+80,price:15150,ref:15000,pct:1,
-    label:'实时',title:'推送',stamp:'09:31:20'})};
+  const live={quote:()=>({day:next.day,ts:next.open+80,m:571+20/60,price:15150,ref:15000,pct:1,
+    source:'stream',label:'实时',title:'推送',stamp:'09:31:20'})};
   const ui=minuteView((params,now)=>indexReply([[s.open,14500],[next.open,15050]],now,params.get('feed')),
     next.open+90,live);
-  ui.el('sessionStrip').querySelector=()=>ui.el('regular');
   ui.open(ndx,[[s.day,0,0,0,15000,null]]);await settle();
   assert.equal(ui.el('regularb').textContent,'15,150.00');
   assert.equal(ui.el('regular').dataset.feed,'实时');
@@ -1223,19 +1224,21 @@ test('unverified minute prices stay visible without a return or valuation update
     assert.deepEqual(ui.regular,[]);
   }
 });
-test('a newer live trade requires its own verified previous close when the minute reference is missing',async()=>{
-  const now=next.open+65;
+function quoteBook(stock){
   const window={marketSessions:model};
   const ctx=vm.createContext({window});
   for(const f of ['chart','live'])vm.runInContext(readFileSync(join(__dirname,'web',f+'.js'),'utf8'),ctx);
-  const book=window.liveQuotes.book(next,7,'same',()=>t,()=>false);
+  const book=window.liveQuotes.book(next,7,'same',()=>stock,()=>false);
   const allowed=book.identity({revision:'same',version:7,hours:[next.day,next.open,next.close],
-    items:[[t.id,t.securityId]]},[t.id]);
+    items:[[stock.id,stock.securityId??null]]},[stock.id]);
+  return {book,allowed};
+}
+test('a newer live trade requires its own verified previous close when the minute reference is missing',async()=>{
+  const now=next.open+65,{book,allowed}=quoteBook(t);
   const ui=minuteView((params,time)=>{
     if(params.get('feed')==='yahoo')throw Error('no alternate');
     return splitMorning(time,null);
   },now,{quote:item=>book.read(item,now,true)});
-  ui.el('sessionStrip').querySelector=()=>ui.el('regular');
   ui.open(t);await settle();
   for(const prev of [null,1.5,15]){
     book.add({id:t.id,ts:now,prev,price:16,delayed:false},allowed,'stream',now);
@@ -1343,6 +1346,137 @@ test('a lagging response, a failed request and a successful recovery show distin
   assert.equal(refresh.dataset.error,'false');
   assert.match(foot.title,/末点 09:33/);
 });
+function minuteCanvas(ui){
+  const plot=ui.el('minutePlot'),filled=[],palette={'--noon':'#155e98'},lines=[];
+  let path,marker;
+  const g={setTransform(){},clearRect(){filled.length=lines.length=0;marker=null},
+    beginPath(){path=[]},setLineDash(){},moveTo(x,y){path.push([x,y])},lineTo(x,y){path.push([x,y])},
+    stroke(){if(this.strokeStyle===palette['--noon']&&path.length>1)lines.push(path.slice())},
+    arc(x,y){marker=[x,y]},roundRect(){},closePath(){},fill(){filled.push(this.fillStyle)},fillRect(){},fillText(){},
+    measureText:()=>({width:34}),createLinearGradient:()=>({addColorStop(){}})};
+  plot.getContext=()=>g;plot.getBoundingClientRect=()=>({left:0,width:900,height:390});
+  plot.style={getPropertyValue:k=>palette[k]||'#455667'};
+  return {filled,palette,lines,get marker(){return marker},get readout(){return ui.el('minuteReadout').innerHTML}};
+}
+function streamingChart(stock,load){
+  let now=next.open+65,connected=true;
+  const {book,allowed}=quoteBook(stock);
+  const ui=minuteView(load,now,{quote:item=>book.read(item,now,connected)});
+  const canvas=minuteCanvas(ui);
+  function send(second,price,source='stream',delayed=false){
+    const ts=next.open+second;
+    now=Math.max(now,ts);
+    assert.ok(book.add({id:stock.id,ts,price,prev:stock.close,delayed},allowed,source,now));
+    ui.view.pulse();
+  }
+  return {ui,canvas,send,connect(on){connected=on;ui.view.pulse()},close(){now=next.close;ui.view.regular(false);ui.view.pulse()}};
+}
+test('stock and index paths follow the current quote within the same minute without another fetch',async()=>{
+  for(const stock of [t,ndx]){
+    let requests=0;
+    const {ui,canvas,send,connect,close}=streamingChart(stock,(params,now)=>{
+      requests++;
+      return stock===ndx?indexReply([[next.open,15000],[next.open+60,15001]],now,params.get('feed')):morning(now,1);
+    });
+    ui.open(stock);await settle();
+    const count=requests,original=ui.view.header(stock),base=stock.close;
+    const endpoint=()=>canvas.lines.at(-1).at(-1);
+    send(65,base+3);
+    assert.deepEqual(endpoint(),canvas.marker);
+    assert.match(canvas.readout,/实时.*09:31:05/);
+    const start=endpoint()[0];
+    send(78,base+4);
+    assert.ok(endpoint()[0]>start);
+    assert.deepEqual(endpoint(),canvas.marker);
+    assert.match(canvas.readout,/09:31:18/);
+    const middle=endpoint()[0],length=canvas.lines.at(-1).length;
+    assert.equal(length,2);
+    send(78,base+5);
+    assert.equal(endpoint()[0],middle);
+    assert.equal(canvas.lines.at(-1).length,length);
+    assert.ok(canvas.readout.includes(ui.el('regularb').textContent));
+    const before=endpoint();
+    send(66,base+9,'snapshot');
+    assert.deepEqual(endpoint(),before);
+    connect(false);assert.match(canvas.readout,/末次/);
+    send(88,base+6,'snapshot');
+    assert.match(canvas.readout,/快照.*09:31:28/);
+    assert.deepEqual(endpoint(),canvas.marker);
+    connect(true);
+    ui.key('Home');send(123,base+7);
+    assert.ok(endpoint()[0]>middle);
+    assert.doesNotMatch(canvas.readout,/09:32:03/);
+    ui.key('End');
+    assert.match(canvas.readout,/实时.*09:32:03/);
+    assert.deepEqual(endpoint(),canvas.marker);
+    assert.equal(requests,count);
+    assert.equal(ui.view.header(stock),original);
+    close();
+    assert.doesNotMatch(canvas.readout,/实时|快照|末次/);
+    assert.equal(ui.view.header(stock),original);
+  }
+});
+test('a live-only index draws before minute data arrives, leaves gaps and yields to newer bars',async()=>{
+  const pending=Promise.withResolvers();
+  let first=true;
+  const {ui,canvas,send}=streamingChart(ndx,params=>first?pending.promise:
+    indexReply([[next.open,15000],[next.open+60,15001],[next.open+185,15020]],next.open+190,params.get('feed')));
+  ui.open(ndx);await settle();
+  send(65,15002);send(68,15004);
+  assert.equal(ui.el('minuteHint').hidden,true);
+  assert.equal(canvas.lines.length,1);
+  assert.deepEqual(canvas.lines[0].at(-1),canvas.marker);
+  send(180,15008);send(181,15009);
+  assert.equal(canvas.lines.length,2);
+  assert.deepEqual(canvas.lines[1].at(-1),canvas.marker);
+  first=false;
+  pending.resolve(indexReply([[next.open,15000],[next.open+60,15001],[next.open+120,15020]],next.open+175,'yahoo'));
+  await settle();
+  assert.equal(canvas.lines.length,1);
+  assert.deepEqual(canvas.lines[0].at(-1),canvas.marker);
+  assert.match(canvas.readout,/09:33:01.*15,009/);
+  ui.date(s);await settle();
+  assert.equal(canvas.readout,'');
+  assert.equal(canvas.marker,null);
+  assert.equal(ui.el('minuteHint').hidden,false);
+  ui.date(next);await settle();
+  assert.match(canvas.readout,/09:33:01/);
+  ui.el('minuteRefresh').onclick();await settle();
+  assert.match(canvas.readout,/09:33 ET.*15,020/);
+  assert.doesNotMatch(canvas.readout,/实时/);
+  assert.equal(ui.el('regularb').textContent,'15,020.00');
+  assert.equal(ui.regular.length,0);
+});
+test('temporary samples stay with their symbol, date and session and do not accumulate per tick',async()=>{
+  const {ui,canvas,send}=streamingChart(t,(params,now)=>{
+    if(params.get('id')===ndx.id)return indexReply([[next.open,15000]],now,params.get('feed'));
+    return morning(now,0);
+  });
+  ui.open(t);await settle();
+  for(let second=65;second<180;second++)send(second,16+second/100);
+  assert.match(canvas.readout,/09:32:59.*17.79/);
+  assert.equal(canvas.lines.at(-1).length,3);
+  ui.range('pre');await settle();
+  send(180,18);
+  assert.equal(canvas.lines.length,0);
+  assert.match(canvas.readout,/盘前.*09:29/);
+  ui.range('regular');await settle();
+  assert.match(canvas.readout,/09:33:00.*18.00/);
+  ui.open(ndx);await settle();
+  assert.match(canvas.readout,/15,000/);
+  assert.equal(canvas.lines.length,0);
+  ui.open(t);await settle();
+  assert.equal(canvas.lines.length,0);
+  assert.match(canvas.readout,/09:33:00.*18.00/);
+});
+test('a delayed index updates the curve at its source time and keeps its delay label',async()=>{
+  const {ui,canvas,send}=streamingChart(ndx,(params,now)=>indexReply([[next.open,15000]],now,params.get('feed')));
+  ui.open(ndx);await settle();
+  send(70,15002,'stream',true);
+  assert.match(canvas.readout,/延迟1分.*09:31:10.*15,002/);
+  assert.deepEqual(canvas.lines.at(-1).at(-1),canvas.marker);
+  assert.ok(Math.abs(canvas.marker[0]-(22+804*(70/60)/390))<1e-7);
+});
 test('theme changes recolor all three intraday traces without requesting new data',async()=>{
   let requests=0;
   const ui=minuteView((query,now)=>{
@@ -1350,12 +1484,7 @@ test('theme changes recolor all three intraday traces without requesting new dat
     if(query.get('feed')==='nasdaq')throw Error('offline');
     return reply([[s.start,10],[s.open,13],[s.end-60,16]],{},'yahoo',now);
   },s.end+60);
-  const plot=ui.el('minutePlot'),filled=[],palette={};
-  const g={setTransform(){},clearRect(){filled.length=0},beginPath(){},setLineDash(){},moveTo(){},lineTo(){},
-    stroke(){},arc(){},roundRect(){},fill(){filled.push(this.fillStyle)},fillRect(){},fillText(){},
-    measureText:()=>({width:34}),createLinearGradient:()=>({addColorStop(){}})};
-  plot.getContext=()=>g;plot.getBoundingClientRect=()=>({width:900,height:390});
-  plot.style={getPropertyValue:k=>palette[k]||'#455667'};
+  const {filled,palette}=minuteCanvas(ui);
   ui.open(t);await settle();
   const count=requests;
   for(const [pre,regular,post] of [['#93500b','#155e98','#6545a0'],['#f2bf7d','#85c9f6','#a8abff']]){

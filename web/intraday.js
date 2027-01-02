@@ -11,7 +11,7 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
   const now=()=>Math.floor(Date.now()/1000);
   const timePrice=v=>v==null?'—':price(v,Math.abs(v)<.01?6:Math.abs(v)<1?4:2);
   const detailPrice=v=>v==null?'—':price(v,v>=1?4:6).replace(/(\.\d\d)0+$/,'$1').replace(/(\.\d{3,}?)0+$/,'$1');
-  const cursorTime=p=>clock(p.m);
+  const cursorTime=p=>p.stamp||clock(p.m);
   const index=t=>model.minuteIndex?.(t)===true;
   const pointLabel=(p,d,last=true)=>p.official?'收盘':last&&index(item)&&now()>=d.close?'末点':labels[p.phase];
   const supported=t=>!!latest&&(model.usable(t)||index(t));
@@ -21,6 +21,8 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
   let watchMode='daily',showWatch=false,watchTimer,renderTimer,tickTimer,loadTimer;
   let offset=null,frame=0,selectedPoint=null;
   const records=new Map(),pending=new Set(),archive=new Map(),inflight=new Map();
+  // Provisional regular-session observations for this chart only.
+  const tail=[];
   const requested=()=>index(item)?'regular':active?phase:'all';
   const day=()=>historyDay&&active?chartDates.find(s=>s.day===historyDay):latest;
   const actions=t=>index(t)?null:item===t?ledger:ledgerFor?.(t);
@@ -49,7 +51,7 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
     watchLatest=model.latest(dates,now());
     latest=chartDates===dates?watchLatest:model.latest(chartDates,now());
     if(prior?.day!==latest?.day){
-      archive.clear();historyDay='';selectedPoint=null;
+      archive.clear();historyDay='';selectedPoint=null;tail.length=0;
       updateDates();
     }
     if(showWatch&&watchDay!==watchLatest?.day)redrawList();
@@ -333,12 +335,12 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
   });
   function reset(hours,v,r){
     generation++;records.clear();archive.clear();inflight.clear();pending.clear();clearTimeout(loadTimer);
-    version=v;revision=r;latest=null;historyDay='';item=null;raw=null;ledger=null;
+    version=v;revision=r;latest=null;historyDay='';item=null;raw=null;ledger=null;tail.length=0;
     try{dates=model.calendar(hours)}catch{dates=[]}
     chartDates=dates;watchLatest=latest=model.latest(dates,now());tick();
   }
   function clearPlot(){
-    selectedPoint=null;offset=null;
+    selectedPoint=null;offset=null;tail.length=0;
     $('minuteReadout').replaceChildren();
     plot.getContext('2d')?.clearRect(0,0,plot.width,plot.height);
   }
@@ -423,17 +425,54 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
       '<div class="stats">'+measure('首个报价',val[0])+measure('分时最高',Math.max(...val))+
       measure('分时最低',Math.min(...val))+measure('前收',d.base.previous)+measure('收盘',d.base.close)+'</div>';
   }
+  function current(q){
+    if(!item||!latest||day()!==latest)return true;
+    const last=entry(item,latest,'regular')?.data?.summaries.regular.last;
+    return q.day===latest.day&&!last?.official&&!(last?.ts>q.ts);
+  }
   function liveTick(){
     if(!item||!latest||day()!==latest)return null;
     const point=live?.quote(item);
-    if(!point||point.day!==latest.day)return null;
-    const last=entry(item,latest,'regular')?.data?.summaries.regular.last;
-    return last&&last.ts>point.ts?null:point;
+    return point&&current(point)?point:null;
   }
   function liveHeader(){
     return active?day()===latest&&(phase==='all'||phase==='regular'):chart.cycle==='day';
   }
-  function pulse(){
+  // A quote can be inside a minute. Keep the first observation after a gap
+  // so the second can draw a line even before the first minute bar arrives.
+  const adjacent=(a,b)=>b.ts>a.ts&&Math.floor(b.m)-Math.floor(a.m)<=1;
+  function appendQuote(points,point){
+    const end=points.at(-1),prior=points.at(-2);
+    const sameMinute=end&&Math.floor(end.m)===Math.floor(point.m);
+    if(end?.ts===point.ts||sameMinute&&prior&&adjacent(prior,end))points.pop();
+    points.push(point);
+  }
+  function trackQuote(q){
+    if(!q){
+      const changed=tail.length>0;
+      tail.length=0;
+      return changed;
+    }
+    const end=tail.at(-1),source=q.source==='stream'?'推送':'快照';
+    if(end?.ts>q.ts)return false;
+    if(end?.ts===q.ts&&end.value===q.price&&end.ref===q.ref&&end.label===q.label&&end.source===source)return false;
+    // Replace the open minute's tip, never accumulate every tick in a busy stock.
+    appendQuote(tail,{ts:q.ts,m:q.m,phase:'regular',value:q.price,ref:q.ref,stamp:q.stamp,label:q.label,source});
+    return true;
+  }
+  function plotSeries(data){
+    const base=data?.points??{pre:[],regular:[],post:[]};
+    if(!tail.length||!liveHeader())return base;
+    const last=base.regular.at(-1),tip=tail.at(-1);
+    if(base.post.length||last?.official||last?.ts>tip.ts)return base;
+    // Confirmed minutes replace temporary samples. Only the current quote
+    // can supersede a bar at the same timestamp, and only on the canvas.
+    while(last&&tail.length>1&&Math.floor(tail[0].m)<=last.m)tail.shift();
+    const regular=base.regular.slice();
+    for(const point of tail)appendQuote(regular,point);
+    return {...base,regular};
+  }
+  function pulse(rendering=false){
     const q=liveTick();
     const button=strip.querySelector('[data-phase=regular]');
     if(q&&button){
@@ -449,9 +488,13 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
       if(!index(item)&&q.ref&&!q.isolated)regularQuote?.(item,{day:q.day,price:q.price,ts:q.ts,stamp:q.title});
     }else if(button?.dataset.feed){
       delete button.dataset.feed;
-      render();
+      return render();
     }
-    if(active&&liveHeader())paint();
+    if(active&&liveHeader()&&trackQuote(q)){
+      // The live subscription already batches paints. Update the path in
+      // the same animation frame as the price strip and the main quote.
+      if(!rendering)draw();
+    }
   }
   function render(){
     if(!item||!latest)return;
@@ -500,19 +543,20 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
       data?.verifiedAlternate&&'已用日线与 Yahoo Finance 核对前收',
       data?.fresherAlternate&&'本时段 Yahoo Finance 报价较新，已采用整段分时',
       saved?.retained&&'本次报价较早或不完整，未覆盖已有记录',
-      stamp&&('末点 '+clock(stamp.m)),isIndex?range:'盘前较前收，盘后较当日收盘',
+      stamp&&('分钟线末点 '+clock(stamp.m)),live?.active?.()&&liveHeader()&&'盘中曲线末端跟随最新报价',
+      isIndex?range:'盘前较前收，盘后较当日收盘',
       isIndex?stamp?.official&&'收盘点取自当日日线':'不合并隔夜和收盘整点原始记录',
       stamp?.bellPrint!=null&&'同刻分钟报价 '+detailPrice(stamp.bellPrint)+' 点'].filter(Boolean).join(' · ');
     refresh.title=note+' · 点击刷新';
     refresh.dataset.error=String(!!(saved?.failed||pendingPrior));
     refresh.setAttribute('aria-busy',String(busy));
-    refresh.querySelector('span').textContent=warning||(isIndex&&data&&!data.count?'暂无分时':
+    refresh.querySelector('span').textContent=warning||(isIndex&&data&&!data.count?'暂无分钟线':
       source?'分钟线 · '+source:busy?'读取中':'分时');
     if(!isIndex&&d===latest&&regular?.data&&!regular.failed&&!regular.retained){
       const point=model.regularPrice(item,d,regular.data);
       if(point)regularQuote?.(item,point);
     }
-    if(live)pulse();
+    if(live)pulse(true);
     if(!active)return;
     redrawQuote();
     const foot=$('minuteFoot');
@@ -520,7 +564,7 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
     foot.title=note;
     const points=values(saved);
     const hint=$('minuteHint');
-    hint.hidden=points.length>0;
+    hint.hidden=points.length>0||liveHeader()&&tail.length>0;
     if(!hint.hidden){
       hint.textContent=busy||!saved?'正在读取分钟报价…':saved.failed?'分时来源暂不可用，日 K 数据不受影响':
         isIndex?'数据源暂未提供该交易日的指数分钟报价':
@@ -545,7 +589,8 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
   function draw(){
     const {width:w,height:h}=plot.getBoundingClientRect();
     if(!item||w<140||h<90)return;
-    const record=entry(item,day()),points=values(record);
+    const data=entry(item,day())?.data,series=plotSeries(data);
+    const points=scope().flatMap(name=>series[name]);
     const g=plot.getContext('2d');
     const ratio=Math.min(3,window.devicePixelRatio||1);
     if(plot.width!==Math.round(w*ratio)||plot.height!==Math.round(h*ratio)){
@@ -554,19 +599,15 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
     g.setTransform(ratio,0,0,ratio,0,0);g.clearRect(0,0,w,h);
     $('minuteReadout').replaceChildren();
     if(!points.length){offset=null;return}
+    $('minuteHint').hidden=true;
     const ink=plotColors(plot),axis=ink('minute-axis'),grid=ink('minute-grid'),tick=ink('minute-tick');
     const colors={};
     for(const name of phases)colors[name]=ink(tones[name]);
-    const data=record.data,session=data.s,spans=session.spans;
+    const spans=day().spans;
     const [from,to]=spans[phase];
     const compact=w<600,showLabels=phase==='all'&&h>=230;
     const top=showLabels?66:46,base=h-32,left=compact?12:22;
-    // The live trade is an independent marker. The original minute path,
-    // comparison bases, volume and keyboard navigation remain untouched.
-    const pulse=liveHeader()&&liveTick();
-    const quote=pulse&&pulse.ts>=points.at(-1).ts?pulse:null;
     const figures=points.map(p=>p.value);
-    if(quote)figures.push(quote.price);
     const high=Math.max(...figures),low=Math.min(...figures);
     const step=niceStep((high-low||Math.abs(high)*.005||.01)/Math.max(2,Math.min(8,Math.floor((base-top)/55))));
     const topPrice=Math.ceil(high/step+.3)*step;
@@ -579,13 +620,13 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
     const x=m=>left+(m-from)/(to-from)*span;
     const y=v=>top+(topPrice-v)/(topPrice-botPrice)*(base-top);
     const last=points.at(-1),hover=selectedPoint!=null&&!!points[selectedPoint];
-    const current=!hover&&quote;
-    const p=hover?points[selectedPoint]:current?{phase:'regular',value:quote.price,m:quote.m}:last,xp=x(p.m),yp=y(p.value);
+    const p=hover?points[selectedPoint]:last,xp=x(p.m),yp=y(p.value);
     offset={left,right,from,to,points};
-    const info=current?quote:data.summaries[p.phase],pct=change(p.value,info.ref);
+    const info=p.stamp?p:data.summaries[p.phase],pct=change(p.value,info.ref);
+    const caption=p.stamp?(p===last?p.label:p.source):pointLabel(p,data.s,p===last);
     const guide=p.phase==='post'?'收盘':'前收';
     $('minuteReadout').innerHTML='<b style="color:var(--'+tones[p.phase]+')"><i class="dot" style="background:currentColor"></i>'+
-      (current?quote.label:pointLabel(p,session,p===last))+'</b><span>'+(current?quote.stamp:cursorTime(p))+' ET</span><b>'+detailPrice(p.value)+(index(item)?' 点':'')+'</b>'+
+      caption+'</b><span>'+cursorTime(p)+' ET</span><b>'+detailPrice(p.value)+(index(item)?' 点':'')+'</b>'+
       '<b class="'+trend(pct)+'">'+percent(pct)+'</b>'+
       '<span class="basis">'+(info.ref?'较'+guide+' '+detailPrice(info.ref):index(item)?'':guide+'待核对')+
       (p.isolated?' · 源报价短暂回到前收，单独标点':'')+'</span>';
@@ -630,7 +671,8 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
         label(clock(m),at,base+16,axis,m===from?'left':m===to?'right':'center');
     }
     for(const name of scope()){
-      const group=data.points[name],color=colors[name],ref=data.summaries[name].ref;
+      const group=series[name],color=colors[name],end=group.at(-1);
+      const ref=end?.stamp?end.ref:data?.summaries[name].ref;
       const [a,b]=spans[name];
       if(ref&&ref<topPrice&&ref>botPrice){
         line(x(a),y(ref),x(b),y(ref),ink('minute-ref'),[5,4]);
@@ -640,7 +682,7 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
       fill.addColorStop(0,color+'38');fill.addColorStop(1,color+'02');
       for(let i=0;i<group.length;){
         const first=i;
-        while(i+1<group.length&&!group[i].isolated&&!group[i+1].isolated&&group[i+1].m-group[i].m===1)i++;
+        while(i+1<group.length&&!group[i].isolated&&!group[i+1].isolated&&adjacent(group[i],group[i+1]))i++;
         if(i===first){
           g.beginPath();g.arc(x(group[i].m),y(group[i].value),1.85,0,2*Math.PI);
           if(group[i].isolated){g.strokeStyle=color;g.lineWidth=1;g.stroke()}
@@ -657,7 +699,7 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
     }
     if(hover){
       line(xp,top,xp,base,axis,[4,4]);line(left,yp,right,yp,axis,[4,4]);
-      chip(clock(p.m),cursorX-26,base+15,52,'#38475a','#fff');
+      chip(clock(Math.floor(p.m)),cursorX-26,base+15,52,'#38475a','#fff');
     }else line(xp,yp,right,yp,colors[p.phase]+'b4',[4,3]);
     chip(f(p.value),right+2,cursorY,gutter-5,colors[p.phase],ink('plot'));
     for(const [r,c] of [[7,colors[p.phase]+'3f'],[3.5,colors[p.phase]]]){
@@ -687,7 +729,6 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
     else return;
     e.preventDefault();paint();
   });
-  return {reset,loading,install,leave,list,watch,header,paint,scheduleWatch,visibleRows,regular,liveHeader,pulse,
-    current:q=>!item||!latest||day()!==latest||!(entry(item,latest,'regular')?.data?.summaries.regular.last?.ts>q.ts),
+  return {reset,loading,install,leave,list,watch,header,paint,scheduleWatch,visibleRows,regular,liveHeader,pulse,current,
     watchingLive:()=>showWatch&&watchMode==='regular'};
 };
