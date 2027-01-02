@@ -1,11 +1,170 @@
 'use strict';
 
+// Security is optional on older publications. Keep its reads outside the
+// market refresh promise and never retain session details in browser storage.
+function createSessionPanel({$,account,sessions,signOutAll,localDateTime,describe}){
+  const open=$('securityOpen'),dialog=$('securityDlg'),notice=$('securityNotice'),status=$('securityStatus');
+  if(!open||!dialog||!account?.tag||!sessions||!signOutAll)return;
+  const names={login_ok:'登录成功',login_failed:'登录失败',login_limited:'登录受限',api_limited:'接口请求受限',
+    publish_denied:'发布请求被拒绝',publish_failed:'发布失败',publish_changed:'发布版本变更',
+    revoke_others:'退出其他会话',revoke_all:'退出全部会话'};
+  // A release and a security alert may arrive in the same second.
+  const markers=['alert','change'].map(kind=>({
+    kind,key:'atlas.securitySeen.'+account.tag+'.'+kind,seen:0,latest:0
+  }));
+  let checked=-Infinity,pending,displayed;
+  const active=()=>!open.hidden&&account===window.dreamProfile&&!document.documentElement.hidden;
+  function mark(kind){
+    const header=$('updates');
+    if(kind)header.dataset.security=kind;
+    else delete header.dataset.security;
+    notice.hidden=!kind;
+    notice.textContent=kind==='alert'?'有新的安全提醒':kind?'有新的发布记录':'';
+    describe();
+  }
+  const showUnread=()=>mark(markers.find(m=>m.latest>m.seen)?.kind);
+  function readThrough(marker,value){
+    const at=Number(value);
+    if(Number.isSafeInteger(at)&&at<=Date.now()/1000+300)marker.seen=Math.max(marker.seen,at);
+  }
+  if(account.original)window.addEventListener('storage',({key,newValue})=>{
+    const marker=markers.find(m=>m.key===key);
+    if(!marker||!active())return;
+    readThrough(marker,newValue);
+    showUnread();
+  });
+  function reminders(events){
+    const now=Date.now()/1000;
+    const recent=events.filter(e=>e.at>=now-86400&&e.at<=now+300&&(e.alert||e.kind==='publish_changed'));
+    for(const marker of markers){
+      marker.latest=Math.max(0,...recent.filter(e=>e.alert===(marker.kind==='alert')).map(e=>e.at));
+      try{readThrough(marker,localStorage.getItem(marker.key))}catch{}
+      if(dialog.open&&!document.hidden&&marker.latest>marker.seen){
+        marker.seen=marker.latest;
+        try{localStorage.setItem(marker.key,String(marker.seen))}catch{}
+      }
+    }
+    showUnread();
+  }
+  function row(list,label,when,extra,alert=false){
+    const li=document.createElement('li');
+    if(alert)li.className='securityAlert';
+    for(const value of [label,when,extra]){
+      if(!value)continue;
+      const part=document.createElement('span');part.textContent=value;li.append(part);
+    }
+    $(list).append(li);
+  }
+  function clear(){
+    displayed=null;
+    $('securityActions').hidden=$('securityAudit').hidden=true;
+    $('sessionRows').replaceChildren();
+    $('securityEvents').replaceChildren();
+    $('securityReviewed').textContent=status.textContent='';
+  }
+  function draw({count,sessions:rows,audit,events},message){
+    clear();
+    status.textContent=message+'未到期会话 '+count+' 个'+(count>rows.length?'，仅显示最近 '+rows.length+' 个':'')+' · 当地时间';
+    for(const s of rows)row('sessionRows',s.current?'当前会话':'其他会话',
+      '登录 '+localDateTime(s.created),'到期 '+localDateTime(s.expires));
+    $('revokeOthers').disabled=count===1;
+    $('securityActions').hidden=false;
+    if(account.original){
+      $('securityAudit').hidden=false;
+      $('securityReviewed').textContent=!audit?'安全记录暂不可用':
+        (Number.isSafeInteger(audit.reviewedAt)&&audit.reviewedAt>0?'上次每日复核 '+localDateTime(audit.reviewedAt):'暂无每日复核时间')+
+        (events.length?' · 近 30 天最新 '+events.length+' 条。短时重复事件合并计数，拒绝请求抽样记录。':' · 近 30 天暂无记录');
+      for(const e of events){
+        const source=e.kind==='publish_changed'&&typeof e.source==='string'&&/^[a-f0-9]{12}$/.test(e.source)?' · '+e.source:'';
+        row('securityEvents',(e.alert?'提醒 · ':'')+names[e.kind]+(e.count>1?' × '+e.count:'')+source,localDateTime(e.at),null,e.alert);
+      }
+    }
+    displayed={count,sessions:rows,audit,events};
+  }
+  window.addEventListener('dreamzonechange',()=>{if(displayed&&active())draw(displayed,'')});
+  if(account.original)window.addEventListener('focus',()=>{
+    if(dialog.open&&displayed?.audit&&active())reminders(displayed.events);
+  });
+  async function read(revoke){
+    let message='';
+    try{
+      if(revoke){
+        const r=await sessions('others');
+        if(!active())return;
+        if(r.status===401||r.status===412)return account.close();
+        if(r.status!==204)throw Error();
+        message='已退出其他会话。';
+      }
+      const {status:code,data}=await sessions();
+      if(!active())return;
+      if(code===401||code===412)return account.close();
+      if(code===404||code===405){
+        if(dialog.open)status.textContent='当前服务版本暂不支持登录管理。仍可使用「退出登录」。';
+        mark('');
+        return;
+      }
+      const rows=data?.sessions,count=data?.count;
+      if(code!==200||!Number.isSafeInteger(count)||!Array.isArray(rows)||!rows.length||rows.length>Math.min(20,count)||
+        !rows.every((s,i)=>s?.current===(i===0)&&Number.isSafeInteger(s.created)&&Number.isSafeInteger(s.expires)&&
+          s.created>0&&s.expires>s.created))throw Error();
+      let audit=account.original&&Array.isArray(data.audit?.events)?data.audit:null;
+      const events=(audit?.events||[]).slice(0,20).filter(e=>e&&typeof e.kind==='string'&&Object.hasOwn(names,e.kind)&&typeof e.alert==='boolean'&&
+        Number.isSafeInteger(e.at)&&e.at>0&&Number.isSafeInteger(e.count)&&e.count>0);
+      // An unavailable or unreadable log cannot clear a previously confirmed alert.
+      if(audit?.events.length&&!events.length)audit=null;
+      if(dialog.open)draw({count,sessions:rows,audit,events},message);
+      if(audit)reminders(events);
+    }catch{
+      if(dialog.open&&active())status.textContent=revoke&&!message?'未能确认退出结果，请重新打开核对。':message+'暂时无法读取登录信息，请稍后重试。';
+    }finally{pending=null}
+  }
+  function refresh(revoke=false){
+    if(!active()||pending)return pending;
+    checked=Date.now();
+    clear();
+    if(dialog.open)status.textContent=revoke?'正在退出其他会话…':'正在读取登录信息…';
+    return pending=read(revoke);
+  }
+  open.onclick=()=>{
+    if(!active())return;
+    dialog.showModal();
+    status.textContent='正在读取登录信息…';
+    return refresh();
+  };
+  $('securityClose').onclick=()=>dialog.close();
+  dialog.addEventListener('close',()=>{if(!dialog.open)clear()});
+  $('revokeOthers').onclick=()=>{
+    if(!active()||!displayed||displayed.count===1||pending)return;
+    if(window.confirm('确定退出其他所有会话并保留本次登录？其他会话未同步的修改可能丢失。'))return refresh(true);
+  };
+  $('revokeAll').onclick=()=>{
+    if(!active()||!displayed||pending)return;
+    if(!window.confirm('确定退出包括本次登录在内的全部会话？其他会话未同步的修改可能丢失。'))return;
+    dialog.close();
+    return signOutAll();
+  };
+  return signedIn=>{
+    open.hidden=!signedIn||account!==window.dreamProfile;
+    if(open.hidden){
+      if(dialog.open)dialog.close();
+      mark('');
+    }else if(account.original&&!document.hidden&&Date.now()-checked>=900000)refresh();
+  };
+}
+
 // Rendering and user controls are independent of polling and catalog state.
-function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,publishedTerminal,check}){
+function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,publishedTerminal,check,sessions,signOutAll}){
   let userChecking=false,lastTimes,priorSignature='';
   const loadedSite=publishedTerminal&&document.querySelector('meta[name="dream-site"]')?.content;
   const validSite=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
   let newSite=false;
+  function describe(){
+    const header=$('updates');
+    const labels=[newSite?'siteUpdate':'',header.dataset.security?'securityNotice':''].filter(Boolean);
+    if(labels.length)header.setAttribute('aria-describedby',labels.join(' '));
+    else header.removeAttribute('aria-describedby');
+  }
+  const security=publishedTerminal?createSessionPanel({$,account,sessions,signOutAll,localDateTime,describe}):null;
   function updateSiteNote(){
     const note=$('siteUpdate');
     if(!note||!newSite)return;
@@ -26,12 +185,11 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     if(changed){
       updateSiteNote();
       button.dataset.newSite='true';
-      button.setAttribute('aria-describedby','siteUpdate');
     }else{
       delete button.dataset.newSite;
-      button.removeAttribute('aria-describedby');
       note.textContent='';
     }
+    describe();
     note.hidden=!changed;
   }
   if(validSite(loadedSite))window.addEventListener('profile-status',updateSiteNote);
@@ -162,6 +320,7 @@ function createUpdatePanel({$,byId,escapeHTML,qty,notify,onConflicts,account,pub
     $('cloudPanel').hidden=false;
     $('cloudSaved').title=cloud.source?'云端发布 · GitHub 版本 '+cloud.source.slice(0,12):'';
     $('cloudLogout').hidden=!cloud.signedIn;
+    security?.(cloud.signedIn);
     $('updateMenu').querySelector('h3').textContent='云端日线';
     $('updates').setAttribute('aria-label','查看云端日线更新');
     $('updates').dataset.cloud='true';

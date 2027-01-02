@@ -80,17 +80,20 @@ export async function signIn(req, env, store, defaults) {
   if (!value) return failure(409);
   const nonce = await digest(enc.encode("login:" + value));
   if (!nonce.startsWith(body.slot)) return failure(409);
+  let unavailable = false;
   const subject = await verifyGoogleIdToken(body?.credential, {
+    onKeyUnavailable: () => { unavailable = true; },
     clientId: env.GOOGLE_CLIENT_ID, subjectHash: env.GOOGLE_SUB_HASH,
     emailHash: env.GOOGLE_EMAIL_HASH, nonce,
     additional: JSON.parse(env.GOOGLE_EXTRA_ACCOUNTS || "[]"),
   });
-  if (!subject) return failure(403);
+  if (!subject) return failure(unavailable ? 503 : 403);
   const account = await digest(enc.encode("profile:google:" + subject));
   const original = subject === env.GOOGLE_SUB_HASH.toLowerCase();
   const key = randomToken();
   const session = await sessionDigest(key, env);
-  if (!await store.openSession(nonce, session, body.transition === true, account, original)) return failure(409);
+  const previous = await sessionId(req, env);
+  if (!await store.openSession(nonce, session, body.transition === true, account, original, previous)) return failure(409);
   headers.append("Set-Cookie", cookie(name, "", 0));
   // The browser session keeps a running tab working. Only a fresh Google
   // exchange grants one navigation to the terminal, enforced by the store.
@@ -103,6 +106,10 @@ export async function signOut(req, env, store, defaults) {
   const session = await sessionId(req, env);
   if (session && !await store.closeSession(session,req.headers.get("X-Dream-Profile")))
     return new Response(null,{status:412,headers:defaults});
+  return signedOut(req, defaults);
+}
+
+export function signedOut(req, defaults) {
   const headers = new Headers(defaults);
   headers.append("Set-Cookie", cookie(AUTH, "", 0));
   clearChallenges(req, headers);
@@ -154,6 +161,7 @@ const client = String.raw`
         return;
       }
       if (res.status === 409) retry("登录已超时。");
+      else if (res.status === 429) retry("登录次数较多，请稍等一分钟再试。");
       else if (res.status === 403) show("无法验证此账号，请使用已授权的 Google 账号。");
       else retry("暂时无法验证。");
     } catch {

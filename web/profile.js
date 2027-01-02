@@ -116,6 +116,17 @@ function createAccountProfile(seed,io){
       return pause('本次修改超过 640 KiB，请减少自选或复盘记录后再同步');
     batch={count:edits.length,body,attempts:0};
   }
+  // A second tab may have rotated the browser's cookie after this page
+  // opened its socket. Verify the current cookie against the original tag
+  // without writing, clearing or replaying unsaved edits.
+  async function currentSession(){
+    if(stopped)return false;
+    const res=await io.request(tag,revision);
+    if(stopped||[401,403,412].includes(res.status))return false;
+    if(res.status===204)return true;
+    if(res.status===200)return (await res.json())?.tag===tag;
+    throw Error('profile unavailable');
+  }
   async function exchange(){
     prepare();
     if(blocked)return;
@@ -124,6 +135,7 @@ function createAccountProfile(seed,io){
     if(writing)writing.attempts++;
     const res=await io.request(tag,revision,writing?.body);
     if(stopped)return;
+    if(res.status===401&&await currentSession())throw Error('session changed, retry');
     if([401,403,412].includes(res.status))return close();
     if(res.status===204&&!writing)return;
     if(writing&&[413,422].includes(res.status)){
@@ -367,7 +379,7 @@ function createAccountProfile(seed,io){
     const {day,signature,generated}=batch;
     edit('reviewProgress',old=>advanceReview(old,{day,signature,generated},sid,seen),140);
   }
-  return {tag,get,put,attach,pin,order,visit,review,list,replaced,sync,check,wake,close,suspendLogout,
+  return {tag,original:legacy===true,currentSession,get,put,attach,pin,order,visit,review,list,replaced,sync,check,wake,close,suspendLogout,
     status:label,resolve,problem:()=>blocked?.message||'',
     dirty:()=>!!edits.length,
     event(key,version){

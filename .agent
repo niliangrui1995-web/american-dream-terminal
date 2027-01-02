@@ -11,13 +11,21 @@
 - 用线上快照来源与目标提交做完整差异比较，并独立核对实际生效的 Worker 模块。注意尚未上线的更早提交。若已有发布在运行，等其退出后重新核对。已覆盖本次变更且无需补数据时只做验收，禁止并行切流、删除 `.release.lock` 或重复启动。
 - 切流前、调用 Dot 前、发布完成后都复查远端。启动器读取运行当时的 `main`，没有固定提交号的参数。若出现新提交，先确认快进关系、审查新增差异和测试结果，按包含本次改动的最新核实版本重新判断所需步骤，避免用旧版本覆盖新版本。
 
+### 主分支必需检查
+
+GitHub 保护 `main`，禁止强推和删除。完成本地测试和兼容性核对后，先把待发提交推到 `verify/<完整提交号>`。这只在 GitHub 上运行公开代码的测试，Dot 始终只读 `main`。不用给 Dot 添加令牌、交互登录、合并权限或新的定时任务。
+
+1. 在本地 `main` 记录 `$sha = git rev-parse HEAD` 和 `$ref = "refs/heads/verify/$sha"`。用 `git ls-remote --heads origin $ref` 核对，临时分支不存在时执行 `git push origin "${sha}:$ref"`。已存在且指向同一提交时复用，指向其他提交时停止核对。
+2. 执行 `.\.venv\Scripts\python.exe -B -I -X utf8 tools\wait_for_verify.py $sha` 等待该提交的 GitHub Actions 检查。脚本匿名读取公开回执。遇到查询限额或超时可从 GitHub Actions 直接核对同一提交最新的 `terminal-verify`。检查失败时排查并重测，不取消主分支保护。
+3. 检查通过后复查本地 HEAD、远端 `main` 和快进关系，确认期间未加入其他工作再执行 `git push origin main`。提交有变化时重新验证新提交。远端 `main` 回读成功后，仅清理本次创建且仍指向该提交的临时分支，执行 `git push origin --delete $ref`。若既有发布仍在运行，按上一节核对覆盖情况。
+
 ## 2. 按需先更新 Worker
 
 仅改动现有 Worker 兼容的网页、选股计算或行情时跳过。运行模块、登录页、接口、资源清单或分块格式变化时，先验证新 Worker 兼容旧快照。若新旧版本需要分步兼容，先交付兼容层再切换网页和数据。
 
-- 通过 Cloudflare 插件向原 Worker 上传同一目标提交的完整模块。沿 `cloud/worker.mjs` 的直接和间接依赖核对，包含入口及 `access.mjs`、`google.mjs`、`profile.mjs`、`intraday.mjs`、`live.mjs`、`quote-feed.mjs`、`valuation.mjs`、`logos.mjs` 等实际引用文件。
+- 通过 Cloudflare 插件向原 Worker 上传同一目标提交的完整模块。沿 `cloud/worker.mjs` 的直接和间接依赖核对，包含入口及 `access.mjs`、`google.mjs`、`profile.mjs`、`security.mjs`、`limits.mjs`、`intraday.mjs`、`live.mjs`、`quote-feed.mjs`、`valuation.mjs`、`logos.mjs` 等实际引用文件。
 - 同时上传 `cloud/login.html` 为 `login.html`，将 `web/clocks.js` 和 `web/dream.svg` 的原文分别作为 `text/plain` 的 `clocks.txt` 和 `dream.svg` 上传。这些共用资源变化也要更新 Worker。
-- 保留全部现有绑定、`STATE` 命名空间、路由、运行参数、登录白名单和访问限制。回读部署记录，核实目标版本实际承接正式流量。仅上传新版本不算切流。禁止开通付费服务、创建额外凭据或扩大 Dot 权限。
+- 保留全部现有绑定、`STATE` 命名空间、登录与 API 限流绑定、路由、运行参数、登录白名单和访问限制。回读部署记录，核实目标版本实际承接正式流量。仅上传新版本不算切流。禁止开通付费服务、创建额外凭据或扩大 Dot 权限。
 
 ## 3. 让原 Dot 运行一次发布
 

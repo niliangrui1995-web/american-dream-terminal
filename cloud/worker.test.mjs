@@ -576,7 +576,7 @@ test("only the login page is public and publishing is independently authenticate
   assert.equal(landing.status,200);
   assert.equal(landing.headers.get("Cache-Control"), "no-store");
   assert.match(await landing.text(), /accounts\.google\.com\/gsi\/client/);
-  for (const path of ["/api/screen", "/api/instruments", "/api/quotes","/api/bars?id=s:SPCX",
+  for (const path of ["/api/security","/api/screen", "/api/instruments", "/api/quotes","/api/bars?id=s:SPCX",
     "/api/timezone","/clocks.js","/zone-map.js","/timezones.json","/market-sync.js","/updates.js","/review.js","/review.css",
     forecastPath,"/api/valuation?id=s:SPCX&feed=reported","/valuation.js",
     "/api/actions?id=s:SPCX","/api/market-caps","/api/logo?id=s:SPCX&v="+logoTag,"/api/update/status","/api/screen/status",
@@ -862,6 +862,263 @@ function setupProfiles(t){
   }
   return {app,login,client};
 }
+
+const securityPath="/api/security";
+function securityHeaders(user,revoke) {
+  const headers={cookie:user.cookie,"X-Dream-Profile":user.seed.tag};
+  return revoke ? {...headers,origin,"X-Atlas-Request":"update","X-Dream-Revoke":revoke} : headers;
+}
+
+test("edge limits separate polling, login and API traffic without touching publisher or logout",async t=>{
+  const {app,login}=setupProfiles(t), user=await login(), calls=[];
+  const blocked=async ({key})=>{calls.push(key);return {success:false}};
+  app.env.API_RATE={limit:blocked};
+  app.env.AUTH_RATE={limit:blocked};
+  const client={"CF-Connecting-IP":"192.0.2.25",cookie:user.cookie};
+  const read=path=>app.get(path,client);
+  const response=await read("/api/bars?id=s:XYZ");
+  assert.equal(response.status,429);
+  assert.equal(response.headers.get("Retry-After"),"60");
+  checkAccessHeaders(response);
+  await app.get("/api/health",{...client,"X-Forwarded-For":"192.0.2.20",cookie:""});
+  assert.equal(calls[0],calls[1]);
+  for (const path of ["/api/profile","/api/logo",securityPath,"/api/update/status","/login"])
+    assert.equal((await read(path)).status,429);
+  assert.equal((await app.post("/auth/google","{}",client)).status,429);
+  assert.equal(calls.length,8);
+  assert.equal(new Set(calls).size,7);
+  for (const key of calls) assert.match(key,/^[0-9a-f]{64}$/);
+  const replies=await Promise.all(Array.from({length:3},()=>app.bridge("state","{}",client)));
+  assert.ok(replies.every(r=>r.status===200));
+  const state=await replies[0].json();
+  assert.ok(!("audit" in state));
+  assert.equal((await app.post("/logout","",{...client,origin,"X-Atlas-Request":"update"})).status,204);
+  assert.equal(calls.length,8);
+  const alerts=app.db.prepare("SELECT kind FROM security_events WHERE alert=1 ORDER BY kind").all();
+  assert.deepEqual(alerts.map(r=>r.kind),["api_limited","login_limited"]);
+});
+
+test("a missing or unhealthy limiter has a finite, expiring fallback per client",async t=>{
+  const app=setup(t), c={"CF-Connecting-IP":"192.0.2.4"};
+  let now=Date.now();
+  t.mock.method(Date,"now",()=>now);
+  const attempt=headers=>app.post("/auth/google","{}",headers);
+  for(let i=0;i<20;i++)assert.equal((await attempt(c)).status,403);
+  app.env.AUTH_RATE={limit(){throw Error("offline")}};
+  assert.equal((await attempt(c)).status,429);
+  assert.equal((await attempt({"CF-Connecting-IP":"192.0.2.5"})).status,403);
+  assert.equal((await app.get("/api/health",c)).status,401);
+  now+=60000;
+  assert.equal((await attempt(c)).status,403);
+  app.env.API_RATE={limit:()=>({})};
+  for(let i=0;i<600;i++)assert.equal((await app.get("/api/health",c)).status,401);
+  assert.equal((await app.get("/api/health",c)).status,429);
+  assert.equal((await app.get("/api/update/status",c)).status,401);
+});
+
+test("reject legacy transport before session or publication access, using only edge metadata",async t=>{
+  const app=setup(t);
+  for(const tlsVersion of ["SSLv3","TLSv1","TLSv1.0","TLSv1.1","TLSv1.2","TLSv1.3",undefined]){
+    const req=new Request(origin+"/login",{method:"HEAD",headers:{"X-Forwarded-Proto":"http"}});
+    Object.defineProperty(req,"cf",{value:{tlsVersion}});
+    const accepted=!tlsVersion || ["TLSv1.2","TLSv1.3"].includes(tlsVersion);
+    assert.equal((await worker.fetch(req,app.env)).status,accepted?204:403);
+  }
+});
+
+test("only the original account sees aggregate alerts, without mixing them into publisher receipts",async t=>{
+  const {app,login}=setupProfiles(t),user=await login(),guest=await login(secondary);
+  const c=await challenge(app.get);
+  for(let i=0;i<5;i++)assert.equal((await app.auth(c.cookie,"invalid")).status,403);
+  assert.equal((await app.auth("",c.token)).status,409);
+  assert.equal((await app.post("/bridge/state","{}")).status,401);
+  assert.equal((await app.bridge("publish","{}")).status,422);
+  assert.equal((await app.post(securityPath,"",securityHeaders(guest,"others"))).status,204);
+  const report=async who=>(await (await app.get(securityPath,securityHeaders(who))).json()).audit;
+  assert.equal(await report(guest),null);
+  const audit=await report(user);
+  assert.ok(audit.reviewedAt>0);
+  assert.deepEqual(audit.events.filter(e=>e.alert).map(e=>e.kind).sort(),
+    ["login_failed","publish_denied","publish_failed"]);
+  assert.equal(audit.events.find(e=>e.kind==="login_failed").count,5);
+  assert.equal(audit.events.find(e=>e.kind==="login_ok").count,2);
+  assert.ok(audit.events.some(e=>e.kind==="revoke_others"));
+  assert.ok(audit.events.every(e=>Object.keys(e).sort().join()==="alert,at,count,kind"));
+  const state=await (await app.bridge("state","{}")).json();
+  assert.equal(JSON.stringify(state).includes("login_failed"),false);
+  app.restart();
+  assert.deepEqual(await report(user),audit);
+});
+
+test("security logging failures leave login, inventory, publication and revocation available",async t=>{
+  const app=setup(t);
+  app.db.exec("CREATE TABLE security_events (broken INTEGER)");
+  const cookie=await signIn(app);
+  const {account}=app.db.prepare("SELECT account FROM profile_sessions").get();
+  const {tag}=JSON.parse(app.db.prepare("SELECT v FROM control WHERE k=?").get("profile:"+account).v);
+  const seed=seedPreview(app,"2026-12-24",2,{});
+  assert.equal((await app.bridge("state","{}")).status,200);
+  assert.equal(app.store.state().revision,seed.revision);
+  const r=await app.get(securityPath,{cookie,"X-Dream-Profile":tag});
+  assert.equal(r.status,200);
+  assert.equal((await r.json()).audit,null);
+  assert.equal((await app.post(securityPath,"",securityHeaders({cookie,seed:{tag}},"all"))).status,204);
+  assert.equal((await app.get("/api/health",{cookie})).status,401);
+});
+
+test("failed publication RPCs preserve the previous revision and send one sampled alert",async t=>{
+  const app=setup(t);
+  const {revision}=seedPreview(app,"2026-12-24",2,{});
+  t.mock.method(app.store,"publish",()=>{throw Error("temporary storage error")});
+  for(let i=0;i<3;i++) assert.equal((await app.bridge("publish","{}")).status,503);
+  assert.equal((await (await app.bridge("state","{}")).json()).revision,revision);
+  const rows=app.db.prepare("SELECT kind,count FROM security_events WHERE alert=1").all();
+  assert.deepEqual(rows.map(r=>[r.kind,r.count]),[["publish_failed",1]]);
+});
+
+test("edge notifications are independent of an unavailable logging RPC",async t=>{
+  const app=setup(t), pending=[];
+  app.env.API_RATE={limit:async()=>({success:false})};
+  t.mock.method(app.store,"recordDenial",()=>{throw Error("storage unavailable")});
+  const req=new Request(origin+"/api/update/status");
+  const reply=await worker.fetch(req,app.env,{waitUntil:p=>pending.push(p)});
+  assert.equal(reply.status,429);
+  assert.equal(pending.length,1);
+  await Promise.all(pending);
+  assert.equal((await app.bridge("state","{}")).status,200);
+});
+
+test("a release notice follows a committed change, never a market refresh, replay or rejected promotion",t=>{
+  const app=setup(t),{active,info,publish}=seedPreview(app,"2026-12-24",2,{});
+  const records=()=>app.db.prepare("SELECT source,count FROM security_events WHERE kind='publish_changed' ORDER BY id").all()
+    .map(r=>[r.source,r.count]);
+  assert.equal(publish({...info,screen:{...info.screen,generated:2}},active),200);
+  assert.equal(publish({...info,source:"b".repeat(40)},active),409);
+  assert.deepEqual(records(),[["a".repeat(12),1]]);
+  const update={...info,source:"c".repeat(40),screen:{...info.screen,generated:3}};
+  assert.equal(publish(update,active),200);
+  assert.equal(app.store.publish({...app.store.state(),previous:""}),200);
+  assert.deepEqual(records(),[["a".repeat(12),1],["c".repeat(12),1]]);
+});
+
+test("security lists only active sessions of the current account, current first, without identifiers",async t=>{
+  const {app,login}=setupProfiles(t);
+  let now=Math.floor(Date.now()/1000);
+  t.mock.method(Date,"now",()=>now*1000);
+  const guest=await login(secondary),created=now,ttl=7*86400;
+  const {account}=app.db.prepare("SELECT account FROM profile_sessions").get();
+  await login();
+  for(let i=1;i<=22;i++){
+    now++;
+    assert.equal(app.store.openSession(sha("nonce"+i),sha("guest"+i),false,account,false),true);
+  }
+  app.db.prepare("UPDATE google_sessions SET expires=? WHERE digest=?").run(now,sha("guest22"));
+  app.restart();
+  const result=await app.get(securityPath,securityHeaders(guest));
+  assert.equal(result.status,200);
+  checkAccessHeaders(result);
+  assert.equal(result.headers.get("Set-Cookie"),null);
+  const sessions=[{current:true,created,expires:created+ttl}];
+  for(let i=21;i>=3;i--) sessions.push({current:false,created:created+i,expires:created+i+ttl});
+  assert.deepEqual(await result.json(),{count:22,sessions,audit:null});
+  assert.equal((await app.post(securityPath,"",securityHeaders(guest,"others"))).status,204);
+  assert.equal((await (await app.get(securityPath,securityHeaders(guest))).json()).count,1);
+  now=created+ttl;
+  assert.equal((await app.get(securityPath,securityHeaders(guest))).status,401);
+  assert.equal((await app.post(securityPath,"",securityHeaders(guest,"all"))).status,401);
+});
+
+test("security requires the current profile and a same-origin, empty, explicit revocation",async t=>{
+  const {app,login}=setupProfiles(t),user=await login(),guest=await login(secondary);
+  const read=securityHeaders(user),write=securityHeaders(user,"all");
+  for (const [extra,status] of [[{cookie:""},401],[{"Sec-Fetch-Mode":"navigate"},401],
+    [{"X-Dream-Profile":""},403],[{"X-Dream-Profile":"unknown"},403],[{cookie:guest.cookie},412],
+    [{"Sec-Fetch-Site":"same-site"},403],[{origin:"https://other.invalid"},403],[{origin:"null"},403],
+    [{"Content-Encoding":"gzip"},403]]) {
+    for(const reply of [await app.get(securityPath,{...read,...extra}),
+      await app.post(securityPath,"",{...write,...extra})]){
+      assert.equal(reply.status,status);
+      assert.equal(reply.headers.get("Set-Cookie"),null);
+      assert.equal(await reply.text(),"");
+    }
+  }
+  assert.equal((await app.get(securityPath,{cookie:user.cookie})).status,403);
+  assert.equal((await app.get(securityPath,write)).status,400);
+  assert.equal((await app.post(securityPath,"",read)).status,403);
+  for(const [name,status] of [["origin",403],["X-Atlas-Request",403],["X-Dream-Revoke",400]]) {
+    const headers={...write};
+    delete headers[name];
+    assert.equal((await app.post(securityPath,"",headers)).status,status);
+  }
+  for(const path of [securityPath+"?",securityPath+"?account=other"]){
+    assert.equal((await app.get(path,read)).status,400);
+    assert.equal((await app.post(path,"",write)).status,400);
+  }
+  for(const extra of [{"X-Dream-Revoke":"current"},{"Transfer-Encoding":"chunked"}])
+    assert.equal((await app.post(securityPath,"",{...write,...extra})).status,400);
+  for(const extra of [{},{"Content-Length":"0"}])
+    assert.equal((await app.post(securityPath,"{}",{...write,...extra})).status,400);
+  const put=new Request(origin+securityPath,{method:"PUT",headers:write});
+  assert.equal((await worker.fetch(put,app.env)).status,405);
+  assert.equal((await user.get()).status,200);
+  assert.equal((await guest.get()).status,200);
+});
+
+test("revocation is atomic across entry, session, stream renewal and profile mapping, preserving other accounts",async t=>{
+  const {app,login}=setupProfiles(t),user=await login(),other=await login(),guest=await login(secondary);
+  const pending=await signIn(app),db=app.db;
+  const count=table=>db.prepare("SELECT COUNT(*) AS n FROM "+table).get().n;
+  const counts=()=>["google_sessions","profile_sessions","terminal_entries"].map(count);
+  const revoke=()=>app.post(securityPath,"",securityHeaders(user,"others"));
+  assert.deepEqual(counts(),[4,4,1]);
+  db.exec("CREATE TEMP TRIGGER fail_revoke BEFORE DELETE ON profile_sessions BEGIN SELECT RAISE(ABORT,'test'); END");
+  const failed=await revoke();
+  assert.equal(failed.status,503);
+  assert.equal(failed.headers.get("Set-Cookie"),null);
+  assert.deepEqual(counts(),[4,4,1]);
+  db.exec("DROP TRIGGER fail_revoke");
+  const old=db.prepare("SELECT digest FROM google_sessions").all().map(x=>x.digest);
+  const done=await revoke();
+  assert.equal(done.status,204);
+  assert.equal(done.headers.get("Set-Cookie"),null);
+  assert.deepEqual(counts(),[2,2,0]);
+  assert.equal((await revoke()).status,204);
+  // This is the same session read used on each live socket renewal.
+  assert.equal(old.filter(id=>app.store.read(id,"/api/live",[]).code===401).length,2);
+  assert.equal((await app.get("/market",{cookie:pending})).status,303);
+  assert.equal((await other.get()).status,401);
+  assert.equal((await user.get()).status,200);
+  assert.equal((await guest.get()).status,200);
+  const {cookie,slot}=await challenge(app.get);
+  const headers={...securityHeaders(user,"all"),cookie:user.cookie+"; "+cookie};
+  const results=await Promise.all([app.post(securityPath,"",headers),app.post(securityPath,"",headers)]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[204,401]);
+  const removed=results.find(r=>r.status===204).headers.getSetCookie().sort();
+  assert.deepEqual(removed,["challenge-"+slot,"google"].map(name=>
+    "__Host-dream-"+name+"=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0"));
+  app.restart();
+  assert.deepEqual(counts(),[1,1,0]);
+  assert.equal((await user.get()).status,401);
+  assert.equal((await guest.get()).status,200);
+  assert.equal((await login()).seed.tag,user.seed.tag);
+});
+
+test("only a successful browser account switch retires its previous cookie and protects older tabs",async t=>{
+  const {app,login}=setupProfiles(t),old=await login(),another=await login();
+  const c=await challenge(app.get),cookies=c.cookie+"; "+old.cookie;
+  assert.equal((await app.auth(cookies,issue(c.nonce,{sub:"unknown"}))).status,403);
+  assert.equal((await old.get()).status,200);
+  const token=issue(c.nonce,secondary),switched=await app.auth(cookies,token);
+  assert.equal(switched.status,204);
+  const cookie=switched.headers.getSetCookie().find(x=>x.startsWith("__Host-dream-google=")).split(";")[0];
+  assert.equal((await app.auth(c.cookie+"; "+cookie,token)).status,409);
+  assert.equal((await old.get()).status,401);
+  assert.equal((await old.get({cookie})).status,412);
+  assert.equal((await app.get(securityPath,{...securityHeaders(old),cookie})).status,412);
+  assert.equal((await app.post(securityPath,"",{...securityHeaders(old,"all"),cookie})).status,412);
+  assert.equal((await app.get("/market",{cookie})).status,200);
+  assert.equal((await another.get()).status,200);
+});
 
 test("only an authenticated market document and its status share the active site digest",async t=>{
   const {app,login}=setupProfiles(t);
@@ -2019,7 +2276,9 @@ test("published tabs recheck restored pages and sync logout only after confirmat
   await logout.onclick();
   assert.deepEqual(suspended,[true,false,true]);
   assert.equal(body.inert,true);
-  assert.deepEqual(sent,["signed-out"]);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].type,"signed-out");
+  assert.equal(sent[0].tag,"test");
   assert.deepEqual(navigation,["reload","/"]);
   const {events}=mount(false); // previously opened tab without an account profile
   bus.onmessage({data:"signed-out"});

@@ -13,6 +13,7 @@ const seconds = () => Math.floor(Date.now() / 1000);
 // Only public verification keys are cached. Never keep a token, user or Response.
 let ring;
 let nextMissCheck = 0;
+let refreshUnavailable = false;
 
 function decode(value) {
   if (!/^[A-Za-z0-9_-]+$/.test(value)) throw Error();
@@ -93,10 +94,16 @@ async function verificationKey(kid) {
   if (ring && ring.until > now) {
     if (ring.byId.has(kid)) return ring.byId.get(kid);
     // Allow a genuine rollover, but don't refetch for every invented key ID.
-    if (now < nextMissCheck) return undefined;
+    if (now < nextMissCheck) {
+      if (refreshUnavailable) throw Error("key set unavailable");
+      return undefined;
+    }
     nextMissCheck = now + 60000;
+    // Until the refresh succeeds, unknown IDs cannot be classified reliably.
+    refreshUnavailable = true;
   }
   const fresh = await loadKeys();
+  refreshUnavailable = false;
   ring = fresh.until > Date.now() ? fresh : undefined;
   if (!fresh.byId.has(kid)) nextMissCheck = Date.now() + 60000;
   return fresh.byId.get(kid);
@@ -146,7 +153,13 @@ export async function verifyGoogleIdToken(token, options) {
         typeof claims.email !== "string" || !/^[^\s@]+@[^\s@]+$/.test(claims.email.trim())) return false;
 
     const signature = decode(sig);
-    const key = await verificationKey(header.kid);
+    let key;
+    try { key = await verificationKey(header.kid); }
+    catch {
+      // Deny access, but keep a provider outage out of failed-login alerts.
+      options.onKeyUnavailable?.();
+      return false;
+    }
     if (!key || !await crypto.subtle.verify(RSA.name, key, signature, enc.encode(head + "." + body))) {
       return false;
     }

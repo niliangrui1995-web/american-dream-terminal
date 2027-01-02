@@ -123,6 +123,23 @@ test("key rotation is supported and repeated arbitrary misses are bounded", asyn
   assert.equal(calls.length, 3);
 });
 
+test("a failed key rollover remains a service error throughout the refresh cooldown",async t=>{
+  const {verify,calls,time}=await harness(t,n=>n===2?new Response(null,{status:503}):
+    answer([n===1?a.jwk:b.jwk],{"Cache-Control":"public, max-age=300"}));
+  let unavailable=0;
+  const opts={...options,onKeyUnavailable:()=>unavailable++};
+  assert.equal(await verify(issue(),opts),options.subjectHash);
+  const next=issue({}, {}, b);
+  assert.equal(await verify(next,opts),false);
+  assert.equal(await verify(next,opts),false);
+  assert.equal(await verify(issue(),opts),options.subjectHash);
+  assert.equal(calls.length,2);
+  assert.equal(unavailable,2);
+  time.now+=61000;
+  assert.equal(await verify(next,opts),options.subjectHash);
+  assert.equal(calls.length,3);
+});
+
 test("respect max-age and Age, never fall back to an expired key after HTTP failure", async t => {
   const { verify, calls, time } = await harness(t, n => n===1 ?
     answer([a.jwk], {"Cache-Control":"public, max-age=65, must-revalidate",Age:"60"}) :
@@ -132,7 +149,11 @@ test("respect max-age and Age, never fall back to an expired key after HTTP fail
   time.now += 4999;
   assert.equal(await verify(token, options), options.subjectHash);
   time.now += 1;
-  assert.equal(await verify(token, options), false);
+  let unavailable=0;
+  const checked={...options,onKeyUnavailable:()=>unavailable++};
+  assert.equal(await verify(token, checked), false);
+  assert.equal(await verify("malformed", checked), false);
+  assert.equal(unavailable,1);
   assert.equal(calls.length, 2);
 });
 

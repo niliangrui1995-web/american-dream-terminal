@@ -581,15 +581,43 @@ test('unloading warns throughout a save, including a queued edit and an in-fligh
 
 test('confirmed discard and passive session loss release the unload guard before navigating',async()=>{
   for(const cause of ['discard','account',401,403,412]){
-    const {account,warns,answer,leaving}=browserProfile();
+    const {account,warns,answer,leaving,posts}=browserProfile();
     account.pin('s:ABC',false);
     assert.equal(warns(),true);
     if(cause==='discard'){account.suspendLogout(true);account.close()}
     else if(cause==='account')account.event('a different session',2);
-    else {answer(0,cause);await account.check()}
+    else {
+      answer(0,cause);
+      const check=account.check();
+      if(cause===401){
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(posts[1].options.method,'GET');
+        posts[1].resolve({status:401});
+      }
+      await check;
+    }
     assert.equal(account.dirty(),false);
     assert.deepEqual(leaving,[['/',false]]);
   }
+});
+
+test('a rotated cookie for the same account retains unsaved edits and retries the original request',async()=>{
+  const {account,warns,leaving,posts,answer}=browserProfile();
+  account.pin('s:ABC',false);
+  const saving=account.check();
+  posts[0].resolve({status:401});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(posts[1].options.method,'GET');
+  assert.equal(posts[1].options.headers['X-Dream-Profile'],account.tag);
+  posts[1].resolve({status:204});
+  assert.equal(await saving,false);
+  assert.equal(warns(),true);
+  assert.deepEqual(leaving,[]);
+  const retry=account.sync();
+  assert.equal(posts[2].options.body,posts[0].options.body);
+  answer(2);
+  assert.equal(await retry,true);
+  assert.equal(warns(),false);
 });
 
 test('profile keepalive uses UTF-8 bytes and a rejected save still warns',async()=>{
@@ -612,6 +640,333 @@ test('an expired market request closes the active profile before redirecting',as
   await assert.rejects(run("load('/api/instruments')"),/401/);
   assert.equal(run('closed'),1);
   assert.equal(run('redirects'),0);
+});
+
+function securityFixture(original=false,{published=true,storage={},loadedSite}={}){
+  const now=Math.floor(Date.now()/1000),calls=[],prompts=[];
+  const info={now,read:200,write:204,confirm:true,closed:0,dirty:false,saved:false,syncs:0,
+    data:{count:2,sessions:[true,false].map((current,i)=>({current,created:now-i*500,expires:now+3600-i*500})),audit:null}};
+  const account={tag:'page-account',original,legacyOwner:!original,attach(){},get:(k,d)=>d,replaced:()=>[],list:()=>[],
+    status:()=>'saved',dirty:()=>info.dirty,suspendLogout:on=>info.suspended=on,
+    sync(){info.syncs++;if(info.saved)info.dirty=false;return info.saved},
+    close(){info.closed++;info.dirty=false}};
+  const app=fixture(2,account,published,{storage,loadedSite});
+  if(published)app.state.revision='current';
+  app.run(`(api,confirm,clock)=>{
+    const old=fetch;
+    window.confirm=confirm;
+    Date.now=clock;
+    fetch=(url,opts)=>url==='/api/security'||url==='/logout'?api(url,opts):old(url,opts);
+  }`)(async(url,opts)=>{
+    calls.push({url,...opts});
+    if(info.block)await info.block;
+    const post=opts.method==='POST',status=post?info.write:info.read;
+    if(status==='error')throw Error('offline');
+    if(post&&status===204&&opts.headers['X-Dream-Revoke']==='others'){
+      info.data.count=1;info.data.sessions.length=1;
+    }
+    return {status,ok:status<300,json:()=>info.data};
+  },text=>{prompts.push(text);return info.confirm},()=>info.now*1000);
+  const text=id=>app.el(id).children.map(li=>li.children.map(span=>span.textContent).join(' ')).join('\n');
+  return {...app,info,calls,prompts,text};
+}
+
+test('login management is opt-in for secondary accounts and absent on desktop',async()=>{
+  const desktop=securityFixture(true,{published:false});
+  await desktop.ready();
+  assert.equal(desktop.el('securityOpen').hidden,true);
+  assert.deepEqual(desktop.calls,[]);
+  const {el,ready,info,calls,text,run}=securityFixture();
+  info.data.audit={events:[{kind:'publish_denied',at:info.now,count:1,alert:true}]};
+  await ready();
+  assert.equal(el('securityOpen').hidden,false);
+  assert.deepEqual(calls,[]);
+  await el('securityOpen').onclick();
+  assert.equal(calls[0].url,'/api/security');
+  assert.equal(calls[0].method,'GET');
+  assert.equal(calls[0].headers['X-Dream-Profile'],'page-account');
+  assert.equal(calls[0].cache,'no-store');
+  assert.equal(calls[0].redirect,'error');
+  assert.equal(calls[0].credentials,'same-origin');
+  assert.equal(el('securityAudit').hidden,true);
+  assert.equal(text('securityEvents'),'');
+  assert.equal(el('updates').dataset.security,undefined);
+  assert.match(text('sessionRows'),/当前会话 登录 .* 到期 .*\n其他会话 登录 .* 到期 /);
+  run("window.dreamLocalDateTime=t=>'zone'+t;window.dispatchEvent({type:'dreamzonechange'})");
+  assert.match(text('sessionRows'),new RegExp('登录 zone'+info.now*1000));
+  el('securityClose').click();
+  assert.equal(text('sessionRows'),'');
+});
+
+test('owner reminders use market renders, retain only read timestamps and coexist with site updates',async()=>{
+  const saved=new Map(),storage={getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)};
+  const {el,ready,run,state,settle,info,calls,text}=securityFixture(true,{storage,loadedSite:'a'.repeat(64)});
+  state.site='b'.repeat(64);
+  const events=[{kind:'login_ok',at:info.now,count:1,alert:false,source:'do-not-show'},
+    {kind:'login_failed',at:info.now-86401,count:5,alert:true},
+    {kind:'not-an-event',at:info.now,count:1,alert:true}];
+  info.data.audit={events,reviewedAt:info.now};
+  await ready();
+  const header=el('updates');
+  assert.equal(calls.length,1);
+  assert.equal(header.dataset.security,undefined);
+  state.revision='prices-only';
+  await run('marketSync.check()');
+  assert.equal(calls.length,1);
+  assert.equal(run('catalogRevision'),'prices-only');
+  const advance=async()=>{info.now+=900;await run('marketSync.check()');await settle()};
+  events.unshift({kind:'publish_changed',at:info.now,count:1,alert:false,source:'a123456bcdef'});
+  await advance();
+  assert.equal(header.dataset.security,'change');
+  assert.equal(header['aria-describedby'],'siteUpdate securityNotice');
+  events.unshift({kind:'login_failed',at:info.now,count:5,alert:true});
+  await advance();
+  assert.equal(header.dataset.security,'alert');
+  assert.equal(saved.size,0);
+  await el('securityOpen').onclick();
+  assert.match(text('securityEvents'),/提醒 · 登录失败 × 5/);
+  assert.match(text('securityEvents'),/发布版本变更 · a123456bcdef/);
+  assert.doesNotMatch(text('securityEvents'),/do-not-show|not-an-event/);
+  assert.match(el('securityReviewed').textContent,/上次每日复核/);
+  assert.equal(header['aria-describedby'],'siteUpdate');
+  assert.deepEqual([...saved.values()],[String(events[0].at),String(events[1].at)]);
+  assert.match(el('securityReviewed').textContent,/短时重复事件合并计数，拒绝请求抽样记录/);
+  el('securityClose').click();
+  assert.equal(text('securityEvents'),'');
+  await advance();
+  assert.equal(header.dataset.security,undefined);
+  const reopened=securityFixture(true,{storage});
+  reopened.info.data.audit=info.data.audit;
+  reopened.info.now=info.now;
+  await reopened.ready();
+  assert.equal(reopened.el('updates').dataset.security,undefined);
+  info.data.audit=null;
+  await el('securityOpen').onclick();
+  assert.match(el('securityReviewed').textContent,/暂不可用/);
+  assert.equal(text('securityEvents'),'');
+});
+
+test('revoke others requires confirmation, excludes this session and keeps its pending edits',async()=>{
+  const {el,ready,info,calls,prompts}=securityFixture();
+  info.confirm=false;
+  await ready();await el('securityOpen').onclick();
+  info.dirty=true;
+  el('revokeOthers').click();el('revokeAll').click();
+  assert.equal(calls.length,1);
+  assert.equal(prompts.length,2);
+  info.confirm=true;
+  const pending=el('revokeOthers').onclick();
+  el('revokeOthers').click();el('revokeAll').click();
+  await pending;
+  assert.deepEqual(calls.map(c=>c.method),['GET','POST','GET']);
+  const post=calls[1];
+  assert.equal(post.url,'/api/security');
+  assert.equal(post.headers['X-Atlas-Request'],'update');
+  assert.equal(post.headers['X-Dream-Profile'],'page-account');
+  assert.equal(post.headers['X-Dream-Revoke'],'others');
+  assert.equal(post.body,undefined);
+  assert.equal(info.closed,0);
+  assert.equal(info.syncs,0);
+  assert.equal(info.dirty,true);
+  assert.match(el('securityStatus').textContent,/已退出其他会话.*未到期会话 1 个/);
+  assert.equal(el('revokeOthers').disabled,true);
+});
+
+test('a same-second release read never hides a later alert, even during a log outage',async()=>{
+  const saved=new Map(),storage={getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)};
+  const {el,ready,info,run,settle}=securityFixture(true,{storage});
+  const at=info.now,release={kind:'publish_changed',count:1,alert:false,at};
+  const alert={kind:'login_limited',count:1,alert:true,at};
+  info.data.audit={events:[release],reviewedAt:at};
+  await ready();await el('securityOpen').onclick();el('securityClose').click();
+  const [[key,newValue]]=saved;
+  info.data.audit.events.unshift(alert);
+  info.now+=900;
+  await run('marketSync.check()');await settle();
+  const badge=()=>el('updates').dataset.security;
+  assert.equal(badge(),'alert');
+  run('ev=>window.dispatchEvent(ev)')({type:'storage',key,newValue});
+  assert.equal(badge(),'alert');
+  for(const audit of [null,{events:[{...alert,kind:'unknown'}]}]){
+    info.data.audit=audit;
+    await el('securityOpen').onclick();
+    run("window.dispatchEvent({type:'focus'})");
+    assert.match(el('securityReviewed').textContent,/暂不可用/);
+    assert.equal(badge(),'alert');
+    assert.equal(saved.size,1);
+    el('securityClose').click();
+  }
+  info.data.audit={events:[alert,release],reviewedAt:at};
+  await el('securityOpen').onclick();
+  assert.equal(saved.size,2);
+  assert.equal(badge(),undefined);
+  info.data.audit={events:[],reviewedAt:at};
+  el('securityClose').click();await el('securityOpen').onclick();
+  assert.match(el('securityReviewed').textContent,/暂无记录/);
+});
+
+test('an inactive security dialog does not consume an alert, and only this account can clear its reminder',async()=>{
+  const saved=new Map(),storage={getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)};
+  const page=securityFixture(true,{storage}),other=securityFixture(true,{storage});
+  const event={kind:'login_limited',at:page.info.now,count:1,alert:true};
+  for(const tab of [page,other]){
+    tab.info.data.audit={events:[event]};
+    await tab.ready();
+    assert.equal(tab.el('updates').dataset.security,'alert');
+  }
+  const emit=other.run('ev=>window.dispatchEvent(ev)');
+  page.run('document.hidden=true');
+  await page.el('securityOpen').onclick();
+  assert.equal(saved.size,0);
+  assert.match(page.el('securityReviewed').textContent,/暂无每日复核时间/);
+  page.run("document.hidden=false;window.dispatchEvent({type:'focus'})");
+  assert.equal(saved.size,1);
+  const [[key,newValue]]=saved;
+  emit({type:'storage',key:key+'-another',newValue});
+  assert.equal(other.el('updates').dataset.security,'alert');
+  emit({type:'storage',key,newValue});
+  assert.equal(other.el('updates').dataset.security,undefined);
+  assert.equal(other.calls.length,1);
+});
+
+test('a timed-out login check releases pending state and never draws a late session list',async()=>{
+  const {el,ready,info,calls,run,settle,text}=securityFixture();
+  await ready();
+  run('let deadline; setTimeout=(fn,ms)=>{if(ms===10000)deadline=fn;return 1}');
+  let finish;
+  info.block=new Promise(resolve=>{finish=resolve});
+  const pending=el('securityOpen').onclick();
+  run('deadline()');
+  await pending;
+  assert.equal(calls[0].signal.aborted,true);
+  assert.match(el('securityStatus').textContent,/暂时无法读取/);
+  finish();await settle();
+  assert.equal(text('sessionRows'),'');
+  el('securityClose').click();
+  await el('securityOpen').onclick();
+  assert.equal(calls.length,2);
+  assert.match(text('sessionRows'),/当前会话/);
+});
+
+test('revoke all preserves the original action through unsynced choices and requires a 204',async()=>{
+  for(const choice of ['stay','retry','discard','error','old','switched']){
+    const {el,ready,info,calls,run}=securityFixture();
+    await ready();await el('securityOpen').onclick();
+    info.dirty=true;
+    await el('revokeAll').onclick();
+    assert.equal(el('securityDlg').open,false);
+    assert.equal(el('unsyncedLogout').open,true);
+    assert.equal(calls.length,1);
+    if(choice==='error')info.write='error';
+    if(choice==='old')info.write=200;
+    if(choice==='retry')info.saved=true;
+    if(choice==='switched')run('window.dreamProfile={tag:"new-account"}');
+    await el(choice==='stay'?'logoutStay':choice==='retry'?'logoutRetry':'logoutDiscard').onclick();
+    if(choice==='stay'||choice==='switched'){
+      assert.equal(calls.length,1);
+      assert.equal(info.dirty,true);
+      continue;
+    }
+    assert.equal(calls.length,2);
+    assert.equal(calls[1].url,'/api/security');
+    assert.equal(calls[1].headers['X-Dream-Revoke'],'all');
+    assert.equal(calls[1].headers['X-Dream-Profile'],'page-account');
+    const failed=['error','old'].includes(choice);
+    assert.equal(info.closed,failed?0:1);
+    assert.equal(info.dirty,failed);
+    if(failed){
+      assert.equal(info.suspended,false);
+      assert.equal(el('body').inert,false);
+      assert.match(el('toast').textContent,/未能确认/);
+    }
+  }
+});
+
+test('security errors, legacy and late replies cannot block updates or expose another account',async()=>{
+  for(const result of [401,412,404,503,'error','bad','late']){
+    const {el,ready,info,run,calls,state,settle,text}=securityFixture(true);
+    let finish;
+    info.block=new Promise(resolve=>{finish=resolve});
+    if(result==='bad')info.data.sessions[0].current=false;
+    else if(result!=='late')info.read=result;
+    await ready();
+    const pending=el('securityOpen').onclick();
+    state.revision='new-data';
+    await run('marketSync.check()');
+    assert.equal(run('catalogRevision'),'new-data');
+    assert.equal(calls.length,1);
+    if(result==='late')run('window.dreamProfile={tag:"different"}');
+    finish();await pending;await settle();
+    assert.equal(info.closed,[401,412].includes(result)?1:0);
+    assert.equal(text('sessionRows'),'');
+    assert.equal(el('securityActions').hidden,true);
+    if(result===404)assert.match(el('securityStatus').textContent,/暂不支持/);
+    if(['error',503,'bad'].includes(result))assert.match(el('securityStatus').textContent,/暂时无法读取/);
+    assert.equal(el('cloudLogout').hidden,false);
+    assert.equal(el('checkNow').disabled,false);
+  }
+});
+
+test('only a matching logout notice or confirmed session loss closes a tab with unsaved work',async()=>{
+  for(const read of [200,401,412,404,503,'error']){
+    const {info,calls,run,ready}=securityFixture();
+    await ready();
+    info.dirty=true;info.read=read;
+    await run("receiveLogout({data:{type:'signed-out',tag:'other-account'}})");
+    assert.equal(info.closed,0);
+    assert.equal(calls.length,0);
+    await run("Promise.all([receiveLogout({data:'signed-out'}),receiveLogout({data:'signed-out'})])");
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].method,'GET');
+    assert.equal(calls[0].headers['X-Dream-Profile'],'page-account');
+    assert.equal(info.syncs,0);
+    assert.equal(info.dirty,![401,412].includes(read));
+    if(info.dirty)await run("receiveLogout({data:{type:'signed-out',tag:'page-account'}})");
+    assert.equal(info.closed,1);
+    assert.equal(calls.length,1);
+  }
+});
+
+test('a late 401 during account management cannot discard the new session or replay a revoke',async()=>{
+  for(const action of ['read','old-message','others','all']){
+    const {el,ready,run,info,calls}=securityFixture();
+    await ready();
+    run('let checks=0;account.currentSession=async()=>{checks++;return true}');
+    if(action!=='all')info.dirty=true;
+    if(action==='read'||action==='old-message'){
+      info.read=401;
+      if(action==='read')await el('securityOpen').onclick();
+      else await run("receiveLogout({data:'signed-out'})");
+      assert.equal(calls.length,1);
+    }else{
+      await el('securityOpen').onclick();
+      info.write=401;
+      await el(action==='all'?'revokeAll':'revokeOthers').onclick();
+      assert.equal(calls.filter(r=>r.method==='POST').length,1);
+      assert.equal(el('body').inert||false,false);
+    }
+    assert.equal(run('checks'),1);
+    assert.equal(info.closed,0);
+    assert.equal(info.dirty,action!=='all');
+  }
+});
+
+test('revoking all notifies only this account and a late reply cannot sign out its replacement',async()=>{
+  for(const replacement of ['none','hidden','switched','channel-closed']){
+    const {info,el,run,ready}=securityFixture();
+    await ready();await el('securityOpen').onclick();
+    let finish;
+    info.block=new Promise(resolve=>{finish=resolve});
+    run("const messages=[];sessionChannel={postMessage:value=>messages.push(value)}");
+    const pending=el('revokeAll').onclick();
+    if(replacement==='hidden')run('document.documentElement.hidden=true');
+    if(replacement==='switched')run("window.dreamProfile={tag:'replacement'}");
+    if(replacement==='channel-closed')run('sessionChannel.postMessage=()=>{throw Error()}');
+    finish();await pending;
+    assert.equal(info.closed,['none','channel-closed'].includes(replacement)?1:0);
+    assert.deepEqual(JSON.parse(run('JSON.stringify(messages)')),
+      replacement==='none'?[{type:'signed-out',tag:'page-account'}]:[]);
+  }
 });
 
 test('logout keeps unsaved edits after refusal or exception until retry or explicit discard',async()=>{

@@ -5,8 +5,10 @@ import { loadBytes } from "./quote-feed.mjs";
 import { valuations, validValuationQuery } from "./valuation.mjs";
 import { companyLogo } from "./logos.mjs";
 import {profileRequest} from "./profile.mjs";
+import {createSecurityLog} from "./security.mjs";
+import {withinLimit, reportDenial} from "./limits.mjs";
 import { ENTRY_SECONDS, SESSION_SECONDS, digest, matchesHash, sessionId, loginPage,
-  signIn, signOut } from "./access.mjs";
+  signIn, signOut, signedOut, sameSite } from "./access.mjs";
 
 const MAX_BLOCK = 4 * 1024 * 1024;
 const enc = new TextEncoder(), dec = new TextDecoder("utf-8", { fatal: true });
@@ -256,10 +258,12 @@ function validClosing(old,info,active) {
 // are switched in one transaction. No external calls inside that transaction.
 export class TerminalStore extends DurableObject {
   #market;
+  #audit;
 
   constructor(ctx, env) {
     super(ctx,env);
     this.db=ctx.storage.sql;
+    this.#audit=createSecurityLog(this.db);
     ctx.blockConcurrencyWhile(async()=>{
       this.db.exec("CREATE TABLE IF NOT EXISTS google_sessions (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
       this.db.exec("CREATE TABLE IF NOT EXISTS profile_sessions (digest TEXT PRIMARY KEY, account TEXT NOT NULL, original INTEGER NOT NULL)");
@@ -276,14 +280,21 @@ export class TerminalStore extends DurableObject {
   #write(key,value) {
     this.db.exec("INSERT INTO control(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",key,JSON.stringify(value));
   }
-  openSession(nonce, session, animate, account, original) {
+  recordDenial(kind) {
+    if (["login_failed","login_limited","api_limited","publish_denied","publish_failed"].includes(kind))
+      this.#audit.record(kind);
+  }
+  openSession(nonce, session, animate, account, original, previous="") {
     if (!hashPattern.test(session) || !hashPattern.test(nonce) || !hashPattern.test(account)) return false;
     const now = Math.floor(Date.now() / 1000);
-    return this.ctx.storage.transactionSync(() => {
+    const opened=this.ctx.storage.transactionSync(() => {
       this.db.exec("DELETE FROM used_challenges WHERE expires<=?", now);
       if (this.db.exec("SELECT 1 FROM used_challenges WHERE digest=?", nonce).toArray().length) return false;
       // A Google ID token is valid for at most one hour. Never store it.
       this.db.exec("INSERT INTO used_challenges VALUES (?,?)", nonce, now+3601);
+      // This browser is replacing its cookie, including on an account switch.
+      // Retire the old session only inside a successful exchange.
+      if (hashPattern.test(previous)) this.#forgetSession(previous);
       this.db.exec("DELETE FROM google_sessions WHERE expires<=?", now);
       this.db.exec("DELETE FROM profile_sessions WHERE digest NOT IN (SELECT digest FROM google_sessions)");
       this.db.exec("INSERT INTO google_sessions VALUES (?,?)", session, now+SESSION_SECONDS);
@@ -295,6 +306,8 @@ export class TerminalStore extends DurableObject {
       this.db.exec("INSERT INTO terminal_entries VALUES (?,?,?)", session, now+ENTRY_SECONDS, animate ? 1 : 0);
       return true;
     });
+    if (opened) this.#audit.record("login_ok");
+    return opened;
   }
   signedIn(session) {
     return this.#sessionExpiry(session)>0;
@@ -359,6 +372,11 @@ export class TerminalStore extends DurableObject {
       return {code,value:{tag,revision:profile.revision,fields:profile.fields}};
     });
   }
+  #forgetSession(session) {
+    this.db.exec("DELETE FROM terminal_entries WHERE digest=?", session);
+    this.db.exec("DELETE FROM profile_sessions WHERE digest=?", session);
+    this.db.exec("DELETE FROM google_sessions WHERE digest=?", session);
+  }
   closeSession(session, tag) {
     if (!hashPattern.test(session)) return false;
     return this.ctx.storage.transactionSync(() => {
@@ -366,13 +384,49 @@ export class TerminalStore extends DurableObject {
         const link=this.db.exec("SELECT account FROM profile_sessions WHERE digest=?",session).toArray()[0];
         if(link&&this.#value("profile:"+link.account)?.tag!==tag)return false;
       }
-      this.db.exec("DELETE FROM terminal_entries WHERE digest=?", session);
-      this.db.exec("DELETE FROM profile_sessions WHERE digest=?", session);
-      this.db.exec("DELETE FROM google_sessions WHERE digest=?", session);
+      this.#forgetSession(session);
       return true;
     });
   }
+  security(session, tag, revoke) {
+    if (!hashPattern.test(session)) return {code:401};
+    const now=Math.floor(Date.now()/1000);
+    let owner=false;
+    const result=this.ctx.storage.transactionSync(()=>{
+      const p=this.db.exec(`SELECT p.account,p.original,json_extract(c.v,'$.tag') AS tag
+        FROM profile_sessions p JOIN google_sessions s ON s.digest=p.digest
+        JOIN control c ON c.k='profile:'||p.account
+        WHERE p.digest=? AND s.expires>?`,session,now).toArray()[0];
+      if (!p) return {code:401};
+      if (p.tag!==tag) return {code:412};
+      if (revoke!==null) {
+        if (revoke!=="others" && revoke!=="all") return {code:400};
+        // Keep the mapping until both session and one-use entry are gone.
+        const filter=" WHERE account=? AND (?=1 OR digest<>?)";
+        const targets=" WHERE digest IN (SELECT digest FROM profile_sessions"+filter+")";
+        const args=[p.account,revoke==="all"?1:0,session];
+        this.db.exec("DELETE FROM terminal_entries"+targets,...args);
+        this.db.exec("DELETE FROM google_sessions"+targets,...args);
+        this.db.exec("DELETE FROM profile_sessions"+filter,...args);
+        return {code:204};
+      }
+      const rows=this.db.exec(`SELECT s.digest=? AS current,s.expires,COUNT(*) OVER () AS total
+        FROM profile_sessions p JOIN google_sessions s ON s.digest=p.digest
+        WHERE p.account=? AND s.expires>?
+        ORDER BY current DESC,s.expires DESC,s.digest LIMIT 20`,session,p.account,now).toArray();
+      // Sessions have a fixed lifetime. Existing rows need no schema change.
+      const sessions=rows.map(({current,expires})=>({current:current===1,created:expires-SESSION_SECONDS,expires}));
+      owner=p.original===1;
+      return {code:200,value:{count:rows[0].total,sessions,audit:null}};
+    });
+    // The log is advisory. Do not join its writes to the revocation transaction.
+    if (result.code===204) this.#audit.record(revoke==="all"?"revoke_all":"revoke_others");
+    if (owner) result.value.audit=this.#audit.summary();
+    return result;
+  }
   state() {
+    // Reuse the publisher's normal inventory checks, including no-change days.
+    this.#audit.review();
     // Publication receipts are checked against storage, independent of any warm reader.
     const m=this.#value("snapshot");
     const inventory=this.db.exec("SELECT slot,digest,stamp,length(body) as bytes FROM blocks").toArray();
@@ -444,6 +498,8 @@ export class TerminalStore extends DurableObject {
     // Only a committed publication changes the active manifest. Staging and
     // failed or conflicting publishes must leave the current reader intact.
     this.#market=undefined;
+    if (old?.info?.source!==info.source || old?.active?.site!==active.site)
+      this.#audit.record("publish_changed",info.source);
     return 200;
   }
   read(session,route,key) {
@@ -653,16 +709,65 @@ function resource(url) {
   return {key,type};
 }
 
-async function handle(request,env) {
+async function securityRequest(req,env,store,url) {
+  const post=req.method==="POST", h=req.headers;
+  if (!post && req.method!=="GET") return error(405);
+  if (req.url.includes("?")) return error(400);
+  const session=await sessionId(req,env);
+  if (!session || h.get("Sec-Fetch-Mode")==="navigate") return error(401);
+  const tag=h.get("X-Dream-Profile"), revoke=h.get("X-Dream-Revoke");
+  if (!manifestKey.test(tag) || h.has("Content-Encoding") ||
+      (post ? !sameSite(req,"update") :
+        (h.has("Sec-Fetch-Site") && h.get("Sec-Fetch-Site")!=="same-origin") ||
+        (h.has("Origin") && h.get("Origin")!==url.origin))) return error(403);
+  if (post ? revoke!=="others" && revoke!=="all" : revoke!==null) return error(400);
+  if ((h.has("Content-Length") && h.get("Content-Length")!=="0") || h.has("Transfer-Encoding")) return error(400);
+  if (req.body) {
+    const reader=req.body.getReader();
+    try {
+      if (!(await reader.read()).done) { await reader.cancel(); return error(400); }
+    } catch { return error(400); }
+    finally { reader.releaseLock(); }
+  }
+  const result=await store.security(session,tag,revoke);
+  if (result.code===200) return json(result.value);
+  if (result.code===204 && revoke==="all") return signedOut(req,headers);
+  return new Response(null,{status:result.code,headers});
+}
+
+async function handle(request,env,ctx) {
   const url=new URL(request.url), path=url.pathname;
   if (url.protocol!=="https:" || url.host!==env.HOST || !env.WORKSPACE) return error(404);
+  if (/^(?:SSLv|TLSv1(?:\.[01])?$)/.test(request.cf?.tlsVersion)) return error(403);
   const stub=env.STATE.getByName(env.WORKSPACE);
-  if (path.startsWith("/bridge/")) return bridge(request,env,path,stub);
+  // The publisher has independent authentication. Keep uploads and inventory
+  // reads entirely outside interactive browser limits, even on a shared IP.
+  if (path.startsWith("/bridge/")) {
+    let reply;
+    try { reply=await bridge(request,env,path,stub); }
+    catch { reply=error(503); }
+    if (reply.status===401 || reply.status===403)
+      await reportDenial(env,stub,"publish_denied",ctx);
+    else if (!reply.ok && (path==="/bridge/publish" || path==="/bridge/block"))
+      await reportDenial(env,stub,"publish_failed",ctx);
+    return reply;
+  }
+  if (!await withinLimit(request,env,path)) {
+    await reportDenial(env,stub,path==="/auth/google"?"login_limited":"api_limited",ctx);
+    return new Response(null,{status:429,headers:{...headers,"Retry-After":"60"}});
+  }
+  if (path==="/api/security") return securityRequest(request,env,stub,url);
   if (path==="/api/profile") return profileRequest(request,env,stub,headers);
   if (path==="/api/live") return liveRequest(request,await sessionId(request,env),stub,headers);
   if (path==="/auth/google" || path==="/logout") {
     if (request.method!=="POST" || url.search) return error(405);
-    return path==="/auth/google" ? signIn(request, env, stub, headers) : signOut(request, env, stub, headers);
+    if (path==="/logout") return signOut(request,env,stub,headers);
+    const reply=await signIn(request,env,stub,headers);
+    // A stale challenge, a browser closing the popup or a Google outage
+    // does not, by itself, indicate repeated verification failures.
+    if (reply.status===403 && sameSite(request,"google") && !request.headers.has("Content-Encoding"))
+      await reportDenial(env,stub,"login_failed",ctx);
+    return reply;
   }
   // Login can update its own time zone without renewing the Google challenge.
   // The authenticated time-zone API and all site assets remain private.
@@ -742,7 +847,7 @@ async function handle(request,env) {
 }
 
 export default {
-  async fetch(request,env) {
-    try { return await handle(request,env); } catch { return error(503); }
+  async fetch(request,env,ctx) {
+    try { return await handle(request,env,ctx); } catch { return error(503); }
   },
 };

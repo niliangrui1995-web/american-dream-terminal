@@ -185,6 +185,7 @@
         <div class="syncHint" id="syncHint">检查时间按当地时间显示。按美东交易日补缺，数据补齐后自动重新选股。</div>
         <div id="cloudPanel" hidden>
           <span id="cloudSaved"></span>
+          <button hidden id="securityOpen" type="button" aria-haspopup="dialog" aria-controls="securityDlg">登录安全<span id="securityNotice" hidden></span></button>
           <button hidden id="cloudLogout" type="button">退出登录</button>
         </div>
         <button id="checkNow"><i data-icon="sync"></i><span>检查更新</span></button>
@@ -365,6 +366,25 @@
     <div id="peBody"></div>
     <footer>市盈率按股价除以每股收益计算。动态值用 Nasdaq 季度预测估算，与富途采用的标普预测利润口径有差异。盘前、盘后报价不参与计算。</footer>
   </section>
+  <dialog id="securityDlg" class="research" aria-labelledby="securityTitle">
+    <header class="researchTitle">
+      <h2 id="securityTitle">登录安全</h2>
+      <button id="securityClose" type="button" class="icon" data-icon="close" aria-label="关闭登录安全" autofocus></button>
+    </header>
+    <section>
+      <p id="securityStatus" role="status"></p>
+      <ol id="sessionRows" aria-label="当前和最近登录的会话"></ol>
+      <div id="securityActions" hidden>
+        <button type="button" id="revokeOthers">退出其他会话</button>
+        <button type="button" id="revokeAll">退出全部会话</button>
+      </div>
+      <div id="securityAudit" hidden>
+        <h3>安全记录</h3>
+        <p id="securityReviewed"></p>
+        <ol id="securityEvents" aria-label="近期安全记录"></ol>
+      </div>
+    </section>
+  </dialog>
   <dialog id="unsyncedLogout" class="research" aria-labelledby="logoutTitle" aria-describedby="logoutReason logoutWarning">
     <h2 id="logoutTitle">还有修改未同步</h2>
     <p id="logoutReason"></p>

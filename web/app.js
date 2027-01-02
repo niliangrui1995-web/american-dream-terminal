@@ -272,7 +272,8 @@ async function readJSON(url,options){
   const r=await fetch(url,options);
   if(options.signal.aborted)throw options.signal.reason;
   if(r.status===401&&location.protocol==='https:'){
-    if(account)account.close();else location.replace('/');
+    if(!account)location.replace('/');
+    else if(!await account.currentSession?.())account.close();
   }
   if(!r.ok)throw Error('数据加载失败 '+r.status);
   const value=await r.json(), revision=r.headers?.get('X-Dream-Revision');
@@ -1407,7 +1408,22 @@ async function refreshCatalog(initial=false,options,update){
     if(sequence===loadNumber)window.dispatchEvent(new CustomEvent('market-ready'));
 }
 const publishedTerminal=document.documentElement.hasAttribute('data-published');
-let sessionChannel;
+let sessionChannel,logoutCheck;
+function receiveLogout({data}){
+  if(document.documentElement.hidden)return;
+  const profile=window.dreamProfile;
+  if(data?.type==='signed-out'){
+    if(profile?.tag&&data.tag===profile.tag)profile.close();
+    return;
+  }
+  if(data!=='signed-out')return;
+  if(!profile)return location.replace('/');
+  // An old tab cannot identify the account it signed out. Verify without
+  // flushing, discarding or replaying any pending profile edits.
+  return logoutCheck??=sessionRequest(profile).then(({status})=>{
+    if((status===401||status===412)&&profile===window.dreamProfile&&!document.documentElement.hidden)profile.close();
+  }).catch(()=>{}).finally(()=>{logoutCheck=null});
+}
 if(publishedTerminal){
   // A restored history entry must not flash the previous chart before re-login.
   addEventListener('pagehide',event=>{if(event.persisted)document.documentElement.hidden=true});
@@ -1416,15 +1432,30 @@ if(publishedTerminal){
   addEventListener('hashchange',()=>location.replace('/'+location.hash));
   if('BroadcastChannel' in window){
     sessionChannel=new BroadcastChannel('dream-session');
-    sessionChannel.onmessage=event=>{
-      if(event.data==='signed-out')window.dreamProfile?window.dreamProfile.close():location.replace('/');
-    };
+    sessionChannel.onmessage=receiveLogout;
   }
 }
-async function signOut(discard=false){
+// Bind every read and revoke to the page's account, even after a different
+// account signs in on another tab. Only a 204 confirms a revocation.
+function sessionRequest(profile,action){
+  const headers=action?{'X-Atlas-Request':'update'}:{};
+  if(profile)headers['X-Dream-Profile']=profile.tag;
+  if(action==='others'||action==='all')headers['X-Dream-Revoke']=action;
+  return marketRead(async signal=>{
+    const url=action==='logout'?'/logout':'/api/security';
+    const r=await fetch(url,{method:action?'POST':'GET',headers,signal,cache:'no-store',
+      mode:'same-origin',credentials:'same-origin',redirect:'error'});
+    // A late 401 can belong to the old cookie. Keep a confirmed replacement
+    // session and its edits, and never replay a revocation on the new cookie.
+    if(r.status===401&&await profile?.currentSession?.())throw Error('session changed');
+    return {status:r.status,ok:r.ok,data:!action&&r.status===200?await r.json():null};
+  },null,10000);
+}
+async function signOut(discard=false,action='logout'){
   const button=$('cloudLogout');
   if(button.disabled)return;
   const profile=window.dreamProfile,label=button.textContent;
+  if(action==='all'&&(!profile?.tag||profile!==account||document.documentElement.hidden))return;
   button.disabled=true;
   try{
     if(!discard&&profile?.dirty()){
@@ -1445,7 +1476,7 @@ async function signOut(discard=false){
           leaving=true;
           dialog.close();
           if(!drop)profile.suspendLogout?.(false);
-          if(profile===window.dreamProfile)return signOut(drop);
+          if(profile===window.dreamProfile)return signOut(drop,action);
         };
         $('logoutRetry').onclick=()=>again(false);
         $('logoutDiscard').onclick=()=>again(true);
@@ -1453,27 +1484,32 @@ async function signOut(discard=false){
         return;
       }
     }
-    const headers={'X-Atlas-Request':'update'};
-    if(profile)headers['X-Dream-Profile']=profile.tag;
     profile?.suspendLogout?.(true);
     button.textContent='正在退出…';
     document.body.inert=true;
-    const r=await marketRead(signal=>fetch('/logout',{method:'POST',headers,signal}),null,10000);
+    const r=await sessionRequest(profile,action);
+    if(document.documentElement.hidden||profile!==window.dreamProfile){
+      if(!document.documentElement.hidden)document.body.inert=false;
+      return;
+    }
     if(r.status===412)return profile?profile.close():location.replace('/');
-    if(!r.ok&&r.status!==401)throw Error();
-    sessionChannel?.postMessage('signed-out');
+    if(action==='all'&&r.status===401)return profile.close();
+    if(action==='all'?r.status!==204:!r.ok&&r.status!==401)throw Error();
+    try{sessionChannel?.postMessage(profile?.tag?{type:'signed-out',tag:profile.tag}:'signed-out')}
+    catch{/* A closed channel must not hold a signed-out page open. */}
     if(profile)profile.close();else location.replace('/');
   }catch{
     if(!document.documentElement.hidden){
       document.body.inert=false;
       profile?.suspendLogout?.(false);
-      notify('退出失败，请重试');
+      notify(action==='all'?'未能确认全部会话已退出，请重新查看登录安全':'退出失败，请重试');
     }
   }finally{button.disabled=false;button.textContent=label}
 }
 $('cloudLogout').onclick=()=>signOut();
 const updatePanel=createUpdatePanel({
   $,byId,escapeHTML,qty,notify,account,publishedTerminal,check:options=>marketSync.check(options),
+  sessions:action=>sessionRequest(account,action),signOutAll:()=>signOut(false,'all'),
   onConflicts(day,keys,u){
     if(!u||!u.preview&&!reviewForCatalog(u))return;
     conflictReview=keys.length?u:null;

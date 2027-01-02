@@ -126,7 +126,7 @@ Dot 优先直接读取 Nasdaq 筛选器。云端正常请求发生连接故障�
 
 ## 配置边缘服务
 
-使用自己的 HTTPS 域名。按 [Cloudflare 的 Worker 部署格式](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) 上传 `worker.mjs`、`access.mjs`、`google.mjs`、`profile.mjs`、`quote-feed.mjs`、`intraday.mjs`、`live.mjs`、`valuation.mjs`、`logos.mjs` 九个 ES 模块。再从同一提交上传三个 `text/plain` 文本模块。
+使用自己的 HTTPS 域名。按 [Cloudflare 的 Worker 部署格式](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) 上传 `worker.mjs`、`access.mjs`、`google.mjs`、`profile.mjs`、`limits.mjs`、`security.mjs`、`quote-feed.mjs`、`intraday.mjs`、`live.mjs`、`valuation.mjs`、`logos.mjs` 十一个 ES 模块。再从同一提交上传三个 `text/plain` 文本模块。
 
 | 仓库文件 | Worker 模块名 | 用途 |
 | --- | --- | --- |
@@ -152,10 +152,21 @@ Dot 优先直接读取 Nasdaq 筛选器。云端正常请求发生连接故障�
 | `GOOGLE_SUB_HASH`、`GOOGLE_EMAIL_HASH` | 以 Secret 绑定保存原站主账号的 Google subject 和已验证的小写邮箱各自的 SHA-256 小写十六进制摘要。两项必须同时匹配。不得用首次来访者自动登记。 |
 | `GOOGLE_EXTRA_ACCOUNTS` | 可选 Secret，默认不设置。仅在站主明确授权并已发布支持账号资料的网页后配置。JSON 数组每项包含同一账号的 `subjectHash` 与 `emailHash`，摘要规则同上，最多 31 项。每个获准的账号都能查看本站行情和选股结果。 |
 | `PUBLISH_HASH` | 以 Secret 绑定保存受信任发布端生成的随机密钥摘要。在独立工作区用 `python cloud_once.py --init-key` 生成。密钥文件仅保留在受信任的发布端。 |
+| `AUTH_RATE`、`API_RATE` | 两个独立的 [Workers Rate Limiting 绑定](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)。为各自分配未占用的命名空间，部署新版本时保留原配置。 |
 
 登录页使用 [Google 官方按钮和 ID 令牌](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)。每次打开首页、`/login` 或 `/index.html` 都先登录。每个页面的验证信息相互独立。服务端校验签名、签发者、客户端、时效、一次性随机值和身份。验证成功后，`/market` 仅在 30 秒内允许当前会话打开一次行情页面。刷新整页、复制网址或恢复浏览器历史页都要重新登录。股票和指数代码留在网址片段中。
 
 服务器存储会话摘要和过期时间。浏览器使用仅限会话的 HttpOnly Cookie，已打开页面读取行情的会话最长七天。「刷新网页行情」直接核对发布版本。退出登录会撤销当前会话和未使用的进入权限。关闭不需要的公开预览地址。更换 Google 客户端或账号白名单后，旧会话不能继续登录。切勿将身份或密钥写入代码、网页或仓库。
+
+## 登录安全与复核
+
+在「云端日线 → 登录安全」查看本账号未到期的会话。列表优先显示当前会话，最多列出 20 条，关闭浏览器或刚调整授权后仍可能留有记录。确认后可退出其他会话或退出全部会话，其他页面上尚未同步的编辑可能丢失。撤销会同时删除对应的进入权限。已建立的实时连接在下一次心跳复核时关闭。若另一个标签页刚重新登录，旧连接要先用当前 Cookie 确认仍为原账号才可恢复。
+
+- **限流**　按 Cloudflare 提供的客户端地址和用途分别计算。默认每分钟登录验证 20 次，普通 API、图标、资料、更新状态、会话管理、登录页各 600 次。达到限制返回 429，稍后重试。平台计数按边缘位置近似生效，绑定暂不可用时用有容量上限的进程内计数。当前退出按钮和已独立鉴权的发布链路不占这些配额。
+- **提醒**　原主账号在页面可见时随行情状态检查，每 15 分钟至多读取一次安全摘要，打开面板时另行读取。近 24 小时的未读异常和版本变化分开提示。10 分钟内 5 次登录核验失败或 20 次登录成功会触发提醒。限流、发布请求被拒、分块或提交失败也会提醒。网页内容或代码来源实际切换才记版本变化，同一版本的常规行情更新和重试不会重复提示。提醒只在站内显示。
+- **记录**　安全表仅保存事件类型、次数、时间、提醒状态和发布提交短号，不记录地址、账号、Cookie、凭据、请求内容或行情。密集拒绝请求采用抽样，重复事件合并，计数用于排查趋势。告警后最多约 30 秒的合并计数可能随实例重启丢失。仅主账号可看最近 20 条摘要，其他账号只能管理自己的会话。
+- **每日复核**　复用原发布器读取库存和主账号加载安全摘要的时机。每个 UTC 日期首次触发时校验记录格式、计数、阈值及时间范围，清理超过 30 天的记录。额外限制最多 2,048 条聚合记录。无访问时顺延至下一次触发。安全日志不可用会单独提示，行情发布及会话验证照常执行。
+- **管理账号与传输**　GitHub 和 Cloudflare 管理人员应各自启用双重验证并离线保管恢复码。主分支要求同一提交通过 GitHub Actions 的 `terminal-verify`。保护规则与限流均无需给 Dot 增加凭据。本站按主机名使用 Cloudflare 防火墙拦截旧 TLS 请求，Worker 同样拒绝旧协议。防火墙在握手后生效，若要求在握手时拒绝，需在证书设置中配置[最低 TLS 版本](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/minimum-tls/)，先核对同区其他主机的兼容性。
 
 ## 账号资料
 
@@ -182,7 +193,7 @@ Worker 把本次请求的有效 Cloudflare 时区名交给页面，在首屏绘�
 在仓库根目录用 Node.js 24 测试登录、权限、会话、分块和原子发布。
 
 ```sh
-node --test cloud/google.test.mjs cloud/worker.test.mjs cloud/intraday.test.mjs cloud/live.test.mjs cloud/valuation.test.mjs cloud/logos.test.mjs
+node --test cloud/google.test.mjs cloud/worker.test.mjs cloud/intraday.test.mjs cloud/live.test.mjs cloud/valuation.test.mjs cloud/logos.test.mjs cloud/security.test.mjs
 ```
 
 上线后用未登录的浏览器检查首页只显示登录页，直接请求 `/api/screen` 和 `/api/bars?id=s:SPCX` 应返回 401。再用指定账号登录，核对行情日期、上市首日和初选或正式标记。验证「刷新网页行情」保留当前行情页，另开首页、打开同一行情链接和刷新整页均先显示登录页。再次验证后仍能查看目标标的。退出后再检查接口已拒绝访问。实际容量受 [免费方案限额](https://developers.cloudflare.com/durable-objects/platform/pricing/) 约束。

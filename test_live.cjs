@@ -322,6 +322,38 @@ for(const cause of ['HTTP 401','WebSocket 4001'])test(cause+' closes the account
   assert.deepEqual(app.exits,[]);
   app.stop();
 });
+test('a replaced socket reconnects only once the current cookie confirms the same profile',async t=>{
+  const app=terminal(t);
+  let resolve,closed=0;
+  app.window.dreamProfile={close(){closed++},currentSession:()=>new Promise(done=>{resolve=done})};
+  app.sockets[0].onclose({code:4001});
+  assert.equal(app.requests[0].options.signal.aborted,true);
+  app.advance(3000);
+  assert.equal(app.sockets.length,1);
+  resolve(true);await flush();
+  assert.equal(closed,0);
+  assert.equal(app.sockets.length,2);
+  app.sockets[1].onclose({code:4001});resolve(false);await flush();
+  assert.equal(closed,1);
+  app.advance(5000);
+  assert.equal(app.sockets.length,2);
+  app.stop();
+});
+test('an inconclusive profile check holds the stream, preserves edits and recovers',async t=>{
+  const app=terminal(t);
+  let closed=0, checks=0;
+  app.window.dreamProfile={close(){closed++},async currentSession(){
+    if(!checks++)throw Error('offline');
+    return true;
+  }};
+  app.sockets[0].onclose({code:4001});await flush();
+  app.advance(14999);
+  assert.equal(app.sockets.length,1);
+  app.advance(1);await flush();
+  assert.equal(closed,0);
+  assert.equal(app.sockets.length,2);
+  app.stop();
+});
 test('POST 401 cancels the socket even if a quote just arrived',async t=>{
   const app=terminal(t);app.sockets[0].ready();app.sockets[0].push(tick);
   app.answers[0]([],401);await flush();

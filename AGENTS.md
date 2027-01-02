@@ -19,7 +19,7 @@
 1. 修改前检查 `git status --short --branch`、已暂存差异及未推送的提交，区分已有工作与本次改动。只同步本次任务完成的内容，保留其他人的未提交和暂存状态。
 2. 运行 [项目测试](README.md#开发与测试) 中的 Python 测试和 `node --test test_chart.cjs`，按改动补跑前端及 [Worker 测试](cloud/README.md#验收)。有并行改动时，用只含本次改动和已提交基线的干净副本测试。检查本次差异和文件清单，处理测试失败后再提交。不得上传行情数据、私有策略、导出文件、日志、本机配置、虚拟环境、账号凭据或密钥。
 3. 只按明确的文件路径或改动片段暂存。核对待提交的差异，使用简明中文提交说明。不要把无关的暂存内容带入提交。
-4. 核实当前分支是 `main`，`origin` 的读取地址和唯一推送地址均为 `https://github.com/niliangrui1995-web/american-dream-terminal.git`。检查远端分支及本次将发布的全部提交。涉及 Worker、接口或分块兼容性的改动，推送前先执行 `.agent` 的兼容性检查。用本地 Git 正常推送至 `origin/main`，不要强制推送或覆盖他人的工作。
+4. 核实当前分支是 `main`，`origin` 的读取地址和唯一推送地址均为 `https://github.com/niliangrui1995-web/american-dream-terminal.git`。检查远端分支及本次将发布的全部提交。涉及 Worker、接口或分块兼容性的改动，推送前先执行 `.agent` 的兼容性检查。按 `.agent` 的「主分支必需检查」先在临时分支验证同一提交，确认 `terminal-verify` 通过，再用本地 Git 正常快进推送至 `origin/main`。不要强制推送、绕过保护或覆盖他人的工作。
 5. 用 `git ls-remote --heads origin refs/heads/main` 核对远端提交与本地提交，回复中给出 GitHub 提交链接。网络暂时失败时保留提交并重试，先查远端是否已收到。若仍有阻碍，说明尚未同步的内容、提交号和原因。不得把本地提交成功当作推送成功。
 
 ## 正式站发布

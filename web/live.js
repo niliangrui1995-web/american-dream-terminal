@@ -115,11 +115,11 @@ window.liveQuotes=(()=>{
 
   function create({lookup,disputed,indices,repaint,transition,refresh}){
     let dates=[],version,revision='',session,values,selected='',visible=[],ids=[],socket,request;
-    let stopped=false,ready=false,drift=0,attempt=0,retry=0,lastFrame=0,lastTick=0;
+    let stopped=false,verifying=false,ready=false,drift=0,attempt=0,retry=0,lastFrame=0,lastTick=0;
     let nextRead=0,failures=0,timer,debounce,frame,picked=false,resuming=false;
     const checked=new Map(),received=new Set();
     const now=()=>Math.floor((Date.now()+drift)/1000);
-    const awake=()=>!stopped&&!document.hidden&&navigator.onLine!==false;
+    const awake=()=>!stopped&&!verifying&&!document.hidden&&navigator.onLine!==false;
     const paint=()=>{
       if(!frame)frame=setTimeout(()=>requestAnimationFrame(()=>{frame=0;repaint()}),120);
     };
@@ -136,6 +136,27 @@ window.liveQuotes=(()=>{
     function lost(){
       stopped=true;cancel();values=null;
       if(window.dreamProfile)window.dreamProfile.close();else location.replace('/');
+    }
+    async function expired(){
+      const profile=window.dreamProfile;
+      if(!profile?.currentSession)return lost();
+      if(stopped||verifying)return;
+      // A socket uses its initial cookie, even after a fresh Google sign-in
+      // in another tab. A replacement cookie must prove the same account.
+      verifying=true;cancel();paint();
+      try{
+        const valid=await profile.currentSession();
+        if(stopped||profile!==window.dreamProfile)return;
+        if(!valid)return lost();
+        verifying=false;resuming=true;tick();
+      }catch{
+        // A network outage alone cannot prove revocation. Stay disconnected.
+        setTimeout(()=>{
+          if(stopped||profile!==window.dreamProfile)return;
+          verifying=false;
+          expired();
+        },15000);
+      }
     }
     function stale(){
       cancel();values=null;session=null;revision='';
@@ -174,7 +195,7 @@ window.liveQuotes=(()=>{
       ws.onclose=event=>{
         if(socket!==ws)return;
         socket=null;ready=false;received.clear();
-        if(event.code===4001)return lost();
+        if(event.code===4001)return expired();
         if(event.code===4009){refresh();retry=Date.now()+30000}
         else retry=Date.now()+Math.min(60000,1500*2**Math.min(6,attempt++))+Math.random()*600;
         paint();
@@ -202,7 +223,7 @@ window.liveQuotes=(()=>{
           signal:controller.signal,headers:{'Content-Type':'application/json','X-Atlas-Request':'live'},
           body:JSON.stringify(batch)});
         if(controller!==request)return;
-        if(reply.status===401)return lost();
+        if(reply.status===401)return expired();
         if(reply.status===409)refresh();
         if(!reply.ok)throw Error('unavailable');
         const packet=await reply.json();
