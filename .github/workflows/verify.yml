@@ -1,0 +1,40 @@
+name: Verify
+
+on:
+  push:
+    branches:
+      - main
+      # 直推 main 前，可在临时分支验证同一个提交。
+      - 'verify/**'
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  terminal-verify:
+    name: terminal-verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check pinned dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -B -E -s -m pip install --only-binary=:all: --no-deps -r requirements.txt
+          .venv/bin/python -B -E -s -m pip check
+      - name: Run Python tests
+        run: .venv/bin/python -B -E -s -m unittest discover -q
+      - name: Run frontend and Worker tests
+        run: node --test test_*.cjs cloud/*.test.mjs
