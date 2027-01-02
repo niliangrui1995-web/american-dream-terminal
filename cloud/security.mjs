@@ -63,12 +63,15 @@ export function createSecurityLog(db) {
         const row = db.exec("SELECT * FROM security_events WHERE kind=? ORDER BY id DESC LIMIT 1", kind).toArray()[0];
         if (row) prev = {...checked(row), savedAt:row.at};
       }
-      const same = prev && prev.source === commit && prev.at <= now && now-prev.started < windowSeconds;
-      if (!same && prev?.dirty) save(prev);
       // Carry just enough timestamps across adjacent groups to detect a rolling login burst.
       const limit = thresholds.get(kind);
       const tail = limit ? [...(prev?.tail || []), now].filter(t => t > now-windowSeconds && t <= now).slice(-limit) : [];
-      const alert = immediate.has(kind) || (limit && tail.length === limit) || (same && prev.alert);
+      const alert = immediate.has(kind) || (limit && tail.length === limit);
+      // Samples carried from the previous group can expire before this group ends.
+      // Keep the time of the last confirmed alert and start a fresh ordinary row.
+      const same = prev && prev.source === commit && prev.at <= now && now-prev.started < windowSeconds &&
+        (!prev.alert || alert);
+      if (!same && prev?.dirty) save(prev);
       const e = {...(same ? prev : {kind, source:commit, started:now}),
         at:now, count:same ? prev.count+1 : 1, alert:alert ? 1 : 0, tail, dirty:true};
       // Persist first occurrences and threshold crossings immediately. Only batch repeats of durable alerts.
@@ -108,8 +111,18 @@ export function createSecurityLog(db) {
     if (!review()) return null;
     try {
       for (const e of latest.values()) if (e.dirty) save(e);
-      const rows = db.exec("SELECT * FROM security_events WHERE at>? ORDER BY at DESC,id DESC LIMIT 20",
-        seconds()-30*day).toArray();
+      const now = seconds();
+      // An ordinary login must not push either 24-hour reminder out of the summary.
+      // Alerts and release notices are disjoint. Reserve their latest rows before
+      // trimming, then display all selected rows in the original chronological order.
+      const rows = db.exec(`WITH reminders AS (
+        SELECT id, ROW_NUMBER() OVER (PARTITION BY alert ORDER BY at DESC,id DESC) AS position
+        FROM security_events WHERE at>=? AND (alert=1 OR kind='publish_changed')
+      ), chosen AS (
+        SELECT * FROM security_events WHERE at>?
+        ORDER BY (id IN (SELECT id FROM reminders WHERE position=1)) DESC,at DESC,id DESC LIMIT 20
+      )
+      SELECT * FROM chosen ORDER BY at DESC,id DESC`, now-day, now-30*day).toArray();
       const events = rows.map(row => {
         const {kind, at, count, alert, source} = checked(row);
         return {kind, at, count, alert:!!alert, ...(source ? {source} : {})};

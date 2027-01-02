@@ -268,12 +268,27 @@ function notify(str){
 function load(url,options){
   return marketRead(signal=>readJSON(url,{...options,signal}),options?.signal);
 }
+const marketReads=new Set(['/api/update/status','/api/instruments','/api/quotes','/api/market-caps',
+  '/api/close-preview','/api/sparks','/api/bars','/api/actions','/api/screen','/api/intraday','/api/valuation']);
 async function readJSON(url,options){
-  const r=await fetch(url,options);
+  let r=await fetch(url,options);
   if(options.signal.aborted)throw options.signal.reason;
   if(r.status===401&&location.protocol==='https:'){
     if(!account)location.replace('/');
-    else if(!await account.currentSession?.())account.close();
+    else{
+      // Another tab may have replaced the cookie. Re-read only market data,
+      // once, with the same deadline and only after confirming the account.
+      const current=await account.currentSession?.();
+      if(options.signal.aborted)throw options.signal.reason;
+      if(account===window.dreamProfile&&!document.documentElement.hidden){
+        if(!current)account.close();
+        else if((options.method===undefined||options.method==='GET')&&options.body==null&&
+                typeof url==='string'&&marketReads.has(url.split('?',1)[0])){
+          r=await fetch(url,options);
+          if(options.signal.aborted)throw options.signal.reason;
+        }
+      }
+    }
   }
   if(!r.ok)throw Error('数据加载失败 '+r.status);
   const value=await r.json(), revision=r.headers?.get('X-Dream-Revision');

@@ -642,6 +642,75 @@ test('an expired market request closes the active profile before redirecting',as
   assert.equal(run('redirects'),0);
 });
 
+test('a late status 401 after same-account login refreshes the market within the original check',async()=>{
+  const {run,el,ready,state}=publishedFixture();
+  await ready();
+  state.revision='next';
+  run(`location.protocol='https:';
+    const prior=fetch,signals=[];
+    let confirmed=0,closed=0;
+    account.currentSession=async()=>{confirmed++;return true};
+    account.close=()=>closed++;
+    fetch=async(url,opts)=>{
+      if(url==='/api/update/status'){
+        signals.push(opts.signal);
+        if(signals.length===1)return {status:401,ok:false};
+      }
+      return prior(url,opts);
+    }`);
+  await run('marketSync.check()');
+  assert.equal(run('confirmed'),1);
+  assert.equal(run('closed'),0);
+  assert.equal(run('signals.length===2&&signals[0]===signals[1]'),true);
+  assert.equal(run('catalogRevision'),'next');
+  assert.equal(el('updateState').textContent,'云端日线');
+});
+
+test('a rotated cookie retries only a bodyless market GET and never loops on a second 401',async()=>{
+  const {run}=publishedFixture();
+  run(`location.protocol='https:';
+    let reads=0,checks=0;
+    account.currentSession=async()=>{checks++;return true};
+    fetch=async()=>{reads++;return {status:401,ok:false}}`);
+  for(const [url,opts,expected] of [
+    ['/api/bars?id=s%3AQA001',{method:'GET'},2],
+    ['/api/instruments',{method:'POST'},1],['/api/quotes',{body:''},1],
+    ['/api/security',{},1],['/api/security',{method:'POST'},1],
+    ['/logout',{method:'POST'},1],['/api/update/check',{method:'POST'},1]
+  ]){
+    run('reads=checks=0');
+    await assert.rejects(run('(url,opts)=>load(url,opts)')(url,opts),/401/);
+    assert.equal(run('reads'),expected,url);
+    assert.equal(run('checks'),1,url);
+  }
+});
+
+test('a cancelled, timed-out, inconclusive or superseded account check never reissues market reads',async()=>{
+  for(const cause of ['cancel','timeout','offline','switched','hidden']){
+    const {run,settle}=publishedFixture();
+    run(`location.protocol='https:';
+      const controller=new AbortController();
+      let reads=0,closed=0,finish,deadline;
+      setTimeout=(fn,ms)=>{if(ms===20000)deadline=fn;return 1};
+      account.close=()=>closed++;
+      account.currentSession=()=>new Promise((resolve,reject)=>{
+        finish=offline=>offline?reject(Error('offline')):resolve(true);
+      });
+      fetch=async()=>{reads++;return {status:401,ok:false}}`);
+    const pending=run(cause==='cancel'?"load('/api/quotes',{signal:controller.signal})":"load('/api/quotes')");
+    await settle();
+    if(cause==='cancel')run('controller.abort()');
+    if(cause==='timeout')run('deadline()');
+    if(cause==='switched')run('window.dreamProfile={tag:"replacement"}');
+    if(cause==='hidden')run('document.documentElement.hidden=true');
+    run(cause==='offline'?'finish(true)':'finish(false)');
+    await assert.rejects(pending);
+    await settle();
+    assert.equal(run('reads'),1,cause);
+    assert.equal(run('closed'),0,cause);
+  }
+});
+
 function securityFixture(original=false,{published=true,storage={},loadedSite}={}){
   const now=Math.floor(Date.now()/1000),calls=[],prompts=[];
   const info={now,read:200,write:204,confirm:true,closed:0,dirty:false,saved:false,syncs:0,
@@ -744,6 +813,26 @@ test('owner reminders use market renders, retain only read timestamps and coexis
   await el('securityOpen').onclick();
   assert.match(el('securityReviewed').textContent,/暂不可用/);
   assert.equal(text('securityEvents'),'');
+});
+
+test('a full security list renders and acknowledges the retained alert and release at positions 19 and 20',async()=>{
+  const saved=new Map(),storage={getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)};
+  const {el,ready,info,text}=securityFixture(true,{storage});
+  const events=Array.from({length:18},(_,i)=>({kind:'login_ok',at:info.now-i*601,count:1,alert:false}));
+  const alertAt=info.now-19*601,changeAt=info.now-20*601;
+  events.push({kind:'publish_failed',at:alertAt,count:1,alert:true},
+    {kind:'publish_changed',at:changeAt,count:1,alert:false,source:'fedcba987654'});
+  info.data.audit={events,reviewedAt:info.now};
+  await ready();
+  assert.equal(el('updates').dataset.security,'alert');
+  assert.equal(saved.size,0);
+  await el('securityOpen').onclick();
+  const rows=el('securityEvents').children;
+  assert.equal(rows.length,20);
+  assert.equal(rows[18].className,'securityAlert');
+  assert.match(text('securityEvents').split('\n')[19],/fedcba987654/);
+  assert.deepEqual([...saved.values()],[String(alertAt),String(changeAt)]);
+  assert.equal(el('updates').dataset.security,undefined);
 });
 
 test('revoke others requires confirmation, excludes this session and keeps its pending edits',async()=>{

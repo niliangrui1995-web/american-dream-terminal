@@ -58,6 +58,31 @@ test("rolling login thresholds survive restarts, group boundaries and exact expi
   assert.equal(createSecurityLog(sql).summary().events[0].alert, true);
 });
 
+for (const [kind, threshold] of [["login_failed",5], ["login_ok",20]]) {
+  test(kind+" stops refreshing a previous alert when the rolling burst ends", t => {
+    const {log, sql, start, time} = fixture(t);
+    log.record(kind);
+    time(590);
+    for (let i=1; i<threshold; i++) log.record(kind);
+    // The next group initially reaches the threshold using the previous group's tail.
+    time(600);
+    log.record(kind);
+    time(601);
+    log.record(kind);
+    time(1190);
+    log.record(kind);
+    const resumed = createSecurityLog(sql);
+    assert.deepEqual(resumed.summary().events.slice(0,2), [
+      {kind, at:start+1190, count:1, alert:false},
+      {kind, at:start+601, count:2, alert:true},
+    ]);
+    // A new burst can still include the two unexpired samples from the alert.
+    time(1191);
+    for (let i=3; i<threshold; i++) resumed.record(kind);
+    assert.equal(resumed.summary().events[0].alert, true);
+  });
+}
+
 test("immediate alerts persist before repeated bursts are coalesced and periodically flushed", t => {
   const {sql, db, time, log, start} = fixture(t);
   log.review();
@@ -90,6 +115,57 @@ test("storage and summaries are bounded, daily review is persisted and expires o
   time(30*86400);
   assert.deepEqual(log.summary(), {reviewedAt:start+30*86400, events:[]});
   assert.equal(size(), 0);
+});
+
+test("a full summary keeps one latest alert and release for exactly 24 hours, in stable order", t => {
+  const {log, sql, start, time} = fixture(t);
+  log.record("login_limited");
+  log.record("publish_changed", "a".repeat(40));
+  time(2);
+  log.record("api_limited");
+  log.record("publish_changed", "b".repeat(40));
+  log.record("publish_denied");
+  log.record("publish_changed", "c".repeat(40));
+  for (let i=1; i<=20; i++) {
+    time(i*601);
+    log.record("login_ok");
+  }
+  const normal = Array.from({length:20}, (_,i) =>
+    ({kind:"login_ok", at:start+(20-i)*601, count:1, alert:false}));
+  const retained = [...normal.slice(0,18),
+    {kind:"publish_changed", at:start+2, count:1, alert:false, source:"c".repeat(12)},
+    {kind:"publish_denied", at:start+2, count:1, alert:true}];
+  assert.deepEqual(log.summary().events, retained);
+  time(86402);
+  const resumed = createSecurityLog(sql);
+  assert.deepEqual(resumed.summary().events, retained);
+  time(86403);
+  assert.deepEqual(resumed.summary().events, normal);
+});
+
+test("recent reminders already visible are not duplicated and a damaged retained row is rejected", t => {
+  const {log, db, start, time} = fixture(t);
+  log.record("publish_failed");
+  for (let i=1; i<=20; i++) {
+    time(i*601);
+    log.record("login_ok");
+  }
+  time(13000);
+  log.record("publish_changed", "d".repeat(40));
+  const events = log.summary().events;
+  assert.equal(events.length, 20);
+  assert.equal(events[0].kind, "publish_changed");
+  assert.equal(events.at(-1).kind, "publish_failed");
+  assert.equal(events.filter(e => e.kind==="login_ok").length, 18);
+  db.exec("UPDATE security_events SET source='private' WHERE kind='publish_failed'");
+  assert.equal(log.summary(), null);
+  db.exec("UPDATE security_events SET source='' WHERE kind='publish_failed'");
+  log.record("login_limited");
+  const fresh = log.summary().events;
+  assert.equal(fresh.length, 20);
+  assert.deepEqual(fresh.slice(0,2).map(e => [e.kind,e.at]),
+    [["login_limited",start+13000],["publish_changed",start+13000]]);
+  assert.equal(fresh.filter(e => e.kind==="login_ok").length, 18);
 });
 
 test("missing storage, failed writes and damaged rows never report a clean log or throw", t => {

@@ -73,7 +73,9 @@ function createSessionPanel({$,account,sessions,signOutAll,localDateTime,describ
       $('securityAudit').hidden=false;
       $('securityReviewed').textContent=!audit?'安全记录暂不可用':
         (Number.isSafeInteger(audit.reviewedAt)&&audit.reviewedAt>0?'上次每日复核 '+localDateTime(audit.reviewedAt):'暂无每日复核时间')+
-        (events.length?' · 近 30 天最新 '+events.length+' 条。短时重复事件合并计数，拒绝请求抽样记录。':' · 近 30 天暂无记录');
+        (events.length?' · 近 30 天显示 '+events.length+' 条。'+
+          (events.length===20?'优先保留近 24 小时最近一次提醒和最近一次版本变更。':'')+
+          '短时重复事件合并计数，拒绝请求抽样记录。':' · 近 30 天暂无记录');
       for(const e of events){
         const source=e.kind==='publish_changed'&&typeof e.source==='string'&&/^[a-f0-9]{12}$/.test(e.source)?' · '+e.source:'';
         row('securityEvents',(e.alert?'提醒 · ':'')+names[e.kind]+(e.count>1?' × '+e.count:'')+source,localDateTime(e.at),null,e.alert);
