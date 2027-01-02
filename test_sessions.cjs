@@ -17,6 +17,77 @@ function reply(rows,extra={},feed='yahoo',received=s.end+1800){
   return {id:t.id,securityId:t.securityId,version:7,received,feed,series:{symbol:'QA',rows,...extra}};
 }
 const decode=(r,stock=t,day=s,daily,ledger)=>model.decode(r,stock,day,7,daily,ledger);
+const ndx={id:'i:NDX',symbol:'NDX',category:'index',first:'2016-12-27',last:s.day,close:15000};
+const indexReply=(rows,received=next.close+60,feed='recent',extra={},index=ndx)=>({
+  id:index.id,securityId:null,version:7,feed,received,series:{symbol:model.indexSymbol(index.id),rows,...extra}
+});
+
+test('every catalog index has a matching minute alias without enabling stock-only data',async()=>{
+  const {validMinuteQuery}=await import('./cloud/intraday.mjs');
+  const {indexSymbol}=await import('./cloud/quote-feed.mjs');
+  const names=vm.runInNewContext(readFileSync('web/names.js','utf8')+'\nwindow.securityNames',{window:{}});
+  const ids=Object.keys(names).filter(id=>id.startsWith('i:'));
+  assert.equal(ids.length,39);
+  for(const id of ids){
+    const item={...ndx,id,symbol:id.slice(2)};
+    assert.equal(model.usable(item),false);
+    assert.equal(model.minuteIndex(item),true);
+    assert.equal(model.indexSymbol(id),indexSymbol(id));
+    assert.ok(validMinuteQuery(id,'recent')&&validMinuteQuery(id,'yahoo')&&!validMinuteQuery(id,'nasdaq'));
+  }
+  for(const bad of [{id:'i:BAD',symbol:'BAD'},{symbol:'SPX'},{category:'other'},{identityIssue:'other'},{securityId:'stock'}])
+    assert.equal(model.minuteIndex({...ndx,...bad}),false);
+});
+
+test('index minutes respect the half-day bell and two dated closes without volume or share actions',()=>{
+  const [,early,full]=model.indexCalendar(dates,ndx);
+  const rows=[[early.open-1,100],[early.open,12500],[early.close-60,14900],[early.close,15000],
+    [early.close+60,17000],[full.open,15500]];
+  const quotes=indexReply(rows,full.open+1,'recent',{previous:9,regular:99999,regularTime:full.open});
+  const bars=[[s.previous,0,0,0,12000,null],[s.day,0,0,0,15000,null]];
+  const out=decode(quotes,ndx,early,bars,{blocked:[[s.day]],events:[]});
+  assert.equal(out.points.pre.length+out.points.post.length,0);
+  assert.deepEqual(Array.from(out.points.regular,p=>p.m),[570,779,780]);
+  assert.equal(out.count,3);
+  assert.equal(out.base.previous,12000);
+  assert.equal(out.summaries.regular.pct,25);
+  assert.equal(out.points.regular.at(-1).official,true);
+  assert.equal(model.regularPrice(ndx,early,out),null);
+  const newer=decode(quotes,ndx,full,bars);
+  assert.equal(newer.base.previous,15000);
+  assert.equal(newer.base.close,null);
+  assert.equal(newer.points.regular.length,1);
+  assert.equal(decode(quotes,ndx,early,[]).base.previous,null);
+  assert.equal(decode(indexReply([]),ndx,early,bars).points.regular.length,0);
+  const held=decode(indexReply([[early.open,12345]]),ndx,early,bars);
+  assert.equal(held.points.regular.at(-1).value,15000);
+  const fixing=decode(indexReply([[early.close,14999.82]]),ndx,early,bars);
+  assert.equal(fixing.points.regular.length,1);
+  assert.equal(fixing.points.regular[0].value,15000);
+  assert.equal(fixing.points.regular[0].bellPrint,14999.82);
+  assert.ok(fixing.points.regular[0].official);
+  for(const bad of [{id:'i:SPX'},{version:6},{securityId:'stock'},{feed:'nasdaq'},{series:{symbol:'QQQ',rows}}])
+    assert.throws(()=>decode({...quotes,...bad},ndx,early,bars));
+});
+
+test('VIX uses Eastern timestamps through its last quarter-hour and correlation levels may cross zero',()=>{
+  const vix={...ndx,id:'i:VIX',symbol:'VIX',last:s.day,close:16};
+  const [,early,full]=model.indexCalendar(dates,vix);
+  assert.equal(early.close,s.close+900);
+  assert.equal(full.open,next.midnight+195*60);
+  assert.equal(full.close,next.close+900);
+  const rows=[[full.open-60,12],[full.open,15],[next.close,17],[full.close-60,18],[full.close+1,19]];
+  const out=decode(indexReply(rows,full.close+1,'recent',{},vix),vix,full);
+  assert.deepEqual(Array.from(out.points.regular,p=>p.m),[195,960,974]);
+  assert.equal(out.summaries.regular.pct,12.5);
+  const cor={...ndx,id:'i:COR9M',symbol:'COR9M',close:-10};
+  const r=decode(indexReply([[next.open,-8],[next.open+60,0]],next.open+80,'yahoo',{},cor),cor,next);
+  assert.equal(r.summaries.regular.pct,100);
+  assert.equal(r.points.regular.length,2);
+  const [summer]=model.indexCalendar(model.calendar([hours('2027-03-15','13:30','20:00')]),vix);
+  assert.equal(summer.open,seconds('2027-03-15T07:15'));
+  assert.equal(summer.close,seconds('2027-03-15T20:15'));
+});
 
 test('an isolated close only corroborates a dated next-session quote and never supplies archived minutes',()=>{
   const last='2026-12-16',isolatedClose={day:s.day,close:5.04,source:'tencent_close',securityId:t.securityId};
@@ -904,7 +975,7 @@ function minuteView(load,start,live,legacyLoader=false){
   if(legacyLoader)vm.runInContext('marketRead=undefined',ctx);
   const view=ctx.window.createMinuteView({live,load:(url,options)=>load(new URL(url,'https://example.invalid').searchParams,time,options),
     regularQuote(_t,p){if(p)regular.push(p)},
-    redrawList(){},redrawQuote(){},closeMenus(){},chart:{paintSoon(){}}});
+    changeSort(){},redrawList(){},redrawQuote(){},closeMenus(){},chart:{paintSoon(){}}});
   view.reset(dates.map(d=>[d.day,d.open,d.close]),7,'');
   return {el,view,regular,open(stock,rows=[],ledger){view.loading(stock);view.install(stock,rows,ledger);el('minuteTab').onclick()},
     timeout(ms){for(const [fn,delay] of [...timers])if(delay===ms){timers.delete(fn);fn()}},
@@ -913,6 +984,135 @@ function minuteView(load,start,live,legacyLoader=false){
     date(d){el('minuteDate').value=d.day;el('minuteDate').onchange()},
     tick(stamp,hidden=false){time=stamp;document.hidden=hidden;events.visibilitychange()}};
 }
+test('the index tab follows its own day, reuses five-day data and restores stock ranges',async()=>{
+  const calls=[];
+  const ui=minuteView((params,now)=>{
+    const id=params.get('id'),feed=params.get('feed');
+    calls.push([id,feed]);
+    if(id===ndx.id)return indexReply([[s.open,14000],[s.close,15000],[next.open,15750]],now,feed);
+    return feed==='nasdaq'?morning(now,1):morningAlt(now,now-5);
+  },next.close+1900);
+  const rows=[[s.previous,0,0,0,12500,null],[s.day,0,0,0,15000,null]];
+  ui.open(ndx,rows);await settle();
+  assert.equal(ui.el('minuteTab').hidden,false);
+  assert.equal(ui.el('minutePanel').hidden,false);
+  assert.equal(ui.el('minuteRanges').hidden,true);
+  assert.equal(ui.el('pre').hidden,true);
+  assert.equal(ui.el('post').hidden,true);
+  assert.equal(ui.el('regular').hidden,false);
+  assert.match(ui.el('regular').title,/15,750.00 点/);
+  assert.match(ui.el('minuteSession').textContent,/09:30–16:00/);
+  assert.equal(ui.el('regularem').textContent,'+5.00%');
+  assert.match(ui.el('minuteFoot').textContent,/指数点位/);
+  assert.doesNotMatch(ui.el('minuteFoot').title,/复权|盘前|盘后|待核/);
+  ui.date(s);await settle();
+  assert.match(ui.el('minuteSession').textContent,/09:30–13:00/);
+  assert.match(ui.view.header(ndx),/收盘 13:00/);
+  assert.equal(ui.el('regularem').textContent,'+20.00%');
+  ui.range('post');await settle();
+  assert.equal(ui.el('regularem').textContent,'+20.00%');
+  assert.deepEqual(calls,[[ndx.id,'recent']]);
+  assert.equal(ui.regular.length,0);
+  ui.view.leave();assert.equal(ui.el('minutePanel').hidden,true);
+  ui.open(t);await settle();
+  for(const id of ['pre','post','minuteRanges'])assert.equal(ui.el(id).hidden,false);
+  assert.equal(ui.el('minuteSession').hidden,true);
+  assert.ok(calls.some(([id,f])=>id===t.id&&f==='nasdaq'));
+});
+
+test('before the opening bell the index retains the previous session while watchlist stocks use today',async()=>{
+  const calls=[];
+  const ui=minuteView((params,now)=>{
+    const feed=params.get('feed');calls.push(feed);
+    return indexReply([[s.open,12500],[s.close,15000],[next.open,15500]],now,feed);
+  },next.start+60);
+  ui.open(ndx);await settle();
+  assert.equal(ui.el('minuteDate').value,s.day);
+  assert.equal(ui.el('regularb').textContent,'15,000.00');
+  assert.doesNotMatch(ui.el('minuteFoot').textContent,/待核/);
+  assert.equal(ui.el('regularem').textContent,'—');
+  ui.view.list(true);
+  ui.el('watchHours').onclick({target:{closest:()=>({dataset:{watch:'pre'}})}});
+  assert.match(ui.view.watch(ndx).title,/2026-12-28.*不适用/);
+  ui.tick(next.open+15);await settle();
+  assert.equal(ui.el('minuteDate').value,next.day);
+  assert.equal(ui.el('regularb').textContent,'15,500.00');
+  assert.deepEqual(calls,['recent','yahoo']);
+});
+
+test('an empty index day tries the other range, missing and failed feeds stay distinct, refresh keeps good points',async()=>{
+  let state='empty';
+  const ui=minuteView((params,now)=>{
+    const feed=params.get('feed');
+    if(state==='fail')throw Error('unavailable');
+    return indexReply(state==='ok'&&feed==='recent'?[[next.open,16000]]:[],now,feed);
+  },next.open+100);
+  ui.open(ndx);await settle();
+  assert.match(ui.el('minuteHint').textContent,/数据源暂未提供/);
+  state='fail';ui.el('minuteRefresh').onclick();await settle();
+  assert.match(ui.el('minuteHint').textContent,/来源暂不可用/);
+  state='ok';ui.el('minuteRefresh').onclick();await settle();
+  assert.equal(ui.el('minuteHint').hidden,true);
+  assert.equal(ui.el('regularb').textContent,'16,000.00');
+  state='fail';ui.el('minuteRefresh').onclick();await settle();
+  assert.equal(ui.el('regularb').textContent,'16,000.00');
+  assert.match(ui.el('minuteFoot').textContent,/保留上次/);
+});
+
+test('rapid index switches cannot lose a dated comparison or leave the returning chart loading',async()=>{
+  const spx={...ndx,id:'i:SPX',symbol:'SPX'};
+  const closes=[[s.previous,0,0,0,12000,null],[s.day,0,0,0,15000,null]];
+  for(const returnFirst of [false,true]){
+    const pending=Promise.withResolvers();
+    const ui=minuteView((params,now)=>params.get('id')===ndx.id?pending.promise:
+      indexReply([[s.open,7200]],now,params.get('feed'),{},spx),s.close+1900);
+    ui.open(ndx,closes);
+    ui.open(spx,[[s.day,0,0,0,7300,null]]);await settle();
+    assert.equal(ui.el('regularb').textContent,'7,300.00');
+    if(returnFirst)ui.open(ndx,closes);
+    pending.resolve(indexReply([[s.open,13000],[s.close,15000]],s.close+1900));
+    await settle();
+    if(!returnFirst){
+      assert.equal(ui.el('regularb').textContent,'7,300.00');
+      ui.open(ndx,closes);await settle();
+    }
+    assert.equal(ui.el('regularem').textContent,'+25.00%');
+    assert.equal(ui.el('minuteHint').hidden,true);
+  }
+});
+
+test('a missing RVX chart exposes only a manual Cboe link and never borrows another level',async()=>{
+  const rvx={...ndx,id:'i:RVX',symbol:'RVX',close:19.57};
+  const calls=[];
+  const ui=minuteView((params,now)=>{
+    calls.push(params.get('id'));
+    return indexReply([],now,params.get('feed'),{},rvx);
+  },s.close+1900);
+  ui.open(rvx,[[s.day,0,0,0,19.57,null]]);await settle();
+  assert.deepEqual(calls,['i:RVX','i:RVX']);
+  assert.equal(ui.el('a').href,'https://www.cboe.com/us/indices/dashboard/RVX/');
+  assert.equal(ui.el('a').rel,'noopener noreferrer');
+  assert.match(ui.el('minuteHint').textContent,/暂未提供/);
+  assert.equal(ui.el('regularb').textContent,'—');
+  assert.doesNotMatch(ui.view.header(rvx),/19\.57/);
+});
+
+test('the latest index quote updates the strip only on the matching day and never reaches stock valuation',async()=>{
+  const live={quote:()=>({day:next.day,ts:next.open+80,price:15150,ref:15000,pct:1,
+    label:'实时',title:'推送',stamp:'09:31:20'})};
+  const ui=minuteView((params,now)=>indexReply([[s.open,14500],[next.open,15050]],now,params.get('feed')),
+    next.open+90,live);
+  ui.el('sessionStrip').querySelector=()=>ui.el('regular');
+  ui.open(ndx,[[s.day,0,0,0,15000,null]]);await settle();
+  assert.equal(ui.el('regularb').textContent,'15,150.00');
+  assert.equal(ui.el('regular').dataset.feed,'实时');
+  assert.equal(ui.regular.length,0);
+  ui.date(s);await settle();
+  assert.equal(ui.el('regularb').textContent,'15,000.00');
+  assert.equal(ui.el('regular').dataset.feed,undefined);
+  assert.equal(ui.regular.length,0);
+});
+
 test('a page still running the previous loader can use the new minute view',async()=>{
   const ui=minuteView((params,now)=>morning(now,1),next.open+65,null,true);
   ui.open(t);await settle();

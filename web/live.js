@@ -5,10 +5,7 @@ window.liveQuotes=(()=>{
   const positive=x=>Number.isFinite(x)&&x>0&&x<1e10;
   // Keep the public capability check aligned with cloud/live.mjs. One
   // unsupported index would invalidate the entire live request.
-  const liveIndices=new Set(('SPX DJI DJTA DJUA IXIC NBI NDX SOX RUA RUI RUT MID SP600 XSP '+
-    'VIX VIX1D VIX9D VIX3M VIX6M VIX1Y VXN RVX VXD VXAPL VXIBM VXGS VXGOG VXAZN VXSMH '+
-    'SPOTVOL COR1M COR3M COR6M COR1Y COR10D COR30D COR70D COR90D').split(' ').map(k=>'i:'+k));
-  const supported=t=>!!t&&(model.usable(t)||(t.category==='index'&&liveIndices.has(t.id)));
+  const supported=t=>!!t&&(model.usable(t)||(t.category==='index'&&t.id!=='i:COR9M'&&!!model.indexSymbol?.(t.id)));
   const clock=(s,ts)=>model.clock(Math.floor((ts-s.midnight)/60))+':'+String(ts%60).padStart(2,'0');
   function decimal(n){
     for(let places=2;places<=6;places++){

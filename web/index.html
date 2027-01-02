@@ -271,6 +271,7 @@
         <div id="ranges" role="group" aria-label="显示范围"><button data-months="1">1个月</button><button data-months="3">3个月</button><button data-months="6" class="on">6个月</button><button data-months="12">1年</button><button data-months="36">3年</button><button data-months="60">5年</button><button data-months="120">10年</button></div>
         <label id="shortRange"><select id="rangeChoice" aria-label="显示范围"><option value="" disabled>自定义</option></select><i data-icon="down"></i></label>
         <div id="minuteTools" hidden>
+          <span id="minuteSession" hidden></span>
           <div role="group" aria-label="分时显示范围" id="minuteRanges">
             <button data-phase="all">全天</button><button data-phase="pre">盘前</button>
             <button data-phase="regular">盘中</button><button data-phase="post">盘后</button>
@@ -300,7 +301,7 @@
           <button class="icon" id="expand" data-icon="expand" aria-label="放大图表" title="放大图表"></button>
         </div>
       </div>
-      <section id="minutePanel" aria-label="股票分钟走势" hidden>
+      <section id="minutePanel" aria-label="分时走势" hidden>
         <div id="minuteReadout"></div>
         <canvas id="minutePlot" tabindex="0" aria-label="美东分时走势。左右方向键逐点查看，Home 和 End 跳转首尾。"></canvas>
         <div id="minuteHint" role="status" hidden></div>

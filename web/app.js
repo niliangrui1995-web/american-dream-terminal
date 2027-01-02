@@ -632,7 +632,7 @@ function drawQuote(t){
   }
   if(detail){
     $('quote').innerHTML=identity+detail;
-    $('quote').title='分时原始报价 · 美东时间 · 美元 · 可能延迟';
+    $('quote').title='分时原始报价 · 美东时间 · '+(isIndex(t)?'指数点位':'美元')+' · 可能延迟';
     document.title=t.symbol+' '+label.short+' · 分时 · 美国梦';
     return;
   }

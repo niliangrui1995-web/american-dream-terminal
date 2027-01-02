@@ -5,6 +5,15 @@ window.marketSessions=(()=>{
   const positive=x=>Number.isFinite(x)&&x>0&&x<1e10;
   const usable=t=>!!(t&&t.securityId&&!t.identityIssue&&['equity_candidate','other'].includes(t.category)
     &&/^s:[A-Z][A-Z0-9]{0,8}(?:\.[A-Z])?$/.test(t.id));
+  const indices=new Map(('DJI IXIC NBI NDX SOX RUA RUI RUT MID SP600 XSP '+
+    'VIX VIX1D VIX9D VIX3M VIX6M VIX1Y VXN RVX VXD VXAPL VXIBM VXGS VXGOG VXAZN VXSMH '+
+    'SPOTVOL COR1M COR3M COR6M COR9M COR1Y COR10D COR30D COR70D COR90D').split(' ').map(k=>['i:'+k,'^'+k]));
+  indices.set('i:SPX','^GSPC');
+  indices.set('i:DJTA','^DJT');
+  indices.set('i:DJUA','^DJU');
+  const indexSymbol=id=>indices.get(id);
+  const minuteIndex=t=>t?.category==='index'&&t.securityId==null&&!t.identityIssue&&
+    t.id==='i:'+t.symbol&&indices.has(t.id);
   const phases=['pre','regular','post'];
   const labels={pre:'盘前',regular:'盘中',post:'盘后'};
   const clock=minute=>String(Math.floor(minute/60)).padStart(2,'0')+':'+String(minute%60).padStart(2,'0');
@@ -27,6 +36,16 @@ window.marketSessions=(()=>{
     const session=dates.findLast(x=>x.start<=now);
     // Old or missing calendar snapshots must not guess the current exchange day.
     return session&&now-session.end<7*86400?session:null;
+  }
+  // Index charts show the index's own publication window. Keep the stock
+  // calendar untouched for watchlist sessions and streaming subscriptions.
+  function indexCalendar(dates,t){
+    const vix=t.id==='i:VIX';
+    return dates.map(d=>{
+      const open=vix?d.midnight+195*60:d.open,close=d.close+(vix?900:0);
+      return {...d,open,close,start:open,end:close,
+        spans:{regular:[(open-d.midnight)/60,(close-d.midnight)/60]}};
+    });
   }
   function activity(session,now){
     if(!session||now<session.start||now>=session.end)return null;
@@ -194,7 +213,7 @@ window.marketSessions=(()=>{
     return summaries;
   }
   function checkCached(data,ledger){
-    if(!(data?.base.previous||data?.base.conflict)||!sameLedger(data,data.version,ledger)||!actionGap(data.s,ledger))return data;
+    if(indices.has(data?.id)||!(data?.base.previous||data?.base.conflict)||!sameLedger(data,data.version,ledger)||!actionGap(data.s,ledger))return data;
     const base={close:data.base.close,previous:null,conflict:false,confirmedPrevious:false};
     // Isolated dots mean "returned to yesterday's close". That attribution
     // disappears with the comparison, while every observed print stays.
@@ -218,42 +237,55 @@ window.marketSessions=(()=>{
     markReturns(points.pre,base.previous);
     return {...primary,points,base,summaries:summarize(points,base),verifiedAlternate:true};
   }
+  // Index bars have no traded volume or share ledger. Use only dated levels:
+  // a five-day quote's previousClose can belong to a different session.
+  function indexBases(t,s,received,daily,valid){
+    const level=day=>daily.get(day)??(day&&t.last===day&&valid(t.close)?t.close:null);
+    const previous=level(s.previous),close=received>=s.close?level(s.day):null;
+    return {close,previous,conflict:false,confirmedPrevious:previous!=null};
+  }
   function decode(reply,t,s,version,dayRows,ledger){
-    if(!usable(t)||reply.id!==t.id||reply.securityId!==t.securityId||reply.version!==version)
+    const index=minuteIndex(t);
+    if(!(index||usable(t))||reply.id!==t.id||reply.securityId!==(index?null:t.securityId)||reply.version!==version)
       throw Error('分时与证券身份或行情批次不一致');
     const {feed,series,received}=reply,nasdaq=feed==='nasdaq';
+    const symbol=index?indexSymbol(t.id):nasdaq?t.symbol:t.symbol.replace('.','-');
     if(!['nasdaq','yahoo','recent'].includes(feed)||!Number.isSafeInteger(received)||received<s.start||
-        !series||series.symbol!==(nasdaq?t.symbol:t.symbol.replace('.','-'))||
+        !series||series.symbol!==symbol||index&&nasdaq||
         !Array.isArray(series.rows)||series.rows.length>(nasdaq?1600:8000))
       throw Error('分时格式或日期异常');
     if(s.day<t.first||s.day<(t.issueStart||''))throw Error('早于当前证券的有效日期');
     const raw=new Map(),seen=new Map();
+    const valid=index&&t.id.startsWith('i:COR')?v=>Number.isFinite(v)&&Math.abs(v)<1e10:positive;
     for(const row of series.rows){
       if(!Array.isArray(row)||row.length!==(nasdaq?3:2))throw Error('分时格式异常');
       const value=row.at(-1);
-      if(!positive(value))continue;
+      if(!valid(value))continue;
       let ts=row[0];
       if(nasdaq){
         const stamp=nasdaqStamp(ts,row[1]);
         if(!stamp||stamp[0]!==s.wall)continue;
         ts=s.midnight+stamp[1];
       }
-      // Omit the ambiguous auction stamp, never count it as the first post-market trade.
-      if(!Number.isSafeInteger(ts)||ts>received||ts<s.start||ts>=s.end||ts===s.close)continue;
+      // The bell is an index observation. For stocks it is ambiguous and
+      // must not be counted as a post-market trade.
+      if(!Number.isSafeInteger(ts)||ts>received)continue;
+      if(index?ts<s.open||ts>s.close:ts<s.start||ts>=s.end||ts===s.close)continue;
       const m=Math.floor((ts-s.midnight)/60);
       if(seen.has(ts)&&seen.get(ts)!==value)throw Error('同一时刻出现两种价格');
       seen.set(ts,value);
       const existing=raw.get(m);
-      if(!existing||existing.ts<ts)raw.set(m,{ts,m,value:cleanPrice(value)});
+      if(!existing||existing.ts<ts)raw.set(m,{ts,m,value:cleanPrice(value)??value});
     }
     const daily=new Map();
     if(dayRows)for(const row of dayRows){
-      if((row[0]===s.day||row[0]===s.previous)&&row[5]>0&&positive(row[4]))daily.set(row[0],row[4]);
+      if((row[0]===s.day||row[0]===s.previous)&&(index||row[5]>0)&&valid(row[4]))daily.set(row[0],row[4]);
     }
-    const base=bases(t,s,series,feed,received,daily,sameLedger(t,version,ledger)?ledger:null);
+    const base=index?indexBases(t,s,received,daily,valid):
+      bases(t,s,series,feed,received,daily,sameLedger(t,version,ledger)?ledger:null);
     const points={pre:[],regular:[],post:[]};
     for(const p of [...raw.values()].sort((a,b)=>a.ts-b.ts)){
-      const phase=activity(s,p.ts);
+      const phase=index?'regular':activity(s,p.ts);
       if(phase)points[phase].push({...p,phase});
     }
     if(nasdaq){
@@ -261,9 +293,19 @@ window.marketSessions=(()=>{
       markReturns(points.post,base.previous);
     }
     const count=raw.size;
-    if(count && base.close && points.regular.length)points.regular.push({
-      ts:s.close,m:s.spans.regular[1],value:base.close,phase:'regular',official:true
-    });
+    const last=points.regular.at(-1);
+    if(last&&base.close!=null){
+      if(last.ts!==s.close)points.regular.push({
+        ts:s.close,m:s.spans.regular[1],value:base.close,phase:'regular',official:true
+      });
+      else {
+        // A vendor's final sampled level can differ from the published
+        // fixing. Keep the sample for the tooltip and draw one dated close.
+        if(last.value!==base.close&&Math.fround(base.close)!==last.value&&!agree(last.value,base.close))
+          last.bellPrint=last.value;
+        last.value=base.close;last.official=true;
+      }
+    }
     return {id:t.id,securityId:t.securityId,version,s,points,summaries:summarize(points,base),
       count,feed,received,base,source:nasdaq?'Nasdaq':'Yahoo Finance'};
   }
@@ -271,7 +313,7 @@ window.marketSessions=(()=>{
   // previous close is on the same basis as the last published daily quote.
   function regularPrice(t,s,data){
     const p=data?.summaries.regular?.last;
-    if(!p||t.isolatedClose||p.phase!=='regular'||s.day<=t.quoteDay||s.previous!==t.quoteDay||held(t,s.previous,s.day)||
+    if(!p||minuteIndex(t)||t.isolatedClose||p.phase!=='regular'||s.day<=t.quoteDay||s.previous!==t.quoteDay||held(t,s.previous,s.day)||
       data.s!==s||!data.base.confirmedPrevious||data.base.conflict||!positive(data.base.previous)||!positive(t.close)||
       !agree(data.base.previous,t.close)||!positive(p.value)||!Number.isSafeInteger(p.ts)||
       p.ts<s.open||p.ts>s.close||p.ts===s.close&&!p.official)return null;
@@ -288,5 +330,5 @@ window.marketSessions=(()=>{
     }
     return lo===points.length||lo>0&&minute-points[lo-1].m<points[lo].m-minute?lo-1:lo;
   }
-  return {usable,calendar,latest,activity,previewDay,isolatedPrice,decode,checkCached,confirmPreMarket,regularPrice,nearest,phases,labels,clock,agree};
+  return {usable,minuteIndex,indexSymbol,calendar,indexCalendar,latest,activity,previewDay,isolatedPrice,decode,checkCached,confirmPreMarket,regularPrice,nearest,phases,labels,clock,agree};
 })();

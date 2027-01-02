@@ -76,6 +76,7 @@ html[data-theme="light"]{--stream:#126997}
 #minuteTab[aria-pressed=true]{background:var(--cycle);color:var(--cycle-ink)}
 #minuteTools,#minuteRanges,#minuteTools label{display:flex;align-items:center;gap:3px}
 #minuteTools{flex:1;justify-content:space-between;gap:12px}
+#minuteSession{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 #minuteTools label{position:relative}
 #minuteDate{appearance:none;border:0;background:none;cursor:pointer;font-size:13px;line-height:28px;color:var(--label);padding:0 22px 0 6px;border-radius:4px}
 #minuteDate:hover{color:var(--emphasis);background:var(--raise)}
@@ -98,6 +99,7 @@ html[data-theme="light"]{--stream:#126997}
 #minuteHint{position:absolute;inset:0;display:grid;place-items:center;align-content:center;gap:15px;color:var(--label);font-size:14px;padding:18px;text-align:center;line-height:1.7}
 #minuteHint button{color:var(--accent);padding:5px 14px;border:1px solid var(--edge);border-radius:5px}
 #minuteHint button:hover{background:var(--raise)}
+#minuteHint a{color:var(--accent);text-underline-offset:3px}
 #quote .timeValue small{color:var(--muted);font-weight:400;font-size:12px;line-height:1.4;display:block}
 #quote .timeValue span{display:flex;flex-direction:column;gap:1px}
 @container band (max-width:1060px){
@@ -107,6 +109,7 @@ html[data-theme="light"]{--stream:#126997}
 @container band (max-width:905px){#minuteRefresh span{display:none}}
 @container band (max-width:840px){
  #sessionStrip time{display:none}
+ .index-session #sessionStrip time{display:inline}
 }
 @container band (max-width:690px){
  #sessionStrip .sessionQuote svg{display:none}
@@ -119,6 +122,7 @@ html[data-theme="light"]{--stream:#126997}
  #sessionStrip .sessionQuote span{font-size:11px}
  #sessionStrip .sessionQuote em{grid-column:1/-1;text-align:center}
  #sessionStrip #minuteRefresh{min-width:23px;padding:0}
+ .index-session #sessionStrip #sessionDay,.index-session #sessionStrip .sessionQuote{display:flex}
 }
 @container chart-tools (max-width:980px){
  #minuteTab:not([hidden])~#ranges{display:none}
@@ -130,7 +134,7 @@ html[data-theme="light"]{--stream:#126997}
  #minuteTools{gap:4px}
 }
 @container chart-tools (max-width:640px){
- #minuteTools #minuteRanges{display:none}
+ #minuteTools #minuteRanges,#minuteSession{display:none}
  #minuteTab{font-size:12px}
  #minuteTools{justify-content:flex-end}
 }
@@ -145,6 +149,10 @@ html[data-theme="light"]{--stream:#126997}
  #sessionStrip{height:46px;gap:3px}
  #minuteTab{margin-right:0}
  .minute-mode #minuteTools #minuteRanges{display:flex}
+ .minute-mode #minuteSession{display:inline}
+ .index-session #sessionStrip{height:36px}
+ .index-session.minute-mode .actions{width:auto}
+ .index-session.minute-mode .toolbar>.sep{display:none}
  .minute-mode #minuteTools{order:4;flex-basis:100%;justify-content:space-between}
  #minuteTools #minuteRanges button,#minuteDate{font-size:12px}
  .minute-mode #chartFoot{display:flex}
