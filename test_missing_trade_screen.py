@@ -146,6 +146,7 @@ class MissingTradeScreen(unittest.TestCase):
         self.screen.evidence(day)
         self.publish_dates([self.gap])
         self.screen.case.save_caps(day)
+        f.assume_cap_eligibility()
         path = self.screen.root / "closing_quotes" / (day + ".json")
         record = dict(self.print, asof=day, time=day+" 16:00:01")
         save_json(path, {"ZZXC": record})

@@ -5,7 +5,7 @@ from hashlib import sha256
 import json
 
 from screen_data import read_json
-from screen_inputs import MIN_MARKET_CAP_USD
+from screen_pool import MIN_LISTING_YEARS, MIN_MARKET_CAP_USD
 from tdx_engine import RuleError, compile_rules
 
 DEMO = "强度:=EXTDATA_USER(3,0)/10; 趋势:=C>MA(C,30); 趋势 AND 强度>=90;"
@@ -58,12 +58,13 @@ def select(rules, layout):
 
 
 def describe(rules, mode, meta, labels, minimum):
-    spec = [mode, [(r.name, r.tree) for r in rules], meta["history"], meta["requireAll"], minimum]
+    spec = [mode, [(r.name, r.tree) for r in rules], meta["history"], meta["requireAll"],
+            "pool-before-ranking", minimum, MIN_LISTING_YEARS]
     if meta["requireAll"]:
         spec.append("complete-windows-v2")
     identifier = sha256(json.dumps(spec, ensure_ascii=False, allow_nan=False).encode()).hexdigest()[:16]
     return dict(meta, strategyId=identifier, drawdownMode=mode, completeWindows=meta["requireAll"],
-                minMarketCap=minimum, excludeUSDepositary=True,
+                minMarketCap=minimum, minListingYears=MIN_LISTING_YEARS, capUniverse=True, excludeUSDepositary=True,
                 rules=[dict(name=r.name, expr=r.source, label=labels.get(r.name, "")) for r in rules])
 
 

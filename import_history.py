@@ -13,6 +13,7 @@ import re
 from types import SimpleNamespace
 
 from daily_store import DB, ROOT, writer_lock
+import screen_pool
 from market_sessions import sessions
 import point_in_time as history
 from screen_data import stocks
@@ -20,7 +21,7 @@ import security_master as ids
 from universe import security_class
 
 HEADINGS = ["security_id", "symbol", "name", "close", "volume",
-            "close_50", "close_120", "close_250"]
+            "close_50", "close_120", "close_250", "market_cap_usd", "first_trade_et"]
 
 
 def number(field, *, integer=False, allow_zero=False):
@@ -75,6 +76,7 @@ def load(root, source, manifest, *, dbfile=DB):
         expected = stocks(SimpleNamespace(items=listed, issues=same_day, directory_day=key), root)
     observed = {}
     samples = {n:{} for n in history.PERIODS}
+    endpoints = dict.fromkeys(history.PERIODS, 0)
     pool, quotes, result = {}, {}, []
     for nr, row in enumerate(records, 2):
         sym, sid, name = row["symbol"], row["security_id"], row["name"]
@@ -92,24 +94,35 @@ def load(root, source, manifest, *, dbfile=DB):
         elif not re.fullmatch(r"EXT-[A-Za-z0-9._-]{2,80}", sid):
             raise ValueError("未关联的历史证券须使用独立外部标识 EXT-…")
         observed[sid] = sym
+        amount = number(row["market_cap_usd"], integer=True, allow_zero=True)
+        if amount and amount > screen_pool.MAX_USD:
+            raise ValueError(f"{sym} 历史市值超出美元金额范围")
+        first = row["first_trade_et"]
+        if first and (date.fromisoformat(first).isoformat() != first or first > key or (issue and first < issue.start)):
+            raise ValueError(f"{sym} 的上市起始日期不符合证券档案")
+        included = screen_pool.meets_cap(amount) and screen_pool.seasoned(first, key)
         c, v = number(row["close"]), number(row["volume"],integer=True,allow_zero=True)
         if bool(c) != bool(v):
             raise ValueError(f"{sym} 收盘价或成交量异常")
         for n in history.PERIODS:
             base = number(row[f"close_{n}"])
             if base:
-                if issue and spec["dates"][str(n)] < issue.start:
+                if spec["dates"][str(n)] < max(first, issue.start if issue else ""):
                     raise ValueError(f"{sym} 的 {n} 日比较价格早于本次证券生效日")
                 if not c:
                     raise ValueError("无当日成交却有跨期比较值")
-                samples[n][sym] = c/base
-        pool[sym] = dict(id=ticker, symbol=sym, securityId=sid, name=name,
+                endpoints[n] += 1
+                if included:
+                    samples[n][sym] = c/base
+        pool[sym] = dict(id=ticker, symbol=sym, securityId=sid, name=name, first=first,
                          category=ids.trading_category(issue) if issue else security_class(sym, name, "N"))
+        if not included:
+            continue
         quotes[sym] = dict(asof=key,securityId=sid,time=spec["available_at"],
                            source=spec["source_url"])
-        result.append(dict(symbol=sym, securityId=sid, last=key, volume=v or 0, close=float(c) if c else None,
-                           status="observed", issues=[]))
-    if (not result or len(result) != spec["count"] or not all(len(x) > 1 for x in samples.values())):
+        result.append(dict(symbol=sym, securityId=sid, first=first, last=key, volume=v or 0, close=float(c) if c else None,
+                           marketCap=amount, status="observed", issues=[]))
+    if not result or len(pool) != spec["count"] or min(endpoints.values()) < 2:
         raise ValueError("历史截面条数不符或比较样本不足")
     qualified = stocks(SimpleNamespace(items=pool, issues=same_day, directory_day=key), root)
     if pool.keys() != qualified.keys():
@@ -117,20 +130,25 @@ def load(root, source, manifest, *, dbfile=DB):
         raise ValueError(f"{rejected} 不符合历史普通股票池要求")
     history.ensure_current(root)
     if same_day:
-        prior = history.replay(root, key, known_at=int(datetime.now(timezone.utc).timestamp()))
-        if prior and prior["membershipVerified"] and observed != {r["sid"]:r["symbol"] for r in prior["rows"]}:
-            raise ValueError("导入股票池与同日已验证股票池不一致")
         if pool.keys() != expected.keys():
             raise ValueError("导入清单与当日交易所已确认普通股票池不一致")
+        prior = history.replay(root, key, known_at=int(datetime.now(timezone.utc).timestamp()),
+                               minimum=screen_pool.MIN_MARKET_CAP_USD)
+        if prior and prior["membershipVerified"] and (
+                {r["securityId"]: r["symbol"] for r in result} != {r["sid"]: r["symbol"] for r in prior["rows"]}):
+            raise ValueError("导入股票池与同日已验证股票池不一致")
+    pool = {r["symbol"]: pool[r["symbol"]] for r in result}
     scores = {n:ranks(values) for n,values in samples.items()}
     for r in result:
         for n in history.PERIODS:
             r["rps"+str(n)]=scores[n].get(r["symbol"])
-    signature = hashlib.sha256(json.dumps(spec, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    policy = dict(capUniverse=True, minMarketCap=screen_pool.MIN_MARKET_CAP_USD,
+                  minListingYears=screen_pool.MIN_LISTING_YEARS)
+    signature = hashlib.sha256(json.dumps([spec, policy], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     basis = "directory" if same_day else "external"
     # The archive has one-second resolution, so never round a later observation down.
     payload = dict(day=key,generated=math.ceil(stamp.timestamp()),eventsThrough=key,
-                   signature=f"import:{basis}:"+signature,rows=result)
+                   signature=f"import:{basis}:"+signature,rows=result,meta=policy)
     return history.publish(root, SimpleNamespace(directory_day=key if same_day else ""), pool, quotes, payload)
 
 

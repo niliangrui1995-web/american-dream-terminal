@@ -28,7 +28,7 @@ class HistoricalIssueTests(unittest.TestCase):
         with source.open("w",encoding="utf-8",newline="") as stream:
             sink=csv.writer(stream);sink.writerow(archive.HEADINGS)
             for i,(k,old) in enumerate(originals.items()):
-                sink.writerow([old.sid,k[2:],old.name,100+i*2,500,90,80,75])
+                sink.writerow([old.sid,k[2:],old.name,100+i*2,500,90,80,75,5_000_000_000,"2023-06-01"])
         start=(date.fromisoformat(self.day)-timedelta(days=440)).isoformat()
         days=[d for d,_ in sessions(start,2025) if d<=self.day]
         spec.write_text(json.dumps(dict(sha256=hashlib.sha256(source.read_bytes()).hexdigest(),

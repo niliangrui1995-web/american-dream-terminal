@@ -626,7 +626,7 @@ def reconcile(plan, client, *, raw_only=False):
         return
     book = owner.identities
     missing = {key for key in plan.missing if key.startswith("s:") and key in book
-               and not owner.blocked(key, day)}
+               and not owner.blocked(key, day) and market_cap.needs_repair(owner, key)}
     targets = {key for key in missing
                if all(plan.checked.get((key, source), ("",))[0] == "absent" for source in ("quote", "daily"))}
     carried = targets & plan.prior_only

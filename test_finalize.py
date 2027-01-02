@@ -93,7 +93,7 @@ class FinalizationTests(unittest.TestCase):
             result = screen.run_service()
             self.assertTrue(result["preliminary"])
             self.assertEqual(result["waitingFor"], ["等待当日市值核验"])
-            self.assertEqual(result["rows"][2]["status"], "review")
+            self.assertEqual((result["total"], result["rows"]), (0, []))
             self.assertEqual(export.read_bytes(), b"previous")
             self.assertFalse((screen.root / "point_in_time.sqlite3").exists())
             screen.case.save_caps(screen.day)

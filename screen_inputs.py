@@ -17,6 +17,7 @@ from close_review import retained_print
 import daily_store as store
 import late_print
 import market_cap
+from screen_pool import MIN_LISTING_YEARS, MIN_MARKET_CAP_USD
 from market_sessions import sessions
 import point_in_time as history
 from price_basis import held_days
@@ -27,8 +28,7 @@ import volume_review
 
 INPUT = store.ROOT / "data" / "美股日线.parquet"
 PERIODS = {1: 120, 2: 250, 3: 50}
-SCHEMA = 9
-MIN_MARKET_CAP_USD = 10_000_000_000
+SCHEMA = 11
 FIELDS = {"o": 1, "h": 2, "l": 4, "c": 8, "v": 16}
 RANK_FIELDS = {n: 1 << (4+channel) for channel, n in PERIODS.items()}
 ENDPOINT = FIELDS["c"] | FIELDS["v"]
@@ -364,7 +364,7 @@ def screen_identity(snapshot, root=HOME, source=INPUT):
     if base_day and base_day != day:
         files.append(market_cap.cache_path(snapshot, base_day))
     files += [Path(__file__).with_name(n + ".py") for n in (
-        "screener", "screen_inputs", "daily_store", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
+        "screener", "screen_inputs", "screen_pool", "daily_store", "tdx_engine", "listing_history", "corporate_actions", "screen_data", "market_cap",
         "tencent_caps", "daily_sources", "market_symbols", "event_source",
         "security_master", "listing_continuity", "price_basis", "point_in_time", "close_review", "volume_review", "closing_proof",
         "late_print", "market_late", "verify_screen", "universe",
@@ -376,9 +376,9 @@ def screen_identity(snapshot, root=HOME, source=INPUT):
     data = [(f.name, store.file_hash(f) if f.suffix in (".parquet", ".py")
              else hashlib.sha256(f.read_bytes()).hexdigest())
             for f in files if f.is_file()]
-    key = (SCHEMA, MIN_MARKET_CAP_USD, day, snapshot.version, getattr(snapshot, "issue_stamp", 0),
+    key = (SCHEMA, MIN_MARKET_CAP_USD, MIN_LISTING_YEARS, day, snapshot.version, getattr(snapshot, "issue_stamp", 0),
            getattr(snapshot, "directory_day", ""), getattr(snapshot, "volume_revision", 0),
-         history.signature(root, day), close_review.inputs(close_review.current(snapshot, day)),
+         history.signature(root, day, minimum=MIN_MARKET_CAP_USD), close_review.inputs(close_review.current(snapshot, day)),
          _evidence_signature(snapshot, root, day), data)
     if getattr(snapshot, "prior_revision", ""):
         key += (snapshot.prior_revision,)
@@ -394,6 +394,10 @@ def fingerprint(snapshot, root=HOME, source=INPUT):
 
 def market_rows(snapshot, pool, source=INPUT):
     """Read one consistent snapshot, excluding pre-listing bars and future SQLite rows."""
+    if not pool:
+        # A missing cap batch is a pending screen, never a full-market fallback.
+        return {k: np.empty(0, np.int32 if k in ("slot", "d") else float)
+                for k in ("slot", "d", *FIELDS)}
     lookup = pd.DataFrame(dict(symbol=list(pool), slot=np.arange(len(pool), dtype=np.int32),
                                start_et=[v["first"] for v in pool.values()]))
     extra = []
@@ -450,6 +454,8 @@ def validate_rows(x, count):
 
 
 def calendar_index(dates, day):
+    if not len(dates):
+        return np.array([day], dtype=object), np.empty(0, np.int32)
     lo = str(np.datetime64(int(dates.min()), "D"))
     days = np.array([d for d, _ in sessions(lo, int(day[:4])) if lo <= d <= day], dtype=object)
     code = days.astype("datetime64[D]").astype(np.int32)

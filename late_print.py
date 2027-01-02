@@ -166,6 +166,7 @@ def _targets(plan, refs):
                | cta_review.WI.keys() | {row.ticker for row in refs})
     codes = Counter(qq_code(k) for k in book.keys() | owner.universe["s"])
     return {k for k in plan.missing - blocked if k in book and not owner.blocked(k, day)
+            and market_cap.needs_repair(owner, k)
             and book[k].category in ("equity_candidate", "other")
             and (code := qq_code(k)) and re.fullmatch(r"[A-Z0-9.-]+", code) and codes[code] == 1
             and plan.checked.get((k, "daily"), ("",))[0] in ("absent", "close_conflict", "mismatch")

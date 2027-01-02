@@ -65,10 +65,10 @@ class LateNasdaqTests(unittest.TestCase):
                 new = self.case.run_case()
                 self.assertFalse(new["preliminary"])
                 self.assertNotEqual(old["signature"], new["signature"])
-                row = new["rows"][2]
-                self.assertIn("Nasdaq 与本地" + fields + "不符", row["issues"])
-                self.assertEqual(row["status"], "review")
-                self.assertTrue(all(row[f"rps{n}"] is None for n in history.PERIODS))
+                self.assertNotIn("ZZXC", {r["symbol"] for r in new["rows"]})
+                proof = screen_data.read_json(close_review.late_path(self.root, self.day))["entries"]["s:ZZXC"]
+                self.assertEqual("c" in proof, "收盘价" in fields)
+                self.assertEqual("v" in proof, "成交量" in fields)
                 self.assertEqual(new["samples"], {"50": 3, "120": 3, "250": 2})
                 self.assertEqual(new["audit"]["ranked"], new["samples"])
                 self.assertEqual(close_review.current(self.snap, self.day), dict(step=4, market="ready"))
@@ -77,6 +77,9 @@ class LateNasdaqTests(unittest.TestCase):
 
     def test_independent_verification_catches_stale_ranking(self):
         self.update(price="$200")
+        self.enterContext(patch.object(market_cap, "screen_data_source",
+                                      return_value=({k: 5_000_000_000 for k in self.snap.items},
+                                                    self.day, "Tencent")))
         with patch.object(market_cap, "screen_closes", return_value={}):
             stale = self.case.run_case()
         with self.assertRaisesRegex(ValueError, "排名不一致|行情核验条件"):
@@ -87,7 +90,10 @@ class LateNasdaqTests(unittest.TestCase):
                        dict(day=self.case.days[-2]), dict(captured=self.day+"T10:00:00-05:00")):
             with self.subTest(change=change):
                 self.update(price="$200", **change)
-                self.assertEqual(self.case.run_case()["samples"]["250"], 3)
+                report = self.case.run_case()
+                self.assertEqual(report["samples"]["250"], 2 if "name" in change else 0)
+                self.assertNotIn("ZZXC", {r["symbol"] for r in report["rows"]})
+                self.assertFalse(close_review.late_path(self.root, self.day).exists())
 
     def test_fresh_positive_ipo_print_vetoes_outdated_empty_receipt(self):
         key = "s:IPO"
@@ -96,11 +102,10 @@ class LateNasdaqTests(unittest.TestCase):
         with store.connect(self.snap.dbfile, write=True) as db, db:
             db.execute("INSERT INTO checked VALUES(?,?,'quote','empty',1)", (self.day, key))
         self.update(ipo=True)
-        preview = self.case.run_case()
-        self.assertTrue(preview["preliminary"])
-        self.assertIn("1 只股票待补日线", preview["waitingFor"])
-        self.assertFalse((self.root / "selected.csv").exists())
-        self.assertFalse(history.path(self.root).exists())
+        qualified = self.case.run_case()
+        self.assertFalse(qualified["preliminary"])
+        self.assertNotIn("IPO", {r["symbol"] for r in qualified["rows"]})
+        self.assertTrue(history.archived(self.root, qualified))
         with self.assertRaisesRegex(ValueError, "暂停发布"):
             history.check_membership(self.snap, self.day, screen_data.stocks(self.snap, self.root), pending=["IPO"])
 
@@ -141,10 +146,12 @@ class LateNasdaqTests(unittest.TestCase):
             db.execute("INSERT INTO checked VALUES(?,?,'quote','empty',1)", (self.day, key))
             db.execute("INSERT INTO checked VALUES(?,?,'quote_sid','retired',1)", (self.day, key))
         preview = self.case.run_case()
-        self.assertTrue(preview["preliminary"])
+        self.assertFalse(preview["preliminary"])
+        self.assertEqual(history.membership_gaps(self.snap, self.day, {}, pending=["IPO"]), ["IPO"])
         with store.connect(self.snap.dbfile, write=True) as db, db:
             db.execute("UPDATE checked SET result='new' WHERE source='quote_sid'")
         self.assertNotEqual(preview["signature"], screen_inputs.fingerprint(self.snap, self.root, self.case.src))
+        self.assertEqual(history.membership_gaps(self.snap, self.day, {}, pending=["IPO"]), [])
         self.assertFalse(self.case.run_case()["preliminary"])
 
     def test_persisted_market_conflict_retained_when_nasdaq_matches(self):
@@ -177,7 +184,10 @@ class LateRolloverTests(unittest.TestCase):
 
     def row(self, text="REF(C,1)>180;"):
         self.f.formula(text)
-        return self.f.result()["rows"][2]
+        report = self.f.case.run_case()
+        self.assertFalse(report["preliminary"])
+        self.assertEqual(report["audit"]["checked"], 3 * report["total"])
+        return next((r for r in report["rows"] if r["symbol"] == "ZZXC"), None)
 
     def review(self, *, primary=0, sid=None, revision=0):
         """Use the real updater, raw cached response and four independently dated bars."""
@@ -203,7 +213,7 @@ class LateRolloverTests(unittest.TestCase):
     def test_late_conflict_survives_rollover_without_changing_the_daily_database(self):
         self.receive(price="$200")
         before = close_review.current(self.f.snap, self.day)
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         self.assertEqual(close_review.current(self.f.snap, self.day), before)
         self.f.advance()
         row = self.row()
@@ -220,18 +230,20 @@ class LateRolloverTests(unittest.TestCase):
 
     def test_same_day_revision_can_clear_an_objection_but_not_a_missing_print(self):
         self.receive(price="$200", volume="5000")
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         self.receive(name="Other Corp")
-        self.assertIn("Nasdaq 与本地收盘价、成交量不符", self.row()["issues"])
+        self.assertIsNone(self.row())
+        self.assertTrue({"c", "v"} <= screen_data.read_json(self.path)["entries"]["s:ZZXC"].keys())
         self.receive(volume="5000", minute=32)
-        self.assertIn("Nasdaq 与本地成交量不符", self.row()["issues"])
+        self.assertIsNone(self.row())
+        self.assertEqual({"c", "v"} & screen_data.read_json(self.path)["entries"]["s:ZZXC"].keys(), {"v"})
         self.f.advance()
         self.assertEqual(self.row()["status"], "pass")
         self.assertEqual(self.row("REF(VOL,1)>0;")["status"], "review")
 
     def test_corrected_local_values_clear_only_the_corresponding_field(self):
         self.receive(price="$200", volume="5000")
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         self.f.advance()
         snap, root = self.f.snap, self.f.root
         pool = dict(sorted(screen_data.stocks(snap, root).items()))
@@ -252,7 +264,7 @@ class LateRolloverTests(unittest.TestCase):
 
     def test_new_official_comparison_retains_independent_market_file_objections(self):
         self.receive(price="$200", volume="5000")
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         self.receive(minute=40)
         result = self.review(primary=1)
         self.assertIn("s:ZZXC", result["screenReceipts"])
@@ -263,7 +275,7 @@ class LateRolloverTests(unittest.TestCase):
 
     def test_same_time_is_idempotent_but_cannot_withdraw_an_objection(self):
         self.receive(price="$200", minute=40)
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         proof = self.path.read_bytes()
         self.receive(minute=40)
         self.assertEqual(self.row()["status"], "review")
@@ -279,7 +291,7 @@ class LateRolloverTests(unittest.TestCase):
 
     def test_official_receipt_rejects_older_batches_even_without_the_sidecar(self):
         self.receive(price="$200", minute=40)
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         self.receive(minute=50)
         result = self.review()
         self.assertFalse(result["conflicts"])
@@ -289,14 +301,13 @@ class LateRolloverTests(unittest.TestCase):
             row = self.row()
             # The restored batch no longer supplies a verified market cap.
             # Do not turn that separate restriction into a disputed price.
-            self.assertEqual(row["issues"], ["缺少已核实的当日市值"])
-            self.assertIsNotNone(row["rps50"])
+            self.assertIsNone(row)
             self.assertFalse(self.path.exists())
             reviewed = self.review(revision=minute)
             self.assertFalse(reviewed["conflicts"])
             self.assertEqual(reviewed["screenReceipts"], result["screenReceipts"])
         self.receive(price="$200", minute=51)
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         self.assertIn("s:ZZXC", self.review()["conflicts"])
 
     def test_daily_dispute_keeps_its_time_without_an_independent_screen(self):
@@ -313,10 +324,10 @@ class LateRolloverTests(unittest.TestCase):
     def test_a_later_objection_with_the_same_price_moves_the_time_boundary(self):
         self.receive(price="$200", minute=31)
         self.assertIn("s:ZZXC", self.review()["conflicts"])
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         self.assertFalse(self.path.exists())
         self.receive(price="$200", minute=40)
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         self.receive(minute=35)
         self.assertIn("s:ZZXC", self.review()["conflicts"])
         self.f.advance()
@@ -328,9 +339,8 @@ class LateRolloverTests(unittest.TestCase):
                           WHERE ticker='s:ZZXC' AND day=?""", (self.day,))
             db.commit()
         self.receive(volume="1")
-        # Three traded rows out of four are below the publication threshold.
-        with self.assertRaisesRegex(ValueError, "有效日线仅"):
-            self.row()
+        # Three verified caps and three valid bars. The zero slot is outside the pool.
+        self.assertIsNone(self.row())
         self.assertEqual(screen_data.read_json(self.path)["entries"]["s:ZZXC"]["v"], [0., 1])
         self.f.advance()
         self.f.formula("REF(C,1)>180;", strict=False)
@@ -341,7 +351,7 @@ class LateRolloverTests(unittest.TestCase):
 
     def test_empty_or_malformed_proof_cannot_clear_a_historical_objection(self):
         self.receive(price="$200")
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         self.f.advance()
         for invalid in ("{}", "null", "[]", "{"):
             with self.subTest(invalid=invalid):
@@ -351,7 +361,7 @@ class LateRolloverTests(unittest.TestCase):
 
     def test_only_a_new_same_issue_observation_acknowledges_the_exact_dispute(self):
         self.receive(price="$200", minute=40)
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         self.receive(minute=35)
         self.assertFalse(self.review().get("screenReceipts"))
         self.assertEqual(self.row()["status"], "review")
@@ -387,7 +397,7 @@ class LateRolloverTests(unittest.TestCase):
 
     def test_earlier_issue_is_ignored_and_tampered_proofs_stop_release(self):
         self.receive(price="$200")
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         path = self.path
         self.assertEqual(screen_data.read_json(path)["entries"], {
             "s:ZZXC": {"securityId": self.sid, "c": [self.f.snap.items["s:ZZXC"]["close"], 200.],
@@ -413,14 +423,14 @@ class LateRolloverTests(unittest.TestCase):
             self.receive()
             return result
 
-        with patch.object(screener, "prepare", side_effect=replace), self.assertRaisesRegex(ValueError, "行情发生变化"):
+        with patch.object(screener, "prepare", side_effect=replace), self.assertRaisesRegex(ValueError, "发生变化"):
             self.f.case.run_case()
         self.assertFalse((self.f.root / "closing_quotes" / "nasdaq" / (self.day+".json")).exists())
         self.assertEqual(self.row()["status"], "pass")
 
     def test_independent_verification_rejects_a_release_that_ignored_an_earlier_conflict(self):
         self.receive(price="$200")
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         self.f.advance()
         with patch.object(screen_inputs, "_prior_late", return_value=()):
             obsolete = self.f.result()
@@ -431,7 +441,7 @@ class LateRolloverTests(unittest.TestCase):
 
     def test_resolved_or_foreign_issue_cannot_revive_a_prior_objection(self):
         self.receive(price="$200")
-        self.assertEqual(self.row()["status"], "review")
+        self.assertIsNone(self.row())
         self.receive(minute=32)
         self.assertEqual(self.row()["status"], "pass")
         self.f.advance()

@@ -1,5 +1,6 @@
 """Synthetic screenings at disputed and numerically exact boundaries."""
 from decimal import Decimal
+from datetime import timedelta
 import os
 import time
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from unittest.mock import patch
 import numpy as np
 
 import close_review
+import cloud_once
 from corporate_actions import Actions
 import daily_store as store
 from market_sessions import sessions
@@ -85,6 +87,99 @@ class DatedEvidenceTests(unittest.TestCase):
         self.evidence(day, conflicts={})
         self.assertNotEqual(self.signature(), report["signature"])
         self.assertEqual(self.result()["rows"][2]["status"], "pass")
+
+    def test_online_close_fetches_caps_before_the_first_screen_and_promotes_the_same_pool_at_final(self):
+        from screen_service import ScreenService
+        caps = screener.market_cap
+        day = self.case.day
+        self.case.save_caps(day, 4_999_999_999, amounts={"s:ZZXA": 5_000_000_000, "s:ZZXB": 5_300_000_000})
+        file = caps.cache_path(self.snap, day)
+        raw = file.with_name("source.json")
+        batch = screen_data.read_json(raw)["payload"].encode()
+        raw.unlink()
+        file.unlink()
+        self.snap.refreshed = lambda: self.snap
+        self.formula("R:=EXTDATA_USER(3,0)/10; R>=90;")
+        steps = []
+
+        def updater(snapshot, refresh, *, after_close, prepare_closes):
+            def run(now):
+                self.staged.stage(step, market="ready")
+                refresh()
+                prepare_closes()
+                steps.append(("caps", len(caps.screen_data_source(snapshot, day)[0])))
+                after_close(())
+                return True
+            return SimpleNamespace(run=run, status=lambda: {"day": day}, close=lambda: None,
+                                   checkpoint={"day": day, "step": step})
+
+        self.enterContext(patch.object(cloud_once, "DATA", self.root))
+        self.enterContext(patch.object(cloud_once, "DailyUpdater", side_effect=updater))
+        self.enterContext(patch.object(cloud_once, "ScreenService", side_effect=lambda _: ScreenService(self.root)))
+        self.enterContext(patch.object(screener.Feeds, "get", return_value=(self.staged.manifest(), {})))
+        request = self.enterContext(patch.object(caps, "_download", return_value=batch))
+        for step, minutes in [(1, 31), (3, 540), (4, 990)]:
+            moment = caps.session_close(day) + timedelta(minutes=minutes)
+            timer = SimpleNamespace(time=moment.timestamp, gmtime=time.gmtime, strftime=time.strftime)
+            with patch.object(caps, "_now", return_value=moment), patch.object(screener, "time", timer):
+                _, status, screen = cloud_once.update_once(self.snap, moment)
+            result = screen.result
+            steps.append(("pool", result["total"]))
+            self.assertEqual(result["step"], step)
+            self.assertEqual(result["preliminary"], step < 4)
+            self.assertEqual(day in status["pendingReviews"], step < 4)
+            self.assertEqual([(r["symbol"], r["rps50"], r["status"]) for r in result["rows"]],
+                             [("ZZXA", 0., "fail"), ("ZZXB", 100., "pass")])
+            self.assertEqual(result["samples"], {"50": 2, "120": 2, "250": 2})
+        request.assert_called_once()
+        self.assertEqual(steps, [("caps", 4), ("pool", 2)] * 3)
+        self.assertTrue(history.archived(self.root, result))
+
+    def test_daily_cloud_run_rebuilds_the_universe_before_ranking_and_reuses_only_same_batch(self):
+        from screen_service import ScreenService
+        self.formula("R:=EXTDATA_USER(3,0)/10; R>=90;")
+        first = self.case.day
+        progress = {}
+        def screen():
+            day = self.snap.directory_day
+            stamp = history.end_of(day) - 100
+            timer = SimpleNamespace(time=lambda: stamp, gmtime=time.gmtime, strftime=time.strftime)
+            with patch.object(cloud_once, "ScreenService", side_effect=lambda _: ScreenService(self.root)), \
+                    patch.object(screener, "time", timer):
+                return cloud_once.screen_once(self.snap, day, stamp, progress, offline=True).result
+
+        self.case.save_caps(first, 4_999_999_999, amounts={"s:ZZXA": 5_000_000_000, "s:ZZXB": 6_000_000_000})
+        old = screen()
+        self.assertEqual([(r["symbol"], r["rps50"], r["status"]) for r in old["rows"]],
+                         [("ZZXA", 0., "fail"), ("ZZXB", 100., "pass")])
+        self.advance()
+        day = self.snap.directory_day
+        self.case.save_caps(day, 4_999_999_999, amounts={"s:ZZXA": 6_000_000_000, "s:ZZXC": 5_000_000_000})
+        current = screen()
+        self.assertEqual([(r["symbol"], r["rps50"], r["status"]) for r in current["rows"]],
+                         [("ZZXA", 0., "fail"), ("ZZXC", 100., "pass")])
+        self.assertEqual(current["samples"], {"50": 2, "120": 2, "250": 2})
+        self.assertEqual(current["history"]["priorDays"], 1)
+        self.assertEqual([r["symbol"] for r in current["review"]["departed"]], ["ZZXB"])
+        self.assertEqual(current["review"]["departed"][0]["leftFor"], "belowMinimum")
+        batch = dict(caps={"s:ZZXA": 6_000_000_000, "s:ZZXB": 4_999_999_999,
+                           "s:ZZXC": 5_000_000_000}, asOf=current["meta"]["capAsOf"])
+        cloud_once.check_screen_pool(self.snap, self.root, current, batch)
+        for changes in ({"s:ZZXB": 5_000_000_000}, {"s:ZZXC": 5_000_000_001}, {"s:ZZXA": None}):
+            with self.assertRaisesRegex(ValueError, "股票池"):
+                cloud_once.check_screen_pool(self.snap, self.root, current, dict(batch, caps=batch["caps"] | changes))
+        self.assertEqual([r["symbol"] for r in history.replay(self.root, first)["rows"]], ["ZZXA", "ZZXB"])
+        with patch.object(screener, "execute", side_effect=AssertionError("unchanged close")):
+            self.assertEqual(screen()["signature"], current["signature"])
+        self.case.save_caps(day, 4_999_999_999, amounts={"s:ZZXA": 6_000_000_000, "s:ZZXB": "",
+                                                      "s:ZZXC": 5_000_000_000})
+        self.assertEqual(screen()["review"]["departed"][0]["leftFor"], "noCap")
+        self.case.save_caps(day, 5_000_000_001)
+        corrected = screen()
+        self.assertNotEqual(corrected["signature"], current["signature"])
+        self.assertEqual(corrected["total"], 4)
+        self.assertEqual(corrected["samples"]["50"], 4)
+        self.assertLess(corrected["rows"][2]["rps50"], 100.)
 
     def test_only_dependent_fields_and_bars_are_quarantined(self):
         day = self.case.days[-2]

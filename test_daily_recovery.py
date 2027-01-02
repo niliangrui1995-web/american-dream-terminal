@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -54,6 +55,66 @@ class RecoveryTests(unittest.TestCase):
     def plan(self, *, checkpoint=False, finalizing=False):
         return SessionPlan(self.job, self.db, self.day, self.close, self.now, {"attempts": 8},
                            checkpoint=checkpoint, finalizing=finalizing)
+
+    def cap_batch(self, day, amounts):
+        items = {k: {"securityId": issue.sid} for k, issue in self.job.identities.items()}
+        market_cap.remember_recovery(SimpleNamespace(items=items, dbfile=self.path, directory_day=day),
+                                     day, amounts)
+        self.job = DailyUpdater(Snapshot(self.path, data_dir=self.root), lambda: None)
+
+    def test_cap_recovery_keeps_daily_discovery_and_skips_small_stock_retries(self):
+        self.cap_batch(BASE, {self.key: 5_000_000_000, self.pref: 4_999_999_999})
+        self.assertEqual(self.job.repair_stocks, {self.key})
+        first = SessionPlan(self.job, self.db, NEXT, self.close, self.now, None)
+        self.assertEqual(first.want("quote"), {self.key, self.pref})
+        self.assertEqual(first.want("daily"), {self.key})
+        resumed = SessionPlan(self.job, self.db, NEXT, self.close, self.now, {"attempts": 1},
+                              resume_stocks=True)
+        self.assertEqual(resumed.want("quote"), {self.key, self.pref})
+        p = self.plan(checkpoint=True, finalizing=True)
+        self.assertEqual(p.want("quote"), {self.key})
+        self.assertTrue(p.want("index", "i"))
+        self.assertTrue(p.priority_gap(self.key))
+        self.assertFalse(p.priority_gap(self.pref))
+        p.missing = {self.pref}
+        p.issues.add("quote")
+        p.finish()
+        self.assertEqual(tuple(self.db.execute("SELECT retry,message FROM runs WHERE day=?", (NEXT,)).fetchone()),
+                         (None, ""))
+
+    def test_cap_recovery_uses_current_corrections_and_only_the_last_trading_day_for_gaps(self):
+        self.cap_batch(BASE, {self.key: 5_000_000_000, self.pref: 1})
+        self.cap_batch(NEXT, {self.pref: 5_000_000_000})
+        self.assertEqual(self.job.repair_stocks, {self.key, self.pref})
+        self.assertEqual(market_cap.recovery_keys(self.path, "2026-12-29", self.job.identities), {self.pref})
+        self.cap_batch(NEXT, {self.key: 4_999_999_999, self.pref: 5_000_000_000})
+        self.assertEqual(self.job.repair_stocks, {self.pref})
+        self.assertEqual(self.plan().want("daily"), {self.pref})
+        book = self.job.identities.copy()
+        book[self.pref] = replace(book[self.pref], sid="successor")
+        self.assertEqual(market_cap.recovery_keys(self.path, NEXT, book), set())
+        self.assertIsNone(market_cap.recovery_keys(self.path, "2026-12-30", self.job.identities))
+        path = self.path.parent / "market_caps/recovery.json"
+        path.write_bytes(path.read_bytes().replace(b"true", b"false"))
+        self.assertIsNone(market_cap.recovery_keys(self.path, NEXT, self.job.identities))
+
+    def test_cap_recovery_resumes_interrupted_market_batch_but_not_an_answered_small_stock(self):
+        self.cap_batch(BASE, {self.key: 1_000_000_000, self.pref: 2_000_000_000})
+        first = SessionPlan(self.job, self.db, NEXT, self.close, self.now, None)
+        first.missing = {self.key, self.pref}
+        first.feed_problem([self.key], "quote", "failed")
+        first.defer([self.pref], "quote", first=self.key, limited=True)
+        first.finish()
+        run = self.db.execute("SELECT * FROM runs WHERE day=?", (NEXT,)).fetchone()
+        self.assertIsNotNone(run["retry"])
+        second = SessionPlan(self.job, self.db, NEXT, self.close, self.now, run)
+        self.assertEqual(second.want("quote"), {self.key, self.pref})
+        self.assertFalse(second.want("daily"))
+        second.record([self.key, self.pref], "quote", "absent", 0)
+        self.assertFalse(second.want("quote"))
+        second.missing = {self.key, self.pref}
+        second.finish()
+        self.assertIsNone(self.db.execute("SELECT retry FROM runs WHERE day=?", (NEXT,)).fetchone()[0])
 
     def write_close(self, **changes):
         record = dict(price=11, volume=12345, time=NEXT + " 16:00:01", asof=NEXT, source="tencent_us",

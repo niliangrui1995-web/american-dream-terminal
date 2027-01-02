@@ -20,6 +20,9 @@ function reviewMatch(report,r,group){
   return false;
 }
 function reviewReason(report,r){
+  if(r.departed&&r.leftFor==='belowMinimum')return '当日收盘市值低于股票池门槛，未参与本期排名和选股。';
+  if(r.departed&&r.leftFor==='noCap')return '当日市值尚未核实，暂未纳入本期股票池。';
+  if(r.departed&&r.leftFor==='history')return '同一证券可核实的上市历史不足一年，暂未纳入本期股票池。';
   if(r.departed)return '本期股票池已无该证券身份，未关联同代码的新证券。';
   if(r.status==='review')return '转入待核查 · '+(r.issues[0]||'当日数据待核验');
   if(r.status==='pass')return '';

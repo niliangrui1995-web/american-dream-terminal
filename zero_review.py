@@ -104,7 +104,7 @@ def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None
             if all(old.get(k) == v for k, v in entry.items()):
                 entry = old.copy()
             pending[key] = entry
-    due = sorted((k for k, e in pending.items() if e.get("retry", 0) <= stamp),
+    due = sorted((k for k, e in pending.items() if e.get("retry", 0) <= stamp and market_cap.needs_repair(owner, k)),
                  key=lambda k: (pending[k].get("retry", 0), -pending[k]["nasdaq"][1], k))
     cached = {b.ticker: b for b in close_review.references(
         owner, client, day, set(due), download=False)} if due else {}
@@ -156,7 +156,8 @@ def reconcile(owner, db, day, review, client, stamp, *, limit=None, prepare=None
     n = store.repair_zeroes(db, repairs)
     if additions:
         n += store.append(db, day, additions, {b.ticker for b in additions}, book=book)
-    retry = min((max(stamp + 300, e.get("retry", 0)) for e in pending.values()), default=0)
+    retry = min((max(stamp + 300, e.get("retry", 0)) for k, e in pending.items()
+                 if market_cap.needs_repair(owner, k)), default=0)
     pending.update(held)
     if pending != previous or retry != review.get("zeroNext", 0):
         review["zeroPending"] = pending
@@ -176,7 +177,7 @@ def retry_previous(owner, db, latest, client, stamp):
     for (day,) in days:
         review = close_review.read(db, day)
         pending = review.get("zeroPending")
-        if not pending:
+        if not pending or not any(market_cap.needs_repair(owner, k) for k in pending):
             continue
         if pending.keys() <= close_review.prior_only(review):
             # Normally the dated receipts agree and the timer is already off.

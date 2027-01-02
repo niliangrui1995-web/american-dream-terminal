@@ -5,7 +5,7 @@ from datetime import timedelta
 import json
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import close_review
 import cloud_blocks
@@ -96,7 +96,9 @@ class LateRangeConsumers(unittest.TestCase):
         (home / "strategy.tdx").write_text("高位:=H; 低位:=L; 股数:=VOL; 低位<8.96 AND 股数>10025;", encoding="utf-8")
         caps = SimpleNamespace(snapshot=updated, items={f.key: updated.items[f.key]})
         screens.OfflineTests.save_caps(caps, NEXT, volumes={f.key: 10050})
-        report = screener.execute(updated, root=home, source=f.price, online=False, progress=str)
+        # The compact fixture only contains the two sessions needed for this range repair.
+        with patch.object(screener.screen_pool, "seasoned", return_value=True):
+            report = screener.execute(updated, root=home, source=f.price, online=False, progress=str)
         self.assertFalse(report["preliminary"])
         self.assertEqual(report["rows"][0]["values"], [12., 8.95, 10050., 1.])
         self.assertEqual(report["rows"][0]["status"], "pass")
@@ -150,7 +152,9 @@ class LateRangeConsumers(unittest.TestCase):
         screen_data.save_json(f.home / "strategy.json", dict(history=2, requireAll=True))
         (f.home / "strategy.tdx").write_text(
             "今低:=L; 今量:=VOL; 前收:=REF(C,1); 前量:=REF(VOL,1); 旧价:=REF(C,2); 前收>0;", encoding="utf-8")
-        report = screener.execute(updated, root=f.home, source=updated.files["s"][0], online=False, progress=str)
+        with patch.object(market_cap, "screen_data_source", return_value=({key: 5_000_000_000}, day, "Nasdaq")), \
+                patch.object(screener.screen_pool, "seasoned", return_value=True):
+            report = screener.execute(updated, root=f.home, source=updated.files["s"][0], online=False, progress=str)
         row = next(r for r in report["rows"] if r["symbol"] == "TCBS")
         self.assertEqual((row["status"], row["bars"]), ("review", 2))
         self.assertEqual(row["values"], [18.15, 1262., None, None, 18.21, None])

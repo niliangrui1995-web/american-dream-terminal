@@ -159,7 +159,7 @@ class EvidenceCases(unittest.TestCase):
         self.assertEqual(point_in_time.check_membership(
             snapshot, NEXT, screen_data.stocks(snapshot, f.root)), 0)
 
-    def test_conflicting_halt_and_ipo_receipts_cannot_authorize_publication(self):
+    def test_conflicting_halt_and_ipo_receipts_only_hold_members_of_the_pool(self):
         f = start_case(self, gap_cases.GapTests())
         session_evidence.reconcile(f.plan, f.feed)
         self.assertIn(f.key, session_evidence.confirmed(f.db, NEXT, f.book))
@@ -174,10 +174,12 @@ class EvidenceCases(unittest.TestCase):
             db.execute("INSERT INTO checked VALUES(?,'s:IPO','quote','empty',1)", (f.day,))
         manifest = f.root / "sources/events.json"
         screen_data.save_json(manifest, dict(screen_data.read_json(manifest), finalCheck=f.day))
-        preview = f.case.run_case()
-        self.assertTrue(preview["preliminary"])
-        self.assertFalse((f.root / "selected.csv").exists())
-        self.assertFalse(point_in_time.path(f.root).exists())
+        self.assertEqual(point_in_time.membership_gaps(f.snap, f.day, screen_data.stocks(f.snap, f.root),
+                                                        pending=["IPO"], root=f.root), ["IPO"])
+        official = f.case.run_case()
+        self.assertFalse(official["preliminary"])
+        self.assertNotIn("IPO", {r["symbol"] for r in official["rows"]})
+        self.assertTrue(point_in_time.archived(f.root, official))
         f.stage(4, market="ready", empty=["s:IPO"])
         self.assertFalse(f.case.run_case()["preliminary"])
         self.assertTrue((f.root / "selected.csv").exists())

@@ -15,7 +15,7 @@ import close_review
 import market_cap
 from corporate_actions import Actions
 from price_basis import checked_plan
-from point_in_time import check_membership, sid_of, unrepresented
+from point_in_time import check_membership, sid_of
 from screen_data import HOME, closing_reference, read_closing_archive, read_json, save_json, stocks
 from screen_publication import CSV_RUN, csv_header
 from screen_inputs import (ALL_FIELDS, ENDPOINT, FIELDS, INPUT, MIN_MARKET_CAP_USD, PERIODS, RANK_FIELDS,
@@ -24,6 +24,7 @@ from screen_inputs import (ALL_FIELDS, ENDPOINT, FIELDS, INPUT, MIN_MARKET_CAP_U
                            screen_identity, validate_rows)
 from strategy_modes import strategies
 import verify_rules
+import screen_pool
 import volume_review
 
 
@@ -130,6 +131,7 @@ def _rank_reader(output, day, symbols):
 def _check_strategy(snapshot, root, report):
     day = report["day"]
     check(report["meta"].get("minMarketCap") == MIN_MARKET_CAP_USD, "最低市值条件不一致")
+    check(report["meta"].get("minListingYears") == screen_pool.MIN_LISTING_YEARS, "上市年限条件不一致")
     check(report["meta"].get("excludeUSDepositary") is True, "未执行美国存托股排除规则")
     caps, asof, provider = market_cap.screen_data_source(snapshot, day)
     origin = {"capSource": provider} if provider == "Tencent" else {}
@@ -258,7 +260,8 @@ def _check_ranks(output, report, rows, returns):
         data = db.execute("SELECT symbol,rps50,rps120,rps250 FROM read_parquet(?) WHERE date_et=?::date",
                           [str(output / "rps.parquet"), day]).fetchall()
     cache = {s: dict(zip((50, 120, 250), v, strict=True)) for s, *v in data}
-    check(len(cache) == len(data) == sum(r["last"] == day for r in rows.values()), "排名缓存末日条数不符")
+    check(len(cache) == len(data) and set(cache) == {s for s, r in rows.items() if r["last"] == day},
+          "排名缓存末日股票池不符")
     samples = {}
     for n, values in returns.items():
         ranks = rank_by_sort(values)
@@ -281,17 +284,23 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
     if output is None:
         output = root / "preview" if report.get("preliminary") else root
     review = close_review.current(snapshot, day)
-    pool = dict(sorted(stocks(snapshot, root).items()))
+    # Reconstruct the entire eligible set from the verified daily batch. Do
+    # not use the report to choose which names enter the independent sort.
+    pool = {s: item for s, item in sorted(stocks(snapshot, root).items())
+            if type(value := caps.get(item["id"])) is int
+            and MIN_MARKET_CAP_USD <= value <= market_cap.MAX_USD
+            and screen_pool.seasoned(screen_pool.history_start(item), day)}
+    check(bool(caps) or report["preliminary"] and "等待当日市值核验" in report["waitingFor"],
+          "缺少当日市值批次却未标记等待")
     conflicts = close_review.conflicts(review, items=snapshot.items)
     late = close_review.late_entries(identity[1], day, review.get("screenReceipts", {}))
-    pending_listings = unrepresented(snapshot, root)
+    check(not report.get("history", {}).get("pendingListings"), "未上市交易的证券不能加入市值股票池")
     check_membership(snapshot, day, pool, preview=report["preliminary"],
-                     pending=pending_listings, root=root,
-                     expected=report.get("history", {}).get("missingDaily"))
+                     root=root, expected=report.get("history", {}).get("missingDaily"))
     prior = close_review.prior_only(review, book=getattr(snapshot, "issues", {}))
     prior.update(close_review.prior_only(review, items=snapshot.items))
     check(report.get("history", {}).get("priorCloseOnly", []) ==
-          sorted(k[2:] for k in prior if k[2:] in pool or k[2:] in pending_listings),
+          sorted(k[2:] for k in prior if k[2:] in pool),
           "CTA 仅前收证券明细与核验记录不一致")
     secondary, _ = current_prints(snapshot, day, late, review.get("screenReceipts"))
     history = report.get("history", {})
@@ -299,7 +308,12 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         check(history["gapVolumes"] == gap_volumes(snapshot, root, day, history["missingDaily"], secondary),
               "待补成交量明细与同日收盘凭据不一致")
     rows = {r["symbol"]: r for r in report["rows"]}
-    check(len(rows) == len(pool) == len(report["rows"]) and set(rows) == set(pool), "股票池不一致")
+    check(len(rows) == len(pool) == len(report["rows"]) == report["total"] and set(rows) == set(pool),
+          "股票池不一致")
+    check(report["covered"] == sum(r["last"] == day and r["volume"] > 0 for r in rows.values()),
+          "股票池成交覆盖数量不一致")
+    if comparison:
+        check(comparison["changes"].keys() <= rows.keys(), "对照模式包含池外证券")
     check(Counter(r["status"] for r in rows.values()) == report["counts"], "状态计数不一致")
     archive = read_closing_archive(root / "closing_quotes" / (day + ".json"))
     quotes = volume_review.confirmed_quotes(snapshot, day,
@@ -332,11 +346,8 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
         audit = _HistoryAudit(sym, ts, prices, volumes, pending, plan)
         ledger.extend((sym, d, msg) for d, msg in (*plan.warnings, *plan.issues))
         check(sid_of(item) == r["securityId"], f"{sym} 证券身份有变更")
-        cap = caps.get(item["id"])
+        cap = caps[item["id"]]
         check(r["marketCap"] == cap, f"{sym} 市值与当日快照不一致")
-        if r["values"][-1] == 1 and not r["issues"]:
-            expected = "pass" if cap is not None and cap >= MIN_MARKET_CAP_USD else "fail"
-            check(cap is not None and r["status"] == expected, f"{sym} 市值筛选结果不一致")
         check(item["last"] == r["last"] == ts[-1] and r["first"] == ts[0] and
               item["count"] == r["bars"] == len(ts) and r["close"] == prices[-1] and
               r["volume"] == volumes[-1], f"{sym} 原始行情不一致")
@@ -380,16 +391,15 @@ def verify(snapshot, *, root=HOME, source=INPUT, report=None, output=None):
                 scalar_checks += verify_rules.compare(rules,r["values"],data,external,sym,
                                                       strict=meta["requireAll"])
             if not r["issues"]:
-                check(r["status"] == ("pass" if r["values"][-1] == 1 and cap is not None
-                                       and cap >= MIN_MARKET_CAP_USD else "fail"), f"{sym} 选股状态不一致")
+                check(r["status"] == ("pass" if r["values"][-1] == 1 else "fail"), f"{sym} 选股状态不一致")
             if alternate and (alt_status == "pass" or r["status"] == "pass" or replay_hold):
                 alt = r["values"].copy()
                 for pos, value in changed.get("columns", ()):
                     alt[pos] = value
                 scalar_checks += verify_rules.compare(alternate[0],alt,data,external,sym,
                                                       strict=alternate[1]["requireAll"])
-                check((alt_status == "pass") == (not changed.get("issues", r["issues"]) and alt[-1] == 1
-                        and cap is not None and cap >= MIN_MARKET_CAP_USD), f"{sym} 对照模式信号不符")
+                check((alt_status == "pass") == (not changed.get("issues", r["issues"]) and alt[-1] == 1),
+                      f"{sym} 对照模式信号不符")
         if r["status"] == "pass":
             audit.check_selection(r, report["meta"], dates, eligible)
             selected.add(sym)

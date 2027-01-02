@@ -21,6 +21,7 @@ from daily_update import sessions
 from screen_data import save_json
 from screen_service import ScreenService, quote_delay
 import screener
+import screen_pool
 from test_screen_data import feed_line, save_events
 from test_market_cap import feed, quote
 from verify_screen import verify
@@ -104,7 +105,8 @@ class OfflineTests(unittest.TestCase):
                           low DOUBLE,close DOUBLE,volume DOUBLE)""")
             rows = []
             for i, symbol in enumerate(("ZZXA", "ZZXB", "ZZXC", "ZZXD")):
-                seq = self.days[0 if i < 3 else 50:]
+                # D is a seasoned issue with no observation at the 250-day endpoint.
+                seq = self.days if i < 3 else [self.days[0], *self.days[51:]]
                 for j, day in enumerate(seq):
                     close = 100 + j * (i+1) / 10.
                     volume = 0 if i == 1 and j == 24 else 4000
@@ -131,9 +133,9 @@ class OfflineTests(unittest.TestCase):
         save_json(self.root / "strategy.json", dict(history=279, requireAll=True, branches={"通过": ["强度"]}))
         save_json(self.root / "closing_quotes" / (self.day + ".json"), self.quotes)
 
-    def save_caps(self, day, amount=10_000_000_000, *, volumes=None):
+    def save_caps(self, day, amount=10_000_000_000, *, volumes=None, amounts=None):
         payload = feed(*(quote(item["symbol"], item["name"], price=f"${item['close']}",
-                               volume=str((volumes or {}).get(key, 4000)), cap=str(amount))
+                               volume=str((volumes or {}).get(key, 4000)), cap=str((amounts or {}).get(key, amount)))
                          for key, item in self.items.items()), asof=day)
         captured = (market_cap.session_close(day) + timedelta(minutes=31)).isoformat()
         path = market_cap.cache_path(self.snapshot, day)
@@ -169,36 +171,99 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["selected"], 1)
         data["volumes"][key][1] += 1
         save_json(path, data)
-        self.assertEqual(self.run_case()["rows"][0]["volume"], 4000)
+        result = self.run_case()
+        self.assertEqual(result["rows"], [])
+        self.assertIn("等待当日市值核验", result["waitingFor"])
+        self.assertNotIn(key, market_cap.base_volumes(self.snapshot))
 
-    def test_cap_floor_is_inclusive_preserves_rps_and_invalidates_results(self):
+    def test_cap_floor_precedes_returns_formulas_and_exports(self):
         original = self.run_case()
-        self.assertEqual(original["meta"]["minMarketCap"], 10_000_000_000)
+        self.assertEqual(original["meta"]["minMarketCap"], 5_000_000_000)
+        self.assertIs(original["meta"]["capUniverse"], True)
         self.assertEqual(original["rows"][2]["status"], "pass")
         service = ScreenService(self.root)
         self.addCleanup(service.close)
         self.assertFalse(service.state(self.snapshot)["stale"])
-        self.save_caps(self.day, 9_999_999_999)
+        self.save_caps(self.day, 5_000_000_000, amounts={"s:ZZXC": 4_999_999_999, "s:ZZXD": ""})
         self.assertTrue(service.state(self.snapshot)["stale"])
-        reduced = self.run_case()
-        row = reduced["rows"][2]
-        self.assertEqual((row["status"], row["hits"], row["marketCap"]), ("fail", [], 9_999_999_999))
-        self.assertEqual(row["values"], original["rows"][2]["values"])
-        self.assertEqual(row["rps250"], 100.)
-        self.assertEqual(reduced["samples"], original["samples"])
-        self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["selected"], 0)
-        self.save_caps(self.day, 10_000_000_001)
+        with patch.object(screener, "evaluate", wraps=screener.evaluate) as evaluate:
+            reduced = self.run_case()
+        self.assertEqual(evaluate.call_args.args[1]["C"].shape[0], 2)
+        self.assertEqual([r["symbol"] for r in reduced["rows"]], ["ZZXA", "ZZXB"])
+        self.assertEqual((reduced["total"], reduced["covered"]), (2, 2))
+        self.assertEqual(reduced["samples"], {"50": 2, "120": 2, "250": 2})
+        self.assertEqual([r["rps250"] for r in reduced["rows"]], [0., 100.])
+        self.assertEqual(reduced["rows"][1]["values"][0], 100.)
+        self.assertEqual(original["rows"][1]["rps250"], 50.)
+        self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["symbols"], 2)
+        with (self.root / "preview/screen.csv").open(encoding="utf-8-sig") as f:
+            self.assertEqual([r["代码"] for r in csv.DictReader(f)], ["ZZXA", "ZZXB"])
+        with duckdb.connect() as db:
+            self.assertEqual(db.execute("SELECT DISTINCT symbol FROM read_parquet(?) ORDER BY symbol",
+                [str(self.root / "preview/rps.parquet")]).fetchall(), [("ZZXA",), ("ZZXB",)])
+        self.save_caps(self.day, 5_000_000_001)
         self.assertEqual(self.run_case()["rows"][2]["hits"], ["通过"])
 
-    def test_no_cap_cannot_pass_even_with_positive_technical_signal(self):
+    def test_missing_batch_runs_no_formulas_and_is_distinct_from_an_empty_pool(self):
         market_cap.cache_path(self.snapshot, self.day).unlink()
+        with patch.object(screener, "evaluate", side_effect=AssertionError("no candidates")), \
+             patch.object(screener, "strength", side_effect=AssertionError("no sample")):
+            for pending in (True, False):
+                if not pending:
+                    self.save_caps(self.day, 4_999_999_999)
+                result = self.run_case()
+                self.assertEqual((result["rows"], result["total"], result["counts"]), ([], 0, {}))
+                self.assertEqual("等待当日市值核验" in result["waitingFor"], pending)
+                self.assertEqual(result["samples"], {"50": 0, "120": 0, "250": 0})
+                self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["symbols"], 0)
+
+    def test_single_large_stock_gets_no_rps(self):
+        self.save_caps(self.day, 4_999_999_999, amounts={"s:ZZXC": 5_000_000_000})
         result = self.run_case()
-        row = result["rows"][2]
-        self.assertIsNone(row["marketCap"])
-        self.assertEqual((row["status"], row["hits"]), ("review", []))
-        self.assertIn("缺少已核实的当日市值", row["issues"])
-        self.assertEqual(result["rows"][0]["status"], "fail")
-        self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["selected"], 0)
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["rows"][0]["symbol"], "ZZXC")
+        self.assertIsNone(result["rows"][0]["rps250"])
+        self.assertEqual(result["samples"], {"50": 0, "120": 0, "250": 0})
+        self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["symbols"], 1)
+
+    def test_full_calendar_year_includes_anniversary_but_never_a_predecessors_history(self):
+        amount = 5_000_000_000
+        for first, day, expected in [
+                ("2025-12-31", "2026-12-30", False), ("2025-12-31", "2026-12-31", True),
+                ("2023-03-01", "2024-02-29", False), ("2024-02-29", "2025-02-27", False),
+                ("2024-02-29", "2025-02-28", True), ("0001-01-01", "2026-12-31", False),
+                ("", "2026-12-31", False), ("2024-14-01", "2026-12-31", False)]:
+            with self.subTest(first=first, day=day):
+                self.assertEqual(screen_pool.eligible(dict(first=first), amount, day), expected)
+        item = dict(first="2021-01-04", issueStart="2025-10-09")
+        self.assertFalse(screen_pool.eligible(item, amount, "2026-10-08"))
+        self.assertTrue(screen_pool.eligible(item, amount, "2026-10-09"))
+        self.assertFalse(screen_pool.eligible(item, amount-1, "2026-10-09"))
+        self.items["s:ZZXC"]["issueStart"] = self.days[-240]
+        self.save_caps(self.day)
+        with patch.object(screener, "evaluate", wraps=screener.evaluate) as evaluate:
+            result = self.run_case()
+        self.assertEqual(evaluate.call_args.args[1]["C"].shape[0], 3)
+        self.assertEqual(result["meta"]["minListingYears"], 1)
+        self.assertEqual([r["symbol"] for r in result["rows"]], ["ZZXA", "ZZXB", "ZZXD"])
+        self.assertEqual(result["samples"], {"50": 3, "120": 3, "250": 2})
+        self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["symbols"], 3)
+
+    def test_alternate_and_non_rps_rules_run_only_inside_same_cap_universe(self):
+        from test_strategy_modes import FORMULA
+        self.strategy.write_text(FORMULA, encoding="utf-8")
+        save_json(self.root / "strategy.json", {})
+        self.save_caps(self.day, 1, amounts={"s:ZZXA": 5_000_000_000, "s:ZZXD": 8_000_000_000})
+        with patch.object(screener, "evaluate", wraps=screener.evaluate) as evaluate:
+            result = self.run_case()
+        self.assertEqual([call.args[1]["C"].shape[0] for call in evaluate.call_args_list], [2, 2])
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(sum(result["comparison"]["counts"].values()), 2)
+        self.assertTrue(result["comparison"]["meta"]["capUniverse"])
+        self.assertEqual(verify(self.snapshot, root=self.root, source=self.src)["symbols"], 2)
+        result["comparison"]["changes"]["ZZXC"] = {}
+        with self.assertRaisesRegex(ValueError, "对照模式包含池外证券"):
+            verify(self.snapshot, root=self.root, source=self.src, report=result)
 
     def test_price_only_strategy_needs_no_side_files(self):
         (self.root/"closing_quotes"/(self.day+".json")).unlink()

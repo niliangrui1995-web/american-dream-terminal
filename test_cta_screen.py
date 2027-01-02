@@ -2,6 +2,7 @@
 import csv
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import daily_store as store
 from market_sessions import sessions
@@ -39,14 +40,22 @@ class PriorCloseScreen(unittest.TestCase):
                 db.execute("DELETE FROM bars WHERE day=? AND ticker=?", (day, self.key))
             for symbol in ("ZZXE", "ZZXF", "ZZXG"):
                 key = "s:" + symbol
-                new = dict(item, id=key, name=symbol, symbol=symbol, first=day, last=day,
-                           count=1, close=11., securityId="id-" + symbol)
+                first = case.days[0]
+                new = dict(item, id=key, name=symbol, symbol=symbol, first=first, last=day,
+                           count=2, close=11., securityId="id-" + symbol)
                 snap.items[key] = new
                 snap.issues[key] = SimpleNamespace(sid=new["securityId"], status="")
+                store.append(db, first, [store.DailyBar(key, first, 11, 12, 10, 11, 4000, "test")], {key})
                 store.append(db, day, [store.DailyBar(key, day, 11, 12, 10, 11, 4000, "test")], {key})
             snap.version = db.execute("SELECT max(seq) FROM bars").fetchone()[0]
         case.save_caps(day)
         self.save()
+
+    def assume_cap_eligibility(self):
+        """Exercise independent price/volume holds even with a valid cap signal."""
+        self.enterContext(patch.object(screener.market_cap, "screen_data_source",
+                                      side_effect=lambda snap, day, **kw: (
+                                          {k: 5_000_000_000 for k in snap.items}, day, "Nasdaq")))
 
     def extend(self, n, *, skip_first=False):
         """Extend only this synthetic snapshot, optionally leaving two adjacent holes."""
@@ -74,8 +83,17 @@ class PriorCloseScreen(unittest.TestCase):
             self.screen.evidence(later[0], cta=dict(day=later[0], previous={self.key: proof}))
         return later
 
+    def test_no_current_cap_omits_the_missing_bar_without_holding_its_peers(self):
+        self.without_source_bar()
+        report = self.screen.case.run_case()
+        self.assertFalse(report["preliminary"])
+        self.assertNotIn("ZZXC", {r["symbol"] for r in report["rows"]})
+        self.assertEqual(report["history"]["missingDaily"], [])
+        self.assertEqual(report["total"], 6)
+
     def test_missing_bar_keeps_the_day_without_borrowing_the_previous_quote(self):
         self.without_source_bar()
+        self.assume_cap_eligibility()
         self.screen.formula("现价:=C; 当量:=VOL; 前价:=REF(C,1); 现价>0;")
         report = self.screen.case.run_case()
         self.assertTrue(report["preliminary"])
@@ -116,6 +134,7 @@ class PriorCloseScreen(unittest.TestCase):
     def test_two_consecutive_missing_days_are_two_slots_not_two_bars(self):
         self.without_source_bar()
         self.extend(1, skip_first=True)
+        self.assume_cap_eligibility()
         self.screen.formula("今:=C; 昨:=REF(C,1); 昨量:=REF(VOL,1); 旧:=REF(C,2); 今>0;")
         report = self.screen.case.run_case()
         self.assertEqual(report["history"]["missingDaily"], ["ZZXC"])
@@ -184,6 +203,8 @@ class PriorCloseScreen(unittest.TestCase):
         item = self.screen.snap.items[self.key]
         item.update(first=item["last"], issueStart=self.days[-1], count=1)
         self.screen.formula("计数:=COUNT(C>0,2); 计数=1;", strict=False)
+        self.assertNotIn("ZZXC", {r["symbol"] for r in self.screen.case.run_case()["rows"]})
+        self.enterContext(patch.object(screener.screen_pool, "seasoned", return_value=True))
         self.assertEqual(self.screen.case.run_case()["rows"][2]["values"], [None, None])
         self.save(sid="retired")
         self.assertEqual(self.screen.case.run_case()["rows"][2]["values"], [1., 1.])
@@ -194,12 +215,14 @@ class PriorCloseScreen(unittest.TestCase):
         self.screen.snap.items[self.key].update(identityIssue="身份待核", priorCloseDays=[self.days[-1]])
         self.screen.case.save_caps(self.days[-1])
         self.screen.formula("当价:=C; 当价>0;")
+        self.assume_cap_eligibility()
         report = self.screen.result()
         self.assertEqual(report["history"]["priorCloseOnly"], ["ZZXC"])
         self.assertEqual(report["rows"][2]["values"], [None, None])
 
     def test_held_action_does_not_restore_the_last_bar_on_a_missing_day(self):
         self.without_source_bar()
+        self.assume_cap_eligibility()
         write_csv(self.screen.root / "sources/review.csv", "symbol day reason severity first_safe_date",
                   [["ZZXC", self.days[-2], "待核", "hold", ""]])
         self.screen.formula("今:=C; 昨:=REF(C,1); 当量:=VOL; 今>0;")
@@ -215,6 +238,7 @@ class PriorCloseScreen(unittest.TestCase):
             with db:
                 db.execute("UPDATE bars SET volume=0,high=close,low=close WHERE ticker=? AND day=?", (self.key, day))
         self.screen.case.save_caps(day, volumes={self.key: 0})
+        self.assume_cap_eligibility()
         self.screen.formula("今:=C; 昨:=REF(C,1); 前:=REF(C,2); 今>0;")
         report = self.screen.case.run_case()
         self.assertEqual(report["rows"][2]["values"], [None]*4)
@@ -287,6 +311,7 @@ class PriorCloseScreen(unittest.TestCase):
 
     def test_csv_hides_stale_fields_only_for_unresolved_non_cta_gaps(self):
         self.without_source_bar()
+        self.assume_cap_eligibility()
         self.screen.evidence(self.days[-1])  # Ordinary missing day, without a CTA receipt.
         self.screen.formula("旧价:=REF(C,1); 旧价>0;")
         report = self.screen.case.run_case()

@@ -284,6 +284,35 @@ class VintageTests(unittest.TestCase):
         rows=history.replay(self.root,self.day)["rows"]
         self.assertEqual([(r["sid"],r["rps50"]) for r in rows],[("class-X",45.6),("class-Y",12.3)])
 
+    def test_new_rank_history_uses_only_the_same_cap_threshold_and_validates_each_amount(self):
+        floor = 5_000_000_000
+        self.record()
+        tomorrow = "2025-04-02"
+        self.assertTrue(history.replay(self.root, self.day))
+        self.assertIsNone(history.replay(self.root, self.day, minimum=floor))
+        self.assertEqual(history.signature(self.root, tomorrow, minimum=floor), 0)
+        for limit in (10_000_000_000, floor):
+            self.payload.update(meta=dict(capUniverse=True, minMarketCap=limit, minListingYears=1), signature=str(limit))
+            for i, row in enumerate(self.payload["rows"]):
+                row["marketCap"] = limit + i
+                row["first"] = self.pool[row["symbol"]]["first"] = "2024-04-01"
+            edition = self.record()["edition"]
+            self.assertEqual(history.signature(self.root, tomorrow, minimum=limit), edition)
+            section = history.replay(self.root, self.day, minimum=limit)
+            self.assertEqual([(r["symbol"], r["marketCap"]) for r in section["rows"]],
+                             [("X", limit+1), ("Y", limit)])
+        self.payload["rows"][1]["marketCap"] = floor - 1
+        with self.assertRaisesRegex(ValueError, "市值"):
+            self.record()
+        db = sqlite3.connect(history.path(self.root))
+        self.addCleanup(db.close)
+        with db:
+            db.execute("UPDATE cap_universes SET amounts=? WHERE edition=?",
+                       (json.dumps([floor, floor+1]), edition))
+        with self.assertRaisesRegex(ValueError, "市值"):
+            history.replay(self.root, self.day, minimum=floor)
+        self.assertEqual(history.replay(self.root, self.day, minimum=10_000_000_000)["id"], edition-1)
+
     def test_legacy_schema_migrates_verified_ranks_only_and_refuses_corruption(self):
         schema=history.MEMBERS.replace("volume REAL","obsolete INTEGER, volume REAL")
         db=sqlite3.connect(history.path(self.root))
@@ -376,12 +405,15 @@ class VintageTests(unittest.TestCase):
         listed = self.root/"listed.csv"
         manifest = self.root/"manifest.json"
         raw = ",".join(HEADINGS)+"\n"+(
-            "EXT-former,T,Former Company,20,250,10,10,10\n"
-            "EXT-active,A,Active Company,20,250,11,10,9\n"
-            "EXT-halted,C,Halted Company,,0,,,\n")
+            "EXT-former,T,Former Company,20,250,10,10,10,5000000000,2024-04-01\n"
+            "EXT-active,A,Active Company,20,250,11,10,9,5100000000,2021-01-04\n"
+            "EXT-halted,C,Halted Company,,0,,,,5000000000,2023-02-01\n"
+            "EXT-small,S,Small Company,50,250,11,10,9,4999999999,2022-04-04\n"
+            "EXT-unknown,U,Unknown Cap Company,60,500,11,10,9,,2021-01-05\n"
+            "EXT-new,N,Young Company,60,500,11,10,,6000000000,2024-04-02\n")
         listed.write_bytes(raw.encode())
         dates = [d for d,_ in sessions("2023-11-01",2025) if d <= self.day]
-        spec=dict(sha256=hashlib.sha256(listed.read_bytes()).hexdigest(),count=3,
+        spec=dict(sha256=hashlib.sha256(listed.read_bytes()).hexdigest(),count=6,
                   source_url="https://example.org/source",price_basis="forward_to_day",
                   date_et=self.day,available_at=self.day+"T17:00:00-04:00",universe="us_equities_as_of",
                   dates={str(n):dates[-n-1] for n in history.PERIODS})
@@ -397,6 +429,10 @@ class VintageTests(unittest.TestCase):
         self.assertEqual(run()["edition"],1)
         result = history.replay(self.root,self.day)
         rows = {r["symbol"]:r for r in result["rows"]}
+        self.assertEqual(set(rows), {"A", "T", "C"})
+        self.assertEqual(result["minMarketCap"], 5_000_000_000)
+        self.assertEqual(result["minListingYears"], 1)
+        self.assertEqual(rows["T"]["first"], "2024-04-01")
         self.assertEqual(rows["T"]["rps50"],100.)
         self.assertEqual(rows["T"]["rps120"],50.)
         self.assertEqual(rows["T"]["rps250"],0.)

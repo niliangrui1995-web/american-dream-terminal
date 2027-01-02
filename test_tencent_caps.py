@@ -317,7 +317,7 @@ class BackupTests(unittest.TestCase):
 
 
 class BackupScreenTests(unittest.TestCase):
-    def test_wrong_issuer_is_held_at_three_quarters_coverage_but_valid_peers_can_pass(self):
+    def test_wrong_issuer_is_excluded_at_three_quarters_coverage_but_valid_peers_can_pass(self):
         f = start_case(self, boundaries.DatedEvidenceTests())
         snap, day = f.snap, f.case.day
         snap.issues = {k: security_master.Security(
@@ -339,8 +339,9 @@ class BackupScreenTests(unittest.TestCase):
             "45": format(item["close"], ".5f"), "53": format(item["close"], ".5f"), "62": "100000000"})
             for key, item in snap.items.items()]
         self.assertEqual(market.ensure_backup(snap, packets), 3)
-        report = f.result()
+        report = f.case.run_case()
         self.assertEqual(report["meta"]["capSource"], "Tencent")
-        self.assertEqual(report["rows"][0]["status"], "review")
-        self.assertIsNone(report["rows"][0]["marketCap"])
-        self.assertEqual(report["rows"][2]["status"], "pass")
+        self.assertEqual(report["audit"]["checked"], 9)
+        rows = {r["symbol"]: r for r in report["rows"]}
+        self.assertNotIn("ZZXA", rows)
+        self.assertEqual(rows["ZZXC"]["status"], "pass")

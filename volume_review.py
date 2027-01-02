@@ -45,6 +45,7 @@ def _targets(owner, db, day, refs, *, ranges):
         ref = planned.get(key)
         code = qq_code(key)
         if (not issue or not issue.sid or issue.ticker != key or owner.blocked(key, day)
+                or not market_cap.needs_repair(owner, key)
                 or not store.valid_identity(key, day) or identities.blocked(owner.identities, key, day)
                 or not ref or ref.source != "marketparquet" or not code or mapped[code] != 1
                 or not re.fullmatch(r"[A-Z0-9.-]+", code)

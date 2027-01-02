@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 import security_master as ids
+import screen_pool
 
 NY = ZoneInfo("America/New_York")
 SCHEMA = """
@@ -25,6 +26,9 @@ CREATE TABLE IF NOT EXISTS editions(
  size INTEGER NOT NULL, eligible INTEGER NOT NULL, digest TEXT NOT NULL,
  UNIQUE(day,signature,digest));
 CREATE INDEX IF NOT EXISTS edition_day ON editions(day,available);
+CREATE TABLE IF NOT EXISTS cap_universes(
+ edition INTEGER PRIMARY KEY REFERENCES editions(id), minimum INTEGER NOT NULL,
+ years INTEGER NOT NULL, amounts TEXT NOT NULL, starts TEXT NOT NULL, proof TEXT NOT NULL);
 """
 MEMBERS = """
 CREATE TABLE IF NOT EXISTS members(
@@ -54,13 +58,24 @@ def end_of(day):
     return int(datetime.combine(date.fromisoformat(day), time.max, NY).timestamp())
 
 
-def signature(root, day):
+def _scope(db, minimum):
+    """Old full-market editions stay replayable but cannot supply capped ranks."""
+    if minimum is None:
+        return "", ()
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cap_universes'").fetchone():
+        return " AND 0", ()
+    return (" AND id IN (SELECT edition FROM cap_universes WHERE minimum=? AND years=?)",
+            (minimum, screen_pool.MIN_LISTING_YEARS))
+
+
+def signature(root, day, *, minimum=None):
     """Only earlier inputs affect today's computation. Exclude its own publication."""
     if not path(root).is_file():
         return 0
     with closing(read(root)) as db:
+        condition, args = _scope(db, minimum)
         return db.execute("""SELECT coalesce(max(id),0) FROM editions
-                             WHERE day<? AND available<=?""", (day, end_of(day))).fetchone()[0]
+                             WHERE day<? AND available<=?""" + condition, (day, end_of(day), *args)).fetchone()[0]
 
 
 def sid_of(item):
@@ -218,6 +233,24 @@ def verified_members(db, index, size, digest):
     return members
 
 
+def _pool_criteria(db, index, digest, size, day):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cap_universes'").fetchone():
+        return None, None, None, None
+    record = db.execute("SELECT minimum,years,amounts,starts,proof FROM cap_universes WHERE edition=?",
+                        (index,)).fetchone()
+    if not record:
+        return None, None, None, None
+    minimum, years, amounts, starts, proof = record
+    amounts, starts = json.loads(amounts), json.loads(starts)
+    if (not isinstance(amounts, list) or not isinstance(starts, list) or len(amounts) != size or len(starts) != size
+            or type(minimum) is not int or minimum <= 0 or type(years) is not int or years <= 0
+            or any(type(v) is not int or not minimum <= v <= screen_pool.MAX_USD for v in amounts)
+            or any(not screen_pool.seasoned(start, day, years) for start in starts)
+            or checksum([index, digest, day, minimum, years, amounts, starts]) != proof):
+        raise ValueError("历史股票池的市值或上市年限与归档不一致")
+    return minimum, years, amounts, starts
+
+
 def archived(root, report):
     """Validate a committed screen even when a newer edition exists for the day."""
     meta = report.get("history") or {}
@@ -235,6 +268,12 @@ def archived(root, report):
             by_symbol = {r["symbol"]: r for r in report["rows"]}
             if len(by_symbol) != len(members) or len(by_symbol) != len(report["rows"]):
                 return False
+            if report.get("meta", {}).get("capUniverse"):
+                criteria = _pool_criteria(db, meta["edition"], meta["digest"], len(members), report["day"])
+                if criteria != (report["meta"]["minMarketCap"], report["meta"]["minListingYears"],
+                                [by_symbol[m[2]]["marketCap"] for m in members],
+                                [by_symbol[m[2]]["first"] for m in members]):
+                    return False
             carried = set(meta.get("priorCloseOnly", ()))
             for member in members:
                 r = by_symbol[member[2]]
@@ -276,14 +315,18 @@ def stamp_release(db, index, report, clock):
 
 
 def publish(root, snapshot, pool, quotes, payload, *, before_commit=None, seal=None):
-    """Persist the full universe including rejected and nontrading constituents."""
+    """Persist the complete decision universe including rejected constituents."""
     day, available = payload["day"], payload["generated"]
     evidence = payload.get("history") or {}
     if evidence.get("missingDaily"):
         raise ValueError("仍有待补日线，不能归档为正式选股")
     carried = set(evidence.get("priorCloseOnly", ()))
     edition = getattr(snapshot, "directory_day", "")
-    pending = unrepresented(snapshot, root)
+    meta = payload.get("meta", {})
+    minimum = meta["minMarketCap"] if meta.get("capUniverse") else None
+    # A listing without a first daily print cannot supply a verified closing
+    # cap. Its receipts remain in the market archive outside this universe.
+    pending = unrepresented(snapshot, root) if minimum is None else []
     if pending and edition == day:
         # A pre-trade listing has no price, rank or row to archive. Only
         # re-enable the other members' ranks with each absence bound to a SID.
@@ -331,6 +374,15 @@ def publish(root, snapshot, pool, quotes, payload, *, before_commit=None, seal=N
         raise ValueError("股票池缺失或重复")
     records.sort(key=lambda r: r[1])
     digest = checksum(records)
+    if minimum is not None:
+        years = meta.get("minListingYears")
+        ordered = sorted(payload["rows"], key=lambda r: r["symbol"])
+        amounts = [r.get("marketCap") for r in ordered]
+        starts = [screen_pool.history_start(pool[r["symbol"]]) for r in ordered]
+        if (type(minimum) is not int or minimum <= 0 or years != screen_pool.MIN_LISTING_YEARS
+                or any(type(v) is not int or not minimum <= v <= screen_pool.MAX_USD for v in amounts)
+                or any(not screen_pool.seasoned(s, day, years) or s != r["first"] for s, r in zip(starts, ordered))):
+            raise ValueError("不能归档市值或上市年限不符合条件的股票池")
     target = path(root)
     target.parent.mkdir(parents=True, exist_ok=True)
     ensure_current(root)
@@ -354,6 +406,13 @@ def publish(root, snapshot, pool, quotes, payload, *, before_commit=None, seal=N
                 index = db.execute("""SELECT id FROM editions WHERE day=? AND signature=? AND digest=?""",
                                    (day, payload["signature"], digest)).fetchone()[0]
             verified_members(db, index, len(records), digest)
+            if minimum is not None:
+                if created:
+                    proof = checksum([index, digest, day, minimum, years, amounts, starts])
+                    db.execute("INSERT INTO cap_universes VALUES (?,?,?,?,?,?)",
+                               (index, minimum, years, json.dumps(amounts), json.dumps(starts), proof))
+                if _pool_criteria(db, index, digest, len(records), day) != (minimum, years, amounts, starts):
+                    raise ValueError("同一版历史排名的股票池依据不一致")
             result = dict(edition=index, directoryDay=getattr(snapshot, "directory_day", ""),
                           traded=eligible, membershipVerified=day == edition,
                           membershipSource=_membership(payload["signature"], day == edition),
@@ -365,7 +424,7 @@ def publish(root, snapshot, pool, quotes, payload, *, before_commit=None, seal=N
         return result
 
 
-def replay(root, day, *, known_at=None):
+def replay(root, day, *, known_at=None, minimum=None):
     """Select only a recorded edition knowable at the requested decision timestamp."""
     if not path(root).is_file():
         return None
@@ -373,9 +432,10 @@ def replay(root, day, *, known_at=None):
     with closing(read(root)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
+        condition, args = _scope(db, minimum)
         edition = db.execute(f"""SELECT * FROM editions WHERE day=? AND {OBSERVABLE}
-              AND action_day>=day AND available<=? ORDER BY available DESC,id DESC LIMIT 1""",
-                             (day, cutoff)).fetchone()
+              AND action_day>=day AND available<=? {condition} ORDER BY available DESC,id DESC LIMIT 1""",
+                             (day, cutoff, *args)).fetchone()
         if edition is None:
             return None
         timing = None
@@ -385,18 +445,23 @@ def replay(root, day, *, known_at=None):
         if timing and not timing["generated"] <= timing["verified"] <= edition["available"]:
             raise ValueError("历史快照的计算、终核和发布时间不一致")
         members = verified_members(db, edition["id"], edition["size"], edition["digest"])
+        floor, years, amounts, starts = _pool_criteria(db, edition["id"], edition["digest"], edition["size"], day)
         rows = []
-        for member in members:
+        for i, member in enumerate(members):
             if len(member) != 13:
                 raise ValueError("旧历史档案请先在可写目录运行 screener.py --offline 升级")
             r = dict(member)
+            if amounts is not None:
+                r["marketCap"] = amounts[i]
+                r["first"] = starts[i]
             for n in PERIODS:
                 v = r.pop("r"+str(n))
                 r["rps"+str(n)] = None if v is None else v / 10.
             rows.append(r)
         origin = _membership(edition["signature"], edition["directory_day"] == day)
         basis = "publication" if timing else "source" if edition["signature"].startswith("import:") else "legacy-generated"
-        return dict(edition, rows=rows, membershipVerified=origin == "directory", membershipSource=origin,
+        return dict(edition, rows=rows, minMarketCap=floor, minListingYears=years,
+                    membershipVerified=origin == "directory", membershipSource=origin,
                     availabilityBasis=basis, generatedAt=timing["generated"] if timing else None,
                     verifiedAt=timing["verified"] if timing else None)
 
@@ -411,7 +476,7 @@ def history_span(dates, available):
                 gapsSinceFirst=len(gaps), lastGap=gaps[-1] if gaps else None)
 
 
-def load_inputs(root, pool, rows, dates, t, cuts, x, ranks):
+def load_inputs(root, pool, rows, dates, t, cuts, x, ranks, *, minimum=None):
     """Use only historical ranks from the same security and comparable traded volume."""
     day = dates[-1]
     mapping = {sid_of(a): j for j, a in enumerate(pool.values())}
@@ -420,13 +485,14 @@ def load_inputs(root, pool, rows, dates, t, cuts, x, ranks):
         return history_span(dates, days)
     positions = {d: i for i, d in enumerate(dates)}
     with closing(read(root)) as db:
+        condition, args = _scope(db, minimum)
         archived = [r[0] for r in db.execute(f"""SELECT DISTINCT day FROM editions
-               WHERE day>=? AND day<? AND {OBSERVABLE} AND available<=? ORDER BY day""",
-               (dates[0], day, end_of(day)))]
+               WHERE day>=? AND day<? AND {OBSERVABLE} AND available<=? {condition} ORDER BY day""",
+               (dates[0], day, end_of(day), *args))]
     for d in archived:
         if d not in positions:
             continue
-        section = replay(root, d, known_at=end_of(day))
+        section = replay(root, d, known_at=end_of(day), minimum=minimum)
         if not section:
             continue
         days.append(d)

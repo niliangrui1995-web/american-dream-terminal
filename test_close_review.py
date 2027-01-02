@@ -504,15 +504,16 @@ class StagedScreen(unittest.TestCase):
             screen_data.sync_events(self.root, self.day, provider, final=True)
         self.assertEqual(requests, ["stock_split_events", "stock_dividend_events", "stock_dividend_events"])
 
-    def test_confirmed_empty_clears_the_last_pool_gap_then_automatically_publishes(self):
+    def test_listing_without_a_first_cap_does_not_delay_automatic_publication(self):
         self.snap.issues["s:IPO"] = SimpleNamespace(status="", sid="IPO", category="equity_candidate",
                                                     name="New Corp")
         self.stage(4, market="ready")
         with patch.object(Feeds, "get", return_value=(self.manifest(), {})) as get:
-            preview = self.run_service()
-            self.assertIn("1 只股票待补日线", preview["waitingFor"])
-            self.assertEqual(preview["history"]["missingDaily"], ["IPO"])
-            self.assertEqual(preview["history"]["pendingListings"], ["IPO"])
+            first = self.run_service()
+            self.assertFalse(first["preliminary"])
+            self.assertEqual(first["history"]["missingDaily"], [])
+            self.assertEqual(first["history"]["pendingListings"], [])
+            self.assertNotIn("IPO", {r["symbol"] for r in first["rows"]})
             with store.connect(self.snap.dbfile, write=True) as db:
                 with db:
                     db.execute("INSERT INTO checked VALUES(?, 's:IPO','quote','empty',1)", (self.day,))
@@ -520,7 +521,8 @@ class StagedScreen(unittest.TestCase):
             released = self.run_service()
             self.assertFalse(released["preliminary"])
             self.assertEqual(released["history"]["missingDaily"], [])
-            self.assertEqual(released["history"]["pendingListings"], ["IPO"])
+            self.assertEqual(released["history"]["pendingListings"], [])
+            self.assertEqual(first["samples"], released["samples"])
             self.assertEqual(get.call_count, 1)
 
 

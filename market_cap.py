@@ -25,6 +25,7 @@ import daily_store as store
 from daily_sources import ET, listing_class_conflict, unique_fields
 from market_sessions import calendar, session_close
 import screen_data
+from screen_pool import MAX_USD, MIN_MARKET_CAP_USD, meets_cap
 import security_master
 import tencent_caps
 
@@ -38,7 +39,6 @@ MAX_ATTEMPTS = 3  # Ordinary attempts. Reserve one more for the pre-open check.
 RETRY_SECONDS = 30 * 60
 SECOND_WINDOW = 2 * 3600  # Second market checkpoint after the exchange bell.
 LATE_WINDOW = 5 * 3600    # Four extended hours, then an hour for the screener to roll.
-MAX_USD = 2**53 - 1
 LISTING_RULES = 3
 # A review stays open for this issuer until a documented resolution. Set
 # the exclusive end date only after verifying the new basis against filings.
@@ -862,6 +862,7 @@ def _refresh(snapshot, day, secondary=None, *, checkpoint=None):
             return
         cached = _cache_read(snapshot, day)
         if cached:
+            remember_recovery(snapshot, day, _matching_caps(snapshot, day, cached))
             return len(cached["entries"])
         record = _source_record(folder, day)
         result = None
@@ -880,6 +881,7 @@ def _refresh(snapshot, day, secondary=None, *, checkpoint=None):
                                       checkpoint=checkpoint)
         if result and _current(snapshot, day):
             screen_data.save_json(cache_path(snapshot, day), result)
+            remember_recovery(snapshot, day, _matching_caps(snapshot, day, result))
             return len(result["entries"])
 
 
@@ -969,12 +971,23 @@ def ensure_backup(snapshot, batches, *, stop=None):
                 return
             caps = _backup(snapshot, day, batches=batches, stop=stop)
             if caps:
+                remember_recovery(snapshot, day, caps)
                 LOG.info("%s Nasdaq 批次不可用，已核对腾讯美股备用市值 %d 只", day, len(caps))
             else:
                 LOG.warning("%s 备用市值未通过核验，继续待核", day)
             return len(caps)
     except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError, sqlite3.Error, duckdb.Error):
         LOG.warning("备用市值不可用，保留待核状态", exc_info=True)
+
+
+def _matching_caps(snapshot, day, cache):
+    valid = {}
+    for key, (sid, close, amount) in cache["entries"].items():
+        item = snapshot.items.get(key)
+        if (item and item["id"] == key and _eligible(item, day) and item["securityId"] == sid
+                and item["close"] == close and not basis_review(item, day)):
+            valid[key] = amount
+    return valid
 
 
 def screen_data_source(snapshot, day, *, live=False):
@@ -988,16 +1001,70 @@ def screen_data_source(snapshot, day, *, live=False):
         if not cache:
             fallback = _backup(snapshot, day)
             return (fallback, day, "Tencent") if fallback else ({}, None, None)
-        valid = {}
-        for key, (sid, close, amount) in cache["entries"].items():
-            item = snapshot.items.get(key)
-            if (item and item["id"] == key and _eligible(item, day) and item["securityId"] == sid
-                    and item["close"] == close and not basis_review(item, day)):
-                valid[key] = amount
+        valid = _matching_caps(snapshot, day, cache)
         return valid, cache.get("asOf") if valid else None, "Nasdaq" if valid else None
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, sqlite3.Error, duckdb.Error):
         LOG.warning("本地市值缓存不可用", exc_info=True)
         return {}, None, None
+
+
+def _recovery_batches(path):
+    if not path.is_file():
+        return {}
+    data = screen_data.read_json(path)
+    if (data["minimum"] != MIN_MARKET_CAP_USD or not isinstance(data["batches"], dict)
+            or data["digest"] != close_review.evidence_digest([data["minimum"], data["batches"]])):
+        return {}
+    return data["batches"]
+
+
+def remember_recovery(snapshot, day, caps):
+    """Remember only eligibility for targeted retries, never a price or a ranking input."""
+    if not caps or getattr(snapshot, "directory_day", "") != day:
+        return
+    try:
+        entries = {k: [snapshot.items[k]["securityId"], meets_cap(v)] for k, v in caps.items()
+                   if k in snapshot.items and snapshot.items[k].get("securityId") and type(v) is int and v > 0}
+        if not entries:
+            return
+        path = _folder(snapshot) / "recovery.json"
+        try:
+            saved = _recovery_batches(path)
+        except (OSError, ValueError, KeyError, TypeError):
+            saved = {}
+        if saved.get(day) == entries or max(saved, default="") > day:
+            return
+        previous = _latest(session_close(day))
+        batches = {previous: saved[previous]} if previous in saved else {}
+        batches[day] = entries
+        screen_data.save_json(path, dict(minimum=MIN_MARKET_CAP_USD, batches=batches,
+                                         digest=close_review.evidence_digest([MIN_MARKET_CAP_USD, batches])))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        LOG.warning("未保存个股补查范围，不影响本次选股")
+
+
+def recovery_keys(dbfile, day, book):
+    """A gap can itself prevent today's cap. Keep the preceding close's
+    priority for that security until a new verified cap supersedes it.
+    """
+    path = Path(dbfile).parent / "market_caps" / "recovery.json"
+    if not day or not book or not path.is_file():
+        return None
+    try:
+        batches = _recovery_batches(path)
+        previous = _latest(session_close(day))
+        entries = {**batches.get(previous, {}), **batches.get(day, {})}
+        if entries:
+            return {key for key, (sid, admitted) in entries.items() if admitted is True and key in book
+                    and sid and book[key].sid == sid and not book[key].status}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        LOG.warning("本轮无可用的个股补查范围，沿用正常行情核对")
+    return None
+
+
+def needs_repair(owner, key):
+    eligible = getattr(owner, "repair_stocks", None)
+    return eligible is None or not key.startswith("s:") or key in eligible
 
 
 def cap_basis(meta):

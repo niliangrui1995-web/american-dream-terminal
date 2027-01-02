@@ -420,7 +420,7 @@ def supplement(plan, client, review, attempt):
     day, owner, db = plan.day, plan.owner, plan.db
     book = owner.identities
     keys = {k for k in plan.missing & book.keys() if k.startswith("s:") and k not in cta_review.WI
-            and not owner.blocked(k, day) and plan.equity_candidate(k)}
+            and not owner.blocked(k, day) and plan.equity_candidate(k) and market_cap.needs_repair(owner, k)}
     keys.difference_update(_excluded(plan, book))
     tape = {k for k in keys if cta_review.symbol(k, book[k], day)}
     keys = tape | exact_closes(owner, day, keys - tape).keys()

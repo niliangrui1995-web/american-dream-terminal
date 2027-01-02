@@ -178,8 +178,20 @@ class SessionPlan:
             # is not a conflicting observation of the current security.
             self.checked[key, "quote"] = ("unbound", 0)
 
+    def unfinished_batch(self, key):
+        # A transport outage before the first dated response is not evidence
+        # about today's cap. Resume that batch, even for yesterday's small caps.
+        return (key.startswith("s:") and self.owner.identity_day == self.day
+                and (key, "quote") not in self.checked
+                and self.checked.get((key, "quote_problem"), ("",))[0] in ("blocked", "failed"))
+
     def want(self, source, kind="s"):
         def due(key):
+            # Keep initial whole-market collection intact so a crossing can
+            # be discovered. Only targeted follow-ups spend the repair budget.
+            discovery = source == "quote" and (self.attempt == 1 or self.resume_stocks or self.unfinished_batch(key))
+            if not discovery and not market_cap.needs_repair(self.owner, key):
+                return False
             if key in self.disputed_empty:
                 return source == "quote" and self.checkpoint
             result, retry = self.checked.get((key, source), ("", 0))
@@ -192,7 +204,8 @@ class SessionPlan:
         return priority_stock(self.owner, key)
 
     def priority_gap(self, key):
-        return (self.finalizing and key not in self.halted and key not in self.prior_only
+        return (self.finalizing and market_cap.needs_repair(self.owner, key)
+                and key not in self.halted and key not in self.prior_only
                 and not self.owner.blocked(key, self.day) and
                 (key.startswith("i:") or self.equity_candidate(key))
                 and (key in self.disputed_empty or self.checked.get((key, "quote"), ("",))[0] != "empty"))
@@ -508,6 +521,7 @@ class SessionPlan:
         cutoff = int(self.close.timestamp()) + 6 * 3600
         return {k for (k, source), (result, retry) in self.checked.items()
                 if source == "daily" and result in ("absent", "invalid") and k in self.missing
+                and market_cap.needs_repair(self.owner, k)
                 and self.stamp < retry < cutoff + DAILY_BACKOFF
                 and self.checked.get((k, "late_daily"), ("", 0))[1] <= self.stamp
                 and self.checked.get((k, "quote"), ("",))[0] in ("absent", "mismatch", "unbound")
@@ -695,21 +709,23 @@ class SessionPlan:
             self.db, self.day, self.owner.identities, root=self.owner.data_root / "screening")
         no_trade = len((empty | halted) & self.missing)
         count = len(self.missing) - no_trade
+        follow_up = {k for k in self.missing if market_cap.needs_repair(self.owner, k)
+                     or (self.attempt < 8 and self.unfinished_batch(k))}
         if deferred:
             # Completing the stock half of a blocked pass is not a new index
             # attempt. Preserve the other half's errors and retry deadline.
             self.attempt = deferred["attempts"]
             self.issues.update(INDEX_FEEDS.intersection(deferred["message"].split("、")))
-        message = "、".join(sorted(self.issues)) if count else ""
+        message = "、".join(sorted(self.issues)) if follow_up - empty - halted else ""
         retry = None
-        if self.missing:
+        if follow_up:
             delay = RETRIES[min(self.attempt - 1, len(RETRIES) - 1)]
             # Keep retrying transport failures. Illiquid instruments may never trade.
-            if self.attempt < 8 or message or count > max(1, len(self.universe["s"]) // 3):
+            if self.attempt < 8 or message or len(follow_up - empty - halted) > max(1, len(self.universe["s"]) // 3):
                 retry = self.stamp + delay
             # Do not let a long weekend exhaust retries before late stock/index
             # prints arrive. The next close restores the historical backoff.
-            if any(self.priority_gap(k) for k in self.missing):
+            if any(self.priority_gap(k) for k in follow_up):
                 retry = self.stamp + min(1800, delay)
             if deferred and deferred["retry"]:
                 retry = min(retry or deferred["retry"], deferred["retry"])
@@ -806,6 +822,7 @@ class DailyUpdater:
                 raise ValueError("本地证券目录为空或名称缺失，无法确认证券身份")
         self.directory = directory
         self.identity_day, self.identities = identities.directory(self.path)
+        self.repair_stocks = market_cap.recovery_keys(self.path, self.identity_day, self.identities)
         self.full_directory = bool(self.identities) or bool(directory) and all(
             row.get("name") for row in directory.values())
         self.identity_missing = False
@@ -1176,6 +1193,7 @@ class DailyUpdater:
                         not review.get("market") or
                         (review["market"] == "waiting" and (advance or stamp >= review["retry"])))
                     self.new_listings(db, client, latest, stamp, checkpoint=advance)
+                    self.repair_stocks = market_cap.recovery_keys(self.path, latest, self.identities)
                     resume_stocks = (self.full_directory and self.identity_day == latest
                                      and not self.directory_error and not self.identity_missing
                                      and metadata(db, "directory_pending") == latest)
@@ -1311,7 +1329,7 @@ class DailyUpdater:
             before = client.attempts
             try:
                 plan = active.get(day) or SessionPlan(self, db, day, schedule[day], now, runs[day])
-                if plan.missing & self.universe["s"]:
+                if any(market_cap.needs_repair(self, k) for k in plan.missing & self.universe["s"]):
                     market_recovery.historical_file(plan, client, latest, slot)
             except BatchDeferred:
                 continue
@@ -1341,6 +1359,7 @@ class DailyUpdater:
               AND b.seq IS NULL AND d.retry<=?
         """, (first, latest, until)):
             if (day in schedule and day > self.baseline["s"] and key in self.universe["s"]
+                    and market_cap.needs_repair(self, key)
                     and not self.blocked(key, day) and at <= until
                     and recovery_start(at) <= day):
                 pending.setdefault(day, {})[key] = at
@@ -1571,7 +1590,8 @@ class DailyUpdater:
         )
         ranked, rejected = [], {}
         for day, key, due, result, quote, empty_sid in candidates:
-            if day not in schedule or key not in self.universe["s"] or self.blocked(key, day):
+            if (day not in schedule or key not in self.universe["s"] or self.blocked(key, day)
+                    or not market_cap.needs_repair(self, key)):
                 continue
             issue = self.identities.get(key)
             if quote == "mismatch":
@@ -1656,6 +1676,7 @@ class DailyUpdater:
             try:
                 if self.prepare_closes:
                     self.prepare_closes()
+                    self.repair_stocks = market_cap.recovery_keys(self.path, day, self.identities)
                 # The independent batch can arrive in this very pass. Check it
                 # once, after refreshing the evidence and before sealing the
                 # stage, so the last check need not wait for another run.

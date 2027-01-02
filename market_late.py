@@ -166,7 +166,8 @@ def _objects(plan, refs):
 
 def _targets(plan, refs, step):
     owner, day, db = plan.owner, plan.day, plan.db
-    eligible = plan.missing & _due_keys(db, day, step, plan.stamp)
+    eligible = {k for k in plan.missing & _due_keys(db, day, step, plan.stamp)
+                if market_cap.needs_repair(owner, k)}
     seen = _checked(db, day, eligible)
     names = owner.universe["s"] | owner.identities.keys()
     codes = Counter(src.qq_code(k) for k in names)

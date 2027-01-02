@@ -380,18 +380,16 @@ class MarketCapTests(unittest.TestCase):
         self.request.assert_called_once()
 
     def test_valid_numbers_must_reproduce_original_batch_before_screening(self):
-        from screener import apply_market_cap
-
         self.item("DEF", "Second Inc. Common Stock")
         self.bars([("ABC", DAY, 10.25, 2500), ("DEF", DAY, 10.25, 2500)])
-        self.request.return_value = feed(quote(cap="9999999999"),
-                                         quote("DEF", "Second Inc. Common Stock", cap="10000000000"))
+        self.request.return_value = feed(quote(cap="4999999999"),
+                                         quote("DEF", "Second Inc. Common Stock", cap="5000000000"))
         self.assertEqual(market.refresh(self.snap), 2)
         path = market.cache_path(self.snap, DAY)
         original = path.read_bytes()
-        expected = {"s:ABC": 9_999_999_999, "s:DEF": 10_000_000_000}
+        expected = {"s:ABC": 4_999_999_999, "s:DEF": 5_000_000_000}
         self.assertEqual(self.caps(), expected)
-        for field, amount in (("s:ABC", 19_999_999_999), ("s:DEF", 9_999_999_999)):
+        for field, amount in (("s:ABC", 19_999_999_999), ("s:DEF", 4_999_999_999)):
             with self.subTest(field=field):
                 data = json.loads(original)
                 data["entries"][field][2] = amount
@@ -400,9 +398,8 @@ class MarketCapTests(unittest.TestCase):
                 self.assertEqual(market.screen_data_source(self.snap, DAY)[0], {})
                 self.assertEqual(market.refresh(self.snap), 2)
                 self.assertEqual(self.caps(), expected)
-                rows = [dict(symbol=s, status="pass", issues=[]) for s in ("ABC", "DEF")]
-                apply_market_cap(rows, market.screen_data_source(self.snap, DAY)[0])
-                self.assertEqual([r["status"] for r in rows], ["fail", "pass"])
+                caps = market.screen_data_source(self.snap, DAY)[0]
+                self.assertEqual([k for k, v in caps.items() if market.meets_cap(v)], ["s:DEF"])
         self.request.assert_called_once()
 
     def test_source_corruption_or_removal_invalidates_a_warm_cache(self):

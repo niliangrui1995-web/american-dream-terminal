@@ -40,7 +40,8 @@ from price_basis import QuoteBasis, version as basis_version
 import preview_recheck
 import screener
 import screen_publication
-from screen_data import event_info, read_closing_archive, read_json, save_json
+import screen_pool
+from screen_data import event_info, read_closing_archive, read_json, save_json, stocks
 from screen_service import ScreenService, quote_retry_due
 import volume_review
 
@@ -136,6 +137,23 @@ class Sender:
         return rev
 
 
+def check_screen_pool(snapshot, root, report, caps):
+    """Keep the published stock list and its quote-page cap batch in sync, including previews."""
+    meta = report["meta"]
+    amounts = caps["caps"]
+    expected = {sym: amounts[item["id"]] for sym, item in stocks(snapshot, root).items()
+                if screen_pool.eligible(item, amounts.get(item["id"]), report["day"])}
+    actual = {row["symbol"]: row.get("marketCap") for row in report["rows"]}
+    if (meta.get("minMarketCap") != market_cap.MIN_MARKET_CAP_USD
+            or len(actual) != report["total"] or actual != expected
+            or meta.get("minListingYears") != screen_pool.MIN_LISTING_YEARS
+            or not all(map(screen_pool.meets_cap, actual.values()))
+            or meta.get("capAsOf") != caps.get("asOf")
+            or meta.get("capSource", "Nasdaq") != caps.get("source", "Nasdaq")
+            or (not amounts) != ("等待当日市值核验" in report["waitingFor"])):
+        raise ValueError("发布的股票池与当日市值批次不一致")
+
+
 def display(snapshot, pricing, update, screen):
     status = screen.state(snapshot, update["day"])
     report = screen.result
@@ -151,6 +169,8 @@ def display(snapshot, pricing, update, screen):
             raise ValueError("选股样本与当前证券身份不一致")
     quotes = pricing.quotes(snapshot)
     caps = market_cap.catalog(snapshot)
+    if report.get("meta", {}).get("capUniverse"):
+        check_screen_pool(snapshot, screen.root, report, caps)
     logos = company_logos.attach(snapshot, caps)
     if not report.get("preliminary") and not caps.get("caps"):
         raise ValueError("没有已核实的当日市值，保留上一版正式选股结果")

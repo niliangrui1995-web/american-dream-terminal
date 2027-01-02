@@ -44,13 +44,28 @@ class PresumptionTests(unittest.TestCase):
         self.receipt("quote", "empty")
         self.receipt("quote_sid", self.issue.sid)
 
+    def market_gaps(self):
+        snap, root = self.f.snap, self.f.root
+        return history.membership_gaps(snap, self.day, screen_data.stocks(snap, root),
+                                       pending=history.unrepresented(snap, root), root=root)
+
+    def publish_full_market(self, report):
+        # Legacy archives covered even pre-trade listings. Verify those
+        # safeguards separately from today's cap-qualified editions.
+        snap, root = self.f.snap, self.f.root
+        legacy = dict(report, signature="legacy:" + report["signature"],
+                      meta=dict(report["meta"], capUniverse=False),
+                      history=dict(report["history"], pendingListings=["IPO"]))
+        return history.publish(root, snap, screen_data.stocks(snap, root), {}, legacy)
+
     def test_bound_absence_keeps_the_traded_pool_and_next_day_ranks(self):
         self.no_sale()
         clock = SimpleNamespace(time=lambda: self.stamp, gmtime=time.gmtime, strftime=time.strftime)
         with patch.object(screener, "time", clock):
             first = self.f.result()
         self.assertTrue(first["history"]["membershipVerified"])
-        self.assertEqual(first["history"]["pendingListings"], ["IPO"])
+        self.assertEqual(first["history"]["pendingListings"], [])
+        self.assertEqual(self.market_gaps(), [])
         self.assertEqual(first["history"]["missingDaily"], [])
         self.assertTrue(history.archived(self.f.root, first))
         self.assertIsNone(history.replay(self.f.root, self.day, known_at=self.stamp-1))
@@ -79,20 +94,22 @@ class PresumptionTests(unittest.TestCase):
                 self.db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", ("halts:"+self.day, data))
 
         record("previous-issuer")
-        self.assertEqual(self.f.case.run_case()["history"]["missingDaily"], ["IPO"])
+        self.assertEqual(self.market_gaps(), ["IPO"])
         # An old on-disk proof may have been usable for display, but cannot
         # establish a new archived cross-section without the original evidence.
         record(self.issue.sid, sha256="")
         incomplete = self.f.case.run_case()
-        self.assertFalse(incomplete["history"]["membershipVerified"])
-        self.assertIsNone(history.replay(self.f.root, self.day, known_at=2**40))
+        self.assertTrue(incomplete["history"]["membershipVerified"])
+        self.assertFalse(self.publish_full_market(incomplete)["membershipVerified"])
         record(self.issue.sid)
         self.assertNotEqual(incomplete["signature"], self.f.signature())
         published = self.f.result()
         self.assertTrue(published["history"]["membershipVerified"])
+        self.assertTrue(self.publish_full_market(published)["membershipVerified"])
         self.receipt("quote_positive", self.issue.sid)
         self.assertNotEqual(published["signature"], self.f.signature())
-        self.assertEqual(self.f.case.run_case()["history"]["missingDaily"], ["IPO"])
+        self.assertEqual(self.market_gaps(), ["IPO"])
+        self.assertEqual(self.f.result()["history"]["missingDaily"], [])
 
     def test_no_proof_other_day_wrong_security_and_unpaired_receipt(self):
         self.f.snap.issues[self.key] = self.issue
@@ -108,23 +125,26 @@ class PresumptionTests(unittest.TestCase):
                 if state == "invalid":
                     self.receipt("quote", "mismatch")
                 report = self.f.case.run_case()
-                self.assertTrue(report["preliminary"])
-                self.assertEqual(report["history"]["missingDaily"], ["IPO"])
-                self.assertFalse(history.path(self.f.root).exists())
+                self.assertEqual(self.market_gaps(), ["IPO"])
+                self.assertFalse(report["preliminary"])
+                self.assertEqual(report["history"]["missingDaily"], [])
+                self.assertTrue(history.archived(self.f.root, report))
 
     def test_legacy_unbound_empty_does_not_create_or_upgrade_a_rank_edition(self):
         self.f.snap.issues[self.key] = self.issue
         self.receipt("quote", "empty")
-        old = self.f.result()
-        self.assertFalse(old["history"]["membershipVerified"])
-        self.assertIsNone(history.replay(self.f.root, self.day, known_at=2**40))
+        first = self.f.result()
+        old = self.publish_full_market(first)
+        self.assertFalse(old["membershipVerified"])
+        self.assertEqual(history.replay(self.f.root, self.day, known_at=2**40)["id"],
+                         first["history"]["edition"])
         self.no_sale()
-        published = self.f.result()
-        self.assertTrue(published["history"]["membershipVerified"])
-        self.assertNotEqual(old["history"]["edition"], published["history"]["edition"])
+        published = self.publish_full_market(self.f.result())
+        self.assertTrue(published["membershipVerified"])
+        self.assertNotEqual(old["edition"], published["edition"])
         with closing(history.read(self.f.root)) as db:
             self.assertEqual(db.execute("SELECT directory_day FROM editions WHERE id=?",
-                                        (old["history"]["edition"],)).fetchone(), ("",))
+                                        (old["edition"],)).fetchone(), ("",))
 
     def test_retained_positive_edition_invalidates_only_the_right_absence(self):
         self.no_sale()
@@ -134,19 +154,19 @@ class PresumptionTests(unittest.TestCase):
         self.assertEqual(report["signature"], self.f.signature())
         self.receipt("history_close", json.dumps([self.issue.sid, self.stamp, [15, 1]]))
         self.assertNotEqual(report["signature"], self.f.signature())
-        blocked = self.f.case.run_case()
-        self.assertTrue(blocked["preliminary"])
-        self.assertEqual(blocked["history"]["missingDaily"], ["IPO"])
+        self.assertEqual(self.market_gaps(), ["IPO"])
+        self.assertFalse(self.f.case.run_case()["preliminary"])
         self.assertTrue(history.archived(self.f.root, report))
         with self.assertRaises(ValueError):
-            history.publish(self.f.root, self.f.snap, screen_data.stocks(self.f.snap, self.f.root), {}, report)
+            self.publish_full_market(report)
 
     def test_positive_dated_close_vetoes_no_sale_for_unlisted_stock(self):
         self.no_sale()
         self.f.case.quotes["IPO"] = dict(asof=self.day, time=self.day+" 16:02:00", source="tencent_us",
                                           price=15, volume=1, securityId=self.issue.sid)
         screen_data.save_json(self.f.root / "closing_quotes" / (self.day+".json"), self.f.case.quotes)
-        self.assertEqual(self.f.case.run_case()["history"]["missingDaily"], ["IPO"])
+        self.assertEqual(self.market_gaps(), ["IPO"])
+        self.assertEqual(self.f.result()["history"]["missingDaily"], [])
 
     def test_warning_alone_does_not_block_cumulative_count(self):
         f = self.f

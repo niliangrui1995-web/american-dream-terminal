@@ -114,11 +114,14 @@ function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBo
           preview:state.preview,overdue:state.overdue,error:state.overdue?'云端行情未按时发布':'',
           cloud:published?{revision:state.revision,site:state.site,source:state.source,saved:123,signedIn:true}:null};
       case '/api/screen/status':return screening;
-      case '/api/screen':return {version,day,generated:state.moved?generated+1:generated,signature,rows:all.map(row),samples:{50:n,120:n,250:n},
+      case '/api/screen':{
+        const pool=state.screenSymbols??all,size=pool.length;
+        return {version,day,generated:state.moved?generated+1:generated,signature,rows:pool.map(row),samples:{50:size,120:size,250:size},
         step:state.step,preliminary:state.preliminary,review:state.review,waitingFor:state.waitingFor,verifiedAt:state.verifiedAt,
         history:state.history??(state.review?{membershipVerified:!state.preliminary,priorDays:1}:undefined),audit:{day,signature},
-        comparison:state.comparison,counts:{pass:n},covered:n,total:n,eventsThrough:day,meta:{title:'QA',rules:['MRGC','SXHCG',''].map(name=>({name,expr:'C>0'})),
+        comparison:state.comparison,counts:{pass:size},covered:size,total:size,eventsThrough:day,meta:{title:'QA',rules:['MRGC','SXHCG',''].map(name=>({name,expr:'C>0'})),
           branches:{MRGC:[],SXHCG:[]},percent:[],minMarketCap:1e10,completeWindows:state.completeWindows,...state.capMeta}};
+      }
       default: throw Error(url)
     }
   }
@@ -465,6 +468,33 @@ test('screening and export remain usable on a page without the optional scope no
   el('screenFind').value='QA001';el('screenFind').oninput();
   assert.equal(el('screenSave').disabled,false);
   assert.match(el('screenSave').title,/1 只.*仅匹配结果/);
+});
+
+test('a verified one-year 5B pool appears on refresh and page filters never rerank or add smaller stocks',async()=>{
+  const {state,el,ready,settle,run}=fixture(3);
+  state.capMeta={capAsOf:'2026-11-27',capUniverse:true,minMarketCap:5_000_000_000,minListingYears:1};
+  state.step=3;state.preliminary=true;state.screenSymbols=[];
+  state.waitingFor=['等待当日市值核验','等待开盘前终核'];
+  await ready();el('screenOpen').click();await settle();
+  assert.match(el('screenInfo').textContent,/等待当日市值核验/);
+  assert.match(el('screenGroupButtons').innerHTML,/全部入选 <b>—.*待核查 <b>—.*股票池 <b>—/);
+  assert.equal(el('screenSave').disabled,true);
+  state.waitingFor=['等待开盘前终核'];state.screenSymbols=['QA000','QA002'];
+  state.changes={QA000:{marketCap:5_000_000_000,first:'2025-11-27'},
+    QA001:{marketCap:4_999_999_999},QA002:{first:'2023-10-10'}};
+  state.generation++;await run('marketSync.check()');
+  assert.match(el('screenSub').textContent,/股票池.*收盘市值 ≥ 50 亿美元.*上市满 1 年/);
+  assert.match(el('screenInfo').textContent,/有成交 2 \/ 2.*池内 RPS 样本 50 日 2.*120 日 2.*250 日 2/);
+  assert.match(el('screenGroupButtons').innerHTML,/股票池 <b>2/);
+  assert.match(el('screenList').innerHTML,/QA000.*QA002/);
+  assert.doesNotMatch(el('screenList').innerHTML,/QA001/);
+  el('screenCapMax').value='50';el('screenCapMax').oninput();
+  assert.match(el('screenList').innerHTML,/QA000/);
+  assert.doesNotMatch(el('screenList').innerHTML,/QA001|QA002/);
+  assert.match(el('screenInfo').textContent,/RPS 样本 50 日 2/);
+  assert.match(el('screenDetail').innerHTML,/入池条件.*50 亿美元.*上市满 1 年/);
+  assert.match(run("reviewReason({},{departed:true,leftFor:'belowMinimum'})"),/市值低于/);
+  assert.match(run("reviewReason({},{departed:true,leftFor:'noCap'})"),/尚未核实/);
 });
 
 test('screening preserves the cap source across a release and does not relabel fallback amounts',async()=>{

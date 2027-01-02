@@ -64,7 +64,7 @@
     compare.setAttribute('aria-pressed',String(report!==primary));
     if(comparison){
       compare.textContent=report===primary?'对照'+modeText(comparison.meta.drawdownMode):'返回主策略';
-      compare.title=primary.pendingCaps?'当日市值待核验，仅对照技术条件':'对照模式只影响本窗口。新增 '+(comparison.added.join('、')||'无')+
+      compare.title=primary.pendingCaps?'等待当日市值核验后自动计算':'对照模式只影响本窗口。新增 '+(comparison.added.join('、')||'无')+
         '。移出 '+(comparison.removed.join('、')||'无');
     }
   }
@@ -152,6 +152,7 @@
     return cap!=null||view.priorLogoDay(t,capBatch,catalogVersion,identityRevision)?companyMark(t):'';
   }
   const capRule=meta=>'市值 ≥ '+view.capInYi(meta.minMarketCap)+' 亿美元';
+  const poolRule=meta=>'收盘'+capRule(meta)+(meta.minListingYears?' · 上市满 '+meta.minListingYears+' 年':'');
   const capMin=$('screenCapMin'),capMax=$('screenCapMax'),capClear=$('screenCapClear');
   const capFormat=new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
   const capText=v=>v==null?'—':v<1e6?'&lt;0.01':capFormat.format(v/1e8);
@@ -236,7 +237,7 @@
   function priorOnly(){
     if(report!==primary||range.active||range.error||!report.review?.comparable)return [];
     return report.review.departed.map(row=>({...row,status:'departed',departed:true,hits:[],values:[],
-      last:'',notes:[],issues:[reviewReason(report,{departed:true})]}));
+      last:'',notes:[],issues:[reviewReason(report,{...row,departed:true})]}));
   }
   function changes(){
     const host=$('screenChanges'),audit=primary?.review;
@@ -256,7 +257,7 @@
           (enabled?'':' disabled')+'>'+label+'<b>'+(enabled?qty(n):'—')+'</b></button>';
       }).join('');
   }
-  const pendingGroup=id=>report.pendingCaps&&id!=='review'&&id!=='all';
+  const pendingGroup=id=>report.pendingCaps&&(report.meta.capUniverse||id!=='review'&&id!=='all');
   function refreshGroups(){
     const branches=Object.keys(report.meta.branches);
     const paired=branches.includes('MRGC')&&branches.includes('SXHCG');
@@ -388,7 +389,7 @@
     const pages=Math.ceil(rows.length/pageSize);
     $('screenEmpty').hidden=!!rows.length;
     $('screenEmpty').textContent=range.error?'请调整市值范围':pendingGroup(group)?
-      '等待当日市值核验，暂不统计入选和退出。可查看待核查或股票池。':range.active&&missingCaps.length===report.rows.length?
+      '等待当日市值核验，核验后自动更新股票池和排名。':range.active&&missingCaps.length===report.rows.length&&report.rows.length?
       '暂无可核实的当日市值，清空范围可查看股票':'没有找到相符的股票';
     $('screenCount').textContent=pendingGroup(group)?capsWaiting:
       '共 '+qty(rows.length)+' 只'+(missingCount?' · 缺市值 '+qty(missingCount)+' 只':'');
@@ -447,8 +448,8 @@
             (val(row,name)===1?'通过':val(row,name)===0?'未通过':'缺数')+'</span></div>';
         }).join('')+'</section>';
     }).join('');
-    const gate=meta.minMarketCap?'<section class="pathGroup"><div class="pathHeader"><b>入选条件 · '+
-      capRule(meta)+'</b>'+badge(cap==null?null:Number(cap>=meta.minMarketCap))+'</div></section>':'';
+    const gate=meta.minMarketCap?'<section class="pathGroup"><div class="pathHeader"><b>'+(meta.capUniverse?'入池条件':'入选条件')+' · '+
+      (meta.capUniverse?poolRule(meta):capRule(meta))+'</b>'+badge(cap==null?null:Number(cap>=meta.minMarketCap))+'</div></section>':'';
     const ruleList=meta.rules.map((r,i)=>'<div class="rawRule"><div><b>'+esc(pathName(r.name)||'技术公式输出')+
       '</b><span>'+ruleValue(row,i,r)+'</span></div><code>'+esc(r.expr)+'</code></div>').join('');
     const issues=row.issues.concat(row.notes.map(n=>'历史提示 · '+n));
@@ -530,11 +531,12 @@
     $('screenSub').textContent=report.meta.title+'  /  '+report.day+' 美东 · 前复权'+
       (typeof view.capBasis!=='function'&&capSource()==='Tencent'?' · 旧版组件无法核对腾讯市值，已隐藏金额，请确认修改已保存后刷新网页':'')+
       (report.meta.excludeUSDepositary?' · 选股与排名排除 ADS/ADR':'')+
-      (report.meta.minMarketCap?' · 入选须满足'+capRule(report.meta):'')+
+      (report.meta.minMarketCap?(report.meta.capUniverse?' · 股票池 · '+poolRule(report.meta):' · 入选须满足'+capRule(report.meta)):'')+
       (report===primary?(report.preliminary?' · 初选':report.step?' · 正式名单':''):' · 仅对照，不归档')+
       (report.meta.strategyId?' · '+modeText(report.meta.drawdownMode)+' '+report.meta.strategyId.slice(0,8):'');
-    $('screenInfo').textContent='有成交 '+qty(report.covered)+' / '+qty(report.total)+
-      '　RPS 样本 50 日 '+qty(report.samples[50])+' · 120 日 '+qty(report.samples[120])+' · 250 日 '+qty(report.samples[250])+
+    $('screenInfo').textContent=report.pendingCaps&&report.meta.capUniverse?'等待当日市值核验，暂不计算股票池与 RPS':
+      '有成交 '+qty(report.covered)+' / '+qty(report.total)+
+      (report.meta.capUniverse?'　池内 ':'　')+'RPS 样本 50 日 '+qty(report.samples[50])+' · 120 日 '+qty(report.samples[120])+' · 250 日 '+qty(report.samples[250])+
       '　公司行动截至 '+report.eventsThrough+
       (report.meta.completeWindows?'　严格窗口 · 观测不足转待核查':'')+
       (report.comparison&&!report.pendingCaps?'　主策略 '+qty(primary.counts.pass||0)+' 只 · 对照 '+qty(report.comparison.counts.pass||0)+' 只':'')+
@@ -611,7 +613,7 @@
           return 5000;
         }
         // A missing whole-market batch cannot establish a zero-pick day or
-        // exits. Preserve the historical signal series and per-row evidence.
+        // exits. An empty capped universe is pending until its batch arrives.
         const pending=reply.preliminary&&reply.meta.minMarketCap>0&&
           reply.waitingFor?.includes(capsWaiting);
         primary=pending?deriveReport(reply,{pendingCaps:true,
@@ -626,6 +628,7 @@
         report.rows.every(r=>{
           const item=sec(r.symbol);
           return item&&item.securityId===r.securityId&&(!identityRevision||!!r.securityId)&&
+            (!report.meta.capUniverse||Number.isSafeInteger(r.marketCap)&&r.marketCap>=report.meta.minMarketCap)&&
             !(r.status==='pass'&&item.identityIssue);
         }));
       if(!fresh&&ready){
