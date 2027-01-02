@@ -118,7 +118,7 @@ class TerminalTests(unittest.TestCase):
             for path in (query + "&feed=yahoo", query + "&other=1", "/api/intraday?id=s:AAPL",
                          "/api/intraday?id=s:AAPL&feed=anything"):
                 self.request(path, 400)
-            self.request("/api/intraday?id=i:SPX&feed=yahoo", 404)
+            self.request("/api/intraday?id=i:SPX&feed=nasdaq", 404)
             self.request("/api/intraday?id=s:UNLISTED&feed=yahoo", 404)
             fetch.assert_not_called()
             body, headers = self.request(query)
@@ -128,6 +128,19 @@ class TerminalTests(unittest.TestCase):
             self.assertEqual(self.request(query)[0], body)
             fetch.assert_called_once_with("s:AAPL", "nasdaq")
         self.assertEqual(self.request("/api/bars?id=s:AAPL")[0], before)
+
+    def test_index_intraday_api_does_not_change_daily_data(self):
+        query = "/api/intraday?id=i:NDX&feed=yahoo"
+        before = self.request("/api/bars?id=i:NDX")[0]
+        sample = dict(symbol="^NDX", rows=[[1798727400, 27500.12]])
+        with patch("intraday.fetch_chart", return_value=sample) as fetch:
+            self.request("/api/intraday?id=i:UNLISTED&feed=yahoo", 404)
+            body, headers = self.request(query)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertEqual(json.loads(body)["series"], sample)
+            self.assertIsNone(json.loads(body)["securityId"])
+            fetch.assert_called_once_with("i:NDX", "yahoo")
+        self.assertEqual(self.request("/api/bars?id=i:NDX")[0], before)
 
     def test_valuation_api_checks_listing_and_caches_each_feed_separately(self):
         base = "/api/valuation?id=s:AAPL"

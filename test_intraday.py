@@ -37,6 +37,58 @@ class MinuteTests(unittest.TestCase):
             self.assertEqual(self.feed.read(self.snap, "s:BRK.B", "other"), (404, None))
             fetch.assert_not_called()
 
+    def test_index_minutes_need_catalog_identity_but_never_stock_eligibility(self):
+        import decade_indices
+        self.assertEqual(set(minutes.INDEX_ALIASES), {"i:" + code for code in decade_indices.SYMBOLS})
+        item = dict(category="index", id="i:NDX", symbol="NDX")
+        self.assertFalse(quote_feed.eligible(item))
+        with patch.object(minutes, "fetch_chart", return_value={"symbol": "^NDX", "rows": []}) as fetch:
+            for bad in (None, dict(id="i:SPX"), dict(symbol="SPX"), dict(securityId="a"),
+                        dict(category="other"), dict(identityIssue=True)):
+                if bad is not None:
+                    self.snap.items[item["id"]] = {**item, **bad}
+                self.assertEqual(self.feed.read(self.snap, item["id"], "yahoo"), (404, None))
+            self.snap.items[item["id"]] = item
+            self.assertEqual(self.feed.read(self.snap, item["id"], "nasdaq"), (404, None))
+            fetch.assert_not_called()
+            status, reply = self.feed.read(self.snap, item["id"], "recent")
+            self.assertEqual(status, 200)
+            self.assertIsNone(json.loads(reply)["securityId"])
+            self.assertEqual(self.feed.read(self.snap, item["id"], "recent"), (status, reply))
+            fetch.assert_called_once_with("i:NDX", "recent")
+
+    def test_index_series_check_symbol_type_and_zone_even_with_empty_quotes(self):
+        meta = dict(symbol="^GSPC", currency="USD", exchangeTimezoneName="America/New_York",
+                    instrumentType="INDEX", dataGranularity="1m")
+        raw = dict(meta=meta, timestamp=[1, 2], indicators={"quote": [{"close": [7123.12, None]}]})
+        data = {"chart": {"result": [raw]}}
+        for key, alias in (("SPX", "GSPC"), ("DJTA", "DJT"), ("DJUA", "DJU"), ("NDX", "NDX")):
+            self.assertIn(f"/%5E{alias}?interval=1m&range=5d&includePrePost=false",
+                          minutes.url_for("i:" + key, "recent"))
+        self.assertEqual(minutes.project(data, "i:SPX", "recent")["rows"], [(1, 7123.12), (2, None)])
+        for field, value in (("symbol", "SPY"), ("instrumentType", "EQUITY"), ("currency", "EUR"),
+                             ("dataGranularity", "5m"), ("exchangeTimezoneName", "America/Chicago")):
+            with patch.dict(meta, {field: value}), self.assertRaises(ValueError):
+                minutes.project(data, "i:SPX", "yahoo")
+        meta.update(symbol="^VIX", exchangeTimezoneName="America/Chicago")
+        self.assertIn("/%5EVIX?interval=1m&range=7d&includePrePost=false", minutes.url_for("i:VIX", "recent"))
+        self.assertEqual(len(minutes.project(data, "i:VIX", "recent")["rows"]), 2)
+        raw.pop("timestamp")
+        raw["indicators"]["quote"] = [{}]
+        self.assertEqual(minutes.project(data, "i:VIX", "yahoo"), {"symbol": "^VIX", "rows": []})
+
+    def test_only_an_index_source_miss_is_an_empty_chart(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        with patch.object(quote_feed.requests, "get", return_value=response):
+            response.status_code = 404
+            self.assertEqual(minutes.fetch_chart("i:RVX", "yahoo"), {"symbol": "^RVX", "rows": []})
+            with self.assertRaises(ValueError):
+                minutes.fetch_chart("s:RVX", "yahoo")
+            response.status_code = 429
+            with self.assertRaises(ValueError):
+                minutes.fetch_chart("i:RVX", "yahoo")
+
     def test_positive_and_negative_caches_are_separate_by_issue_and_version(self):
         with patch.object(minutes, "fetch_chart", side_effect=[{"rows": []}, ValueError(), {}, {}]) as fetch:
             def read(feed="yahoo"):

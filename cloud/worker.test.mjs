@@ -56,6 +56,12 @@ function setup(t) {
       return Response.json({data:{symbol:"SPCX",previousClose:"$81.00",
         chart:[{x:1782882000000,z:{dateTime:"5:00 AM ET"},y:82}]}});
     }
+    if (url==="https://query1.finance.yahoo.com/v8/finance/chart/%5ENDX?interval=1m&range=1d&includePrePost=false") {
+      charts.push({url,options});
+      return Response.json({chart:{result:[{meta:{symbol:"^NDX",currency:"USD",instrumentType:"INDEX",
+        exchangeTimezoneName:"America/New_York",dataGranularity:"1m"},timestamp:[1782912600],
+        indicators:{quote:[{close:[25410.2]}]}}]}});
+    }
     if (url==="https://api.nasdaq.com/api/analyst/SPCX/earnings-forecast") {
       forecasts.push({url,options});
       return Response.json({data:{symbol:"SPCX",quarterlyForecast:{rows:[
@@ -1907,10 +1913,11 @@ test("publication verifies complete slots and version, allows only signed-in rea
     assert.ok(k<100000);
     tickers.push("s:T"+k);
   }
+  tickers.push("i:NDX");
   for(const id of tickers) {
     history[bucket(id,256)][id]=gzipSync(JSON.stringify(row));
     recent[bucket(id,16)]["r:"+id]=Buffer.from(JSON.stringify({
-      id,securityId:"current-"+id,version:7,base:1,rows:[last]
+      id,securityId:id==="i:NDX"?null:"current-"+id,version:7,base:1,rows:[last]
     }));
   }
   for(const [i,group] of history.entries()) await upload("h"+i,group);
@@ -1994,12 +2001,23 @@ test("publication verifies complete slots and version, allows only signed-in rea
   const quotePath="/api/intraday?id=s:SPCX&feed=nasdaq";
   assert.equal((await get(quotePath)).status,401);
   assert.equal((await read(quotePath)).status,404); // older directory has no intraday flag
-  for(const query of ["id=i:SPX&feed=yahoo","id=s:SPCX&feed=any","id=s:SPCX&id=s:AAPL&feed=recent",
+  for(const query of ["id=i:NDX&feed=nasdaq","id=i:UNKNOWN&feed=yahoo","id=s:SPCX&feed=any","id=s:SPCX&id=s:AAPL&feed=recent",
                       "id=s:AAPL%2fMSFT&feed=nasdaq","id=s:AAPL&feed=nasdaq&days=7"]){
     assert.equal((await read("/api/intraday?"+query)).status,400);
   }
   assert.equal((await read("/api/intraday?id=s:NONEXIST&feed=yahoo")).status,404);
+  assert.equal((await read("/api/intraday?id=i:SPX&feed=yahoo")).status,404);
   assert.equal(app.charts.length,0);
+  const indexPath="/api/intraday?id=i%3ANDX&feed=yahoo";
+  assert.equal((await get(indexPath)).status,401);
+  const beforeIndex=await read(indexPath);
+  assert.equal(beforeIndex.headers.get("X-Dream-Revision"),change.revision);
+  const firstIndex=await beforeIndex.json();
+  assert.equal(firstIndex.securityId,null);
+  assert.equal(firstIndex.version,7);
+  assert.deepEqual(firstIndex.series.rows,[[1782912600,25410.2]]);
+  assert.equal(app.charts.length,1);
+  app.charts.length=0;
   // The previous site and listing directory predate valuations.
   assert.equal((await read("/valuation.js")).status,404);
   assert.equal((await read(forecastPath)).status,404);
@@ -2023,10 +2041,10 @@ test("publication verifies complete slots and version, allows only signed-in rea
   for (let i=0;i<16;i++) {
     const group={}, links={};
     for (const id of tickers.filter(k=>bucket(k,16)===i)) {
-      const securityId="current-"+id;
+      const securityId=id==="i:NDX"?null:"current-"+id;
       group["r:"+id]=Buffer.from(JSON.stringify({id,securityId,base:1,intraday:id===target,
         segments:id===target?["20262","20263"]:[]}));
-      group["a:"+id]=gzipSync(JSON.stringify({id,securityId,events:[],issues:[]}));
+      if (securityId) group["a:"+id]=gzipSync(JSON.stringify({id,securityId,events:[],issues:[]}));
     }
     if (i===part) {
       for (const [q,price] of [["20262",last],["20263",today]]) {
@@ -2101,6 +2119,10 @@ test("publication verifies complete slots and version, allows only signed-in rea
   assert.equal(app.forecasts.length,1);
   assert.equal(app.charts.length,1);
   assert.equal(app.forecasts[0].options.redirect,"error");
+  const afterIndex=await read(indexPath);
+  assert.equal(afterIndex.headers.get("X-Dream-Revision"),revision);
+  assert.equal((await afterIndex.json()).version,8);
+  assert.equal(app.charts.length,2);
   assert.deepEqual(Object.keys(app.forecasts[0].options.headers).sort(),["Accept","User-Agent"]);
   const bars=await read("/api/bars?id=s:SPCX");
   assert.equal(bars.headers.get("X-Dream-Revision"),revision);

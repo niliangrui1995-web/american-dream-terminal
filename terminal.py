@@ -185,7 +185,7 @@ class Handler(BaseHTTPRequestHandler):
             kind = "分时" if prices else "估值"
             if (set(query) != {"id", "feed"} or any(len(v) != 1 for v in query.values())
                     or query["feed"][0] not in service.feeds):
-                return self.problem(400, f"请选择一只股票和{kind}来源")
+                return self.problem(400, "请选择股票或指数和分时来源" if prices else "请选择一只股票和估值来源")
             status, body = service.read(data, query["id"][0], query["feed"][0])
             if status != 200:
                 return self.problem(status, f"暂时没有可核实的{kind}数据")

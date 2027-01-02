@@ -1,6 +1,6 @@
 // Read-only regular-hours stream. The browser never gets a provider connection,
 // a publishing capability, or access to arbitrary symbols or upstream URLs.
-import { listed, loadBytes, valueCache } from "./quote-feed.mjs";
+import { indexSymbol, listed, loadBytes, valueCache } from "./quote-feed.mjs";
 import { readAuthJson } from "./google.mjs";
 
 const streamURL="https://streamer.finance.yahoo.com/?version=2";
@@ -8,15 +8,12 @@ const agent="AmericanDreamTerminal/1.0 (personal research; +https://github.com/n
 const utf8=new TextDecoder("utf-8",{fatal:true});
 const now=()=>Math.floor(Date.now()/1000);
 const price=n=>Number.isFinite(n)&&n>0&&n<1e10;
-const indices=new Map("DJI IXIC NBI NDX SOX RUA RUI RUT MID SP600 VIX VIX1D VIX9D VIX3M VIX6M VIX1Y VXN RVX VXD VXAPL VXIBM VXGS VXGOG VXAZN VXSMH XSP SPOTVOL COR1M COR3M COR6M COR1Y COR10D COR30D COR70D COR90D".split(" ").map(k=>["i:"+k,"^"+k]));
-indices.set("i:SPX","^GSPC");
-indices.set("i:DJTA","^DJT");
-indices.set("i:DJUA","^DJU");
-const alias=id=>indices.get(id) || (listed(id) ? id.slice(2).replace(".","-") : null);
+// A chart symbol does not guarantee a live subscription.
+const alias=id=>listed(id)?id.slice(2).replace(".","-"):id==="i:COR9M"?null:indexSymbol(id);
 const stockVenues=new Set(["NMS","NGM","NCM","NYQ","ASE","PCX","BTS"]);
 const indexVenues=new Set(["NIM","SNP","DJI","WCB","CXI","NYS"]);
 const delayed=new Set(["WCB","CXI","NYS"]);
-const accepts=(id,venue)=>(indices.has(id)?indexVenues:stockVenues).has(venue);
+const accepts=(id,venue)=>(indexSymbol(id)?indexVenues:stockVenues).has(venue);
 const validIds=(ids,max)=>Array.isArray(ids)&&ids.length<=max&&new Set(ids).size===ids.length&&
   ids.every(id=>typeof id==="string"&&!!alias(id));
 
@@ -96,7 +93,7 @@ function trade(id,ts,value,prev,volume,venue,hours,at) {
       ts<hours[1]||ts>=hours[2]||ts>at+2||at>=hours[2]||at<hours[1]) return null;
   return {id,ts,price:value,prev:price(prev)?prev:null,
     volume:listed(id)&&Number.isSafeInteger(volume)&&volume>0?volume:null,
-    delayed:indices.has(id)&&delayed.has(venue)};
+    delayed:!!indexSymbol(id)&&delayed.has(venue)};
 }
 
 export function decodeTrade(data,subscriptions,hours,at=now()) {
@@ -114,7 +111,7 @@ export function chartTrade(id,doc,hours,at=now()) {
       m.symbol!==alias(id)||m.currency!=="USD"||m.dataGranularity!=="1d"||
       m.instrumentType!==(listed(id)?"EQUITY":"INDEX")||
       !(m.exchangeTimezoneName==="America/New_York"||
-        (indices.has(id)&&m.exchangeTimezoneName==="America/Chicago"))) return null;
+        (indexSymbol(id)&&m.exchangeTimezoneName==="America/Chicago"))) return null;
   const q=raw.indicators?.quote?.[0],ts=m.regularMarketTime;
   const t=trade(id,ts,m.regularMarketPrice,m.chartPreviousClose,m.regularMarketVolume,m.exchangeName,hours,at);
   if (!t) return null;

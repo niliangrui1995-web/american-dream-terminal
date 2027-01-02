@@ -1,4 +1,4 @@
-"""Shared bounded reader for on-demand stock data. No polling or writes to daily bars."""
+"""Shared bounded reader for on-demand quotes. No polling or writes to daily bars."""
 from collections import OrderedDict
 import json
 import re
@@ -8,6 +8,10 @@ import time
 import requests
 
 MAX_BYTES = 600_000
+
+
+class MissingQuote(ValueError):
+    """Provider has no series for this request."""
 
 
 def eligible(item):
@@ -20,6 +24,8 @@ def get_json(url, *, agent="Mozilla/5.0", limit=MAX_BYTES):
     headers = {"User-Agent": agent, "Accept": "application/json"}
     with requests.get(url, headers=headers, stream=True, timeout=(3, 6),
                       allow_redirects=False) as response:
+        if response.status_code == 404:
+            raise MissingQuote("数据源未提供该标的")
         if response.status_code != 200:
             raise ValueError("暂未取得数据源响应")
         buf = bytearray()
@@ -42,11 +48,14 @@ class QuoteFeed:
         self.cache = OrderedDict()
         self.pending = set()
 
+    def accepts(self, item, feed):
+        return eligible(item)
+
     def read(self, snapshot, key, feed):
         item = snapshot.items.get(key)
-        if feed not in self.feeds or not eligible(item) or key != item["id"]:
+        if feed not in self.feeds or not self.accepts(item, feed) or key != item["id"]:
             return 404, None
-        tag = (key, item["securityId"], snapshot.version, feed)
+        tag = (key, item.get("securityId"), snapshot.version, feed)
         with self.lock:
             saved = self.cache.get(tag)
             if saved and time.monotonic() < saved[0]:

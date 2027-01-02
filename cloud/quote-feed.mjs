@@ -1,5 +1,10 @@
 // Fixed destinations are chosen by the individual provider. Credentials never leave the terminal.
 export const listed=(id)=>typeof id==="string" && /^s:[A-Z][A-Z0-9]{0,8}(?:\.[A-Z])?$/.test(id);
+const indices=new Map("DJI IXIC NBI NDX SOX RUA RUI RUT MID SP600 VIX VIX1D VIX9D VIX3M VIX6M VIX1Y VXN RVX VXD VXAPL VXIBM VXGS VXGOG VXAZN VXSMH XSP SPOTVOL COR1M COR3M COR6M COR9M COR1Y COR10D COR30D COR70D COR90D".split(" ").map(k=>["i:"+k,"^"+k]));
+indices.set("i:SPX","^GSPC");
+indices.set("i:DJTA","^DJT");
+indices.set("i:DJUA","^DJU");
+export const indexSymbol=id=>indices.get(id);
 
 export async function loadBytes(url, agent, byteLimit, timeout=6500, accept="application/json") {
   const control = new AbortController();
@@ -9,7 +14,7 @@ export async function loadBytes(url, agent, byteLimit, timeout=6500, accept="app
       headers:{"Accept":accept,"User-Agent":agent}});
     if (response.status!==200 || Number(response.headers.get("Content-Length"))>byteLimit) {
       await response.body?.cancel();
-      throw Error("feed");
+      throw Object.assign(Error("feed"),{status:response.status});
     }
     const reader=response.body.getReader(), chunks=[];
     let bytes=0;
@@ -58,7 +63,7 @@ export function quoteFeed(valid,fetchSeries,ttl,errorTtl=15) {
   const cached=valueCache(48);
   return async function read(identity,feed) {
     const {id,securityId,version,revision}=identity;
-    if (!valid(id,feed) || !securityId) return {code:404};
+    if (!valid(id,feed) || !(listed(id)?securityId:indexSymbol(id)&&securityId===null)) return {code:404};
     const key=JSON.stringify([revision,version,id,securityId,feed]);
     const reply=await cached(key,ttl[feed]*1000,errorTtl*1000,async()=>{
       const series=await fetchSeries(id,feed);

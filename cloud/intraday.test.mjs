@@ -17,7 +17,7 @@ test('fixed destinations, share class, private headers and cache identity bounda
     calls.push({url,options});
     return respond(raw());
   });
-  for(const key of ['s:A&B','s:../','i:SPX','s:BRK-B','s:A\n','s:AB/CD','S:QA'])assert.equal(validMinuteQuery(key,'yahoo'),false);
+  for(const key of ['s:A&B','s:../','i:FAKE','i:SPX/..','s:BRK-B','s:A\n','s:AB/CD','S:QA'])assert.equal(validMinuteQuery(key,'yahoo'),false);
   for(const f of [null,'','6d','yahoo&foo=0'])assert.equal((await minutes(identity,f)).code,404);
   assert.equal((await minutes({...identity,securityId:''},'yahoo')).code,404);
   const one=await minutes(identity,'recent');
@@ -36,6 +36,51 @@ test('fixed destinations, share class, private headers and cache identity bounda
   await minutes({...identity,revision:'batch-B'},'recent');
   await minutes({...identity,securityId:'another'},'recent');
   assert.equal(calls.length,4);
+});
+test('index charts use fixed aliases, explicit null identities and regular minute columns',async t=>{
+  const id={...identity,id:'i:NDX',securityId:null};
+  const sample=raw(),urls=[];
+  Object.assign(sample.meta,{instrumentType:'INDEX',symbol:'^NDX'});
+  t.mock.method(globalThis,'fetch',async url=>{urls.push(url);return respond(sample)});
+  assert.equal((await minutes({...id,securityId:'stock'},'yahoo')).code,404);
+  assert.equal((await minutes({...id,securityId:undefined},'recent')).code,404);
+  assert.equal((await minutes(id,'nasdaq')).code,404);
+  assert.equal(urls.length,0);
+  for(const [key,alias] of Object.entries({NDX:'NDX',SPX:'GSPC',DJTA:'DJT',DJUA:'DJU',COR9M:'COR9M',VIX:'VIX'})){
+    sample.meta.symbol='^'+alias;
+    if(key==='VIX')sample.meta.exchangeTimezoneName='America/Chicago';
+    const target={...id,id:'i:'+key};
+    const one=await minutes(target,'recent');
+    assert.equal(one.value.securityId,null);
+    assert.equal(one.value.series.symbol,'^'+alias);
+    assert.deepEqual(one.value.series.rows,[[1798135260,510.02],[1798135320,null]]);
+    const range=key==='VIX'?'7d':'5d';
+    assert.equal(urls.at(-1),'https://query1.finance.yahoo.com/v8/finance/chart/%5E'+alias+'?interval=1m&range='+range+'&includePrePost=false');
+    assert.deepEqual(await minutes(target,'recent'),one);
+  }
+  assert.equal(urls.length,6);
+});
+test('an index feed distinguishes unavailable data from a bad identity or a provider failure',async t=>{
+  const sample=raw();
+  Object.assign(sample.meta,{instrumentType:'INDEX',symbol:'^SPX'});
+  let reply=()=>respond(sample),revision=0;
+  t.mock.method(globalThis,'fetch',async()=>reply());
+  const read=()=>minutes({...identity,id:'i:SPX',securityId:null,revision:'idx'+revision++},'yahoo');
+  assert.equal((await read()).code,502);
+  sample.meta.symbol='^GSPC';
+  for(const [k,v] of Object.entries({instrumentType:'ETF',exchangeTimezoneName:'America/Chicago',dataGranularity:'1d'})){
+    const before=sample.meta[k];sample.meta[k]=v;
+    assert.equal((await read()).code,502);
+    sample.meta[k]=before;
+  }
+  delete sample.timestamp;
+  assert.equal((await read()).code,502);
+  sample.indicators.quote=[{}];
+  assert.deepEqual((await read()).value.series,{symbol:'^GSPC',rows:[]});
+  reply=()=>new Response('missing',{status:404});
+  assert.deepEqual((await read()).value.series.rows,[]);
+  reply=()=>new Response('limited',{status:429});
+  assert.equal((await read()).code,502);
 });
 test('a malformed, misidentified or oversized feed fails closed without forwarding its body',async t=>{
   const bad=[];

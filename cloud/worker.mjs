@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { minutes, validMinuteQuery } from "./intraday.mjs";
 import { liveRequest, liveDirectory, validHours } from "./live.mjs";
-import { loadBytes } from "./quote-feed.mjs";
+import { indexSymbol, loadBytes } from "./quote-feed.mjs";
 import { valuations, validValuationQuery } from "./valuation.mjs";
 import { companyLogo } from "./logos.mjs";
 import {profileRequest} from "./profile.mjs";
@@ -578,8 +578,10 @@ class PublishedMarket {
       if (!fields) return {code:404};
       const meta=JSON.parse(dec.decode(fields));
       if (route!=="/api/bars") {
-        // The existing intraday flag identifies vetted, current stock listings.
-        if (meta.id!==key || !meta.securityId || meta.intraday!==true) return {code:404};
+        // Published index headers have a null securityId and no stock eligibility flag.
+        const allowed=indexSymbol(key) ? route==="/api/intraday" && meta.securityId===null :
+          key.startsWith("s:") && meta.securityId && meta.intraday===true;
+        if (meta.id!==key || !allowed) return {code:404};
         return {id:key,securityId:meta.securityId,version:m.info.version,revision:m.revision};
       }
       const segments=[];
