@@ -1958,6 +1958,7 @@ test("publication verifies complete slots and version, allows only signed-in rea
     const revisit=await get(path,{cookie});
     checkAccessHeaders(revisit,true);
     const content=await revisit.text();
+    assert.equal(content.match(/<title>([^<]*)<\/title>/)?.[1],"美国梦");
     assert.match(content,/id="google-login"/);
     assert.doesNotMatch(content,/data-published|src="app\.js"/);
   }
