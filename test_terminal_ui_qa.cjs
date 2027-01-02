@@ -25,7 +25,7 @@ test('the standalone terminal restricts resources before loading its first asset
   }
 });
 
-function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBoot,createMinuteView,loadedSite,
+function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBoot,createMinuteView,withMinutes=false,loadedSite,
   liveQuotes,day='2026-11-27',first='2026-11-25'}={}){
   const parts = new Map(), documentListeners = {}, windowListeners={};
   class Node {
@@ -89,7 +89,8 @@ function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBo
       reportVersion:state.reportVersion??version,running:false,stale:!!state.stale,cloud:{revision:state.revision}};
     switch(url.split('?')[0]){
       case '/api/instruments':{
-        const reply={version,asof:day,identityRevision:'issuer',volumeRevision:state.volumeRevision,items:all.filter(s=>s!==state.missing).map(stock)};
+        const reply={version,asof:day,identityRevision:'issuer',volumeRevision:state.volumeRevision,
+          marketHours:state.marketHours,items:all.filter(s=>s!==state.missing).map(stock)};
         if(state.paused)return new Promise(resolve=>{state.resume=()=>resolve(reply)});
         return reply;
       }
@@ -135,7 +136,8 @@ function fixture(n=1,dreamProfile,published=false,{storage={},locks,hash='',onBo
   const run=code=>vm.runInContext(code,env);
   Object.assign(env,vm.runInNewContext(readFileSync(join(__dirname,'web','profile.js'),'utf8')+
     '\n({sameReview,advanceReview,canListIssue})'));
-  for(const name of ['names.js','chart.js','quotes.js','watchlist.js','market-sync.js','updates.js','app.js','review.js','screen.js']){
+  const minuteScripts=withMinutes?['sessions.js','intraday.js']:[];
+  for(const name of ['names.js','chart.js','quotes.js','watchlist.js','market-sync.js','updates.js',...minuteScripts,'app.js','review.js','screen.js']){
     const source=readFileSync(join(__dirname,'web',name),'utf8');
     if(name==='app.js'&&onBoot)onBoot(env,run);
     run(onBoot?source:source.replace(/^boot\(\);$/m,''));
@@ -187,14 +189,17 @@ function publishedFixture(options){
   return {...app,checks:()=>checks};
 }
 
-test('网页登录默认显示纳指100，保留指定标的与页内切换，不改写最近浏览',async()=>{
-  const listings={
+function homeListings(){
+  return {
     QA000:{id:'s:AAPL',symbol:'AAPL',securityId:'IDAAPL'},
     QA001:{id:'i:NDX',symbol:'NDX',category:'index',securityId:null}
   };
+}
+
+test('网页登录默认显示纳指100，保留指定标的与页内切换，不改写最近浏览',async()=>{
   for(const [hash,expected] of [['','i:NDX'],['#s%3AAAPL','s:AAPL'],['#s%3AMISSING','i:NDX']]){
     const {state,ready,run}=publishedFixture({hash});
-    state.listings=listings;
+    state.listings=homeListings();
     await ready();
     assert.equal(run('chart.item.id'),expected);
     assert.equal(run('location.hash'),hash);
@@ -206,9 +211,68 @@ test('网页登录默认显示纳指100，保留指定标的与页内切换，�
     }
   }
   const desktop=fixture(2);
-  desktop.state.listings=listings;
+  desktop.state.listings=homeListings();
   await desktop.ready();
   assert.equal(desktop.run('chart.item.id'),'s:AAPL');
+});
+
+function chartPage(hash='',published=true){
+  const options={hash,withMinutes:true};
+  const app=published?publishedFixture(options):fixture(2,null,false,options);
+  const {state,el,run}=app;
+  state.listings=homeListings();
+  state.marketHours=[['2026-11-27',Date.parse('2026-11-27T14:30Z')/1000,Date.parse('2026-11-27T18:00Z')/1000]];
+  run("Date.now=()=>Date.parse('2026-11-27T19:00Z')");
+  el('minutePlot').getBoundingClientRect=()=>({width:0,height:0});
+  el('minuteRefresh').querySelector=()=>el('refreshLabel');
+  const cycles=el('cycles');
+  cycles.querySelectorAll=()=>cycles.children;
+  for(const cycle of ['day','week']){
+    const button=el(cycle);
+    button.dataset.cycle=cycle;
+    button.closest=()=>button;
+    cycles.append(button);
+  }
+  run('syncScale()');
+  return app;
+}
+
+test('网页版首页和个股链接直接进入分时，手动选择的 K 线周期在页内刷新和切换标的时保留',async()=>{
+  for(const [hash,id,cycle] of [['','i:NDX','day'],['#s%3AAAPL','s:AAPL','week']]){
+    const {ready,run,el,errors}=chartPage(hash);
+    run('account').get=(key,fallback)=>key==='chartScale'?{cycle,ranges:{}}:fallback;
+    await ready();
+    assert.equal(run('chart.item.id'),id);
+    assert.equal(el('minutePanel').hidden,false);
+    assert.equal(el('minuteRanges').hidden,id==='i:NDX');
+    assert.equal(el('minuteTab')['aria-pressed'],'true');
+    assert.match(el('quote').innerHTML,id==='i:NDX'?/盘中分时/:/全天分时/);
+    run("applyAccount(['chartScale'])");
+    assert.equal(run('chart.cycle'),cycle);
+    assert.equal(el(cycle)['aria-pressed'],'false');
+    el('cycles').onclick({target:el(cycle)});
+    assert.equal(el('minutePanel').hidden,true);
+    await run('refreshCatalog()');
+    await run("select(selected==='i:NDX'?'s:AAPL':'i:NDX',false)");
+    assert.equal(el('minuteTab')['aria-pressed'],'false');
+    assert.equal(el(cycle)['aria-pressed'],'true');
+    assert.equal(run('chart.cycle'),cycle);
+    el('minuteTab').click();
+    await run('refreshCatalog()');
+    assert.equal(el('minutePanel').hidden,false);
+    assert.deepEqual(errors,[]);
+  }
+});
+
+test('没有交易日历时保留 K 线，桌面版仍以 K 线启动',async()=>{
+  for(const published of [true,false]){
+    const {state,el,ready}=chartPage('',published);
+    if(published)state.marketHours=[];
+    await ready();
+    assert.equal(el('minuteTab').hidden,published);
+    assert.equal(el('minutePanel').hidden,true);
+    assert.equal(el('day')['aria-pressed'],'true');
+  }
 });
 
 function listFixture(cloud,{saved=false,sid='US-'+'a'.repeat(24),...options}={}){

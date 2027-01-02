@@ -1138,9 +1138,10 @@ function rememberScale(){
 }
 function syncScale(){
   const {unit,min}=CYCLES[chart.cycle];
+  const showingK=$('minutePanel').hidden;
   for(const b of $('cycles').querySelectorAll('button')){
     const active=b.dataset.cycle===chart.cycle;
-    b.classList.toggle('on',active);b.setAttribute('aria-pressed',String(active));
+    b.classList.toggle('on',active);b.setAttribute('aria-pressed',String(showingK&&active));
   }
   rangeButtons.forEach((b,i)=>{
     b.hidden=Number(b.dataset.months)<min;
@@ -1623,6 +1624,7 @@ const live=publishedTerminal&&window.liveQuotes?.create({
   transition:on=>minutes?.regular(on),refresh:()=>marketSync.check({catalog:true})
 })||null;
 const minutes=window.createMinuteView?.({
+  startInMinutes:publishedTerminal,
   load,lookup:id=>byId.get(id),ledgerFor:t=>cache.get(t.id)?.ledger,redrawList:drawList,live,
   regularQuote:(t,point)=>valuations?.current(t,point),
   changeSort(){sortBy='';direction=1;endScreenSequence()},

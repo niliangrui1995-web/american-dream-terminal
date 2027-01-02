@@ -1,7 +1,7 @@
 'use strict';
 // On-demand view only. Candles, watchlist order, technical indicators and
 // screening inputs never receive minute values.
-window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuote,regularQuote,closeMenus,chart,live})=>{
+window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuote,regularQuote,closeMenus,chart,live,startInMinutes=false})=>{
   const model=window.marketSessions;
   const {clock,labels,phases}=model;
   const modes=['all',...phases];
@@ -15,7 +15,9 @@ window.createMinuteView=({load,lookup,ledgerFor,redrawList,changeSort,redrawQuot
   const index=t=>model.minuteIndex?.(t)===true;
   const pointLabel=(p,d,last=true)=>p.official?'收盘':last&&index(item)&&now()>=d.close?'末点':labels[p.phase];
   const supported=t=>!!latest&&(model.usable(t)||index(t));
-  let generation=0,version,revision,dates=[],chartDates=[],latest,watchLatest,item,raw,ledger,active=false,phase='all',historyDay='';
+  let generation=0,version,revision,dates=[],chartDates=[],latest,watchLatest,item,raw,ledger;
+  // Only a new page sets the default. A catalog refresh keeps the user's choice.
+  let active=startInMinutes,phase='all',historyDay='';
   let watchMode='daily',showWatch=false,watchTimer,renderTimer,tickTimer,loadTimer;
   let offset=null,frame=0,selectedPoint=null;
   const records=new Map(),pending=new Set(),archive=new Map(),inflight=new Map();
