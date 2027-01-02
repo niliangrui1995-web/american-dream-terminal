@@ -1406,7 +1406,8 @@ async function refreshCatalog(initial=false,options,update){
     }
     query.disabled=false;
     let id=selected||isolatedSelection;if(!id)try{id=decodeURIComponent(location.hash.slice(1))}catch{}
-    const chosen=byId.has(id)||isolatedSelection||priorStock?id:byId.has('s:AAPL')?'s:AAPL':byId.keys().next().value;
+    const home=publishedTerminal?'i:NDX':'s:AAPL';
+    const chosen=byId.has(id)||isolatedSelection||priorStock?id:byId.has(home)?home:byId.keys().next().value;
     // A direct link need not be present in either saved list. Protect the
     // displayed issue separately, and honor a later explicit selection.
     const hold=isolatedSelection||priorStock&&(!byId.has(chosen)||byId.get(chosen).securityId!==prior.securityId)||

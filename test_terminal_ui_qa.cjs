@@ -187,6 +187,30 @@ function publishedFixture(options){
   return {...app,checks:()=>checks};
 }
 
+test('网页登录默认显示纳指100，保留指定标的与页内切换，不改写最近浏览',async()=>{
+  const listings={
+    QA000:{id:'s:AAPL',symbol:'AAPL',securityId:'IDAAPL'},
+    QA001:{id:'i:NDX',symbol:'NDX',category:'index',securityId:null}
+  };
+  for(const [hash,expected] of [['','i:NDX'],['#s%3AAAPL','s:AAPL'],['#s%3AMISSING','i:NDX']]){
+    const {state,ready,run}=publishedFixture({hash});
+    state.listings=listings;
+    await ready();
+    assert.equal(run('chart.item.id'),expected);
+    assert.equal(run('location.hash'),hash);
+    assert.equal(run('recent.length'),0);
+    if(!hash){
+      await run("select('s:AAPL',false);");
+      await run('refreshCatalog()');
+      assert.equal(run('chart.item.id'),'s:AAPL');
+    }
+  }
+  const desktop=fixture(2);
+  desktop.state.listings=listings;
+  await desktop.ready();
+  assert.equal(desktop.run('chart.item.id'),'s:AAPL');
+});
+
 function listFixture(cloud,{saved=false,sid='US-'+'a'.repeat(24),...options}={}){
   const rows=saved?[['s:QA000',sid]]:[],fields={watch:rows,recent:rows};
   const storage={'atlas.localLists':JSON.stringify({version:1,revision:1,...fields})};
